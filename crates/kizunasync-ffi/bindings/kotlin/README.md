@@ -42,7 +42,7 @@ Pass `needsResetSource` reading `client.checkpoint().softBlocked` so the schedul
 
 ## Tests
 
-Checked-in wrapper: Gradle 8.7. Kotlin 1.9.24, JVM 17, JNA 5.14.0 when generated bindings are present.
+Checked-in wrapper: Gradle 8.7. Kotlin 1.9.25, JVM 17, JNA 5.19.1 when generated bindings are present.
 
 ```bash
 cargo build -p kizunasync-ffi --features http

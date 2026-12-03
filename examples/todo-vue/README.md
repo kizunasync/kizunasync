@@ -31,7 +31,7 @@ These policies come from demo-only `0002_example.sql`, not from the installable 
 
 ## Prerequisites
 
-- Bun `1.4.2`, as pinned at the repository root
+- Bun `1.4.5`, as pinned at the repository root
 - Docker (or another daemon supported by the local Supabase setup)
 - This monorepo checkout (`kizunasync` via `workspace:*`)
 

@@ -14,7 +14,7 @@ If you are new to the project or to sync engines, or you are unsure whether a ch
 
 ## Before you begin
 
-- Install [Bun](https://bun.sh/docs/installation) `1.4.2`, the version the root `packageManager` field pins.
+- Install [Bun](https://bun.sh/docs/installation) `1.4.5`, the version the root `packageManager` field pins.
 - Install a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`.
 - Install a clang with a [WebAssembly](https://grokipedia.com/page/WebAssembly) backend to build the browser engine for the `wasm32-unknown-unknown` target, export it as `CC_wasm32_unknown_unknown`, and read the platform package names from the toolchain table in [CI and CD](../operations/ci-cd.md#toolchain-recorded-by-the-repository).
 - Install [Docker](https://docs.docker.com/get-started/get-docker/), which the local Supabase stack runs on.

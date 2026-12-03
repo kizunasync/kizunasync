@@ -23,7 +23,7 @@ Pod::Spec.new do |s|
   s.source       = { :git => "https://github.com/kizunasync/kizunasync.git", :tag => "#{s.version}" }
 
   s.source_files = "ios/**/*.{h,m,mm,swift}", "src/generated/cpp/**/*.{hpp,cpp,c,h}"
-  s.dependency    "uniffi-bindgen-react-native", "0.31.0-6"
+  s.dependency    "uniffi-bindgen-react-native", "0.31.0-8"
 
   if File.directory?(File.join(__dir__, engine_xcframework))
     s.vendored_frameworks = engine_xcframework

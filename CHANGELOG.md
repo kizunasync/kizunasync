@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated the JavaScript, Rust, and Kotlin dependencies and carried migration approvals through to Supabase CLI 3.5.0.
 - Showed the bare `npx kizunasync` command in the website hero and wrote the wordmark as Kizuna Sync
 - Narrowed the React Native and Expo peer ranges of `kizunasync` to the tested versions: `react-native` `>=0.86.0 <0.88.0`, and `expo`, `expo-asset`, and `expo-file-system` `~57.0.0`
 

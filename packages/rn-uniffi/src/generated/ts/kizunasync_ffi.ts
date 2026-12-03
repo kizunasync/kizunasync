@@ -6,7 +6,7 @@
 import nativeModule from "./kizunasync_ffi-ffi";
 import { type UniffiRustFutureContinuationCallback, type UniffiForeignFutureDroppedCallback, type UniffiForeignFutureDroppedCallbackStruct, type UniffiVTableCallbackInterfaceKizunasyncFfiAttachmentListener, type UniffiVTableCallbackInterfaceKizunasyncFfiEventObserver,
 } from "./kizunasync_ffi-ffi";
-import { type FfiConverter, type UniffiByteArray, type UniffiGcObject, type UniffiHandle, type UniffiObjectFactory, type UniffiReferenceHolder, type UniffiRustCallStatus, AbstractFfiConverterByteArray, Cursor, FfiConverterArray, FfiConverterBool, FfiConverterInt64, FfiConverterObject, FfiConverterObjectWithCallbacks, FfiConverterOptional, FfiConverterUInt32, FfiConverterUInt64, FfiConverterUInt8, RustBuffer, UniffiAbstractObject, UniffiEnum, UniffiError, UniffiInternalError, UniffiResult, UniffiRustCaller, destructorGuardSymbol, pointerLiteralSymbol, uniffiCreateFfiConverterString, uniffiCreateRecord, uniffiRustCallAsync, uniffiTraitInterfaceCall, uniffiTypeNameSymbol, variantOrdinalSymbol,
+import { type Cursor as UniffiCursor, type FfiConverter, type UniffiByteArray, type UniffiGcObject, type UniffiHandle, type UniffiObjectFactory, type UniffiReferenceHolder, type UniffiRustCallStatus, AbstractFfiConverterByteArray, FfiConverterArray, FfiConverterBool, FfiConverterInt64, FfiConverterObject, FfiConverterObjectWithCallbacks, FfiConverterOptional, FfiConverterUInt32, FfiConverterUInt64, FfiConverterUInt8, RustBuffer, UniffiAbstractObject, UniffiEnum, UniffiError, UniffiInternalError, UniffiResult, UniffiRustCaller, destructorGuardSymbol, pointerLiteralSymbol, uniffiCreateFfiConverterString, uniffiCreateRecord, uniffiRustCallAsync, uniffiTraitInterfaceCall, uniffiTypeNameSymbol, variantOrdinalSymbol,
 } from "@ubjs/core";
 const uniffiCaller = new UniffiRustCaller(() => ({ code: 0 }));
 
@@ -124,7 +124,7 @@ export const FfiAttachmentStatus = (() => {
 const FfiConverterTypeFfiAttachmentStatus = (() => {
     type TypeName = FfiAttachmentStatus;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             return {
                 state: FfiConverterString.readFromCursor(c), 
                 progress: FfiConverterInt64.readFromCursor(c), 
@@ -134,7 +134,7 @@ const FfiConverterTypeFfiAttachmentStatus = (() => {
                 errorCode: FfiConverterOptionalString.readFromCursor(c)
             };
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             FfiConverterString.writeIntoCursor(value.state, c);
             FfiConverterInt64.writeIntoCursor(value.progress, c);
             FfiConverterOptionalString.writeIntoCursor(value.error, c);
@@ -195,14 +195,14 @@ export const FfiCheckpoint = (() => {
 const FfiConverterTypeFfiCheckpoint = (() => {
     type TypeName = FfiCheckpoint;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             return {
                 cursor: FfiConverterString.readFromCursor(c), 
                 softBlocked: FfiConverterBool.readFromCursor(c), 
                 softBlockReason: FfiConverterOptionalString.readFromCursor(c)
             };
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             FfiConverterString.writeIntoCursor(value.cursor, c);
             FfiConverterBool.writeIntoCursor(value.softBlocked, c);
             FfiConverterOptionalString.writeIntoCursor(value.softBlockReason, c);
@@ -263,7 +263,7 @@ export const FfiFromFileResult = (() => {
 const FfiConverterTypeFfiFromFileResult = (() => {
     type TypeName = FfiFromFileResult;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             return {
                 reference: FfiConverterString.readFromCursor(c), 
                 sha256: FfiConverterString.readFromCursor(c), 
@@ -272,7 +272,7 @@ const FfiConverterTypeFfiFromFileResult = (() => {
                 localPath: FfiConverterString.readFromCursor(c)
             };
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             FfiConverterString.writeIntoCursor(value.reference, c);
             FfiConverterString.writeIntoCursor(value.sha256, c);
             FfiConverterInt64.writeIntoCursor(value.size, c);
@@ -353,7 +353,7 @@ export const FfiRejection = (() => {
 const FfiConverterTypeFfiRejection = (() => {
     type TypeName = FfiRejection;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             return {
                 mutationId: FfiConverterString.readFromCursor(c), 
                 table: FfiConverterString.readFromCursor(c), 
@@ -366,7 +366,7 @@ const FfiConverterTypeFfiRejection = (() => {
                 dismissed: FfiConverterBool.readFromCursor(c)
             };
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             FfiConverterString.writeIntoCursor(value.mutationId, c);
             FfiConverterString.writeIntoCursor(value.table, c);
             FfiConverterString.writeIntoCursor(value.pk, c);
@@ -698,7 +698,7 @@ export type FfiEngineEvent = InstanceType<
 const FfiConverterTypeFfiEngineEvent = (() => {
     type TypeName = FfiEngineEvent;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             switch (c.readI32()) {
                 case 1: return new FfiEngineEvent.LocalChanged();
                 case 2: return new FfiEngineEvent.MutationRejected({mutationId: FfiConverterString.readFromCursor(c), reason: FfiConverterString.readFromCursor(c) });
@@ -711,7 +711,7 @@ const FfiConverterTypeFfiEngineEvent = (() => {
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             switch (value.tag) {
                 case FfiEngineEvent_Tags.LocalChanged: {
                     c.writeI32(1);
@@ -906,13 +906,13 @@ export type KizunaSyncFfiError = InstanceType<
 const FfiConverterTypeKizunaSyncFfiError = (() => {
     type TypeName = KizunaSyncFfiError;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        readFromCursor(c: Cursor): TypeName {
+        readFromCursor(c: UniffiCursor): TypeName {
             switch (c.readI32()) {
                 case 1: return new KizunaSyncFfiError.Engine({code: FfiConverterString.readFromCursor(c), msg: FfiConverterString.readFromCursor(c) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
-        writeIntoCursor(value: TypeName, c: Cursor): void {
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
             switch (value.tag) {
                 case KizunaSyncFfiError_Tags.Engine: {
                     c.writeI32(1);
@@ -1758,10 +1758,8 @@ export class KizunaSyncEngine extends UniffiAbstractObject implements KizunaSync
             /*completeFunc:*/ nativeModule().ubrn_ffi_kizunasync_ffi_rust_future_complete_rust_buffer,
             /*freeFunc:*/ nativeModule().ubrn_ffi_kizunasync_ffi_rust_future_free_rust_buffer,
             // Async returns always go through the JS-side converter: the
-            // FFI symbol returns the future handle (u64), and the user-level
-            // RustBuffer comes back via the shared `rust_future_complete_*`
-            // export. The bytes the runtime hands back must be deserialized
-            // here using the per-callable return-type converter.
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
             // Borrowed view over foreign memory: the call site owns the free,
             // as on the sync paths. Unconditional — a no-op where buffers are
             // already JS-owned.

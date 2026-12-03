@@ -13,7 +13,7 @@ Regenerate the [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings and build
 ## Before you begin
 
 - Clone [kizunasync/kizunasync](https://github.com/kizunasync/kizunasync) and set it up as [Contribute](./contribute.md#1-build-and-test) describes.
-- Install [Bun](https://bun.sh/docs/installation) `1.4.2`, the version the root `packageManager` field pins.
+- Install [Bun](https://bun.sh/docs/installation) `1.4.5`, the version the root `packageManager` field pins.
 - Install a [Rust](https://www.rust-lang.org/tools/install) toolchain matching the workspace `rust-version`.
 - Install Xcode for the Swift and iOS lanes, or the Android SDK and NDK for the Kotlin and AAR lanes. A lane you skip needs neither.
 - Install the [wasm](https://grokipedia.com/page/WebAssembly) toolchain for the npm lane only: a clang with a WebAssembly target exported as `CC_wasm32_unknown_unknown`, binaryen, and the pinned `wasm-bindgen` CLI, all recorded in [CI and CD](../operations/ci-cd.md#toolchain-recorded-by-the-repository). The npm rehearsal builds the browser glue, and its staging step stops without it.

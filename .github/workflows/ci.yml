@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 env:
-  # Lock toolchain to the repo's packageManager version (bun@1.4.2, package.json).
-  BUN_VERSION: 1.4.2
+  # Lock toolchain to the repo's packageManager version (bun@1.4.5, package.json).
+  BUN_VERSION: 1.4.5
   # Disable Turbo's TUI in CI (local dev uses ui: tui per turbo.json).
   TURBO_UI: false
   # Vercel Remote Cache is auto-enabled if both secrets are set.
@@ -131,7 +131,7 @@ jobs:
       - name: Setup Supabase CLI
         uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
         with:
-          version: latest
+          version: 3.5.0
 
       # supabase/setup-cli installs its own Bun into ~/.bun/bin, so the pinned Bun is set up after it.
       - name: Setup Bun

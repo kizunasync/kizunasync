@@ -68,14 +68,14 @@ val hasGenerated = generatedKt.isFile
 
 dependencies {
     implementation(kotlin("stdlib"))
-    implementation("org.json:json:20240303")
+    implementation("org.json:json:20260814")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     if (hasGenerated) {
         // UniFFI Kotlin bindings load libkizunasync_ffi via JNA.
-        implementation("net.java.dev.jna:jna:5.14.0")
+        implementation("net.java.dev.jna:jna:5.19.1")
     }
     testImplementation(kotlin("test"))
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:1.9.24")
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:1.9.25")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.10.2")
 }

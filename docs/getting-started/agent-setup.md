@@ -38,7 +38,7 @@ Read `CONVENTIONS.md` before changing code or documentation. No root `AGENTS.md`
 
 ## 2. Check tools
 
-The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.4.2`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
+The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.4.5`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
 
 ```bash
 git --version

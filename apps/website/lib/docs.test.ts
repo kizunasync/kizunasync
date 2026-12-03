@@ -1127,12 +1127,13 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
 
     assert.ok(page.includes(`\`${pkg.packageManager}\``), 'packageManager')
     assert.ok(page.includes(`\`${pkg.engines.bun}\``), 'engines.bun')
-    assert.ok(page.includes('`1.4.2`') && bunExact === '1.4.2', 'workflow bun')
+    assert.ok(page.includes(`| Bun, workflows | \`${bunExact}\` |`), 'workflow bun')
 
-    for (const file of ['ci.yml', 'rust-ci.yml', 'release-npm.yml', 'deploy-demo.yml', 'deploy-website.yml']) {
+    for (const file of ['ci.yml', 'rust-ci.yml', 'release-npm.yml', 'release-swift.yml', 'release-kotlin.yml', 'deploy-demo.yml', 'deploy-website.yml']) {
       const text = readFileSync(join(REPO_ROOT, '.github/workflows', file), 'utf8')
+      const versions = [...text.matchAll(/^\s*BUN_VERSION:\s*([^\s#]+)/gm)].map((match) => match[1])
 
-      assert.match(text, new RegExp(`BUN_VERSION:\\s*${bunExact}`), file)
+      assert.deepEqual([...new Set(versions)], [bunExact], file)
     }
     const cargo = readFileSync(join(REPO_ROOT, 'Cargo.toml'), 'utf8')
     const msrv = cargo.match(/rust-version\s*=\s*"([^"]+)"/)?.[1]

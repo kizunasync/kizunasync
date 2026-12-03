@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">@kizunasync/rn-uniffi</span>
 </h1>
 
-A [UniFFI](https://mozilla.github.io/uniffi-rs/) Turbo Module for `crates/kizunasync-ffi`. `uniffi-bindgen-react-native` 0.31.0-6 generates it against UniFFI 0.31.2.
+A [UniFFI](https://mozilla.github.io/uniffi-rs/) Turbo Module for `crates/kizunasync-ffi`. `uniffi-bindgen-react-native` 0.31.0-8 generates it against UniFFI 0.31.2.
 
 This workspace is private at version `0.2.6-alpha.3`. Its module ships inside the `kizunasync` npm package and autolinks in Expo and React Native apps, so an app installs `kizunasync` and never imports it. Its loader API and generated bridge are not a stable public application API.
 
@@ -63,7 +63,7 @@ bun run ubrn:android   # rust + jniLibs + generate
 
 `ubrn:ios` exports `IPHONEOS_DEPLOYMENT_TARGET` from `scripts/swift-package/ios-floor.sh`, so the engine it builds targets the Swift package's iOS floor instead of the newest SDK.
 
-Two ubrn 0.31.0-6 details shape this package:
+Two ubrn 0.31.0-8 details shape this package:
 
 `ubrn.config.yaml` points `turboModule.ts` at `src/generated`, and `package.json` sets `codegenConfig.jsSrcsDir` to match. The generator renders the installer import as `./NativeRnUniffi` beside the entrypoint while writing that file into `turboModule.ts`, so the directories must be the same. Point them apart and Metro fails on every platform.
 
@@ -73,7 +73,7 @@ The repository commits `src/generated/**`, `ios/`, and `android/` as generated o
 
 ## Pins
 
-Do not bump UniFFI to 0.32. Ubrn 0.31.0-6 generates for 0.31.
+Do not bump UniFFI to 0.32. Ubrn 0.31.0-8 generates for 0.31.
 
 ## Related
 

@@ -20,9 +20,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Pin the toolchain to the repo's packageManager (bun@1.4.2, package.json),
+  # Pin the toolchain to the repo's packageManager (bun@1.4.5, package.json),
   # same as ci.yml.
-  BUN_VERSION: 1.4.2
+  BUN_VERSION: 1.4.5
 
 jobs:
   deploy-demo:

@@ -68,10 +68,10 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_kizunasyncwasmengine_free: (a: number, b: number) => void;
-    readonly kizunasyncwasmengine_call: (a: number, b: number, c: number, d: number, e: number) => number;
-    readonly kizunasyncwasmengine_create: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly kizunasyncwasmengine_call: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly kizunasyncwasmengine_create: (a: number, b: number, c: number, d: any, e: any) => any;
     readonly kizunasyncwasmengine_new: () => number;
-    readonly kizunasyncwasmengine_subscribe: (a: number, b: number) => number;
+    readonly kizunasyncwasmengine_subscribe: (a: number, b: any) => number;
     readonly kizunasyncwasmengine_unsubscribe: (a: number, b: number) => void;
     readonly rust_sqlite_wasm_abort: () => void;
     readonly rust_sqlite_wasm_assert_fail: (a: number, b: number, c: number, d: number) => void;
@@ -83,17 +83,21 @@ export interface InitOutput {
     readonly rust_sqlite_wasm_realloc: (a: number, b: number) => number;
     readonly sqlite3_os_end: () => number;
     readonly sqlite3_os_init: () => number;
-    readonly __wasm_bindgen_func_elem_4836: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_4850: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_785: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_2532: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_2534: (a: number, b: number) => void;
+    readonly __wasm_bindgen_func_elem_4850: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_4866: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_795: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_2546: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_2548: (a: number, b: number) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_export3: (a: number) => void;
-    readonly __wbindgen_export4: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_export5: (a: number, b: number) => void;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export4: (a: number) => void;
+    readonly __wbindgen_export5: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_export6: (a: number, b: number) => void;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly __wbindgen_export7: (a: number) => void;
+    readonly __wbindgen_start: () => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

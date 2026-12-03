@@ -98,7 +98,8 @@ impl PushTarget {
 /// `supabase db push <target>` applies pending migrations to `target`,
 /// resolved against `workdir` so the child agrees with this run's own
 /// `--workdir`/`SUPABASE_WORKDIR` resolution instead of re-walking from its
-/// own cwd.
+/// own cwd. A live push carries the caller's approval because the child
+/// cannot prompt while its output is captured.
 #[must_use]
 pub fn build_push_args(target: &PushTarget, workdir: &Path, dry_run: bool) -> Vec<String> {
     let mut args = vec![
@@ -108,16 +109,14 @@ pub fn build_push_args(target: &PushTarget, workdir: &Path, dry_run: bool) -> Ve
         workdir.display().to_string(),
     ];
     args.extend(target.flag_args());
-    if dry_run {
-        args.push("--dry-run".to_owned());
-    }
+    args.push(if dry_run { "--dry-run" } else { "--yes" }.to_owned());
 
     args
 }
 
 /// `supabase migration repair --status reverted <target> <versions>` deletes
-/// the history rows of `versions` on `target`, resolved against `workdir` as
-/// [`build_push_args`] is.
+/// the history rows of `versions` on `target` after the caller has obtained
+/// approval, with the same workdir handling as [`build_push_args`].
 #[must_use]
 pub fn build_repair_args(target: &PushTarget, workdir: &Path, versions: &[String]) -> Vec<String> {
     let mut args = vec![
@@ -127,6 +126,7 @@ pub fn build_repair_args(target: &PushTarget, workdir: &Path, versions: &[String
         workdir.display().to_string(),
         "--status".to_owned(),
         "reverted".to_owned(),
+        "--yes".to_owned(),
     ];
     args.extend(target.flag_args());
     args.extend(versions.iter().cloned());
@@ -139,10 +139,10 @@ pub fn build_repair_args(target: &PushTarget, workdir: &Path, versions: &[String
 /// (`--workdir`/`SUPABASE_WORKDIR`/the `supabase/config.toml` walk), passed
 /// on so the child never re-walks from its own cwd and disagrees.
 pub trait SupabaseCli {
-    /// Apply the pending migrations to `target`.
+    /// Apply the pending migrations to `target` after the caller has obtained approval.
     fn push(&self, target: &PushTarget, workdir: &Path) -> CliResult;
 
-    /// Mark `versions` reverted in `target`'s migration history.
+    /// Mark `versions` reverted in `target`'s migration history after the caller has obtained approval.
     fn repair_reverted(
         &self,
         target: &PushTarget,
@@ -453,11 +453,11 @@ mod tests {
     fn a_push_names_its_target_and_workdir() {
         assert_eq!(
             build_push_args(&PushTarget::Linked, Path::new(WORKDIR), false),
-            ["db", "push", "--workdir", WORKDIR, "--linked"]
+            ["db", "push", "--workdir", WORKDIR, "--linked", "--yes"]
         );
         assert_eq!(
             build_push_args(&PushTarget::Local, Path::new(WORKDIR), false),
-            ["db", "push", "--workdir", WORKDIR, "--local"]
+            ["db", "push", "--workdir", WORKDIR, "--local", "--yes"]
         );
         assert_eq!(
             build_push_args(
@@ -465,7 +465,15 @@ mod tests {
                 Path::new(WORKDIR),
                 false
             ),
-            ["db", "push", "--workdir", WORKDIR, "--db-url", STRIPPED_URL]
+            [
+                "db",
+                "push",
+                "--workdir",
+                WORKDIR,
+                "--db-url",
+                STRIPPED_URL,
+                "--yes"
+            ]
         );
     }
 
@@ -516,7 +524,8 @@ mod tests {
                 "--workdir",
                 WORKDIR,
                 "--db-url",
-                "postgresql://postgres@db.example:5432/postgres?sslmode=require"
+                "postgresql://postgres@db.example:5432/postgres?sslmode=require",
+                "--yes"
             ]
         );
         assert_eq!(target.pgpassword().as_deref(), Some("s3cr3t"));
@@ -535,6 +544,7 @@ mod tests {
                 WORKDIR,
                 "--status",
                 "reverted",
+                "--yes",
                 "--local",
                 "20260925201900",
                 "20260925201901"
@@ -553,6 +563,7 @@ mod tests {
                 WORKDIR,
                 "--status",
                 "reverted",
+                "--yes",
                 "--db-url",
                 STRIPPED_URL,
                 "20260925201900"

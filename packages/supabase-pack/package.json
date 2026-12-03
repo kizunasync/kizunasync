@@ -17,8 +17,8 @@
     "test:scale": "bun test --timeout 900000 --preload ./tests/suite-teardown.ts ./tests/stamp-scale.test.ts"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.2",
-    "@types/node": "^24.19.1",
-    "supabase": "^2.119.0"
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.19.4",
+    "supabase": "3.5.0"
   }
 }

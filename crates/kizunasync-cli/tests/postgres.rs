@@ -3363,7 +3363,7 @@ fn supabase_push(project: &Path, url: &str) -> Output {
     let (bare, password) = kizunasync_cli::db::split_db_url_password(url);
     Command::new("supabase")
         .current_dir(project)
-        .args(["db", "push", "--workdir"])
+        .args(["db", "push", "--yes", "--workdir"])
         .arg(project)
         .args(["--db-url", bare.as_str()])
         .env("PGPASSWORD", password.unwrap_or_default())
@@ -3453,7 +3453,8 @@ fn init_after_a_purge_installs_again_and_the_directory_replays_to_the_same_statu
     let own = supabase_push(root, &push_url);
     assert!(
         own.status.success(),
-        "supabase db push:\n{}",
+        "supabase db push:\n{}\n{}",
+        String::from_utf8_lossy(&own.stdout),
         String::from_utf8_lossy(&own.stderr)
     );
 

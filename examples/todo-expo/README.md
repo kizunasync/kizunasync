@@ -26,7 +26,7 @@ The client declares no client-side bucket. It requests the complete set [Row Lev
 
 ## Prerequisites
 
-- Bun `1.4.2`
+- Bun `1.4.5`
 - Docker (or another daemon for the local Supabase setup)
 - Expo-compatible browser, iOS simulator, Android emulator, or native toolchain for a development build
 - This source checkout (`kizunasync` via `workspace:*`)
