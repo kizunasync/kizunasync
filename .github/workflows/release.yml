@@ -1,14 +1,4 @@
-# Kizuna Sync: release pipeline.
-#
-# A `v*` tag push runs the full CI/CD gauntlet before anything publishes:
-# the tag must be reachable from `main`, then ci.yml and rust-ci.yml run
-# every job (full: true, including macOS/Windows packaging). The Swift and
-# Kotlin releases publish next, and npm follows them because the
-# kizunasync React Native module resolves the engine from both at the same version.
-# The public demo and the website redeploy last. No other workflow publishes
-# or deploys on a push.
-# For more on hosting/deployment, see docs/operations/ci-cd.md
-
+# Both channels run full CI before their publishers. Only main deploys sites.
 name: release
 
 on:
@@ -20,27 +10,25 @@ permissions:
 
 jobs:
   guard:
-    name: guard · tag reachable from main
+    name: guard · verify release channel and commit
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      turso: ${{ steps.version.outputs.turso }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - name: tagged commit must be reachable from origin/main
-        run: |
-          set -euo pipefail
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_REF_NAME at $GITHUB_SHA is not reachable from origin/main; refusing to release an unmerged commit."
-            exit 1
-          fi
-
-      - name: resolve release version from the tag
+      - name: Verify the tag, branch and version
         id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-guard.sh guard
 
   ci:
     name: ci · full
@@ -62,45 +50,78 @@ jobs:
       full: true
     secrets: inherit
 
+  ready:
+    name: recheck the release tip after CI
+    needs: [guard, ci, rust-ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-guard.sh guard
+      - name: Prepare one prerelease for all Turso assets
+        if: needs.guard.outputs.turso == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            test "$(gh release view "$GITHUB_REF_NAME" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')" = true
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+
   release-npm:
     name: release-npm
-    needs: [guard, ci, rust-ci, release-swift, release-kotlin]
+    needs: [guard, ci, rust-ci, ready, release-swift, release-kotlin]
     permissions:
       contents: write
       id-token: write
     uses: ./.github/workflows/release-npm.yml
     with:
       version: ${{ needs.guard.outputs.version }}
+      turso: ${{ needs.guard.outputs.turso == 'true' }}
     secrets: inherit
 
   release-swift:
     name: release-swift
-    needs: [guard, ci, rust-ci]
+    needs: [guard, ci, rust-ci, ready]
     permissions:
       contents: write
     uses: ./.github/workflows/release-swift.yml
     with:
       version: ${{ needs.guard.outputs.version }}
+      turso: ${{ needs.guard.outputs.turso == 'true' }}
     secrets: inherit
 
   release-kotlin:
     name: release-kotlin
-    needs: [guard, ci, rust-ci]
+    needs: [guard, ci, rust-ci, ready]
     permissions:
       contents: write
     uses: ./.github/workflows/release-kotlin.yml
     with:
       version: ${{ needs.guard.outputs.version }}
+      turso: ${{ needs.guard.outputs.turso == 'true' }}
     secrets: inherit
 
   deploy-demo:
     name: deploy-demo
-    needs: [release-npm, release-swift, release-kotlin]
+    needs: [guard, release-npm, release-swift, release-kotlin]
+    if: needs.guard.outputs.turso == 'false'
     uses: ./.github/workflows/deploy-demo.yml
     secrets: inherit
 
   deploy-website:
     name: deploy-website
-    needs: [release-npm, release-swift, release-kotlin]
+    needs: [guard, release-npm, release-swift, release-kotlin]
+    if: needs.guard.outputs.turso == 'false'
     uses: ./.github/workflows/deploy-website.yml
     secrets: inherit

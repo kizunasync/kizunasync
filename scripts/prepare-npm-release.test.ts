@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -157,6 +157,22 @@ describe('dependency composition', () => {
     expect(composed.exports).toEqual(PUBLISHED_EXPORTS)
     expect(composed.bin).toEqual(PUBLIC_PACKAGE.bin)
   })
+})
+
+test('the staged WASM glue must import the current storage adapter', () => {
+  const root = tempRoot('kizunasync-release-wasm-')
+  const wasm = 'dist/web/wasm/'
+  const snippet = './snippets/kizunasync-db-test/src/browser-storage.js'
+
+  for (const suffix of ['.d.ts', '_bg.wasm', '_bg.wasm.d.ts']) {
+    writeFixture(root, wasm + 'kizunasync_wasm' + suffix)
+  }
+  writeFixture(root, wasm + 'kizunasync_wasm.js', "import { openStorage } from '" + snippet + "'")
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, 'outdated')
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, readFileSync(join(REPO_ROOT, 'crates/kizunasync-db/src/browser-storage.js'), 'utf8'))
+  expect(() => validateStagedWebAssets(root)).not.toThrow()
 })
 
 describe('React Native module validation', () => {

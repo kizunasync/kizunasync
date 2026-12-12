@@ -7,6 +7,10 @@ on:
         description: 'Version to release (omit the "v", matches an existing v<version> tag)'
         required: true
         type: string
+      turso:
+        description: Passed only by the guarded Turso release workflow.
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +30,7 @@ env:
 
 jobs:
   maven-central:
-    name: kotlin · AARs + Maven Central com.kizunasync:kizunasync and kizunasync-engine
+    name: kotlin · AARs and Maven Central
     # Note: cargo-binstall's cargo-ndk requires glibc 2.39. Android .so files are
     # still built from the NDK, so this isn't an N-API Linux build (those remain on 22.04).
     runs-on: ubuntu-24.04
@@ -37,24 +41,8 @@ jobs:
       - name: Pick release version
         env:
           VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          VERSION="$VERSION_INPUT"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: version '$VERSION' doesn't match X.Y.Z or X.Y.Z-prerelease" >&2
-            exit 1
-          fi
-          CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
-            echo "error: tag version '$VERSION' doesn't match Cargo.toml version '$CARGO_VERSION'" >&2
-            exit 1
-          fi
-          if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "error: tag version '$VERSION' doesn't match package.json version '$PACKAGE_VERSION'" >&2
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          TURSO_GATE: ${{ inputs.turso }}
+        run: bash scripts/release-guard.sh publisher
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -107,6 +95,16 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: bash scripts/build-android-aar.sh
 
+      - name: Verify isolated Turso coordinates before signing
+        if: inputs.turso
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/alpha-maven"
+          kt=crates/kizunasync-ffi/bindings/kotlin
+          "$kt/gradlew" -p "$kt" :engine:publishToMavenLocal :android:publishToMavenLocal \
+            --no-daemon --no-configuration-cache -Dmaven.repo.local="$repo" -PkizunasyncVersion="$VERSION"
+          python3 scripts/check-turso-maven.py "$repo" "$VERSION"
+
       - name: Publish to Maven Central
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
@@ -136,6 +134,7 @@ jobs:
           fi
           # Create release if it doesn't exist, then upload both AARs
           if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            test "$TURSO" = false
             gh release create "v$VERSION" --title "v$VERSION" --generate-notes $PRERELEASE_FLAG
           fi
           gh release upload "v$VERSION" "dist/kizunasync-engine-$VERSION.aar" "dist/kizunasync-$VERSION.aar" --clobber

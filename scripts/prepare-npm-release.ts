@@ -554,11 +554,20 @@ function missingStagedFiles(stagedRoot: string, name: string, packedPaths: strin
   return packedPaths.map((packedPath) => stagedPathOf(layout, packedPath) ?? packedPath).filter((path) => !existsSync(join(stagedRoot, path)))
 }
 
-function validateStagedWebAssets(stagedRoot: string): void {
+export function validateStagedWebAssets(stagedRoot: string): void {
   const missing = missingStagedFiles(stagedRoot, WEB_PACKAGE_NAME, WEB_WASM_ASSETS)
 
   if (missing.length > 0) {
     throw new Error(`staged kizunasync is missing the web driver's wasm glue (run \`bun run cargo:wasm\` first):\n${missing.map((path) => `  ${path}`).join('\n')}`)
+  }
+
+  const wasm = join(stagedRoot, 'dist/web/wasm')
+  const glue = readFileSync(join(wasm, 'kizunasync_wasm.js'), 'utf8')
+  const snippet = /from ["'](\.\/snippets\/kizunasync-db-[\w-]+\/src\/browser-storage\.js)["']/.exec(glue)?.[1]
+  const source = readFileSync(join(REPO_ROOT, 'crates/kizunasync-db/src/browser-storage.js'))
+
+  if (!snippet || !existsSync(join(wasm, snippet)) || !source.equals(readFileSync(join(wasm, snippet)))) {
+    throw new Error('staged browser-storage.js is missing or stale, rebuild with bun run cargo:wasm')
   }
 }
 
