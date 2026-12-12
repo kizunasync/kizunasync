@@ -233,7 +233,7 @@ jobs:
             set -e
             printf '%s\n' "$output"
             if [ "$status" -ne 0 ]; then
-              if grep -q 'cannot publish over the previously published versions' <<< "$output"; then
+              if [[ "$TURSO" = false ]] && grep -q 'cannot publish over the previously published versions' <<< "$output"; then
                 echo "already on the registry, continuing: $dir"
                 continue
               fi
@@ -260,7 +260,11 @@ jobs:
             test "$TURSO" = false
             gh release create "v$VERSION" --title "v$VERSION" --generate-notes $PRERELEASE_FLAG
           fi
-          gh release upload "v$VERSION" dist/release/* --clobber
+          set -- dist/release/*
+          if [[ "$TURSO" = false ]]; then
+            set -- "$@" --clobber
+          fi
+          gh release upload "v$VERSION" "$@"
 
       - name: Upload prepared npm packages as artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

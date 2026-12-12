@@ -137,7 +137,11 @@ jobs:
             test "$TURSO" = false
             gh release create "v$VERSION" --title "v$VERSION" --generate-notes $PRERELEASE_FLAG
           fi
-          gh release upload "v$VERSION" "dist/kizunasync-engine-$VERSION.aar" "dist/kizunasync-$VERSION.aar" --clobber
+          set -- "dist/kizunasync-engine-$VERSION.aar" "dist/kizunasync-$VERSION.aar"
+          if [[ "$TURSO" = false ]]; then
+            set -- "$@" --clobber
+          fi
+          gh release upload "v$VERSION" "$@"
 
       - name: Upload kizunasync AAR artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -147,4 +151,3 @@ jobs:
             dist/kizunasync-engine-${{ env.VERSION }}.aar
             dist/kizunasync-${{ env.VERSION }}.aar
           retention-days: 14
- 
