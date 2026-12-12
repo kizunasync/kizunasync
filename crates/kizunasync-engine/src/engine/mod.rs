@@ -184,6 +184,7 @@ pub struct SyncEngine {
     pub(crate) attachment_bytes: Option<Arc<dyn AttachmentBytes>>,
     pub(crate) attachment_root: Option<PathBuf>,
     dead_letter: Mutex<DeadLetterBudget>,
+    upload_cursor: Mutex<Option<orchestration::UploadCursor>>,
     /// The `sub` claim of the token the remote sends, `None` once the token
     /// is cleared. See the `identity` module.
     token_subject: Mutex<Option<String>>,
@@ -233,6 +234,7 @@ impl SyncEngine {
             attachment_bytes: None,
             attachment_root: None,
             dead_letter: Mutex::new(DeadLetterBudget::default()),
+            upload_cursor: Mutex::new(None),
             token_subject: Mutex::new(None),
             network: tokio::sync::Mutex::new(()),
             buckets: Mutex::new(BucketRouting {
@@ -755,6 +757,10 @@ impl SyncEngine {
         let _turn = self.network.lock().await;
         let client_id = (self.deps.uuid)();
         let paths = self.store.reset(self.config.schema_version, &client_id)?;
+        *self
+            .upload_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.unset_owner_buckets();
 
         self.with_budget(|budget| *budget = DeadLetterBudget::default());

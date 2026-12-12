@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 const OWN: &str = "u1/p1/own.png";
 const OWN_NEXT: &str = "u1/p1/own-next.png";
 const PEER: &str = "u2/p9/peer.png";
-const OWN_SHA256: &str = "5e0e13ff1ba8a8b1ad5d4ed3d9f4bc3a60b6a1ee2a4e3a1e3d8ab4d5d1d1c2b3";
+const OWN_SHA256: &str = "dfac6416cc90bc8050f1f8993250160075205e6c8ef7c441226e206902939572";
 
 /// An engine signed in as `u1` over a recording transfer.
 fn signed_in() -> (SyncEngine, Arc<ScriptedRemote>, Arc<FakeTransfer>) {

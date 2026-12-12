@@ -1,17 +1,27 @@
 #[cfg(not(target_arch = "wasm32"))]
-use super::{is_sha256, sandbox_download_path};
+use super::{Relocation, is_sha256, sandbox_download_path};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::SoftBlockReason;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error_catalog::{ATTACHMENT_NOT_YET_AVAILABLE, ATTACHMENT_UNVERIFIED};
 use crate::{EngineError, SyncEngine};
 #[cfg(not(target_arch = "wasm32"))]
 use kizunasync_store::{AttachmentEntry, AttachmentFailure, AttachmentState};
 #[cfg(not(target_arch = "wasm32"))]
-use kizunasync_transfer::ObjectTarget;
+use kizunasync_transfer::{ObjectTarget, TransferError};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::Path;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum DownloadSource {
+    Retained(String),
+    Relocated(std::path::PathBuf),
+    Missing,
+    Unavailable,
+}
 
 impl SyncEngine {
     /// Lazy download: return the sandbox path when bytes are local, otherwise
@@ -31,8 +41,13 @@ impl SyncEngine {
     /// the server's, else the one this device kept. A download with neither
     /// fails the row with `ATTACHMENT_UNVERIFIED` and fetches nothing.
     ///
-    /// Waits for the network call in flight, so the attachment branch of a
-    /// `sync()` never reclaims the claim this download holds.
+    /// A `content/<sha256>` or `downloads/<sha256>` path stored under an older
+    /// sandbox root is read from that digest under the current root when the
+    /// bytes match. A missing file, a different hash, a symlink, or a path that
+    /// steps outside the root answers `None` and leaves the row as it was.
+    ///
+    /// A retained file answers while a pull awaits. A miss or a path that
+    /// needs repair waits for the network gate and checks the row again.
     ///
     /// # Errors
     /// [`EngineError::Store`] when the row cannot be read or updated, or
@@ -40,10 +55,43 @@ impl SyncEngine {
     /// without an attachment root. A transfer that fails is journalled onto the
     /// row instead, so the call still answers `Ok`.
     pub async fn resolve_download(&self, reference: &str) -> Result<Option<String>, EngineError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(entry) = self.store.get_attachment(reference)?
+            && let DownloadSource::Retained(path) = self.download_source(&entry)?
+        {
+            return Ok(Some(path));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let client = self.client_id()?;
         let _turn = self.network_gate().lock().await;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.client_id()? != client {
+            return Ok(None);
+        }
         let Some(entry) = self.store.get_attachment(reference)? else {
             return Ok(None);
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.download_source(&entry)? {
+                DownloadSource::Retained(path) => return Ok(Some(path)),
+                DownloadSource::Unavailable => return Ok(None),
+                DownloadSource::Relocated(path) => {
+                    let Some(digest) = entry.sha256.as_deref() else {
+                        return Ok(None);
+                    };
+                    if !super::content_matches(&path, digest) {
+                        return Ok(None);
+                    }
+                    let local_path = path.to_string_lossy().into_owned();
+                    self.remember_relocated_path(&entry, &local_path)?;
+                    return Ok(Some(local_path));
+                }
+                DownloadSource::Missing => {}
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         if let Some(path) = entry.local_path.as_ref()
             && Path::new(path).is_file()
         {
@@ -51,14 +99,17 @@ impl SyncEngine {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.blocks_network()? {
+            if !self.attachments_reach_storage()? {
                 return Ok(None);
             }
-            let redrivable = matches!(
-                entry.state,
-                AttachmentState::Queued | AttachmentState::Failed | AttachmentState::Synced
-            );
+            let redrivable = entry.state == AttachmentState::Synced
+                || (entry.direction == "download"
+                    && matches!(
+                        entry.state,
+                        AttachmentState::Queued | AttachmentState::Failed
+                    ));
             if redrivable && self.transfer.is_some() {
+                let mut entry = entry;
                 if entry.state == AttachmentState::Synced {
                     // The claim gate accepts 'queued'/'failed'/'uploading' only, so a
                     // synced row has to be released back to the queue first. It also
@@ -72,6 +123,8 @@ impl SyncEngine {
                         "state".into(),
                         Value::String(AttachmentState::Queued.as_str().into()),
                     );
+                    entry.attempts = 0;
+                    refetch.insert("attempts".into(), entry.attempts.into());
                     refetch.insert("in_flight".into(), Value::Bool(false));
                     refetch.insert("error".into(), Value::Null);
                     refetch.insert("error_code".into(), Value::Null);
@@ -81,14 +134,63 @@ impl SyncEngine {
                 }
                 self.drive_one_download(&entry).await?;
                 if let Some(refreshed) = self.store.get_attachment(reference)?
-                    && let Some(path) = refreshed.local_path
-                    && Path::new(&path).is_file()
+                    && refreshed.state == AttachmentState::Synced
+                    && let DownloadSource::Retained(path) = self.download_source(&refreshed)?
                 {
                     return Ok(Some(path));
                 }
             }
         }
         Ok(None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn download_source(&self, entry: &AttachmentEntry) -> Result<DownloadSource, EngineError> {
+        if matches!(
+            entry.state,
+            AttachmentState::Evicted
+                | AttachmentState::Orphaned
+                | AttachmentState::Downloading
+                | AttachmentState::Missing
+        ) || (self.blocks_network()?
+            && self.soft_block_reason()? != Some(SoftBlockReason::ResetRequired))
+        {
+            return Ok(DownloadSource::Unavailable);
+        }
+        let Some(path) = entry.local_path.as_deref() else {
+            return Ok(DownloadSource::Missing);
+        };
+        let source = match self.relocation(entry) {
+            Relocation::Current => {
+                if entry
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|hash| super::content_matches(Path::new(path), hash))
+                {
+                    DownloadSource::Retained(path.to_owned())
+                } else {
+                    DownloadSource::Unavailable
+                }
+            }
+            Relocation::Candidate(target) => DownloadSource::Relocated(target),
+            Relocation::Blocked => DownloadSource::Unavailable,
+            Relocation::Absent => DownloadSource::Missing,
+            Relocation::Host => {
+                let path = Path::new(path);
+                let retained = match self.attachment_root.as_deref() {
+                    Some(root) if path.starts_with(root) => {
+                        super::reachable_regular_file(root, path)
+                    }
+                    _ => fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()),
+                };
+                if retained {
+                    DownloadSource::Retained(path.to_string_lossy().into_owned())
+                } else {
+                    DownloadSource::Missing
+                }
+            }
+        };
+        Ok(source)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -109,7 +211,11 @@ impl SyncEngine {
             bucket: entry.bucket.clone(),
             path: entry.reference.clone(),
         };
-        let server_sha = match transfer.metadata(&object).await {
+        let metadata = transfer.metadata(&object).await;
+        if !self.holds_transfer_claim(entry, AttachmentState::Downloading)? {
+            return Ok(());
+        }
+        let server_sha = match metadata {
             Ok(sha) => sha,
             Err(e) => return self.record_transfer_failure(entry, &e, &now),
         };
@@ -135,21 +241,19 @@ impl SyncEngine {
         };
 
         let dest = sandbox_download_path(root, &expected_sha);
-        if let Some(parent) = dest.parent() {
-            // Past the claim, so a bare `?` here would strand the row in
-            // 'downloading' until the next recovery pass: fail it like the
-            // metadata arm above and let the next drive retry.
-            if let Err(e) = fs::create_dir_all(parent) {
-                let failure = format!("create download dir {}: {e}", parent.display());
-                self.record_local_failure(&entry.reference, &failure, &now)?;
-                return Ok(());
-            }
+        let staged = match stage_download(root, &expected_sha) {
+            Ok(path) => path,
+            Err(error) => return self.record_transfer_failure(entry, &error, &now),
+        };
+        let downloaded = transfer
+            .download(&object, &staged.to_string_lossy(), Some(&expected_sha))
+            .await;
+        if !self.holds_transfer_claim(entry, AttachmentState::Downloading)? {
+            return Ok(());
         }
-        let dest_str = dest.to_string_lossy().into_owned();
-        match transfer
-            .download(&object, &dest_str, Some(&expected_sha))
-            .await
-        {
+        let downloaded = downloaded
+            .and_then(|()| publish_verified(staged, &dest, &expected_sha, &entry.reference));
+        match downloaded {
             Ok(()) => {
                 let done = (self.deps.now)();
                 let mut patch = kizunasync_protocol::ColumnValues::new();
@@ -157,7 +261,10 @@ impl SyncEngine {
                     "state".into(),
                     Value::String(AttachmentState::Synced.as_str().into()),
                 );
-                patch.insert("local_path".into(), Value::String(dest_str));
+                patch.insert(
+                    "local_path".into(),
+                    Value::String(dest.to_string_lossy().into_owned()),
+                );
                 patch.insert("sha256".into(), Value::String(expected_sha));
                 patch.insert("in_flight".into(), Value::Bool(false));
                 patch.insert("error".into(), Value::Null);
@@ -165,7 +272,7 @@ impl SyncEngine {
                 self.store
                     .update_attachment(&entry.reference, &patch, &done)?;
             }
-            Err(kizunasync_transfer::TransferError::NotYetAvailable) => {
+            Err(TransferError::NotYetAvailable) => {
                 // Queued again with the attempt charged; the code tells the app
                 // the peer's bytes are still on their way.
                 let done = (self.deps.now)();
@@ -190,4 +297,62 @@ impl SyncEngine {
         }
         Ok(())
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_failure(error: &std::io::Error) -> TransferError {
+    TransferError::LocalIo {
+        detail: error.to_string(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_download(root: &Path, digest: &str) -> Result<tempfile::TempPath, TransferError> {
+    if matches!(
+        super::managed_entry(root, "downloads", digest),
+        super::ManagedEntry::Unsafe
+    ) {
+        return Err(TransferError::LocalIo {
+            detail: "cannot create download dir safely under the attachment root".into(),
+        });
+    }
+    let downloads = root.join("downloads");
+    fs::create_dir_all(&downloads).map_err(|error| local_failure(&error))?;
+    Ok(tempfile::NamedTempFile::new_in(downloads)
+        .map_err(|error| local_failure(&error))?
+        .into_temp_path())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_verified(
+    staged: tempfile::TempPath,
+    dest: &Path,
+    hash: &str,
+    reference: &str,
+) -> Result<(), TransferError> {
+    // An adapter can return success after a partial write. Keep shared cache entries intact.
+    if !fs::symlink_metadata(&staged)
+        .map_err(|error| local_failure(&error))?
+        .is_file()
+        || !super::content_matches(&staged, hash)
+    {
+        return Err(TransferError::HashMismatch {
+            path: reference.into(),
+        });
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| local_failure(&error))?;
+    staged
+        .persist(dest)
+        .map_err(|error| local_failure(&error.error))?;
+    #[cfg(unix)]
+    if let Some(parent) = dest.parent() {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| local_failure(&error))?;
+    }
+    Ok(())
 }

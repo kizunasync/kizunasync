@@ -4,9 +4,7 @@ use kizunasync_store::{AttachmentEntry, AttachmentState};
 use kizunasync_transfer::{ObjectTarget, TransferError};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::{Component, Path};
+use std::path::Path;
 
 impl SyncEngine {
     /// GC orphaned attachment objects and the sandbox files this device
@@ -33,6 +31,9 @@ impl SyncEngine {
 
         let now = (self.deps.now)();
         for entry in self.store.list_orphaned_attachments()? {
+            if !self.can_vacuum(&entry)? {
+                continue;
+            }
             if entry.state == AttachmentState::Evicted {
                 self.evict_locally(&entry, &now)?;
                 continue;
@@ -42,7 +43,12 @@ impl SyncEngine {
                     bucket: entry.bucket.clone(),
                     path: entry.reference.clone(),
                 };
-                if let Err(error) = transfer.remove(&object).await {
+                let result = transfer.remove(&object).await;
+                // Local writes and token changes can race the remote removal.
+                if !self.can_vacuum(&entry)? {
+                    continue;
+                }
+                if let Err(error) = result {
                     if self.gives_up_on_removal(&entry, &error, &now)? {
                         self.evict_locally(&entry, &now)?;
                     }
@@ -57,6 +63,21 @@ impl SyncEngine {
         Ok(())
     }
 
+    fn can_vacuum(&self, entry: &AttachmentEntry) -> Result<bool, EngineError> {
+        if !self.attachments_reach_storage()?
+            || self.store.get_attachment(&entry.reference)?.as_ref() != Some(entry)
+        {
+            return Ok(false);
+        }
+        if entry.state == AttachmentState::Orphaned
+            && self.owner_subject()?.as_deref()
+                != Some(super::garbage::owner_segment(&entry.reference))
+        {
+            return Ok(false);
+        }
+        Ok(!self.named_attachments()?.contains(&entry.reference))
+    }
+
     /// Whether a failed removal ends here as a local eviction: Storage refused
     /// this session, or the attempt just made spent the attachment budget.
     /// Otherwise the attempt and its failure are recorded on the row, which
@@ -67,7 +88,7 @@ impl SyncEngine {
         error: &TransferError,
         now: &str,
     ) -> Result<bool, EngineError> {
-        let attempts = entry.attempts + 1;
+        let attempts = entry.attempts.saturating_add(1);
         if removal_refused(error) || attempts >= self.config.attachment_attempts {
             return Ok(true);
         }
@@ -105,24 +126,26 @@ impl SyncEngine {
     }
 
     /// Delete the sandbox file a row the vacuum owns cached, when it lies
-    /// under the attachment root and no live row shares it. Best-effort: the
-    /// row is the durable record, and a file the OS already reclaimed must not
-    /// stop the row being settled.
+    /// under the attachment root and no live row shares it. A managed path
+    /// recorded under an older root deletes the verified file at the current
+    /// root instead, and never the old location. Best-effort: the row is the
+    /// durable record, and a file the OS already reclaimed must not stop the
+    /// row being settled.
     #[cfg(not(target_arch = "wasm32"))]
     fn release_sandbox_bytes(&self, entry: &AttachmentEntry) -> Result<(), EngineError> {
-        let (Some(root), Some(local_path)) = (&self.attachment_root, &entry.local_path) else {
+        let (Some(root), Some(local_path)) = (&self.attachment_root, entry.local_path.as_deref())
+        else {
             return Ok(());
         };
-        if !lies_under(root, Path::new(local_path)) {
+        let Some(target) =
+            super::sandbox_file_to_release(root, Path::new(local_path), entry.sha256.as_deref())
+        else {
+            return Ok(());
+        };
+        if self.sandbox_file_is_shared(local_path, &target, entry)? {
             return Ok(());
         }
-
-        let shared = self
-            .store
-            .count_live_attachments_at_local_path(local_path, Some(&entry.reference))?;
-        if shared == 0 {
-            let _ = fs::remove_file(local_path);
-        }
+        super::remove_sandbox_file(root, &target);
         Ok(())
     }
 
@@ -169,16 +192,4 @@ impl SyncEngine {
 /// no token, a 401, or a 403.
 const fn removal_refused(error: &TransferError) -> bool {
     matches!(error, TransferError::Unauthorized) || matches!(error.status(), Some(401 | 403))
-}
-
-/// Whether `path` names an entry strictly inside `root`, judged on the path's
-/// own components: a `..` anywhere below the root leaves it.
-#[cfg(not(target_arch = "wasm32"))]
-fn lies_under(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|inside| {
-        inside.components().next().is_some()
-            && inside
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)))
-    })
 }

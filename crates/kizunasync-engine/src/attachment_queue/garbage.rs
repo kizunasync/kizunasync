@@ -130,7 +130,7 @@ impl SyncEngine {
     /// Every reference a live local row or a queued write names in an
     /// attachment column. A queued write names the references of its columns
     /// and of its pre-image, the row it replaces until the server answers.
-    fn named_attachments(&self) -> Result<BTreeSet<String>, EngineError> {
+    pub(super) fn named_attachments(&self) -> Result<BTreeSet<String>, EngineError> {
         let mut named = BTreeSet::new();
         for (table, config) in &self.config.tables {
             if config.attachments.is_empty() {
@@ -170,6 +170,6 @@ pub(crate) fn name_refs(
 
 /// The first path segment of a reference: the owner an import names its
 /// object after (`owner/pk/upload.ext`).
-fn owner_segment(reference: &str) -> &str {
+pub(super) fn owner_segment(reference: &str) -> &str {
     reference.split('/').next().unwrap_or_default()
 }

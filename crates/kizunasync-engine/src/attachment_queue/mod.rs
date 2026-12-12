@@ -26,7 +26,7 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// In-process file bytes provider for tests and host adapters (maps `local_path` → bytes).
 pub trait AttachmentBytes: Send + Sync {
@@ -156,6 +156,194 @@ fn sandbox_content_path(root: &Path, sha256: &str) -> PathBuf {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn sandbox_download_path(root: &Path, sha256: &str) -> PathBuf {
     root.join("downloads").join(sha256)
+}
+
+/// Where a stored path may be used, judged from the trusted root without
+/// reading a payload and without following a symlink under that root.
+#[cfg(not(target_arch = "wasm32"))]
+enum Relocation {
+    /// Not an engine-managed sandbox path. The host adapter keeps it.
+    Host,
+    /// A regular file already at the current root, reached through real directories.
+    Current,
+    /// A regular file under the current root for a path recorded elsewhere.
+    /// The bytes are not hashed yet.
+    Candidate(PathBuf),
+    /// The managed file at the current root is absent, and its directory is real.
+    Absent,
+    /// A symlink, an escape, or a moved path with nothing safe under the current root.
+    Blocked,
+}
+
+/// What one upload drive may do with a row. Metadata only: the payload is read later.
+#[cfg(not(target_arch = "wasm32"))]
+enum UploadSource {
+    /// Read `path` once. `verify` hashes that payload before it is sent or adopted.
+    Read { path: String, verify: bool },
+    /// Do not claim and do not read.
+    Skip,
+}
+
+/// A managed file under the trusted root, after each component was checked.
+#[cfg(not(target_arch = "wasm32"))]
+enum ManagedEntry {
+    File(PathBuf),
+    /// The directory or the leaf is a symlink, or is not the expected type.
+    Unsafe,
+    /// A real parent is missing the next component. Nothing was followed.
+    Missing,
+}
+
+/// The managed directory and digest at the end of `path`: `content/<sha256>`
+/// or `downloads/<sha256>`. Any other shape belongs to the host adapter.
+#[cfg(not(target_arch = "wasm32"))]
+fn managed_tail(path: &Path) -> Option<(&'static str, &str)> {
+    let digest = path.file_name()?.to_str()?;
+    if !is_sha256(digest) {
+        return None;
+    }
+
+    let directory = match path.parent()?.file_name()?.to_str()? {
+        "content" => "content",
+        "downloads" => "downloads",
+        _ => return None,
+    };
+    Some((directory, digest))
+}
+
+/// Whether `stored` is exactly `root/<directory>/<digest>`, with no `..`.
+#[cfg(not(target_arch = "wasm32"))]
+fn path_is_current(root: &Path, stored: &Path, directory: &str, digest: &str) -> bool {
+    let Ok(relative) = stored.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (
+            Some(Component::Normal(dir)),
+            Some(Component::Normal(file)),
+            None
+        ) if dir == std::ffi::OsStr::new(directory) && file == std::ffi::OsStr::new(digest)
+    )
+}
+
+/// Whether `path` lexically steps out of its own prefix.
+#[cfg(not(target_arch = "wasm32"))]
+fn lexical_parent(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+/// `root/directory/digest` without following a symlink in either component.
+/// `lstat` of the leaf is skipped when `directory` itself is a symlink, because
+/// that call would resolve the link and stat a file outside the sandbox.
+#[cfg(not(target_arch = "wasm32"))]
+fn managed_entry(root: &Path, directory: &str, digest: &str) -> ManagedEntry {
+    let directory_path = root.join(directory);
+    match fs::symlink_metadata(&directory_path) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ManagedEntry::Missing,
+        _ => return ManagedEntry::Unsafe,
+    }
+
+    let file_path = directory_path.join(digest);
+    match fs::symlink_metadata(&file_path) {
+        Ok(meta) if meta.file_type().is_file() => ManagedEntry::File(file_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ManagedEntry::Missing,
+        _ => ManagedEntry::Unsafe,
+    }
+}
+
+/// Whether every component of `path` below `root` is a real directory until the
+/// leaf, which is a regular file. A symlink at any component refuses the path
+/// before the next component is looked up.
+#[cfg(not(target_arch = "wasm32"))]
+fn reachable_regular_file(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut cursor = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    if parts.peek().is_none() {
+        return false;
+    }
+
+    while let Some(component) = parts.next() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        cursor.push(name);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let last = parts.peek().is_none();
+        if last {
+            return meta.file_type().is_file();
+        }
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn content_matches(path: &Path, digest: &str) -> bool {
+    kizunasync_transfer::sha256_file(path).is_ok_and(|hash| hash == digest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn import_content(root: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf, EngineError> {
+    let sandbox = sandbox_content_path(root, digest);
+    match managed_entry(root, "content", digest) {
+        ManagedEntry::Unsafe => {
+            return Err(EngineError::Transfer(TransferError::LocalIo {
+                detail: format!(
+                    "attachment content directory is not a real directory under {}",
+                    root.display()
+                ),
+            }));
+        }
+        ManagedEntry::File(path) if !content_matches(&path, digest) => {
+            return Err(EngineError::Transfer(TransferError::HashMismatch {
+                path: path.display().to_string(),
+            }));
+        }
+        ManagedEntry::File(_) => {}
+        ManagedEntry::Missing => atomic_write(&sandbox, bytes)?,
+    }
+
+    Ok(sandbox)
+}
+
+/// Delete `path` only when a component walk from `root` reached a regular file.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_sandbox_file(root: &Path, path: &Path) {
+    if reachable_regular_file(root, path) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// The file a vacuum may delete for `stored`. A managed path from another root
+/// deletes the verified file under `root` and never the old location. A symlink
+/// directory deletes nothing, including the file it would point at.
+#[cfg(not(target_arch = "wasm32"))]
+fn sandbox_file_to_release(root: &Path, stored: &Path, trusted: Option<&str>) -> Option<PathBuf> {
+    if let Some((directory, digest)) = managed_tail(stored) {
+        return match managed_entry(root, directory, digest) {
+            ManagedEntry::File(path)
+                if trusted == Some(digest) && content_matches(&path, digest) =>
+            {
+                Some(path)
+            }
+            ManagedEntry::File(_) | ManagedEntry::Unsafe | ManagedEntry::Missing => None,
+        };
+    }
+    reachable_regular_file(root, stored).then(|| stored.to_path_buf())
 }
 
 /// Whether `text` is a uuid in its hyphenated form (8-4-4-4-12 hex digits):
@@ -636,6 +824,170 @@ impl SyncEngine {
             }))
     }
 
+    /// Where `entry`'s stored path can be used. Metadata only: a moved file is
+    /// not hashed here, and a symlink under the root is not opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn relocation(&self, entry: &AttachmentEntry) -> Relocation {
+        let Some(stored) = entry.local_path.as_deref() else {
+            return Relocation::Host;
+        };
+        let stored_path = Path::new(stored);
+        let Some((directory, digest)) = managed_tail(stored_path) else {
+            return if lexical_parent(stored_path) {
+                Relocation::Blocked
+            } else {
+                Relocation::Host
+            };
+        };
+        let Some(root) = self.attachment_root.as_deref() else {
+            return Relocation::Blocked;
+        };
+
+        let current =
+            path_is_current(root, stored_path, directory, digest) && !lexical_parent(stored_path);
+        if entry.sha256.as_deref() != Some(digest) {
+            return Relocation::Blocked;
+        }
+        match managed_entry(root, directory, digest) {
+            ManagedEntry::Missing if current => Relocation::Absent,
+            ManagedEntry::Missing | ManagedEntry::Unsafe => Relocation::Blocked,
+            ManagedEntry::File(_) if current => Relocation::Current,
+            ManagedEntry::File(path) => Relocation::Candidate(path),
+        }
+    }
+
+    /// The single path an upload may read, and whether that payload must match
+    /// the row's digest before it is kept or sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upload_source(&self, entry: &AttachmentEntry) -> UploadSource {
+        let Some(stored) = entry.local_path.as_deref() else {
+            return UploadSource::Read {
+                path: String::new(),
+                verify: false,
+            };
+        };
+        match self.relocation(entry) {
+            Relocation::Current => UploadSource::Read {
+                path: stored.to_string(),
+                verify: true,
+            },
+            Relocation::Host | Relocation::Absent => UploadSource::Read {
+                path: stored.to_string(),
+                verify: false,
+            },
+            Relocation::Candidate(path) => UploadSource::Read {
+                path: path.to_string_lossy().into_owned(),
+                verify: true,
+            },
+            Relocation::Blocked => UploadSource::Skip,
+        }
+    }
+
+    /// Record `local_path` as the sandbox file now that its bytes matched.
+    /// Every other column, including the resumable session, stays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remember_relocated_path(
+        &self,
+        entry: &AttachmentEntry,
+        local_path: &str,
+    ) -> Result<(), EngineError> {
+        if entry.local_path.as_deref() == Some(local_path) {
+            return Ok(());
+        }
+
+        let mut patch = kizunasync_protocol::ColumnValues::new();
+        patch.insert("local_path".into(), Value::String(local_path.to_string()));
+        let now = (self.deps.now)();
+        Ok(self
+            .store
+            .update_attachment(&entry.reference, &patch, &now)?)
+    }
+
+    /// Put back the queue row a claim changed, after a relocated read that
+    /// must not upload and must not fail the job. The stored path is not in
+    /// the patch, so a rejected candidate cannot replace it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_claim_snapshot(
+        &self,
+        entry: &AttachmentEntry,
+        now: &str,
+    ) -> Result<(), EngineError> {
+        let mut patch = kizunasync_protocol::ColumnValues::new();
+        patch.insert(
+            "state".into(),
+            serde_json::Value::String(entry.state.as_str().into()),
+        );
+        patch.insert("in_flight".into(), serde_json::Value::Bool(false));
+        patch.insert(
+            "attempts".into(),
+            serde_json::Value::Number(entry.attempts.into()),
+        );
+        patch.insert(
+            "error".into(),
+            match &entry.error {
+                Some(error) => serde_json::Value::String(error.clone()),
+                None => serde_json::Value::Null,
+            },
+        );
+        patch.insert(
+            "error_code".into(),
+            match &entry.error_code {
+                Some(code) => serde_json::Value::String(code.clone()),
+                None => serde_json::Value::Null,
+            },
+        );
+        Ok(self
+            .store
+            .update_attachment(&entry.reference, &patch, now)?)
+    }
+
+    /// Whether some other queue row still names the managed file `stored`
+    /// points at, so deleting that file would strand it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sandbox_file_is_shared(
+        &self,
+        stored: &str,
+        target: &Path,
+        entry: &AttachmentEntry,
+    ) -> Result<bool, EngineError> {
+        if self
+            .store
+            .count_live_attachments_at_local_path(stored, Some(&entry.reference))?
+            > 0
+        {
+            return Ok(true);
+        }
+
+        let target_text = target.to_string_lossy();
+        if target_text.as_ref() != stored
+            && self.store.count_live_attachments_at_local_path(
+                target_text.as_ref(),
+                Some(&entry.reference),
+            )? > 0
+        {
+            return Ok(true);
+        }
+
+        let Some((directory, digest)) = managed_tail(Path::new(stored)) else {
+            return Ok(false);
+        };
+        let mut skipped_self = false;
+        for path in self.store.attachment_local_paths()? {
+            let Some((other_directory, other_digest)) = managed_tail(Path::new(&path)) else {
+                continue;
+            };
+            if other_directory != directory || other_digest != digest {
+                continue;
+            }
+            if !skipped_self && path == stored {
+                skipped_self = true;
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Import a host-picked filesystem path into the content-addressed sandbox,
     /// enqueue the upload, then apply the ref onto the row column.
     ///
@@ -708,11 +1060,7 @@ impl SyncEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let sandbox = sandbox_content_path(root, &sha256);
-        if !sandbox.exists() {
-            atomic_write(&sandbox, &bytes)?;
-        }
-
+        let sandbox = import_content(root, &sha256, &bytes)?;
         let local_path = sandbox.to_string_lossy().into_owned();
         let upload_id = (self.deps.uuid)();
         let reference = format!("{owner}/{pk}/{upload_id}.{}", ext_for_mime(&media_type));

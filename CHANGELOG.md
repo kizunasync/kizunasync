@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fetched historical rows after a table registration changed and replayed pending edits over the new snapshot.
+- Verified managed attachment bytes and protected transfers and cleanup against retries, cancellation and session changes.
 - Preserved pending edits when native files went missing, browser permissions changed or a migration stopped midway. Refused ambiguous storage and skipped redundant writes on clean reads.
 - Stopped the demo and the examples from stalling when the visitor's session is replaced, and reaped only idle demo visitors
 

@@ -162,52 +162,46 @@ impl TransferError {
     }
 }
 
-/// Write `bytes` to `dest` atomically: a fully fsynced temporary file is renamed
-/// over the destination, so no reader ever observes a half-written object.
-///
-/// The fsync happens BEFORE the rename because the rename can reach the disk
-/// first: a power loss in that window would otherwise surface an empty file
-/// under a name that promises complete bytes. The temporary name APPENDS `.tmp`
-/// to the whole file name instead of replacing the extension, so `x.png` and
-/// `x.pdf` in one directory cannot race each other through a shared `x.tmp`.
+/// Write and sync a private file beside the destination, then publish it atomically.
 ///
 /// # Errors
-/// [`TransferError::LocalIo`], carrying the offending path, when the parent
-/// directory, the temporary file, the fsync, or the rename fails, including a
-/// `dest` that has no file name at all.
+/// Returns [`TransferError::LocalIo`] on an invalid path, failed write, sync or rename.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
-    let Some(name) = dest.file_name() else {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if dest.file_name().is_none() {
         return Err(TransferError::LocalIo {
             detail: format!("atomic write target has no file name: {}", dest.display()),
         });
+    }
+    let failure = |error: std::io::Error| TransferError::LocalIo {
+        detail: format!("write {}: {error}", dest.display()),
     };
-
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| TransferError::LocalIo {
-            detail: format!("create dir {}: {e}", parent.display()),
-        })?;
-    }
-
-    let mut tmp_name = name.to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = dest.with_file_name(tmp_name);
-    {
-        let mut file = fs::File::create(&tmp).map_err(|e| TransferError::LocalIo {
-            detail: format!("write {}: {e}", tmp.display()),
-        })?;
-        file.write_all(bytes).map_err(|e| TransferError::LocalIo {
-            detail: format!("write {}: {e}", tmp.display()),
-        })?;
-        file.sync_all().map_err(|e| TransferError::LocalIo {
-            detail: format!("sync {}: {e}", tmp.display()),
-        })?;
-    }
-
-    fs::rename(&tmp, dest).map_err(|e| TransferError::LocalIo {
-        detail: format!("rename {} → {}: {e}", tmp.display(), dest.display()),
-    })?;
+    fs::create_dir_all(parent).map_err(failure)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(failure)?;
+    file.write_all(bytes).map_err(failure)?;
+    file.as_file().sync_all().map_err(failure)?;
+    file.persist(dest).map_err(|error| failure(error.error))?;
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(failure)?;
     Ok(())
+}
+
+/// Hash a local file without buffering the entire attachment.
+///
+/// # Errors
+/// Returns the underlying I/O error when the file cannot be opened or read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Bytes are host-side on wasm; there is no local filesystem to write through.
@@ -719,9 +713,20 @@ mod tests {
         assert_eq!(fake.access_token.lock().unwrap().as_deref(), Some("jwt-1"));
     }
 
-    /// Two objects sharing a stem in one directory must not share a temporary
-    /// file: `with_extension` gave both `x.tmp`, so one rename could carry the
-    /// other's bytes.
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_leaves_an_existing_temp_symlink_and_its_target_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("unrelated");
+        fs::write(&external, b"original").unwrap();
+        std::os::unix::fs::symlink(&external, dir.path().join("object.tmp")).unwrap();
+        let target = dir.path().join("object");
+        atomic_write(&target, b"new").unwrap();
+        assert_eq!(fs::read(external).unwrap(), b"original");
+        assert!(dir.path().join("object.tmp").is_symlink());
+        assert_eq!(fs::read(target).unwrap(), b"new");
+    }
+
     #[test]
     fn atomic_write_never_shares_a_temp_file_across_extensions() {
         let dir = tempfile::tempdir().expect("temp dir");
