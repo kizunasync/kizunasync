@@ -22,12 +22,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added Android APK checks for the freshly built engine and 16 KB alignment; local Maven overrides now cover app runtime dependencies too.
 - Updated rustls to 0.23.46 to address RUSTSEC-2026-0346 through RUSTSEC-2026-0349.
 - Updated the Expo example to Uniwind 1.12.2 to fix circular web component imports.
-
 - Showed the bare `npx kizunasync` command in the website hero and wrote the wordmark as Kizuna Sync
-- Narrowed the React Native and Expo peer ranges of `kizunasync` to the tested versions: `react-native` `>=0.86.0 <0.88.0`, and `expo`, `expo-asset`, and `expo-file-system` `~57.0.0`
+- Updated the Expo peers for SDK 58 and allowed React Native 0.88.
 
 ### Fixed
 
+- Recognized the Turso Android client in Gradle scripts and version catalogs during CLI discovery.
 - Fetched historical rows after a table registration changed and replayed pending edits over the new snapshot.
 - Verified managed attachment bytes and protected transfers and cleanup against retries, cancellation and session changes.
 - Preserved pending edits when native files went missing, browser permissions changed or a migration stopped midway. Refused ambiguous storage and skipped redundant writes on clean reads.
