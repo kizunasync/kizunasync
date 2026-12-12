@@ -123,7 +123,7 @@ The unconditional `rust` job runs:
 - `cargo test --doc --workspace`;
 - `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`, so a broken intra-doc link or a public item documenting a private one fails the job;
 - `cargo run -p kizunasync-conformance`;
-- `cargo deny check`;
+- `bun run cargo:deny` runs `cargo deny` against the locked workspace. Only `0.2.7-turso.2` allows the two maintenance notices [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) and [RUSTSEC-2026-0374](https://rustsec.org/advisories/RUSTSEC-2026-0374.html). The gate checks the checksums of `chrono` and `basic-toml` and their dependency paths through Turso and UniFFI. If either path changes, CI stops before applying the exceptions. Running `cargo deny check` directly uses the strict policy without exceptions.
 - `bun run --filter @kizunasync/protocol check:gen-rust` for generated Rust module parity;
 - `cargo build -p kizunasync-napi -p kizunasync-ffi -p kizunasync-cli`;
 - [UniFFI](https://mozilla.github.io/uniffi-rs/) Swift and Kotlin generation for the clients [Swift and Kotlin](../getting-started/native-clients.md) documents, a binding shape check, and `git diff --exit-code` over `crates/kizunasync-ffi/bindings`.
