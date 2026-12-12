@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated the Rust lockfile to replace yanked crates and address advisories in certificate verification, Tokio, URL parsing, JSON and cryptographic utilities.
 - Replaced the shared native and browser SQLite backends with Turso 0.8.3, with native migration snapshots, integrity checks, and imports from the previous browser OPFS/IndexedDB layouts.
 - Upgraded the Expo integration and example to SDK 58 and added a native Expo Modules API 2.0 host for the Rust engine. Native database paths remain compatible with existing installations.
 - Added the typed `KizunaSyncFfi` Swift product used by the Expo host and native Expo build gates.
