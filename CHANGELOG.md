@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.7-turso.2] - 2026-12-13
+
 ### Added
 
 - Added a Turso prerelease channel for npm, Swift and separate Android artifacts. Checked the staged browser adapter before publishing.

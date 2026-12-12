@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-bindgen"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "kizunasync-engine",
  "serde_json",
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-cli"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-conformance"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "kizunasync-engine",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-db"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "fs2",
  "hex",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-engine"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "js-sys",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-ffi"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "kizunasync-engine",
  "kizunasync-protocol",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-napi"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "kizunasync-engine",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-protocol"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-query"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "regex",
  "serde",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-remote-http"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "kizunasync-engine",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-store"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "kizunasync-db",
  "kizunasync-protocol",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-transfer"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "hex",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-wasm"
-version = "0.2.6-alpha.3"
+version = "0.2.7-turso.2"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",

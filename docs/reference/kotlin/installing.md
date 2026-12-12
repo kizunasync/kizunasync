@@ -10,7 +10,7 @@ audience: app-developer
 
 # Kotlin: Installing
 
-The `com.kizunasync:kizunasync` artifact carries the client, the query helpers, and the host scheduler, and wraps the Rust engine through the UniFFI-generated `uniffi.kizunasync_ffi` bindings. The app adds supabase-kt, Supabase's own Kotlin client, beside it.
+The `com.kizunasync:kizunasync-turso` artifact carries the client, the query helpers, and the host scheduler, and wraps the Rust engine through the UniFFI-generated `uniffi.kizunasync_ffi` bindings. The app adds supabase-kt, Supabase's own Kotlin client, beside it.
 
 ## Add the Maven dependencies
 
@@ -19,7 +19,7 @@ In the module `build.gradle.kts`:
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.kizunasync:kizunasync:0.2.6-alpha.3")
+    implementation("com.kizunasync:kizunasync-turso:0.2.7-turso.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation(platform("io.github.jan-tennert.supabase:bom:3.8.0"))
     implementation("io.github.jan-tennert.supabase:auth-kt")
@@ -28,7 +28,7 @@ dependencies {
 }
 ```
 
-The artifact is an Android AAR whose POM depends on `com.kizunasync:kizunasync-engine` at the same version. The engine AAR carries the native `kizunasync_ffi` library for three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Gradle resolves the engine AAR as a transitive dependency, so the app module declares no engine line and needs no Rust toolchain. The client requires minSdk 26 and JDK 17. Its methods are suspending functions, and the client keeps `kotlinx-coroutines` off the app's compile classpath. The app declares `kotlinx-coroutines-android` itself, because its own code launches those calls and the [Swift and Kotlin](../../getting-started/native-clients.md) guide's `TodoSync.kt` imports `kotlinx.coroutines.sync.Mutex`.
+The artifact is an Android AAR whose POM depends on `com.kizunasync:kizunasync-engine-turso` at the same version. The engine AAR carries the native `kizunasync_ffi` library for three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Gradle resolves the engine AAR as a transitive dependency, so the app module declares no engine line and needs no Rust toolchain. The client requires minSdk 26 and JDK 17. Its methods are suspending functions, and the client keeps `kotlinx-coroutines` off the app's compile classpath. The app declares `kotlinx-coroutines-android` itself, because its own code launches those calls and the [Swift and Kotlin](../../getting-started/native-clients.md) guide's `TodoSync.kt` imports `kotlinx.coroutines.sync.Mutex`.
 
 The other lines add the coroutine runtime and supabase-kt, which Supabase documents under [Kotlin: Installing](https://supabase.com/docs/reference/kotlin/installing), and the HTTP engine it runs on:
 

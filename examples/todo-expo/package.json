@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/example-todo-expo",
-  "version": "0.2.6-alpha.3",
+  "version": "0.2.7-turso.2",
   "private": true,
   "license": "Apache-2.0",
   "main": "expo-router/entry",

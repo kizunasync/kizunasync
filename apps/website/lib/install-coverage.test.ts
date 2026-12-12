@@ -71,7 +71,7 @@ const TEMPLATE_PROVIDED: Record<TLibrary, string[]> = {
 
 /** Kotlin import prefix → the Gradle coordinate or artifact the Installing page declares for it; first match wins. */
 const KOTLIN_ARTIFACTS: Array<[string, string]> = [
-  ['com.kizunasync.kizunasync.', 'com.kizunasync:kizunasync'],
+  ['com.kizunasync.kizunasync.', 'com.kizunasync:kizunasync-turso'],
   ['io.github.jan.supabase.auth.', 'auth-kt'],
   ['io.github.jan.supabase.realtime.', 'realtime-kt'],
   ['io.github.jan.supabase.', 'io.github.jan-tennert.supabase:bom'],
@@ -243,7 +243,7 @@ describe('install coverage checks', () => {
       'auth-kt',
       'realtime-kt',
       'io.github.jan-tennert.supabase:bom',
-      'com.kizunasync:kizunasync',
+      'com.kizunasync:kizunasync-turso',
       null,
       null,
       'io.ktor.client.HttpClient',
