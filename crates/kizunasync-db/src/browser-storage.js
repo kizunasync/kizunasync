@@ -1,7 +1,26 @@
+/**
+ * Worker-local OPFS and IndexedDB files for the Turso adapter.
+ *
+ * Open reads what is already stored and creates nothing until a fresh
+ * database, or a preparation record whose source still matches, proves the
+ * copy. A committed marker stays authoritative, including when preparation
+ * cleanup stopped early. A missing placement may follow one image, or start
+ * fresh when neither backend has one. A stored 1 or 2 stays on that backend,
+ * which must already hold a committed image or a resumable preparation.
+ * Any other stored value is left as it is.
+ */
 const stores = new Map()
 let nextId = 1
 const filenames = ['database', 'database-wal']
+const prepareName = 'prepare-v1'
+const prepareLimit = 4096
+const placementName = 'kizunasync-turso-placement-v1'
+const historyName = 'kizunasync-turso-history-v1'
+const committedMarker = new Uint8Array([1])
 const decoder = new TextDecoder('utf-8', { fatal: true })
+const encoder = new TextEncoder()
+const keepFiles =
+  'keep these files and recover them before opening the database again'
 
 export function openMemoryStorage() {
   const id = nextId++
@@ -55,22 +74,66 @@ async function existingDatabase(name) {
     }
   })
 }
-async function placement(key, kind) {
-  if (typeof indexedDB === 'undefined') return null
-  const db = await database('kizunasync-turso-placement-v1', 'databases')
+async function placement(key, kind, name = placementName) {
+  if (typeof indexedDB === 'undefined') throw new Error('IndexedDB is unavailable')
+
+  if (kind === undefined && !(await existingDatabase(name))) return null
+  const db = await database(name, 'databases')
 
   try {
     const tx = db.transaction('databases', kind === undefined ? 'readonly' : 'readwrite')
-    const complete = committed(tx)
     const table = tx.objectStore('databases')
 
-    if (kind !== undefined) table.put(kind, key)
-    const selected = kind === undefined ? await request(table.get(key)) : kind
+    if (kind !== undefined) {
+      table.put(kind, key)
+      await committed(tx)
 
-    await complete
+      return kind
+    }
+    // A stored null or undefined is corruption. Only an absent key has no value.
+    const [values] = await Promise.all([request(table.getAll(key, 1)), committed(tx)])
 
-    return selected
+    if (!values.length) return null
+
+    if (values[0] !== 1 && values[0] !== 2) throw malformedPlacement()
+
+    return values[0]
   } finally { db.close() }
+}
+function once(release) {
+  let done = false
+
+  return () => {
+    if (done) return
+
+    done = true
+    release?.()
+  }
+}
+/** Writes placement after a ready image when no choice was stored yet. */
+async function commitPlacement(state) {
+  if (!state?.placementKey || state.kind === 0 || state.ready !== true) return
+
+  if (state.placementRecorded === state.kind) return
+
+  await placement(state.placementKey, state.kind)
+  state.placementRecorded = state.kind
+}
+function opfsDenied() {
+  return new Error(
+    'The existing OPFS database is inaccessible; restore storage permission before opening it',
+  )
+}
+function malformedPlacement() {
+  return new Error('The stored placement record cannot be used')
+}
+function recordedShell() {
+  return new Error(
+    'The recorded placement has no committed database or preparation',
+  )
+}
+function placementConflict() {
+  return new Error('The recorded placement does not match the stored database')
 }
 async function existingFallback(name, legacy) {
   return await existingDatabase(name) || await existingDatabase(legacy)
@@ -118,12 +181,16 @@ function writeImage(handle, bytes) {
     throw new Error('Short database write')
   handle.flush()
 }
-function validImage(bytes) {
-  if (
-    bytes.length !== 0 &&
-    (bytes.length < 100 ||
-      decoder.decode(bytes.subarray(0, 16)) !== 'SQLite format 3\0')
-  )
+function validateLegacy(main, wal, journal) {
+  if (journal?.subarray(0, 8).some((byte) => byte !== 0))
+    throw new Error(
+      'Legacy SQLite has an unfinished rollback journal; recover it with the previous app before upgrading',
+    )
+
+  if (!main?.length && wal?.length)
+    throw recovery('A legacy WAL file is present without a database image')
+
+  if (main?.length && !plausibleMain(main))
     throw new Error('Invalid legacy SQLite database header')
 }
 function legacyImage(handle, name, result) {
@@ -162,109 +229,674 @@ async function legacyPool(root, path, name, held) {
     held.push(handle)
     legacyImage(handle, name, result)
   }
-  if (
-    result
-      .get('-journal')
-      ?.subarray(0, 8)
-      .some((byte) => byte !== 0)
-  )
-    throw new Error(
-      'Legacy SQLite has an unfinished rollback journal; recover it with the previous app before upgrading',
-    )
-
-  if (result.has('')) validImage(result.get(''))
+  validateLegacy(result.get(''), result.get('-wal'), result.get('-journal'))
 
   return result
 }
-async function legacyIndexedDb(name, path) {
-  if (!(await existingDatabase(name))) return null
-  const legacy = await request(indexedDB.open(name))
+function legacyBlocks(blocks, path) {
+  const selected = blocks.filter((block) => matches(block.path, path))
+  const bytes = new Uint8Array(
+    selected.reduce(
+      (size, block) => Math.max(size, block.offset + block.data.byteLength),
+      0,
+    ),
+  )
+
+  for (const { data, offset } of selected)
+    bytes.set(new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength), offset)
+
+  return bytes
+}
+async function readLegacyIdb(name, legacyName) {
+  if (!(await existingDatabase(legacyName)))
+    return { main: new Uint8Array(), wal: new Uint8Array() }
+  const legacy = await request(indexedDB.open(legacyName))
 
   try {
     if (!legacy.objectStoreNames.contains('blocks'))
       throw new Error('Unrecognized legacy IndexedDB schema')
     const tx = legacy.transaction('blocks', 'readonly')
-    const blocks = (await request(tx.objectStore('blocks').getAll())).filter(
-      (block) => matches(block.path, path),
-    )
+    const blocks = await request(tx.objectStore('blocks').getAll())
+    const main = legacyBlocks(blocks, name)
+    const wal = legacyBlocks(blocks, `${name}-wal`)
 
-    if (blocks.length === 0) return null
-    const bytes = new Uint8Array(
-      blocks.reduce(
-        (size, block) => Math.max(size, block.offset + block.data.byteLength),
-        0,
-      ),
-    )
+    validateLegacy(main, wal, legacyBlocks(blocks, `${name}-journal`))
 
-    for (const block of blocks)
-      bytes.set(
-        new Uint8Array(
-          block.data.buffer ?? block.data,
-          block.data.byteOffset ?? 0,
-          block.data.byteLength,
-        ),
-        block.offset,
-      )
-    validImage(bytes)
-
-    return bytes
+    // A fragment shorter than the SQLite WAL header cannot contain a frame.
+    return { main, wal: wal.length >= 32 ? wal : new Uint8Array() }
   } finally {
     legacy.close()
   }
 }
-async function idbStorage(name, legacyName, newName) {
-  const db = await database(newName, 'files')
-  const tx = db.transaction('files', 'readonly')
-  const table = tx.objectStore('files')
-  const loaded = await Promise.all(
-    [...filenames, 'ready'].map((path) => request(table.get(path))),
-  )
-  const ready = loaded[2] === true
-  const legacy = ready ? null : await legacyIndexedDb(legacyName, name)
-  const files = new Map(
-    filenames.map((path, index) => [
-      path,
-      new Uint8Array(
-        ready ? (loaded[index] ?? 0) : index === 0 ? (legacy ?? 0) : 0,
-      ),
-    ]),
-  )
+function recovery(detail) {
+  return new Error(`${detail}; ${keepFiles}`)
+}
+function markerError(kind) {
+  if (kind === 'empty') return recovery('The Turso readiness marker is empty')
 
+  if (kind === 'extra')
+    return recovery(
+      'The Turso readiness marker continues past its committed byte',
+    )
+
+  return recovery('The Turso readiness marker cannot be used')
+}
+function classifyOpfsMarker(bytes) {
+  if (bytes == null) return 'absent'
+
+  if (bytes.length === 0) return 'empty'
+
+  if (bytes.length === 1 && bytes[0] === 1) return 'committed'
+
+  if (bytes[0] === 1) return 'extra'
+
+  return 'malformed'
+}
+function classifyIdbMarker(present, value) {
+  if (!present) return 'absent'
+
+  if (value === true) return 'committed'
+
+  if (value === null || value === '') return 'empty'
+
+  const bytes = asBytes(value)
+
+  if (bytes) {
+    if (bytes.length === 0) return 'empty'
+
+    if (bytes.length > 1 && bytes[0] === 1) return 'extra'
+  }
+
+  return 'malformed'
+}
+function asBytes(value) {
+  if (value instanceof Uint8Array) return value
+
+  if (value instanceof ArrayBuffer) return new Uint8Array(value)
+
+  if (ArrayBuffer.isView(value))
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+
+  return null
+}
+function fileBytes(value, present) {
+  if (!present) return null
+
+  const bytes = asBytes(value)
+
+  if (!bytes)
+    throw recovery('A Turso file record cannot be read')
+
+  return bytes
+}
+function sqliteHeader(header) {
+  let text
+
+  try {
+    text = decoder.decode(header.subarray(0, 16))
+  } catch {
+    return false
+  }
+
+  return text === 'SQLite format 3\0'
+}
+function plausibleSize(size, header) {
+  if (size < 100 || header.length < 100 || !sqliteHeader(header)) return false
+
+  const page = (header[16] << 8) | header[17]
+  const pageSize = page === 1 ? 65536 : page
+
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0)
+    return false
+
+  if (size % pageSize !== 0) return false
+
+  const view = new DataView(header.buffer, header.byteOffset, 100)
+
+  // A stale change counter invalidates the page count, as on native.
+  return view.getUint32(24) !== view.getUint32(92) || view.getUint32(28) <= size / pageSize
+}
+function plausibleMain(bytes) {
+  return !!bytes && plausibleSize(bytes.length, bytes)
+}
+function plausibleHandle(handle) {
+  const size = handle.getSize()
+  const header = new Uint8Array(Math.min(100, size))
+
+  if (header.length > 0 && handle.read(header, { at: 0 }) !== header.length)
+    return false
+
+  return plausibleSize(size, header)
+}
+function bytesEqual(left, right) {
+  if (left.length !== right.length) return false
+
+  for (let index = 0; index < left.length; index++)
+    if (left[index] !== right[index]) return false
+
+  return true
+}
+function prefixEqual(current, expected) {
+  for (let index = 0; index < current.length; index++)
+    if (current[index] !== expected[index]) return false
+
+  return true
+}
+function stateOf(current, expected) {
+  if (current == null) return 'missing'
+
+  if (bytesEqual(current, expected)) return 'done'
+
+  if (current.length === 0) return 'missing'
+
+  if (
+    current.length < expected.length &&
+    prefixEqual(current, expected)
+  )
+    return 'prefix'
+
+  return 'diverge'
+}
+function planResume(main, wal, expectedMain, expectedWal) {
+  const mainState = stateOf(main, expectedMain)
+  const walState = stateOf(wal, expectedWal)
+  const walReady =
+    walState !== 'diverge' &&
+    (mainState === 'done'
+      ? walState === 'missing' || walState === 'prefix' || walState === 'done'
+      : walState === 'missing' ||
+        (walState === 'done' && expectedWal.length === 0))
+
+  if (mainState === 'diverge' || !walReady)
+    throw recovery('The stored Turso copy diverges from its preparation')
+
+  return { writeMain: mainState !== 'done', writeWal: walState !== 'done' }
+}
+function requireEmpty(mainSize, walSize) {
+  if (walSize > 0 && mainSize === 0)
+    throw recovery('A Turso WAL file is present without a database image')
+
+  if (mainSize > 0)
+    throw recovery('Turso database files are present ahead of a readiness marker')
+}
+function requireEmptyIdb(main, wal) {
+  requireEmpty(main?.length ?? 0, wal?.length ?? 0)
+}
+async function hashBytes(bytes) {
+  const subtle = globalThis.crypto?.subtle
+
+  if (!subtle?.digest)
+    throw new Error(
+      'Web Crypto is required before a Turso database copy can be prepared',
+    )
+
+  const digest = await subtle.digest('SHA-256', bytes)
+
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+}
+async function sourceRecord({ kind, name, path }, main, wal) {
+  return {
+    version: 1,
+    source: {
+      kind: main.length === 0 && wal.length === 0 ? 'empty' : kind,
+      name,
+      path,
+    },
+    files: {
+      database: { length: main.length, sha256: await hashBytes(main) },
+      'database-wal': { length: wal.length, sha256: await hashBytes(wal) },
+    },
+  }
+}
+function isHash(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+function isFilePlan(value) {
+  return (
+    !!value &&
+    Number.isInteger(value.length) &&
+    value.length >= 0 &&
+    isHash(value.sha256)
+  )
+}
+function validSource(source) {
+  return typeof source?.kind === 'string' &&
+    typeof source.name === 'string' &&
+    typeof source.path === 'string'
+}
+function validPrepare(record) {
+  return record?.version === 1 && validSource(record.source) &&
+    isFilePlan(record.files?.database) && isFilePlan(record.files?.['database-wal'])
+}
+function parsePrepare(bytes) {
+  const unreadable = recovery('The stored Turso preparation is unreadable')
+
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw unreadable
+
+  let record
+
+  try {
+    record = JSON.parse(decoder.decode(bytes))
+  } catch {
+    throw unreadable
+  }
+
+  if (!validPrepare(record)) throw unreadable
+
+  return record
+}
+function samePrepare(left, right) {
+  return (
+    left.version === right.version &&
+    left.source.kind === right.source.kind &&
+    left.source.name === right.source.name &&
+    left.source.path === right.source.path &&
+    left.files.database.length === right.files.database.length &&
+    left.files.database.sha256 === right.files.database.sha256 &&
+    left.files['database-wal'].length === right.files['database-wal'].length &&
+    left.files['database-wal'].sha256 === right.files['database-wal'].sha256
+  )
+}
+function encodePrepare(record) {
+  return encoder.encode(JSON.stringify(record))
+}
+function validatedPrepare(record) {
+  const bytes = encodePrepare(record)
+
+  // A new import must fit the same bound the next open will read, before any durable create.
+  if (bytes.length > prepareLimit)
+    throw recovery('The stored Turso preparation is unreadable')
+
+  return bytes
+}
+async function idbPut(db, key, value) {
+  const tx = db.transaction('files', 'readwrite')
+
+  tx.objectStore('files').put(value, key)
+  await committed(tx)
+}
+async function idbDelete(db, key) {
+  const tx = db.transaction('files', 'readwrite')
+
+  tx.objectStore('files').delete(key)
+  await committed(tx)
+}
+function idbState(db, files, ready) {
   return {
     kind: 2,
     db,
     files,
     ready,
-    readyRequested: ready,
-    dirty: !ready,
-    chain: Promise.resolve(),
+    readyRequested: false,
+    dirty: new Set(),
   }
 }
-async function opfsStorage(name, path, root) {
+async function probeIdb(db) {
+  const tx = db.transaction('files', 'readonly')
+  const table = tx.objectStore('files')
+  // Issue every request before awaiting, or IndexedDB commits and the later reads never run.
+  const keysRequest = request(table.getAllKeys())
+  const valueRequests = ['database', 'database-wal', 'ready', prepareName].map(
+    (key) => request(table.get(key)),
+  )
+  const [keys, main, wal, ready, prepare] = await Promise.all([keysRequest, ...valueRequests, committed(tx)])
+
+  return { keys: new Set(keys), main, wal, ready, prepare }
+}
+function foreignIdbKey(keys) {
+  const known = new Set(['database', 'database-wal', 'ready', prepareName])
+
+  for (const key of keys) if (!known.has(String(key))) return true
+
+  return false
+}
+async function describeIdbImport(name, legacyName, { main, wal, prepare }) {
+  const legacy = await readLegacyIdb(name, legacyName)
+  const record = await sourceRecord({ kind: 'idb', name, path: legacyName }, legacy.main, legacy.wal)
+
+  if (prepare && !samePrepare(prepare, record))
+    throw recovery('The stored Turso preparation records a different source')
+
+  return {
+    legacy,
+    record,
+    prepared: validatedPrepare(record),
+    plan: planResume(main, wal, legacy.main, legacy.wal),
+    hadPrepare: !!prepare,
+  }
+}
+async function applyIdbImport(db, described, main, wal) {
+  // The preparation record is durable before any database byte is replaced.
+  if (!described.hadPrepare)
+    await idbPut(db, prepareName, described.prepared)
+
+  const files = new Map()
+  const nextMain = described.plan.writeMain ? described.legacy.main : main
+
+  if (described.plan.writeMain)
+    await idbPut(db, 'database', described.legacy.main)
+  files.set('database', nextMain.slice())
+
+  const nextWal = described.plan.writeWal
+    ? described.legacy.wal
+    : (wal ?? described.legacy.wal)
+
+  if (described.plan.writeWal)
+    await idbPut(db, 'database-wal', described.legacy.wal)
+  files.set('database-wal', nextWal.slice())
+
+  return idbState(db, files, false)
+}
+function idbMarker(probe) {
+  const marker = classifyIdbMarker(probe.keys.has('ready'), probe.ready)
+
+  if (marker !== 'absent' && marker !== 'committed') throw markerError(marker)
+
+  if (marker !== 'committed' && foreignIdbKey(probe.keys))
+    throw recovery(
+      'The Turso store contains records this opener cannot use',
+    )
+
+  return marker
+}
+async function openExistingIdb(db, { name, legacyName, requireExisting, checkLegacy }) {
+  const probe = await probeIdb(db)
+  const marker = idbMarker(probe)
+  const main = fileBytes(probe.main, probe.keys.has('database'))
+  const wal = fileBytes(probe.wal, probe.keys.has('database-wal'))
+
+  if (marker === 'committed') {
+    if (!plausibleMain(main))
+      throw recovery('The committed Turso database image is unusable')
+
+    return idbState(
+      db,
+      new Map([
+        ['database', main],
+        ['database-wal', wal ?? new Uint8Array()],
+      ]),
+      true,
+    )
+  }
+
+  const prepare = probe.keys.has(prepareName) ? parsePrepare(fileBytes(probe.prepare, true)) : null
+
+  if (!prepare) requireEmptyIdb(main, wal)
+
+  // A recorded choice cannot start a blank copy. Resume only a verified preparation.
+  if (requireExisting && !prepare) throw recordedShell()
+
+  const described = await describeIdbImport(name, legacyName, { main, wal, prepare })
+
+  await checkLegacy()
+
+  return applyIdbImport(db, described, main, wal)
+}
+async function openNewIdb(name, legacyName, newName) {
+  const described = await describeIdbImport(name, legacyName, { main: null, wal: null, prepare: null })
+  const db = await database(newName, 'files')
+
+  try {
+    return await applyIdbImport(db, described, null, null)
+  } catch (error) {
+    db.close()
+
+    throw error
+  }
+}
+async function idbStorage({ name, path, legacyName, root, locked, requireExisting }) {
+  const newName = `kizunasync-turso-v1:${legacyName}`
+  const exists = await existingDatabase(newName)
+  const checkLegacy = () => root && rejectLegacyOpfs(root, path, name)
+
+  if (requireExisting && !exists) {
+    if (root && await modernOpfsHasEvidence(root, path)) {
+      throw placementConflict()
+    }
+
+    throw recordedShell()
+  }
+
+  const location = root && await maybeDirectory(root, `${path}/turso-v1`)
+
+  if (location) await rejectModernOpfs(location)
+
+  if (!locked) {
+    throw locksRequired()
+  }
+
+  if (!exists) {
+    await checkLegacy()
+
+    return openNewIdb(name, legacyName, newName)
+  }
+
+  const db = await database(newName, 'files')
+
+  try {
+    return await openExistingIdb(db, { name, legacyName, requireExisting, checkLegacy })
+  } catch (error) {
+    db.close()
+
+    throw error
+  }
+}
+function notMissing(error) {
+  return error?.name !== 'NotFoundError'
+}
+function resumeBytes(prepare, handle, size) {
+  if (!handle) return null
+
+  if (prepare && size > 0) return image(handle)
+
+  return new Uint8Array()
+}
+async function readBounded(location, name, limit, oversized) {
+  let entry
+
+  try {
+    entry = await location.getFileHandle(name)
+  } catch (error) {
+    if (notMissing(error)) throw error
+
+    return null
+  }
+
+  const handle = await entry.createSyncAccessHandle()
+
+  try {
+    const size = handle.getSize()
+
+    // Refuse an oversized marker or preparation record before allocating its body.
+    if (size > limit) throw oversized()
+
+    if (size === 0) return new Uint8Array()
+
+    const bytes = new Uint8Array(size)
+
+    if (handle.read(bytes, { at: 0 }) !== size)
+      throw new Error('Short database read')
+
+    return bytes
+  } finally {
+    handle.close()
+  }
+}
+async function readKept(location, name, held) {
+  let entry
+
+  try {
+    entry = await location.getFileHandle(name)
+  } catch (error) {
+    if (notMissing(error)) throw error
+
+    return null
+  }
+
+  const handle = await entry.createSyncAccessHandle()
+
+  held.push(handle)
+
+  return handle
+}
+async function ensureHandle(location, name, held) {
+  const entry = await location.getFileHandle(name, { create: true })
+  const handle = await entry.createSyncAccessHandle()
+
+  held.push(handle)
+
+  return handle
+}
+async function writeKeptFile({ location, held }, name, bytes, current) {
+  const handle = current ?? (await ensureHandle(location, name, held))
+
+  if (handle.write(bytes, { at: 0 }) !== bytes.length)
+    throw new Error('Short database write')
+
+  if (handle.getSize() !== bytes.length) handle.truncate(bytes.length)
+  handle.flush()
+
+  return handle
+}
+async function writeClosedFile(location, name, bytes) {
   const held = []
 
   try {
-    const legacy = await legacyPool(root, path, name, held)
-    const location = await directory(root, `${path}/turso-v1`, true)
-    const files = new Map()
+    await writeKeptFile({ location, held }, name, bytes, null)
+  } finally {
+    for (const handle of held) handle.close()
+  }
+}
+async function foreignOpfsFile(location) {
+  const known = new Set(['database', 'database-wal', 'ready', prepareName])
 
-    for (const path of [...filenames, 'ready']) {
-      const entry = await location.getFileHandle(path, { create: true })
-      const handle = await entry.createSyncAccessHandle()
+  for await (const [name, entry] of location.entries()) {
+    if (entry.kind !== 'file' || !known.has(name)) return true
+  }
 
-      files.set(path, handle)
-      held.push(handle)
-    }
-    const ready = image(files.get('ready'))[0] === 1
+  return false
+}
+function opfsState({ location, held }, database, wal, ready) {
+  return {
+    kind: 1,
+    dirty: new Set(),
+    files: new Map([
+      ['database', database],
+      ['database-wal', wal],
+    ]),
+    held,
+    ready,
+    readyRequested: false,
+    location,
+  }
+}
+async function importOpfs({ root, path, name }, probe, held) {
+  const legacyHeld = []
 
-    if (!ready) {
-      writeImage(files.get('database'), legacy.get('') ?? new Uint8Array())
-      writeImage(
-        files.get('database-wal'),
-        legacy.get('-wal') ?? new Uint8Array(),
+  try {
+    const images = await legacyPool(root, path, name, legacyHeld)
+    const expectedMain = images.get('') ?? new Uint8Array()
+    const expectedWal = images.get('-wal') ?? new Uint8Array()
+    const record = await sourceRecord({ kind: 'opfs', name, path }, expectedMain, expectedWal)
+
+    if (probe.prepare && !samePrepare(probe.prepare, record))
+      throw recovery(
+        'The stored Turso preparation records a different source',
       )
+
+    const plan = planResume(
+      probe.main,
+      probe.wal,
+      expectedMain,
+      expectedWal,
+    )
+    const prepared = validatedPrepare(record)
+    const location =
+      probe.location ?? (await directory(root, `${path}/turso-v1`, true))
+
+    if (!probe.prepare)
+      await writeClosedFile(location, prepareName, prepared)
+
+    const handles = { location, held }
+    const database = plan.writeMain
+      ? await writeKeptFile(handles, 'database', expectedMain, probe.mainHandle)
+      : probe.mainHandle
+    const wal = plan.writeWal
+      ? await writeKeptFile(handles, 'database-wal', expectedWal, probe.walHandle)
+      : probe.walHandle
+
+    return opfsState(handles, database, wal, false)
+  } finally {
+    for (const handle of legacyHeld) handle.close()
+  }
+}
+async function committedOpfs(location) {
+  if (!location) return false
+
+  const readyBytes = await readBounded(location, 'ready', 1, () => markerError('extra'))
+  const marker = classifyOpfsMarker(readyBytes)
+
+  if (marker === 'committed') return true
+
+  if (marker !== 'absent') throw markerError(marker)
+
+  if (await foreignOpfsFile(location))
+    throw recovery('The Turso directory contains records this opener cannot use')
+
+  return false
+}
+async function readPreparation(location) {
+  if (!location) return null
+
+  const bytes = await readBounded(location, prepareName, prepareLimit, () =>
+    recovery('The stored Turso preparation is unreadable'),
+  )
+
+  return bytes ? parsePrepare(bytes) : null
+}
+async function resumeOpfs({ location, mainHandle, walHandle }, requireExisting) {
+  const mainSize = mainHandle?.getSize() ?? 0
+  const walSize = walHandle?.getSize() ?? 0
+  const prepare = await readPreparation(location)
+
+  // Check sizes first so an unmarked database never needs to fit in memory.
+  if (!prepare) requireEmpty(mainSize, walSize)
+
+  if (requireExisting && !prepare) throw recordedShell()
+
+  return {
+    location,
+    prepare,
+    main: resumeBytes(prepare, mainHandle, mainSize),
+    wal: resumeBytes(prepare, walHandle, walSize),
+    mainHandle,
+    walHandle,
+  }
+}
+async function opfsStorage(name, path, root, requireExisting) {
+  const held = []
+
+  try {
+    const location = await maybeDirectory(root, `${path}/turso-v1`)
+    const ready = await committedOpfs(location)
+    const mainHandle = location ? await readKept(location, 'database', held) : null
+    const walHandle = location ? await readKept(location, 'database-wal', held) : null
+
+    if (ready) {
+      if (!mainHandle || !plausibleHandle(mainHandle))
+        throw recovery('The committed Turso database image is unusable')
+
+      // A clean database has no WAL file. The engine still opens that name.
+      const wal = walHandle ?? (await ensureHandle(location, 'database-wal', held))
+
+      return opfsState({ location, held }, mainHandle, wal, true)
     }
-    return { kind: 1, files, held, ready, readyRequested: ready }
+
+    const probe = await resumeOpfs({ location, mainHandle, walHandle }, requireExisting)
+
+    return await importOpfs({ root, path, name }, probe, held)
   } catch (error) {
     for (const handle of held) handle.close()
 
@@ -283,19 +915,20 @@ async function opfsRoot() {
     throw failure('STORE_UNAVAILABLE', String(error))
   }
 }
-async function openOpfs(name, path, root) {
+async function openOpfs(name, path, root, requireExisting) {
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
-      return await opfsStorage(name, path, root)
+      return await opfsStorage(name, path, root, requireExisting)
     } catch (error) {
-      if (error?.name === 'SecurityError') return null
+      // A nested refusal is not a missing OPFS. Falling through would open a blank store.
+      if (error?.name === 'SecurityError') throw opfsDenied()
 
       if (
         !['NoModificationAllowedError', 'InvalidStateError'].includes(
           error?.name,
         )
       )
-        throw failure('STORE_UNAVAILABLE', String(error))
+        throw error
 
       if (attempt === 9) throw failure('STORE_BUSY', name)
       await new Promise((resolve) => setTimeout(resolve, 200))
@@ -303,27 +936,36 @@ async function openOpfs(name, path, root) {
   }
   throw failure('STORE_BUSY', name)
 }
-async function rejectDivergentOpfs(root, path, name) {
-  const location = await maybeDirectory(root, `${path}/turso-v1`)
+function reconcileBackends() {
+  return new Error(
+    'Both OPFS and IndexedDB databases exist; export and reconcile them before upgrading',
+  )
+}
+async function rejectModernOpfs(location) {
+  let readySize = null
+  let otherFile = false
 
-  if (location) {
-    try {
-      const ready = await location.getFileHandle('ready')
+  for await (const [name, entry] of location.entries()) {
+    if (entry.kind !== 'file') throw reconcileBackends()
 
-      if ((await ready.getFile()).size > 0)
-        throw new Error(
-          'Both OPFS and IndexedDB databases exist; export and reconcile them before upgrading',
-        )
-    } catch (error) {
-      if (error?.name !== 'NotFoundError') throw error
-    }
+    // Permission failures propagate. NotFound is the only absence signal.
+    const size = (await entry.getFile()).size
+
+    if (name === 'ready') readySize = size
+    else otherFile = true
   }
+
+  if ((readySize === null || readySize === 0) && !otherFile) return
+
+  throw reconcileBackends()
+}
+async function rejectLegacyOpfs(root, path, name) {
   const held = []
 
   try {
     const images = await legacyPool(root, path, name, held)
 
-    if (images.get('')?.length)
+    if (images.get('')?.length || images.get('-wal')?.length)
       throw new Error(
         'Both legacy OPFS and IndexedDB databases exist; export and reconcile them before upgrading',
       )
@@ -338,20 +980,76 @@ function opfsAvailable() {
       ?.createSyncAccessHandle === 'function'
   )
 }
-async function chooseStorage(name, path, legacyName) {
+function locksRequired() {
+  return new Error(
+    'IndexedDB persistence requires Web Locks to prevent concurrent writers',
+  )
+}
+function alreadyCoded(error) {
+  const text = String(error)
+
+  return text.includes('STORE_BUSY:') || text.includes('STORE_UNAVAILABLE:')
+}
+async function idbHasEvidence(newName) {
+  if (!(await existingDatabase(newName))) return false
+
+  const db = await database(newName, 'files')
+
+  try {
+    const keys = await request(
+      db.transaction('files', 'readonly').objectStore('files').getAllKeys(),
+    )
+
+    return keys.length > 0
+  } finally {
+    db.close()
+  }
+}
+async function modernOpfsHasEvidence(root, path) {
+  const location = await maybeDirectory(root, `${path}/turso-v1`)
+
+  if (!location) return false
+
+  for await (const [name, entry] of location.entries()) {
+    if (entry.kind !== 'file') return true
+
+    const size = (await entry.getFile()).size
+
+    if (size > 0 || name === 'ready' || name === prepareName) return true
+  }
+
+  return false
+}
+async function requireOpfsChoice(name, path, legacyName, root) {
+  if (!root) throw opfsDenied()
+
   const idbName = `kizunasync-turso-v1:${legacyName}`
-  const root = opfsAvailable() ? await opfsRoot() : null
-  const previous = await placement(legacyName)
 
-  if (previous === 1 && !root) throw new Error('The existing OPFS database is inaccessible; restore storage permission before opening it')
+  // The other backend is only a conflict probe. OPFS itself opens once.
+  if (await idbHasEvidence(idbName)) {
+    let present = false
 
-  // Continue using an existing fallback after a browser upgrade adds OPFS.
-  if (
-    await existingFallback(idbName, legacyName)
-  ) {
-    if (root) await rejectDivergentOpfs(root, path, name)
+    try {
+      present = await modernOpfsHasEvidence(root, path)
+    } catch (error) {
+      if (error?.name === 'SecurityError') throw opfsDenied()
 
-    return idbStorage(name, legacyName, idbName)
+      throw error
+    }
+
+    if (present) throw reconcileBackends()
+
+    throw placementConflict()
+  }
+
+  return openOpfs(name, path, root, true)
+}
+async function chooseFresh({ name, path, legacyName, locked, root }) {
+  const idbName = `kizunasync-turso-v1:${legacyName}`
+
+  // No stored choice. An existing IndexedDB image stays where it is.
+  if (await existingFallback(idbName, legacyName)) {
+    return idbStorage({ name, path, legacyName, locked, root })
   }
   if (root === false)
     return {
@@ -359,29 +1057,66 @@ async function chooseStorage(name, path, legacyName) {
       files: new Map(filenames.map((path) => [path, new Uint8Array()])),
       ready: false,
     }
-  const state = root ? await openOpfs(name, path, root) : null
 
-  return state ?? idbStorage(name, legacyName, idbName)
+  if (root) return openOpfs(name, path, root)
+
+  return idbStorage({ name, path, legacyName, locked, root })
+}
+async function chooseStorage({ name, path, legacyName, locked }, recorded) {
+  const root = opfsAvailable() ? await opfsRoot() : null
+
+  if (recorded === 1) return requireOpfsChoice(name, path, legacyName, root)
+
+  if (recorded === 2) {
+    return idbStorage({ name, path, legacyName, locked, root, requireExisting: true })
+  }
+
+  return chooseFresh({ name, path, legacyName, locked, root })
+}
+function settleStorage(state, release) {
+  if (state?.settled) return
+
+  if (state) state.settled = true
+
+  const finish = state?.release ?? release
+
+  const done = () => {
+    for (const handle of state?.held ?? []) {
+      handle.close()
+    }
+    state?.db?.close()
+    finish?.()
+  }
+
+  // Unlock this hold once, after its own writes. A later open carries a different release.
+  if (state?.pending) state.pending.finally(done).catch(() => {})
+  else done()
 }
 export async function openStorage(name, path, legacyName) {
   let state
   const release = await storageLock(name, legacyName)
 
   try {
-    state = await chooseStorage(name, path, legacyName)
+    // Keep an independent record in case OPFS access and placement disappear together.
+    const [recorded, history] = await Promise.all([
+      placement(legacyName),
+      placement(legacyName, undefined, historyName),
+    ])
 
-    if (state.kind === 2 && !release)
-      throw new Error(
-        'IndexedDB persistence requires Web Locks to prevent concurrent writers',
-      )
+    if (recorded && history && recorded !== history) throw placementConflict()
 
-    if (state.kind !== 0) await placement(legacyName, state.kind)
+    state = await chooseStorage({ name, path, legacyName, locked: !!release }, recorded ?? history)
+
+    if (state.kind !== 0 && !history) await placement(legacyName, state.kind, historyName)
     state.release = release
-  } catch (error) {
-    abandonStorage(state)
-    release?.()
+    state.placementKey = legacyName
+    state.placementRecorded = recorded
 
-    if (String(error).includes('STORE_BUSY:')) throw error
+    if (state.ready) await commitPlacement(state)
+  } catch (error) {
+    settleStorage(state, release)
+
+    if (alreadyCoded(error)) throw error
 
     throw failure('STORE_UNAVAILABLE', String(error))
   }
@@ -390,13 +1125,6 @@ export async function openStorage(name, path, legacyName) {
   stores.set(id, state)
 
   return { id, kind: state.kind, ready: state.ready }
-}
-
-function abandonStorage(state) {
-  if (!state) return
-  state.db?.close()
-
-  for (const handle of state.held ?? []) handle.close()
 }
 
 async function storageLock(name, key) {
@@ -422,7 +1150,7 @@ async function storageLock(name, key) {
         .catch(reject)
     })
 
-    if (release) return release
+    if (release) return once(release)
 
     if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 200))
   }
@@ -457,25 +1185,59 @@ export function fileRead(id, path, offset, output) {
 
   return count
 }
+/** The typed view is the logical file. Reserve capacity only in memory. */
+function resizeFile(value, length) {
+  if (length === value.length) {
+    return value
+  }
+
+  const capacity = value.buffer.byteLength - value.byteOffset
+
+  if (length < value.length) {
+    return length < capacity / 2 ? value.slice(0, length) : value.subarray(0, length)
+  }
+
+  if (length <= capacity) {
+    const grown = new Uint8Array(value.buffer, value.byteOffset, length)
+
+    // Truncated bytes can still be in the allocation.
+    grown.fill(0, value.length)
+
+    return grown
+  }
+
+  const buffer = new ArrayBuffer(Math.max(length, capacity + Math.ceil(capacity / 2)))
+  const grown = new Uint8Array(buffer, 0, length)
+
+  grown.set(value)
+
+  return grown
+}
 export function fileWrite(id, path, offset, bytes) {
   const [state, value] = file(id, path)
 
-  if (state.kind === 1) {
-    const count = value.write(bytes, { at: offset })
-
-    if (count !== bytes.length) throw new Error('Short database write')
-
-    return count
+  if (bytes.length === 0) {
+    return 0
   }
-  const output =
-    value.length >= offset + bytes.length
-      ? value
-      : new Uint8Array(offset + bytes.length)
 
-  if (output !== value) output.set(value)
-  output.set(bytes, offset)
-  state.files.set(path, output)
-  state.dirty = true
+  if (state.kind === 1) {
+    try {
+      if (value.write(bytes, { at: offset }) !== bytes.length) {
+        throw new Error('Short database write')
+      }
+    } catch (error) {
+      // A partial write cannot be repaired by flushing the handle.
+      state.error = error
+
+      throw error
+    }
+  } else {
+    const output = resizeFile(value, Math.max(value.length, offset + bytes.length))
+
+    output.set(bytes, offset)
+    state.files.set(path, output)
+  }
+  state.dirty?.add(path)
 
   return bytes.length
 }
@@ -487,83 +1249,194 @@ export function fileSize(id, path) {
 export function fileTruncate(id, path, length) {
   const [state, value] = file(id, path)
 
-  if (state.kind === 1) value.truncate(length)
-  else {
-    const bytes = new Uint8Array(length)
+  if (state.kind === 1) {
+    try {
+      value.truncate(length)
+    } catch (error) {
+      state.error = error
 
-    bytes.set(value.subarray(0, length))
-    state.files.set(path, bytes)
-    state.dirty = true
+      throw error
+    }
+  } else {
+    if (length === value.length) {
+      return
+    }
+    state.files.set(path, resizeFile(value, length))
+  }
+  state.dirty?.add(path)
+}
+function syncOpfs(state, path) {
+  if (state.dirty.has(path)) {
+    state.files.get(path).flush()
+    state.dirty.delete(path)
+  }
+}
+function syncPendingFiles(state) {
+  for (const path of state.dirty) {
+    syncOpfs(state, path)
   }
 }
 export function fileSync(id, path) {
-  const [state, value] = file(id, path)
+  const [state] = file(id, path)
 
-  if (state.kind === 1) value.flush()
+  if (state.kind === 1) {
+    syncOpfs(state, path)
+  }
 }
 export function markReady(id) {
   const state = store(id)
 
-  state.readyRequested = true
-  state.dirty = true
+  if (!state.ready) {
+    state.readyRequested = true
+  }
+}
+async function publishOpfs(state) {
+  if (!state.ready) {
+    const entry = await state.location.getFileHandle('ready', { create: true })
+    const handle = await entry.createSyncAccessHandle()
+
+    try {
+      // A write may have arrived while opening the marker.
+      if (state.error) {
+        throw state.error
+      }
+      syncPendingFiles(state)
+      writeImage(handle, committedMarker)
+      state.ready = true
+    } finally {
+      handle.close()
+    }
+
+    try {
+      await state.location.removeEntry(prepareName)
+    } catch {
+      // The readiness marker is already durable.
+    }
+  }
+  await commitPlacement(state)
+}
+function trackCommit(state, operation) {
+  const pending = operation.finally(() => {
+    if (state.pending === pending) {
+      state.pending = null
+    }
+  })
+
+  state.pending = pending
+
+  return pending
+}
+function flushStore(state) {
+  if (state.error) {
+    throw state.error
+  }
+
+  if (state.kind === 0) {
+    return
+  }
+
+  const publish = !state.ready && state.readyRequested
+  const place = state.ready && state.placementRecorded !== state.kind
+
+  if (state.kind === 1) {
+    syncPendingFiles(state)
+
+    if (state.pending || (!publish && !place)) {
+      return state.pending
+    }
+
+    return trackCommit(state, publishOpfs(state))
+  }
+
+  return flushIdb(state, publish, place)
+}
+function flushIdb(state, publish, place) {
+  if (!state.dirty.size && !publish && (state.pending || !place)) {
+    return state.pending
+  }
+
+  // Capture now, before another RPC can mutate the live views.
+  const snapshot = Array.from(state.dirty, (path) => [path, state.files.get(path).slice()])
+  const persist = () => persistIdb(state, snapshot, publish && !state.ready)
+  const operation = (state.pending ?? Promise.resolve()).then(persist, persist)
+
+  state.dirty.clear()
+  state.readyRequested = false
+
+  return trackCommit(state, operation)
 }
 export async function flushStorage() {
-  await Promise.all(
-    [...stores.values()].map(async (state) => {
-      if (state.error) throw state.error
+  const pending = []
 
-      if (state.kind === 1) {
-        for (const handle of state.files.values()) handle.flush()
+  for (const state of stores.values()) {
+    try {
+      const operation = flushStore(state)
 
-        if (!state.ready && state.readyRequested) {
-          writeImage(state.files.get('ready'), new Uint8Array([1]))
-          state.ready = true
-        }
-      } else if (state.kind === 2) {
-        if (state.dirty) {
-          const snapshot = filenames.map((path) => [
-            path,
-            state.files.get(path).slice(),
-          ])
-          const ready = state.readyRequested
-
-          state.dirty = false
-          state.chain = state.chain
-            .then(async () => {
-              const tx = state.db.transaction('files', 'readwrite')
-              const complete = committed(tx)
-
-              for (const [path, bytes] of snapshot)
-                tx.objectStore('files').put(bytes, path)
-              tx.objectStore('files').put(ready, 'ready')
-              await complete
-              state.ready = ready
-            })
-            .catch((error) => {
-              state.error = error
-
-              throw error
-            })
-        }
-        await state.chain
+      if (operation) {
+        pending.push(operation)
       }
-    }),
-  )
+    } catch (error) {
+      // One failed store must not prevent the other stores from flushing.
+      pending.push(Promise.reject(error))
+    }
+  }
+
+  if (pending.length) {
+    await Promise.all(pending)
+  }
+}
+function saveSnapshot(db, snapshot, commitReady) {
+  const tx = db.transaction('files', 'readwrite')
+  const files = tx.objectStore('files')
+
+  try {
+    for (const [path, bytes] of snapshot) {
+      files.put(bytes, path)
+    }
+
+    if (commitReady) {
+      files.put(true, 'ready')
+    }
+  } catch (error) {
+    // A synchronous put failure does not abort earlier requests in this transaction.
+    tx.abort()
+
+    throw error
+  }
+
+  return committed(tx)
+}
+async function persistIdb(state, snapshot, commitReady) {
+  if (state.error) {
+    throw state.error
+  }
+
+  if (snapshot.length > 0 || commitReady) {
+    try {
+      await saveSnapshot(state.db, snapshot, commitReady)
+    } catch (error) {
+      state.error = error
+
+      throw error
+    }
+  }
+
+  if (commitReady) {
+    state.ready = true
+
+    try {
+      await idbDelete(state.db, prepareName)
+    } catch {
+      // The readiness marker is already durable.
+    }
+  }
+  await commitPlacement(state)
 }
 export function closeStorage(id) {
   const state = stores.get(id)
 
   if (!state) return
 
-  for (const handle of state.held ?? []) handle.close()
-
-  if (state.db)
-    state.chain
-      .finally(() => {
-        state.db.close()
-        state.release?.()
-      })
-      .catch(() => {})
-  else state.release?.()
   stores.delete(id)
+  settleStorage(state)
 }

@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Preserved pending edits when native files went missing, browser permissions changed or a migration stopped midway. Refused ambiguous storage and skipped redundant writes on clean reads.
 - Stopped the demo and the examples from stalling when the visitor's session is replaced, and reaped only idle demo visitors
 
 ## [0.2.6-alpha.3] - 2026-10-07
