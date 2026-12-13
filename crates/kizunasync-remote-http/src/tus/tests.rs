@@ -861,24 +861,30 @@ async fn staged_download_writes_the_open_file_and_refuses_corruption() {
 
     let bytes = b"drawing bytes";
     let (transfer, transport) = signing_transfer("/object/sign/media/u1/p1.bin?token=test", bytes);
-    let mut staged = tempfile::NamedTempFile::new().unwrap();
+    let (writer, staged) = tempfile::NamedTempFile::new().unwrap().into_parts();
+    let mut observed = writer.try_clone().unwrap();
     let error = transfer
-        .download_staged(&object_target(), &mut staged, &sha256_hex(b"other"))
+        .download_staged(&object_target(), &staged, writer, &sha256_hex(b"other"))
         .await
         .unwrap_err();
     assert!(matches!(error, TransferError::HashMismatch { .. }));
-    assert_eq!(staged.as_file().metadata().unwrap().len(), 0);
+    assert_eq!(observed.metadata().unwrap().len(), 0);
 
     transfer
-        .download_staged(&object_target(), &mut staged, &sha256_hex(bytes))
+        .download_staged(
+            &object_target(),
+            &staged,
+            observed.try_clone().unwrap(),
+            &sha256_hex(bytes),
+        )
         .await
         .unwrap();
     assert_eq!(transport.requests().len(), 4);
-    staged.rewind().unwrap();
+    observed.rewind().unwrap();
     let mut downloaded = Vec::new();
-    staged.read_to_end(&mut downloaded).unwrap();
+    observed.read_to_end(&mut downloaded).unwrap();
     assert_eq!(downloaded, bytes);
-    assert_eq!(std::fs::read(staged.path()).unwrap(), bytes);
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
 }
 
 #[tokio::test]

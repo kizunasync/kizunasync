@@ -325,8 +325,9 @@ pub trait Transfer: Send + Sync {
         sha256: Option<&str>,
     ) -> Result<(), TransferError>;
 
-    /// Fetch into the queue's empty, private file. The queue checks the saved
-    /// bytes, syncs them and publishes them only if the job is still current.
+    /// Fetch into the queue's empty, private file at `path`. The queue keeps
+    /// the path, checks the bytes, syncs them and publishes them only if the job
+    /// is still current.
     /// Path-based adapters can keep implementing just [`Self::download`].
     ///
     /// # Errors
@@ -335,15 +336,15 @@ pub trait Transfer: Send + Sync {
     async fn download_staged(
         &self,
         target: &ObjectTarget,
-        staged: &mut tempfile::NamedTempFile,
+        path: &Path,
+        staged: fs::File,
         sha256: &str,
     ) -> Result<(), TransferError> {
-        let path = staged
-            .path()
-            .to_str()
-            .ok_or_else(|| TransferError::LocalIo {
-                detail: "download path is not UTF-8".into(),
-            })?;
+        // Windows cannot replace a destination that still has an open handle.
+        drop(staged);
+        let path = path.to_str().ok_or_else(|| TransferError::LocalIo {
+            detail: "download path is not UTF-8".into(),
+        })?;
         self.download(target, path, Some(sha256)).await
     }
 

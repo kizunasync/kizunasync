@@ -338,6 +338,18 @@ impl Transfer for Objects {
         let files = self.data.lock().unwrap();
         let bytes = &files[&target.path];
         assert_eq!(digest.unwrap(), sha256_hex(bytes));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Replacement requires the queue to release its staging handle first.
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .expect("an atomic path adapter needs exclusive access"),
+            );
+        }
         kizunasync_transfer::atomic_write(Path::new(path), bytes)
     }
 
@@ -482,7 +494,12 @@ async fn a_second_client_receives_each_drawing_byte_for_byte_and_reuses_verified
                 .resolve_download(&reference)
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap_or_else(|| {
+                    panic!(
+                        "drawing {version} unavailable: {:?}",
+                        receiver.get_attachment(&reference)
+                    )
+                });
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
             for _ in 0..100 {
                 assert_eq!(

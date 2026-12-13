@@ -241,12 +241,12 @@ impl SyncEngine {
         };
 
         let dest = sandbox_download_path(root, &expected_sha);
-        let mut staged = match stage_download(root, &expected_sha) {
-            Ok(file) => file,
+        let (file, staged) = match stage_download(root, &expected_sha) {
+            Ok(file) => file.into_parts(),
             Err(error) => return self.record_transfer_failure(entry, &error, &now),
         };
         let downloaded = transfer
-            .download_staged(&object, &mut staged, &expected_sha)
+            .download_staged(&object, &staged, file, &expected_sha)
             .await;
         if !self.holds_transfer_claim(entry, AttachmentState::Downloading)? {
             return Ok(());
@@ -323,12 +323,11 @@ fn stage_download(root: &Path, digest: &str) -> Result<tempfile::NamedTempFile, 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn publish_verified(
-    staged: tempfile::NamedTempFile,
+    staged: tempfile::TempPath,
     dest: &Path,
     hash: &str,
     reference: &str,
 ) -> Result<(), TransferError> {
-    let staged = staged.into_temp_path();
     // An adapter can return success after a partial write. Keep shared cache entries intact.
     if !fs::symlink_metadata(&staged)
         .map_err(|error| local_failure(&error))?

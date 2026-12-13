@@ -740,7 +740,8 @@ impl Transfer for TusTransfer {
     async fn download_staged(
         &self,
         target: &ObjectTarget,
-        staged: &mut tempfile::NamedTempFile,
+        _path: &Path,
+        mut staged: std::fs::File,
         sha256: &str,
     ) -> Result<(), TransferError> {
         let bytes = self.verified_bytes(target, Some(sha256)).await?;
