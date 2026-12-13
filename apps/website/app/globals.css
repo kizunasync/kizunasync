@@ -6,6 +6,11 @@
   --font-mono: var(--font-geist-mono), ui-monospace, monospace;
   --font-shippori: 'Shippori Mincho';
   --font-display: var(--font-shippori), var(--font-geist-sans), serif;
+  --color-search-rose: #311a29;
+  --color-search-ink: #19161d;
+  --color-search-apricot: #43261f;
+  --color-search-link: #ff92c1;
+  --color-search-dots: #ff78b22e;
 }
 
 html {
@@ -24,6 +29,28 @@ body {
   width: 100%;
   max-width: 100rem;
   padding-inline: clamp(1.25rem, 4vw, 3rem);
+}
+
+.search-banner {
+  background: linear-gradient(
+    100deg,
+    var(--color-search-rose),
+    var(--color-search-ink) 45%,
+    var(--color-search-apricot)
+  );
+}
+
+.search-banner:focus-visible {
+  outline-offset: -4px;
+}
+
+.search-banner::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: radial-gradient(var(--color-search-dots) 1px, transparent 1.5px) 0 center / 1rem 1rem;
+  mask-image: linear-gradient(90deg, var(--color-site-text), transparent 29% 71%, var(--color-site-text));
+  content: '';
 }
 
 .journey-nav {

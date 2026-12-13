@@ -28,7 +28,7 @@ function JourneyOverview() {
     <Section
       id="how-it-works"
       bordered={false}
-      containerClassName="pt-0 pb-0 sm:pt-0 sm:pb-0"
+      containerClassName="pb-0 sm:pb-0"
     >
       <RevealOnScroll>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">

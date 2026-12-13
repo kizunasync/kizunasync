@@ -38,7 +38,7 @@ export function HeroCommand() {
           )
         })}
       </div>
-      <div className="border-site-border bg-site-surface/70 hover:border-site-accent-dim flex min-w-[22rem] items-center gap-2 rounded-lg border px-4 py-2 font-mono text-sm transition-colors">
+      <div className="border-site-border bg-site-surface/70 hover:border-site-accent-dim flex w-[calc(100vw-2.5rem)] max-w-[22rem] items-center gap-2 rounded-lg border px-4 py-2 font-mono text-sm transition-colors">
         <span className="text-site-accent select-none">$</span>
         <button
           type="button"
@@ -51,7 +51,7 @@ export function HeroCommand() {
             {copied ? '✓' : '⧉'}
           </span>
         </button>
-        <span className="text-site-muted inline-flex shrink-0 items-center gap-1 text-[10px] leading-none font-semibold tracking-wide uppercase">
+        <span className="text-site-muted hidden shrink-0 items-center gap-1 text-[10px] leading-none font-semibold tracking-wide uppercase min-[24rem]:inline-flex">
           <span className="inline-flex size-[1em] items-center justify-center" aria-hidden="true">
             <span className="nf leading-none">{ICONS.terminal}</span>
           </span>

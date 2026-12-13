@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Added a dark KizunaSearch banner below the homepage hero.
 - Added README badges for the npm package and the new Kizuna Sync agent skill.
 - Documented how to recognize a Supabase CLI v3 project when Kizuna looks for a TOML file.
 - Ran `kizunasync deprovision` and `kizunasync jobs` over the Management API with `--project-ref`, and made a purge take `kizunasync` off the Data API exposed schemas before it drops the schema
