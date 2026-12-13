@@ -12,7 +12,10 @@ fn hash8(name: &str) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn open(name: &str) -> Result<(kizunasync_db::Connection, VfsKind), StoreError> {
+pub(crate) async fn open(
+    name: &str,
+    existing: Option<kizunasync_db::browser::ExistingStorage>,
+) -> Result<(kizunasync_db::Connection, VfsKind), StoreError> {
     let sanitized: String = name
         .chars()
         .map(|c| c.to_ascii_lowercase())
@@ -28,7 +31,7 @@ pub(crate) async fn open(name: &str) -> Result<(kizunasync_db::Connection, VfsKi
     let hash = hash8(name);
     let directory = format!(".kizunasync/{sanitized}-{hash}");
     let legacy_idb = format!("relaxed-idb-{hash}");
-    let (connection, kind) = kizunasync_db::Connection::open_browser(name, &directory, &legacy_idb).await.map_err(|error| {
+    let (connection, kind) = kizunasync_db::Connection::open_browser_with(name, &directory, &legacy_idb, existing).await.map_err(|error| {
         if matches!(&error, kizunasync_db::Error::Browser(message) if message.starts_with("STORE_BUSY:")) {
             StoreError::VfsBusy { name: name.into() }
         } else {

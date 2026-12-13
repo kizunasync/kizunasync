@@ -25,7 +25,7 @@ import { errorMessage } from './error-message'
 import { createFollowerTransport, LEADER_GONE } from './follower-transport'
 import type { IFollowerTransport } from './follower-transport'
 import { electLeader, hasWebLocks, type ILeaderFailure } from './leader'
-import { isLeaderMessage, SCOPE_PREFIX } from './leader-protocol'
+import { databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderRequest, TLeaderResponse } from './leader-protocol'
 import { CRASH_RECOVERY_METHOD } from './worker-protocol'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
@@ -395,7 +395,7 @@ export type TRoleTransportFactory = (
 
 interface IRoleOptions {
   /** The database: what the lock and the tabs' channel are named after. */
-  name: string
+  name: TDatabaseScope
 
   configJson: string
   databasePath: string | null
@@ -613,7 +613,7 @@ function becomeLeader(state: IRoleState, instance: string): void {
     return
   }
   const { name, configJson, databasePath, wasmUrl, pull, push, onEvent, onDurability } = state.options
-  const opened = new BroadcastChannel(SCOPE_PREFIX + name)
+  const opened = new BroadcastChannel(databaseScope(name))
 
   state.channel = opened
   state.instance = instance
@@ -903,11 +903,21 @@ async function finishClose(state: IRoleState): Promise<void> {
 
 export interface IEngineTransportOptions {
   /** The database being opened: one leader, one engine, one channel per name. */
-  name: string
+  name: TDatabaseScope
 
   onDurability: (durability: TStoreDurability) => void
   closeTimeoutMs?: number
   wasmUrl?: TWasmUrl
+}
+
+function withReplicaRequirement(scope: TDatabaseScope, databasePath: string | null, configJson: string): string {
+  if (typeof scope === 'string') return configJson
+
+  if (scope.name !== databasePath) {
+    throw new TEngineError(EEngineErrorCode.STORE_UNAVAILABLE, 'the recorded database name must match the requested replica')
+  }
+
+  return JSON.stringify({ ...readEngineJson(configJson, isJsonObject), existing_browser_storage: scope.backend })
 }
 
 export function createEngineTransport(options: IEngineTransportOptions): TRoleTransportFactory {
@@ -918,7 +928,7 @@ export function createEngineTransport(options: IEngineTransportOptions): TRoleTr
       onDurability: options.onDurability,
       closeTimeoutMs: options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS,
       wasmUrl: options.wasmUrl,
-      configJson,
+      configJson: withReplicaRequirement(options.name, databasePath, configJson),
       databasePath,
       pull,
       push,
@@ -929,6 +939,9 @@ export function createEngineTransport(options: IEngineTransportOptions): TRoleTr
 // MARK: - The driver
 
 export interface IWebWorkerDriverOptions {
+  /** For a previously committed replica. Use the original origin and backend from an independent inventory. */
+  existingReplica?: { origin: string; backend: 'opfs' | 'indexeddb' }
+
   /**
    * Where the worker fetches `kizunasync_wasm_bg.wasm`, or a function answering
    * it that runs when the worker spawns. Unset under Vite, which rewrites the
@@ -942,6 +955,26 @@ export interface IWebWorkerDriverOptions {
 }
 
 const MEMORY = ':memory:'
+
+function sameOrigin(origin: string | undefined): boolean {
+  return !!origin && origin !== 'null' && origin === globalThis.location?.origin
+}
+
+function scopeFor(name: string, existing: IWebWorkerDriverOptions['existingReplica'], isShared: boolean): TDatabaseScope {
+  if (existing === undefined) return name
+
+  if (!isShared || !name || name === MEMORY) {
+    throw new TEngineError(EEngineErrorCode.STORE_UNAVAILABLE, 'an existing replica requires Web Locks and its original database name')
+  }
+  if (!sameOrigin(existing?.origin)) {
+    throw new TEngineError(EEngineErrorCode.STORE_UNAVAILABLE, 'open the existing replica on its original origin')
+  }
+  if (existing.backend !== 'opfs' && existing.backend !== 'indexeddb') {
+    throw new TEngineError(EEngineErrorCode.STORE_UNAVAILABLE, 'the existing replica needs its original storage backend')
+  }
+
+  return { name, backend: existing.backend }
+}
 
 /**
  * The browser driver. `name` is the database the engine opens in OPFS (or in the
@@ -960,6 +993,7 @@ const MEMORY = ':memory:'
  */
 export const createWebWorkerDriver = (name: string, options: IWebWorkerDriverOptions = {}): IWebEngineDriver => {
   const isShared = hasWebLocks()
+  const scope = scopeFor(name, options.existingReplica, isShared)
   let durability: TStoreDurability | undefined = isShared ? undefined : 'none'
   let hasWarnedRefusedStorage = false
 
@@ -970,7 +1004,7 @@ export const createWebWorkerDriver = (name: string, options: IWebWorkerDriverOpt
     })
   }
   const engineTransport = createEngineTransport({
-    name,
+    name: scope,
     wasmUrl: options.wasmUrl,
     onDurability: (answered) => {
       durability = answered

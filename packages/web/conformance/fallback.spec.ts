@@ -126,9 +126,9 @@ async function modernDatabaseLength(page: Page): Promise<number> {
   })
 }
 
-async function replacePlacement(page: Page, value: number | null): Promise<void> {
-  await page.evaluate(async (next) => {
-    const opening = indexedDB.open('kizunasync-turso-placement-v1')
+async function replacePlacement(page: Page, value: number | null, record = PLACEMENT): Promise<void> {
+  await page.evaluate(async ({ next, record }) => {
+    const opening = indexedDB.open(record)
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       opening.onerror = () => reject(opening.error ?? new Error('placement open failed'))
       opening.onsuccess = () => resolve(opening.result)
@@ -161,7 +161,7 @@ async function replacePlacement(page: Page, value: number | null): Promise<void>
     } finally {
       db.close()
     }
-  }, value)
+  }, { next: value, record })
 }
 
 async function bumpModernVersion(page: Page): Promise<void> {
@@ -319,6 +319,78 @@ test('a contradictory placement keeps the committed image until the record is re
   expect(await callEngine(page, 'outbox_depth')).toBe(1)
   expect(await placementValues(page)).toEqual([1])
   expect(await modernStores(page)).toEqual([])
+})
+
+test('a known replica survives losing both records while OPFS is hidden', async ({ page }) => {
+  const name = 'known-drawing'
+  const opened = { name, databasePath: name, table: 'items' }
+
+  await page.goto(PAGE_PATH)
+  await openEngine(page, opened)
+  await insertRow(page, { name, table: 'items', columns: { id: 'pending' } })
+  await closeEngines(page)
+  const length = await opfsDatabaseLength(page)
+  const existingReplica = { origin: new URL(page.url()).origin, backend: 'opfs' as const }
+
+  await replacePlacement(page, null)
+  await replacePlacement(page, null, 'kizunasync-turso-history-v1')
+  await page.goto(`${PAGE_PATH}?opfs=off`)
+  const problem = await openEngineExpectingFailure(page, { ...opened, existingReplica })
+
+  expect(problem?.code).toBe('STORE_UNAVAILABLE')
+  expect(await modernStores(page)).toEqual([])
+  expect(await placementValues(page)).toEqual([])
+  expect(await opfsDatabaseLength(page)).toBe(length)
+
+  await page.goto(PAGE_PATH)
+  await openEngine(page, { ...opened, existingReplica })
+  expect(await readRowIds(page, name, 'items')).toEqual(['pending'])
+  expect(await callEngine(page, 'outbox_depth')).toBe(1)
+  expect(await placementValues(page)).toEqual([1])
+  await closeEngines(page)
+})
+
+test('a known replica cannot create either backend or open on another origin', async ({ page }) => {
+  await page.goto(PAGE_PATH)
+  const origin = new URL(page.url()).origin
+
+  for (const backend of ['opfs', 'indexeddb'] as const) {
+    for (const from of [origin, 'https://other.invalid']) {
+      const name = `absent-${backend}-${from === origin}`
+      const problem = await openEngineExpectingFailure(page, {
+        name, databasePath: name, existingReplica: { origin: from, backend },
+      })
+
+      expect(problem?.code).toBe('STORE_UNAVAILABLE')
+      await closeEngines(page)
+    }
+  }
+  expect(await readPoolDirectories(page)).toEqual([])
+  expect(await modernStores(page)).toEqual([])
+})
+
+test('a known replica keeps queued IndexedDB edits when OPFS is restored', async ({ page }) => {
+  const name = 'known-idb'
+  const opened = { name, databasePath: name, table: 'items' }
+
+  await page.goto(`${PAGE_PATH}?opfs=absent`)
+  await openEngine(page, opened)
+  await insertRow(page, { name, table: 'items', columns: { id: 'offline' } })
+  await closeEngines(page)
+  await replacePlacement(page, null)
+  await replacePlacement(page, null, 'kizunasync-turso-history-v1')
+  await page.goto(PAGE_PATH)
+  const origin = new URL(page.url()).origin
+  const wrong = await openEngineExpectingFailure(page, { ...opened, existingReplica: { origin, backend: 'opfs' } })
+
+  expect(wrong?.code).toBe('STORE_UNAVAILABLE')
+  await closeEngines(page)
+  await openEngine(page, { ...opened, existingReplica: { origin, backend: 'indexeddb' } })
+  expect(await readStoreKind(page)).toEqual(FALLBACK)
+  expect(await readRowIds(page, name, 'items')).toEqual(['offline'])
+  expect(await callEngine(page, 'outbox_depth')).toBe(1)
+  expect(await placementValues(page)).toEqual([2])
+  await closeEngines(page)
 })
 
 for (const fault of ['directory', 'file', 'handle', 'invalid-placement', 'lost-placement'] as const) {

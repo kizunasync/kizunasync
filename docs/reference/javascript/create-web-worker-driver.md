@@ -51,10 +51,34 @@ export const kizunasync = createSupabaseKizunaSync({
 
 The driver hands the app client the browser's online and offline signal, so the call passes no `connectivity`. Build the driver once, in the module that exports the app client. A second client on the same name joins the same election, loses it to the first, and runs its own scheduler over the one engine.
 
+### Reopen a known replica
+
+If a browser loses both placement records and hides the file system, an empty profile and a blocked database can look identical. After a successful Turso open, keep the name, origin and backend in the app's independent inventory for this profile. Record `'opfs'` for `'full'` durability and `'indexeddb'` for `'relaxed'`. A memory store has no persistent replica.
+
+```ts
+// src/reopen-replica.ts
+import { createWebWorkerDriver } from 'kizunasync/web'
+
+export function reopenReplica(saved: {
+  name: string
+  origin: string
+  backend: 'opfs' | 'indexeddb'
+}) {
+  return createWebWorkerDriver(saved.name, {
+    existingReplica: { origin: saved.origin, backend: saved.backend },
+  })
+}
+```
+
+Use the recorded origin, including its scheme and port. Reading the current location during recovery would defeat that check. The driver requires Web Locks and the recorded name. The worker requires an intact readiness marker and database on the recorded backend. No part of this open creates a replacement database.
+
+Close older tabs before switching. Tabs with the same requirement share a leader. A tab with a different open policy competes for the physical store and can receive `STORE_BUSY`. Keep the option in place on retry. See [Existing browser databases](../../operations/turso-migration.md#existing-browser-databases) for recovery steps.
+
 ## Parameters
 
 | Name | Type | Required | Description |
 |---|---|---|---|
+| `options.existingReplica` | `{ origin: string, backend: 'opfs' \| 'indexeddb' }` | No | Opens only a previously committed Turso replica. Missing Web Locks or a mismatched origin raise `STORE_UNAVAILABLE` at construction. Omit this for first installs and legacy imports. |
 | `name` | `string` | Yes | The database the engine opens, such as `'todos.db'`. It names the lock and the channel as well, so two clients that pass the same name share one engine, and two names are two independent local stores. `':memory:'` opens a private in-memory store that dies with the tab. |
 | `options.wasmUrl` | `string \| URL \| (() => string \| URL \| undefined)` | No | Where the worker fetches `kizunasync_wasm_bg.wasm`: the URL itself, or a function the driver calls when the worker starts, whose `undefined` answer keeps the worker's own reference. Unset under Vite, which rewrites the worker's own reference to the binary; `kizunasync/expo` passes its asset resolver here under Metro, which does not. |
 | `options.logger` | `ILogger` | No | Where the driver reports a degradation. A tab without Web Locks logs a `driver.memory_store` warning here, naming the database it could not share, and so does a tab whose browser refuses OPFS storage, as Safari Private Browsing does. Pass the logger you give `createKizunaSync`. |

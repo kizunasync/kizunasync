@@ -50,7 +50,11 @@ The browser uses a custom worker-local Turso I/O adapter with synchronous OPFS h
 
 The worker records the backend in two IndexedDB databases, `kizunasync-turso-placement-v1` and `kizunasync-turso-history-v1`. If the placement key disappears, the worker can recover the choice from the second record or a single unambiguous image. A damaged marker, conflicting records, two populated backends or lost access to the recorded store cause the open to fail with `STORE_UNAVAILABLE`. Restore access in the same browser profile and origin before retrying. If two copies contain data, preserve and reconcile both.
 
-**Before upgrading a known replica, check storage access in its original browser profile.** If the browser hides OPFS and has lost every record of that replica, the worker sees the same state as a first install. It may open a fresh IndexedDB store. Earlier versions lack the second record. Stop if the expected rows or queued edits are missing. Keep both stores intact and restore access before allowing writes. A volatile `memory` store cannot retain offline edits across a reload.
+**Before upgrading a known replica, check storage access in its original browser profile.** If the browser hides OPFS and loses both records, the worker sees the same state as a first install. The default open can then create a fresh IndexedDB store. Earlier Turso builds recorded the choice only once.
+
+For a committed Turso replica, pass its original name and [`existingReplica`](../reference/javascript/create-web-worker-driver.md#reopen-a-known-replica) to every tab. Take the origin and backend from a record your app kept independently. The worker checks that backend under the storage lock, even when the browser lost both placement records. It refuses a missing image, an unfinished preparation or a conflicting record. Close older tabs, restore access, then verify the pending edits and row IDs before writing.
+
+Leave this option off for a first install and for the initial import of a legacy SQLite database. A volatile memory store loses its edits on reload. If you cannot tell which backup belongs to the user, keep all copies intact and stop the upgrade.
 
 OPFS flushes dirty files at durability boundaries. IndexedDB still keeps full file images in memory and writes snapshots of the files that changed. Test startup, memory and write latency at the size your app expects.
 

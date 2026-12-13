@@ -72,6 +72,32 @@ fn current(slot: &Cell<Option<Rc<SyncEngine>>>) -> Option<Rc<SyncEngine>> {
     engine
 }
 
+async fn open_browser_store(raw: &Value) -> Result<kizunasync_store::LocalStore, EngineError> {
+    use kizunasync_db::browser::ExistingStorage;
+
+    let path = bridge::database_path(raw)?;
+    let Some(requirement) = raw.get("existing_browser_storage") else {
+        return bridge::open_store_at_async(path).await;
+    };
+    let Some(name) = path.filter(|p| !p.is_empty() && *p != ":memory:") else {
+        return Err(EngineError::Config(
+            "an existing replica needs a database name".into(),
+        ));
+    };
+    let existing = match requirement.as_str() {
+        Some("opfs") => ExistingStorage::Opfs,
+        Some("indexeddb") => ExistingStorage::IndexedDb,
+        _ => {
+            return Err(EngineError::Config(
+                "invalid existing browser storage".into(),
+            ));
+        }
+    };
+    kizunasync_store::LocalStore::open_existing_browser(name, existing)
+        .await
+        .map_err(EngineError::Store)
+}
+
 impl Default for KizunaSyncWasmEngine {
     fn default() -> Self {
         Self::new()
@@ -153,10 +179,7 @@ impl KizunaSyncWasmEngine {
             let raw: Value = serde_json::from_str(&config_json)
                 .map_err(|e| refused(&EngineError::Config(e.to_string())))?;
             let config = bridge::parse_config(&raw).map_err(|e| refused(&e))?;
-            let path = bridge::database_path(&raw).map_err(|e| refused(&e))?;
-            let store = bridge::open_store_at_async(path)
-                .await
-                .map_err(|e| refused(&e))?;
+            let store = open_browser_store(&raw).await.map_err(|e| refused(&e))?;
 
             // The app stamps `now` on every call, so the engine's deps read the
             // clock the page pins per dispatch instead of the browser's.

@@ -626,11 +626,11 @@ function mutations(env) {
     ['write', 'truncate', 'flush', 'create', 'create-dir', 'remove'].includes(op.type),
   )
 }
-async function expectRefusal(env, message, placement = undefined) {
+async function expectRefusal(env, message, placement = undefined, expected = 0) {
   let caught = null
 
   try {
-    await openStorage(env.name, env.path, env.legacy)
+    await openStorage(env.name, env.path, env.legacy, expected)
   } catch (error) {
     caught = error
   }
@@ -1694,6 +1694,89 @@ test('a recorded OPFS database does not fall back when the root is refused', asy
     env.restore()
   }
 })
+
+test('the app inventory protects a hidden OPFS database after both placement records disappear', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(turso(env, 'database'), closed)
+    env.opfs.seed(turso(env, 'ready'), Uint8Array.of(1))
+    const before = capture(env)
+    const getDirectory = globalThis.navigator.storage.getDirectory
+
+    rootRefused()
+    await expectRefusal(env, 'existing OPFS database is inaccessible', undefined, 1)
+    expectSameCapture(before, capture(env))
+    expect(env.idb.has(env.modern)).toBe(false)
+    expect(env.idb.has('kizunasync-turso-history-v1')).toBe(false)
+    globalThis.navigator.storage.getDirectory = getDirectory
+    const opened = await openStorage(env.name, env.path, env.legacy, 1)
+
+    expect(opened.ready).toBe(true)
+    expect(opened.kind).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('an inventory entry may never create a new database or replace a different choice', async () => {
+  const env = install()
+
+  try {
+    for (const expected of [1, 2]) {
+      await expectRefusal(env, 'no committed database', undefined, expected)
+    }
+    await expectRefusal(env, 'stored placement record cannot be used', undefined, 3)
+    place(env, 2)
+    await expectRefusal(env, 'does not match', 2, 1)
+    expect(env.idb.has(env.modern)).toBe(false)
+    expect(mutations(env)).toEqual([])
+  } finally {
+    env.restore()
+  }
+})
+
+test('an inventory entry requires a lock even if the OPFS image is otherwise accessible', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(turso(env, 'database'), closed)
+    env.opfs.seed(turso(env, 'ready'), Uint8Array.of(1))
+    globalThis.navigator.locks = undefined
+    await expectRefusal(env, 'Web Locks', undefined, 1)
+    expect(env.idb.has('kizunasync-turso-history-v1')).toBe(false)
+  } finally {
+    env.restore()
+  }
+})
+
+for (const [backend, expected] of [['OPFS', 1], ['IndexedDB', 2]]) {
+  test(`a known ${backend} replica never adopts an interrupted first install`, async () => {
+    const env = install(expected === 1)
+
+    try {
+      const fresh = await openStorage(env.name, env.path, env.legacy)
+
+      expect(fresh.ready).toBe(false)
+      await closeSettled(fresh.id)
+      const snapshot = expected === 1 ? capture : idbCapture
+      const before = snapshot(env)
+
+      expect(before.lengths['prepare-v1']).toBeGreaterThan(0)
+      await expectRefusal(env, 'no committed database', undefined, expected)
+      expectSameCapture(before, snapshot(env))
+      const resumed = await openStorage(env.name, env.path, env.legacy)
+
+      expect(resumed.ready).toBe(false)
+      expect(resumed.kind).toBe(expected)
+      await closeSettled(resumed.id)
+    } finally {
+      env.restore()
+    }
+  })
+}
 
 test('a fresh SecurityError on the OPFS root still uses IndexedDB when locks exist', async () => {
   const env = install()

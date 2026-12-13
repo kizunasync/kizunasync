@@ -621,6 +621,8 @@ async function openExistingIdb(db, { name, legacyName, requireExisting, checkLeg
     )
   }
 
+  if (requireExisting === 'committed') throw recordedShell()
+
   const prepare = probe.keys.has(prepareName) ? parsePrepare(fileBytes(probe.prepare, true)) : null
 
   if (!prepare) requireEmptyIdb(main, wal)
@@ -894,6 +896,8 @@ async function opfsStorage(name, path, root, requireExisting) {
       return opfsState({ location, held }, mainHandle, wal, true)
     }
 
+    if (requireExisting === 'committed') throw recordedShell()
+
     const probe = await resumeOpfs({ location, mainHandle, walHandle }, requireExisting)
 
     return await importOpfs({ root, path, name }, probe, held)
@@ -1020,7 +1024,7 @@ async function modernOpfsHasEvidence(root, path) {
 
   return false
 }
-async function requireOpfsChoice(name, path, legacyName, root) {
+async function requireOpfsChoice({ name, path, legacyName, root }, requireExisting) {
   if (!root) throw opfsDenied()
 
   const idbName = `kizunasync-turso-v1:${legacyName}`
@@ -1042,7 +1046,7 @@ async function requireOpfsChoice(name, path, legacyName, root) {
     throw placementConflict()
   }
 
-  return openOpfs(name, path, root, true)
+  return openOpfs(name, path, root, requireExisting)
 }
 async function chooseFresh({ name, path, legacyName, locked, root }) {
   const idbName = `kizunasync-turso-v1:${legacyName}`
@@ -1062,16 +1066,30 @@ async function chooseFresh({ name, path, legacyName, locked, root }) {
 
   return idbStorage({ name, path, legacyName, locked, root })
 }
-async function chooseStorage({ name, path, legacyName, locked }, recorded) {
+function storageChoice(recorded, history, expected) {
+  if (![0, 1, 2].includes(expected)) throw malformedPlacement()
+
+  if (recorded && history && recorded !== history) throw placementConflict()
+
+  const stored = recorded ?? history
+
+  if (expected && stored && expected !== stored) throw placementConflict()
+
+  return stored ?? expected
+}
+async function chooseStorage(params, choice, expected) {
+  if (expected && !params.locked) throw locksRequired()
+
   const root = opfsAvailable() ? await opfsRoot() : null
+  const requireExisting = expected ? 'committed' : 'recoverable'
 
-  if (recorded === 1) return requireOpfsChoice(name, path, legacyName, root)
+  if (choice === 1) return requireOpfsChoice({ ...params, root }, requireExisting)
 
-  if (recorded === 2) {
-    return idbStorage({ name, path, legacyName, locked, root, requireExisting: true })
+  if (choice === 2) {
+    return idbStorage({ ...params, root, requireExisting })
   }
 
-  return chooseFresh({ name, path, legacyName, locked, root })
+  return chooseFresh({ ...params, root })
 }
 function settleStorage(state, release) {
   if (state?.settled) return
@@ -1092,7 +1110,7 @@ function settleStorage(state, release) {
   if (state?.pending) state.pending.finally(done).catch(() => {})
   else done()
 }
-export async function openStorage(name, path, legacyName) {
+export async function openStorage(name, path, legacyName, expected = 0) {
   let state
   const release = await storageLock(name, legacyName)
 
@@ -1103,9 +1121,9 @@ export async function openStorage(name, path, legacyName) {
       placement(legacyName, undefined, historyName),
     ])
 
-    if (recorded && history && recorded !== history) throw placementConflict()
+    const choice = storageChoice(recorded, history, expected)
 
-    state = await chooseStorage({ name, path, legacyName, locked: !!release }, recorded ?? history)
+    state = await chooseStorage({ name, path, legacyName, locked: !!release }, choice, expected)
 
     if (state.kind !== 0 && !history) await placement(legacyName, state.kind, historyName)
     state.release = release

@@ -158,7 +158,21 @@ impl Connection {
         directory: &str,
         legacy_idb: &str,
     ) -> Result<(Self, u32)> {
-        let (lease, kind) = browser::Lease::open(name, directory, legacy_idb).await?;
+        Self::open_browser_with(name, directory, legacy_idb, None).await
+    }
+
+    /// Open storage with an optional backend from the app's replica inventory.
+    ///
+    /// # Errors
+    /// Refuses a missing or conflicting replica before granting the engine a handle.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn open_browser_with(
+        name: &str,
+        directory: &str,
+        legacy_idb: &str,
+        existing: Option<browser::ExistingStorage>,
+    ) -> Result<(Self, u32)> {
+        let (lease, kind) = browser::Lease::open(name, directory, legacy_idb, existing).await?;
         let io = std::sync::Arc::new(browser::BrowserIo::new(lease.id()));
         let database = wait(
             turso::Builder::new_local("database")

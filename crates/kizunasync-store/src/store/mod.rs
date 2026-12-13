@@ -113,7 +113,21 @@ impl LocalStore {
     /// schema migration fails.
     #[cfg(target_arch = "wasm32")]
     pub async fn open_path_async(name: &str) -> Result<Self, StoreError> {
-        let (conn, kind) = crate::wasm_vfs::open(name).await?;
+        let (conn, kind) = crate::wasm_vfs::open(name, None).await?;
+        Self::finish_open(conn, kind)
+    }
+
+    /// Reopen a committed browser database on the backend an app recorded.
+    ///
+    /// # Errors
+    ///
+    /// Fails before initialization if the original database cannot be opened.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn open_existing_browser(
+        name: &str,
+        existing: kizunasync_db::browser::ExistingStorage,
+    ) -> Result<Self, StoreError> {
+        let (conn, kind) = crate::wasm_vfs::open(name, Some(existing)).await?;
         Self::finish_open(conn, kind)
     }
 

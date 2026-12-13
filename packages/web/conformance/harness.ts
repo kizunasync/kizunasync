@@ -7,7 +7,7 @@
  */
 
 import type { Page } from '@playwright/test'
-import type { ICorpusSummary, IParitySummary } from './run-corpus'
+import type { ICorpusSummary, IOpenOptions, IParitySummary } from './run-corpus'
 
 export interface IStoreKind {
   kind: string
@@ -18,7 +18,7 @@ export const PAGE_PATH = '/run-corpus.html'
 
 export async function openEngine(
   page: Page,
-  options: { name: string; databasePath: string | null; table?: string },
+  options: IOpenOptions,
 ): Promise<void> {
   await page.evaluate((opened) => window.__kizunasync.open(opened), options)
 }
@@ -36,7 +36,7 @@ export interface IEngineFailure {
  */
 export function openEngineExpectingFailure(
   page: Page,
-  options: { name: string; databasePath: string | null; table?: string },
+  options: IOpenOptions,
 ): Promise<IEngineFailure | null> {
   return page.evaluate(async (opened) => {
     try {

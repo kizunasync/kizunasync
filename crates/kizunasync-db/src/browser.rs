@@ -8,6 +8,15 @@ use turso_core::{
 };
 use wasm_bindgen::prelude::*;
 
+/// The backend recorded outside the browser for a previously committed replica.
+#[derive(Debug, Clone, Copy)]
+pub enum ExistingStorage {
+    /// The origin private file system.
+    Opfs,
+    /// The relaxed-durability `IndexedDB` fallback.
+    IndexedDb,
+}
+
 #[wasm_bindgen(module = "/src/browser-storage.js")]
 extern "C" {
     #[wasm_bindgen(js_name = openMemoryStorage)]
@@ -17,6 +26,7 @@ extern "C" {
         name: &str,
         directory: &str,
         legacy_idb: &str,
+        expected: u32,
     ) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = closeStorage)]
     fn close_storage(id: u32);
@@ -113,8 +123,18 @@ impl Lease {
     pub(crate) fn needs_verification(&self) -> bool {
         !self.ready
     }
-    pub(crate) async fn open(name: &str, directory: &str, legacy_idb: &str) -> Result<(Self, u32)> {
-        let result = open_storage(name, directory, legacy_idb)
+    pub(crate) async fn open(
+        name: &str,
+        directory: &str,
+        legacy_idb: &str,
+        existing: Option<ExistingStorage>,
+    ) -> Result<(Self, u32)> {
+        let expected = match existing {
+            None => 0,
+            Some(ExistingStorage::Opfs) => 1,
+            Some(ExistingStorage::IndexedDb) => 2,
+        };
+        let result = open_storage(name, directory, legacy_idb, expected)
             .await
             .map_err(|error| Error::Browser(message(&error)))?;
         let number = |key: &str| {

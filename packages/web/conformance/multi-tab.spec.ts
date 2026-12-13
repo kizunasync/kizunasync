@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { callEngine, insertRow, openEngine, PAGE_PATH, readRowIds, readStoreKind } from './harness'
+import { callEngine, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readRowIds, readStoreKind } from './harness'
 
 // MARK: - One engine per database, not per tab
 
@@ -109,6 +109,34 @@ test('a closing leader says goodbye, so a follower promotes without waiting out 
 const DURABLE = 'multi-tab-durable'
 
 const OPFS = { kind: 'opfs-sahpool', durability: 'full' }
+
+test('a known replica refuses an unguarded leader and only shares a matching open', async ({ context }) => {
+  const first = await context.newPage()
+  const next = await context.newPage()
+  const options = { name: DURABLE, databasePath: DURABLE, table: 'items' }
+
+  await first.goto(PAGE_PATH)
+  await openEngine(first, options)
+  await insertRow(first, { name: DURABLE, table: 'items', columns: { id: 'unsent' } })
+  await next.goto(PAGE_PATH)
+  const guarded = { ...options, existingReplica: { origin: new URL(first.url()).origin, backend: 'opfs' as const } }
+  const problem = await openEngineExpectingFailure(next, guarded)
+
+  expect(problem?.code).toBe('STORE_BUSY')
+  expect(await callEngine(first, 'outbox_depth')).toBe(1)
+  await closeEngines(next)
+  await closeEngines(first)
+  await openEngine(next, guarded)
+  await openEngine(first, guarded)
+  expect(first.workers()).toEqual([])
+  expect(await readRowIds(first, DURABLE, 'items')).toEqual(['unsent'])
+  const promotion = first.waitForEvent('worker', { timeout: HANDOVER_TIMEOUT_MS })
+
+  await next.close()
+  await promotion
+  expect(await readStoreKind(first)).toEqual(OPFS)
+  expect(await callEngine(first, 'outbox_depth')).toBe(1)
+})
 
 test('a second tab keeps the recorded store and the queued edit', async ({ context }) => {
   const leader = await context.newPage()

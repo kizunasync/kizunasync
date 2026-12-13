@@ -149,8 +149,8 @@ function asRoleTransport(transport: IEngineTransport): IRoleTransport {
  * Closing AWAITS the driver's teardown, so the next case or the reopening spec
  * never races the outgoing worker for the store it still holds.
  */
-function openEngine(name: string): IOpenedEngine {
-  const driver = createWebWorkerDriver(name)
+function openEngine(name: string, existingReplica?: IOpenOptions['existingReplica']): IOpenedEngine {
+  const driver = createWebWorkerDriver(name, { existingReplica })
   let opened: IRoleTransport | null = null
 
   return {
@@ -456,13 +456,20 @@ async function runParity(): Promise<IParitySummary> {
 
 // MARK: - The page
 
+export interface IOpenOptions {
+  name: string
+  databasePath: string | null
+  table?: string
+  existingReplica?: { origin: string; backend: 'opfs' | 'indexeddb' }
+}
+
 interface IConformancePage {
   /**
    * `table` opens the engine with that one table declared. A spec needs that to
    * write a row; without it the engine has no tables and answers only the
    * store-level calls.
    */
-  open(options: { name: string; databasePath: string | null; table?: string }): Promise<void>
+  open(options: IOpenOptions): Promise<void>
 
   call(method: string, params?: TJsonObject): Promise<unknown>
 
@@ -552,7 +559,7 @@ function createPage(): IConformancePage {
 
   return {
     open: async (options): Promise<void> => {
-      const opened = openEngine(options.name)
+      const opened = openEngine(options.name, options.existingReplica)
       // Built for the engine it opens: the client adapter is the one encoder of the Rust config, so the page never spells that JSON itself.
       const client = makeTransportClient({
         factory: opened.factory,
