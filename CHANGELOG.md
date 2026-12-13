@@ -6,16 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Corrected the Android package names and documented which native bindings Expo SDK 58 and the React Native Turbo Module use.
-- Separated the 50 ms local call check from shared Linux disk latency and verified that disk writes stayed queued during a blocked pull.
-
-### Fixed
-
-- Fixed the React Native podspec tests on Macs with Ruby 2.6.
-- Closed the staging file before a download adapter replaced it on Windows.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -27,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Corrected the Android package names and documented which native bindings Expo SDK 58 and the React Native Turbo Module use.
+- Separated the 50 ms local call check from shared Linux disk latency and verified that disk writes stayed queued during a blocked pull.
 - Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
 - Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
 - Limited two RustSec maintenance exceptions to the locked Turso and UniFFI dependencies in this alpha. Kept vulnerability checks in place.
@@ -42,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed the React Native podspec tests on Macs with Ruby 2.6.
+- Closed the staging file before a download adapter replaced it on Windows.
 - Fixed an Expo Android hang on the first checkpoint by keeping UniFFI polls off the native callback thread.
 - Kept automatic pushes from draining the outbox during local write assertions on slow runners.
 - Passed confirmed migration pushes and history repairs to Supabase CLI v3 when it could not prompt on a terminal.
