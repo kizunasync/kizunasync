@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Added an option to reopen a browser replica only on its recorded origin and storage backend.
 - Checked Android package names, native libraries and Gradle checksums before signing a mainline release.
-- Added a dark KizunaSearch banner below the homepage hero.
+- Added a dark KizunaSearch banner below the homepage hero and captured its desktop and mobile layouts.
 - Added README badges for the npm package and the new Kizuna Sync agent skill.
 - Added support for Supabase CLI v3 projects that use `config.jsonc` or `config.json`.
 
