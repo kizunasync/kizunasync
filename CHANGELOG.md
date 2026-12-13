@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Added a Gradle stack trace to the Android example build so CI records the cause of packaging failures.
+
 ### Fixed
 
 - Verified queued and cached attachments in JavaScript, repaired damaged files on Expo and the web, and stopped stale transfers after sign-out or cancellation.
