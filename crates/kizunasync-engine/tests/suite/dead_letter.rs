@@ -11,12 +11,8 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/property.rs"]
-mod property;
-#[path = "support/push.rs"]
-mod push_fixture;
-use push_fixture::{config_with, deps, engine_with};
-
+use crate::support::property::drive;
+use crate::support::push::{config_with, deps, engine_with};
 use async_trait::async_trait;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
@@ -28,7 +24,6 @@ use kizunasync_protocol::{
 };
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore, RejectionKind};
 use kizunasync_transfer::FakeTransfer;
-use property::drive;
 use proptest::prelude::*;
 use serde_json::{Map, json};
 use std::collections::BTreeMap;

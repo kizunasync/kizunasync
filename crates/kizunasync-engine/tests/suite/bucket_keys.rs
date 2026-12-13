@@ -14,11 +14,8 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/property.rs"]
-mod property;
-#[path = "support/pull.rs"]
-mod pull_fixture;
-
+use crate::support::property::drive;
+use crate::support::pull::{page, params};
 use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
@@ -27,9 +24,7 @@ use kizunasync_engine::{
 };
 use kizunasync_protocol::{Op, RowChange};
 use kizunasync_store::{LocalMutation, LocalStore};
-use property::drive;
 use proptest::prelude::*;
-use pull_fixture::{page, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -2,8 +2,9 @@
 //! `photo` column is an attachment owned by `owner_id`, the session a host
 //! hands the engine, and the pages a scripted server answers.
 
-// Each test crate that includes this module uses a different subset of it.
-#![allow(dead_code)]
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kizunasync_engine::{
     AttachmentSpec, ConflictMode, EngineConfig, EngineDeps, ScriptedRemote, SyncEngine, SyncMode,

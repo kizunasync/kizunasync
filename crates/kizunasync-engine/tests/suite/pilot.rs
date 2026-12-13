@@ -1,10 +1,8 @@
 //! Synthetic offline workloads on independent, reopenable replicas.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
+use crate::attachment_fixtures::{page, sign_in};
 use async_trait::async_trait;
-use attachment_fixtures::{page, sign_in};
 use kizunasync_engine::{
     AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
     ScriptedRemote, SyncEngine, SyncMode, TableConfig,

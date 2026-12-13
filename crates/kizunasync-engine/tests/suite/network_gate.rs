@@ -12,13 +12,9 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/pull.rs"]
-mod pull_fixture;
-
-mod attachment_fixtures;
-
+use crate::attachment_fixtures::sign_in;
+use crate::support::pull::{page, params};
 use async_trait::async_trait;
-use attachment_fixtures::sign_in;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
     EnqueueUpload, ProtocolRemote, SyncEngine, SyncMode, TableConfig, clock, rpc,
@@ -28,7 +24,6 @@ use kizunasync_protocol::{
 };
 use kizunasync_store::{LocalMutation, LocalStore};
 use kizunasync_transfer::{FakeTransfer, sha256_hex};
-use pull_fixture::{page, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;

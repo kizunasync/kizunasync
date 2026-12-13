@@ -10,17 +10,12 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/property.rs"]
-mod property;
-#[path = "support/push.rs"]
-mod push_fixture;
-use push_fixture::engine_with;
-
+use crate::support::property::drive;
+use crate::support::push::engine_with;
 use async_trait::async_trait;
 use kizunasync_engine::{EngineError, ProtocolRemote, ScriptedRemote, SyncEngine};
 use kizunasync_protocol::{Op, PullRequest, PullResponse, PushRequest, PushResponse};
 use kizunasync_store::LocalMutation;
-use property::drive;
 use proptest::prelude::*;
 use serde_json::{Map, json};
 use std::sync::Arc;

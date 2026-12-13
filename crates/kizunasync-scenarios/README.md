@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">kizunasync-scenarios</span>
 </h1>
 
-Shared binding-scenario fixtures live here next to the crates that consume them. This directory has no `Cargo.toml`. `crates/kizunasync-ffi/tests/scenarios.rs`, the Swift `ScenarioRunner`, and the Kotlin scenario runner all load `scenarios.json` as data.
+Shared binding-scenario fixtures live here next to the crates that consume them. This directory has no `Cargo.toml`. `crates/kizunasync-ffi/tests/suite/scenarios.rs`, the Swift `ScenarioRunner`, and the Kotlin scenario runner all load `scenarios.json` as data.
 
 The protocol corpus under `packages/protocol/` remains the oracle for wire behaviour.
 

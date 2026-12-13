@@ -1010,7 +1010,7 @@ async fn from_file_evicts_the_job_when_the_row_is_tombstoned() {
 
 /// The same contract when `apply` FAILS instead of refusing: a store fault
 /// injected into the outbox write (a `SQLite` trigger, the technique
-/// `tests/reconcile_atomicity.rs` uses) must leave the job evicted and the
+/// `tests/suite/reconcile_atomicity.rs` uses) must leave the job evicted and the
 /// original error propagated.
 #[tokio::test]
 async fn from_file_evicts_the_job_when_apply_fails() {

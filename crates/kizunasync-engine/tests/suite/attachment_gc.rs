@@ -16,12 +16,10 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
-use async_trait::async_trait;
-use attachment_fixtures::{
-    Setup, engine, page, pull, server_row, sign_in, signal, state_of, tombstone,
+use crate::attachment_fixtures::{
+    self, Setup, engine, page, pull, server_row, sign_in, signal, state_of, tombstone,
 };
+use async_trait::async_trait;
 use kizunasync_engine::{DEFAULT_ATTACHMENT_ATTEMPTS, EnqueueUpload, ScriptedRemote, SyncEngine};
 use kizunasync_protocol::{Op, PushResponse, Verdict};
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};

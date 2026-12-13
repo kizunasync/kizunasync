@@ -11,10 +11,8 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
+use crate::attachment_fixtures::{NOW, Setup, engine, page, sign_in};
 use async_trait::async_trait;
-use attachment_fixtures::{NOW, Setup, engine, page, sign_in};
 use kizunasync_engine::{
     DEFAULT_ATTACHMENT_ATTEMPTS, MapAttachmentBytes, ScriptedRemote, SyncEngine, rpc,
 };

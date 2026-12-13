@@ -6,7 +6,7 @@
 //! kizunasync-bindgen -- engine-errors` projects the list into
 //! `packages/protocol/spec/engine-errors.json`, which the TypeScript generator
 //! turns into `ENGINE_ERROR_CODES`. Add a code here first, then regenerate both
-//! sides; `tests/error_catalog.rs` fails on drift.
+//! sides; `tests/suite/error_catalog.rs` fails on drift.
 
 // MARK: - Codes
 

@@ -12,9 +12,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
-use attachment_fixtures::sign_in;
+use crate::attachment_fixtures::sign_in;
 use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{

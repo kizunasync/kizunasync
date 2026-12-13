@@ -5,7 +5,7 @@
 
 Local evaluation of a `TQueryPlan`. Filters, the optional exact count, order, offset, limit, and cardinality run against in-memory rows the store already loaded. The kernel calls this crate and nowhere else: a JavaScript host translates PostgREST clause strings into plan nodes, then the same evaluator answers. Private workspace member (`publish = false`).
 
-Parity vectors in `tests/parity_vectors.rs` load `packages/core/src/query/parity-vectors.json` and replay them through this evaluator. An operator the local subset does not implement returns `LOCAL_UNSUPPORTED`. A cardinality miss returns `LOCAL_CONSTRAINT`.
+Parity vectors in `tests/suite/parity_vectors.rs` load `packages/core/src/query/parity-vectors.json` and replay them through this evaluator. An operator the local subset does not implement returns `LOCAL_UNSUPPORTED`. A cardinality miss returns `LOCAL_CONSTRAINT`.
 
 ## Get started
 

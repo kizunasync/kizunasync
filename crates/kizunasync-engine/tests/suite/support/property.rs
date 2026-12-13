@@ -2,7 +2,7 @@
 
 use proptest::test_runner::TestCaseResult;
 
-pub(super) fn drive(future: impl Future<Output = TestCaseResult>) -> TestCaseResult {
+pub fn drive(future: impl Future<Output = TestCaseResult>) -> TestCaseResult {
     tokio::runtime::Builder::new_current_thread()
         .build()?
         .block_on(future)
