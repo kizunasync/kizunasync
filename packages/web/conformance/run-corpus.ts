@@ -421,6 +421,9 @@ async function runParity(): Promise<IParitySummary> {
   }
 
   for (const [index, vector] of vectors.entries()) {
+    const progress = document.getElementById('summary')
+
+    if (progress !== null) progress.textContent = `Query vector ${index + 1}/${vectors.length}: ${vector.name}`
     let actual: string[]
 
     try {
@@ -644,7 +647,16 @@ const flags = new URLSearchParams(globalThis.location.search)
  * both must reach `relaxed-idb`. `failing` is an OPFS that exists and fails, which
  * must fail the open instead.
  */
-const REFUSALS_BY_FLAG: Record<string, TOpfsRefusal> = { absent: 'absent', off: 'rejecting', failing: 'failing' }
+const REFUSALS_BY_FLAG: Record<string, TOpfsRefusal> = {
+  absent: 'absent',
+  off: 'rejecting',
+  failing: 'failing',
+  directory: 'directory',
+  file: 'file',
+  handle: 'handle',
+  'before-main': 'before-main',
+  'partial-wal': 'partial-wal',
+}
 
 const refusal = REFUSALS_BY_FLAG[flags.get('opfs') ?? '']
 

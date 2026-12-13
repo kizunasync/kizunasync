@@ -75,7 +75,7 @@ The pack tries to enable [`pg_cron`](https://supabase.com/docs/guides/cron#how-d
 
 `_provisions` carries two kinds of row. Object rows are the ones teardown reads, and `pack-file` rows are the ones hash reconciliation reads. A pack file whose ledgered hash differs from the shipped file's is reconciled by `kizunasync init`'s wizard or by [`kizunasync upgrade --reapply --yes`](./cli.md#kizunasync-upgrade), either of which re-applies the pack and records the shipped file's hash. A re-apply refreshes the arguments and version of each object row the pack seeds and leaves every other row in the `kizunasync` schema as it finds it. The ledger is deliberately partial. The base pack records its functions, the Realtime policy, the cron jobs, and the owner role. Generated per-table migrations record their triggers and config rows. Nothing records the schema itself, the bookkeeping tables, the indexes, or the sequence. All four therefore survive [`kizunasync deprovision`](./cli.md#kizunasync-deprovision). The triggers on `_change_pending` and `_stamp_marker` have no rows of their own, because dropping `_arm_stamp` and `_stamp_transaction` removes them. [Remove](./removing.md#3-check-what-remains) states the same thing from the operator's side. [`kizunasync status`](./cli.md#kizunasync-status) and [`kizunasync upgrade`](./cli.md#kizunasync-upgrade) compare the full-file hashes in `pack-file` rows.
 
-Base pack rows carry `pack_version` `0.2.6-alpha.3`, the version every workspace package shares.
+Base pack rows carry `pack_version` `0.2.7-turso.2`, the version every workspace package shares.
 
 ## Grants
 

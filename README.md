@@ -57,7 +57,7 @@ npx kizunasync init
 
 The [Quick start](./docs/getting-started/quickstart.md) walks through the dry run, the apply, `doctor`, and `status`. Against a local stack `kizunasync` writes migrations for the [Supabase CLI](https://supabase.com/docs/guides/local-development#cli) to apply. Against a hosted project it uses the Management API. [Install](./docs/cli/install.md) documents every transport and credential.
 
-Once the project is provisioned, wire the client for your UI with the `kizunasync` npm package, the `KizunaSync` Swift package from `https://github.com/kizunasync/kizunasync-swift`, or `com.kizunasync:kizunasync` from Maven Central.
+After provisioning, install the `kizunasync` npm package, the [KizunaSync Swift package](https://github.com/kizunasync/kizunasync-swift), or the Kotlin client from Maven Central. On Android, use `com.kizunasync:kizunasync-turso` for this alpha. The regular channel uses `com.kizunasync:kizunasync`. See the [version pins and migration steps](docs/operations/turso-migration.md) before opening an existing store.
 
 ```ts
 // src/kizunasync.ts

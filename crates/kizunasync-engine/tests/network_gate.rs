@@ -1,7 +1,7 @@
 //! Local work never waits for the network.
 //!
 //! The calls that pull or push (`sync`, `sync_push`, `sync_pull`,
-//! `push_once`, `pull_once`), the attachment download and vacuum, and the
+//! `push_once`, `pull_once`), a remote attachment fetch and vacuum, and the
 //! calls that must not interleave with them (`reset`, `seed_checkpoint`) take
 //! the engine's gate and run one at a time.
 //! Local reads and writes never take it, so they answer while a network call
@@ -12,18 +12,23 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod attachment_fixtures;
+
 use async_trait::async_trait;
+use attachment_fixtures::sign_in;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
-    ProtocolRemote, SyncEngine, SyncMode, TableConfig, clock, rpc,
+    EnqueueUpload, ProtocolRemote, SyncEngine, SyncMode, TableConfig, clock, rpc,
 };
 use kizunasync_protocol::{
     Conflict, Op, PullRequest, PullResponse, PushRequest, PushResponse, RowChange, Verdict,
 };
 use kizunasync_store::{LocalMutation, LocalStore};
+use kizunasync_transfer::{FakeTransfer, sha256_hex};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -333,10 +338,10 @@ async fn seeding_a_checkpoint_waits_for_the_pull_in_flight() {
     assert_eq!(engine.get_checkpoint().unwrap(), "42");
 }
 
-/// A download waits for the sync in flight, so the attachment branch of that
+/// A cache miss waits for the sync in flight, so the attachment branch of that
 /// sync can never reclaim the claim the download holds.
 #[tokio::test]
-async fn resolving_a_download_waits_for_the_sync_in_flight() {
+async fn resolving_an_unknown_reference_waits_for_the_sync_in_flight() {
     let remote = HeldRemote::new();
     let engine = engine(&remote);
 
@@ -582,4 +587,121 @@ async fn interleaved_dispatches_each_stamp_their_own_clock() {
     let overwrites = engine.list_overwrites(false).unwrap();
     assert_eq!(overwrites.len(), 1);
     assert_eq!(overwrites[0].at, SYNC_NOW_MS);
+}
+
+// MARK: - Retained files and cache misses
+
+fn cached_row(engine: &SyncEngine, root: &Path, name: &str) -> PathBuf {
+    let digest = sha256_hex(name.as_bytes());
+    let path = root.join("content").join(&digest);
+    let reference = format!("u1/p1/{name}");
+    engine
+        .enqueue_upload(EnqueueUpload {
+            reference: reference.clone(),
+            upload_id: name.into(),
+            table: "todos".into(),
+            pk: "p1".into(),
+            column: "photo".into(),
+            bucket: "media".into(),
+            owner: "u1".into(),
+            local_path: path.to_str().unwrap().into(),
+            size: i64::try_from(name.len()).unwrap(),
+            sha256: Some(digest),
+            content_type: None,
+        })
+        .unwrap();
+    engine
+        .patch_attachment(&reference, &params(&[("state", "synced")]))
+        .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn retained_bytes_answer_during_a_pull_but_missing_bytes_wait_and_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = HeldRemote::new();
+    let storage = Arc::new(FakeTransfer::new());
+    let engine = engine(&remote)
+        .with_attachment_root(dir.path().to_owned())
+        .with_transfer(storage.clone());
+    sign_in(&engine, "u1");
+    let present = cached_row(&engine, dir.path(), "present");
+    let missing = cached_row(&engine, dir.path(), "missing");
+    std::fs::create_dir_all(present.parent().unwrap()).unwrap();
+    std::fs::write(&present, b"present").unwrap();
+
+    let local = async {
+        remote.entered.notified().await;
+        let mut waiting = pin!(engine.resolve_download("u1/p1/missing"));
+        assert!(poll_once(&mut waiting).await.is_pending());
+        let mut retained = pin!(engine.resolve_download("u1/p1/present"));
+        let Poll::Ready(Ok(Some(path))) = poll_once(&mut retained).await else {
+            panic!("local bytes waited for the remote");
+        };
+        assert_eq!(Path::new(&path), present);
+        assert_eq!(std::fs::read(path).unwrap(), b"present");
+        assert_eq!(remote.in_flight.load(Ordering::SeqCst), 1);
+        std::fs::write(&missing, b"missing").unwrap();
+        remote.release(1);
+        waiting.await
+    };
+    let (synced, found) = tokio::join!(engine.sync(), local);
+    synced.unwrap();
+    assert_eq!(found.unwrap().as_deref(), missing.to_str());
+    assert!(storage.downloaded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_identity_change_while_waiting_withholds_the_previous_users_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = HeldRemote::new();
+    let storage = Arc::new(FakeTransfer::new());
+    let engine = engine(&remote)
+        .with_attachment_root(dir.path().to_owned())
+        .with_transfer(storage.clone());
+    sign_in(&engine, "u1");
+    let file = cached_row(&engine, dir.path(), "cached");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    let change = async {
+        remote.entered.notified().await;
+        let mut waiting = pin!(engine.resolve_download("u1/p1/cached"));
+        assert!(poll_once(&mut waiting).await.is_pending());
+        std::fs::write(&file, b"cached").unwrap();
+        sign_in(&engine, "u2");
+        remote.release(1);
+        waiting.await
+    };
+    let (pulled, found) = tokio::join!(engine.pull_once(), change);
+    pulled.unwrap();
+    assert!(engine.is_soft_blocked().unwrap());
+    assert_eq!(found.unwrap(), None);
+    assert_eq!(engine.resolve_download("u1/p1/cached").await.unwrap(), None);
+    assert!(storage.downloaded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn eviction_while_waiting_invalidates_a_newly_present_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = HeldRemote::new();
+    let engine = engine(&remote).with_attachment_root(dir.path().to_owned());
+    let file = cached_row(&engine, dir.path(), "removed");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    let evict = async {
+        remote.entered.notified().await;
+        let mut waiting = pin!(engine.resolve_download("u1/p1/removed"));
+        assert!(poll_once(&mut waiting).await.is_pending());
+        std::fs::write(&file, b"removed").unwrap();
+        engine.orphan_attachment("u1/p1/removed").unwrap();
+        remote.release(1);
+        waiting.await
+    };
+    let (pulled, found) = tokio::join!(engine.pull_once(), evict);
+    pulled.unwrap();
+    assert_eq!(found.unwrap(), None);
+    assert_eq!(
+        engine.resolve_download("u1/p1/removed").await.unwrap(),
+        None
+    );
 }

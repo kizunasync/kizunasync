@@ -168,7 +168,7 @@ export async function addTodo(title: string): Promise<void> {
 
 The insert mirrors Supabase's [`insert`](https://supabase.com/docs/reference/javascript/insert), except that it commits locally first, mints the `id` itself, and fills `user_id` with the signed-in user. The client pushes it on its own, because a local write, a poll tick, the network coming back, and a return to the tab each start a sync run, and the server's verdict arrives with that run. [`sync()`](../reference/javascript/sync.md) is there for a **Sync now** button or a test. The framework guides in the table above add the rest: the Supabase client file, the sign-in, the root file that provides the client, and the screens that read and write.
 
-Install the client library for your platform beside Supabase's own client: `kizunasync` and `@supabase/supabase-js` from npm ([JavaScript: Installing](../reference/javascript/installing.md)), the `KizunaSync` and supabase-swift Swift packages ([Swift: Installing](../reference/swift/installing.md)), or `com.kizunasync:kizunasync` and supabase-kt from Maven ([Kotlin: Installing](../reference/kotlin/installing.md)).
+Install the client library for your platform beside Supabase's own client: `kizunasync` and `@supabase/supabase-js` from npm ([JavaScript: Installing](../reference/javascript/installing.md)), the `KizunaSync` and supabase-swift Swift packages ([Swift: Installing](../reference/swift/installing.md)), or `com.kizunasync:kizunasync-turso` and supabase-kt from Maven ([Kotlin: Installing](../reference/kotlin/installing.md)).
 
 ## See Kizuna move without provisioning
 

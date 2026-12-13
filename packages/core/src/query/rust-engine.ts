@@ -399,12 +399,12 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
   const native: INapiEngine = options.native ?? openNative(options, createNativePorts(options, bus.emit))
   const chain = createCallChain(native, now)
   const { call } = chain
-  const session: ISessionState = { token: null }
+  const session: ISessionState = { storageSession: null }
 
   issueOpeningCalls({ options, call, session, syncHealth })
   const writes = createLocalWrites({ options, config, uuid, chain })
-  const attachments = createEngineAttachments({ options, call, apply: writes.apply })
-  const storageGate = createStorageGate(call, session)
+  const storageGate = createStorageGate({ call, session, connectivity })
+  const attachments = createEngineAttachments({ options, call, apply: writes.apply, storageGate })
   const network: TEngineSyncParts = {
     call,
     attachments,
@@ -474,15 +474,34 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
 
 // MARK: - The session the attachment queue runs under
 
-/** The token the host last handed the engine, null once it cleared it. */
+/** A new token invalidates any Storage decision still waiting on the old checkpoint. */
 interface ISessionState {
-  token: string | null
+  storageSession: symbol | null
 }
 
-/** Hands the engine `token`, and records it for the storage gate once the engine took it. */
+/** An opaque token cannot authorize the host queue. The engine checks ownership and Storage enforces RLS. */
+function hasStorageSubject(token: string): boolean {
+  const parts = token.split('.')
+  const payload = parts[1]
+
+  if (parts.length !== 3 || !payload || !/^[a-zA-Z0-9_-]+=*$/.test(payload)) return false
+
+  try {
+    const decoded = globalThis.atob(payload.replaceAll('-', '+').replaceAll('_', '/'))
+    const bytes = Uint8Array.from(decoded, (value) => value.charCodeAt(0))
+    const claims: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+
+    return typeof claims === 'object' && claims !== null && 'sub' in claims &&
+      typeof claims.sub === 'string' && claims.sub.length > 0
+  } catch {
+    return false
+  }
+}
+
 async function setAccessToken(call: TEngineCall, session: ISessionState, token: string | null): Promise<void> {
+  session.storageSession = null
   await call('set_access_token', { token })
-  session.token = token
+  session.storageSession = token !== null && hasStorageSubject(token) ? Symbol() : null
 }
 
 /**
@@ -492,14 +511,22 @@ async function setAccessToken(call: TEngineCall, session: ISessionState, token: 
  */
 type TStorageGate = () => Promise<boolean>
 
-function createStorageGate(call: TEngineCall, session: ISessionState): TStorageGate {
+type TStorageContext = {
+  call: TEngineCall
+  session: ISessionState
+  connectivity: IConnectivity
+}
+
+function createStorageGate({ call, session, connectivity }: TStorageContext): TStorageGate {
   return async () => {
-    if (session.token === null || session.token === '') {
+    const current = session.storageSession
+
+    if (!connectivity.isOnline() || current === null) {
       return false
     }
     const checkpoint = (await call('checkpoint')) as TRustCheckpoint
 
-    return !checkpoint.soft_blocked
+    return !checkpoint.soft_blocked && session.storageSession === current && connectivity.isOnline()
   }
 }
 
@@ -967,6 +994,7 @@ type TEngineAttachmentsSource = {
   options: IRustEngineOptions
   call: TEngineCall
   apply: IAppClientEngine['apply']
+  storageGate: TStorageGate
 }
 
 /**
@@ -986,6 +1014,13 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         config: options.config,
         fileStore,
         transfer,
+        canTransfer: async (operation) => {
+          if (options.deps.connectivity?.isOnline() === false) return false
+
+          if (operation === 'metadata') await options.deps.beforeNetwork?.()
+
+          return source.storageGate()
+        },
         apply,
         now: options.now,
         uuid: options.uuid,

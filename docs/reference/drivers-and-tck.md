@@ -59,7 +59,7 @@ A driver that carries its own engine transport wins first, which is the browser 
 | Candidate | Outcome |
 |---|---|
 | A driver-carried engine transport | Rust over that transport |
-| A UniFFI handle the host injected or the driver loaded | Rust through the [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) |
+| A UniFFI handle the host injected or the driver loaded | Rust through the [Expo host](./expo/rust-engine.md) or another native bridge such as the [React Native Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) |
 | A driver loader that answers a failure | A `TEngineError` with code `ENGINE_UNAVAILABLE` on the first engine call, carrying the loader's message |
 | A loadable N-API addon | Rust through the addon |
 | None of the three, or a driver with no `databasePath` | A `TEngineError` with code `ENGINE_UNAVAILABLE` on the first engine call, naming what to install and every path that was tried; the client keeps it, and [sync health](./javascript/sync-health.md) reports it |

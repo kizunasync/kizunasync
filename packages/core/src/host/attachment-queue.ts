@@ -89,6 +89,7 @@ export type TAttachmentInsert = {
  * left untouched; updatedAt is always restamped.
  */
 export type TAttachmentPatch = {
+  direction?: TAttachmentEntry['direction']
   state?: TAttachmentState
   progress?: number
   fingerprint?: string | null
@@ -256,11 +257,14 @@ export interface IAttachmentStore {
   countLiveAttachmentsAtLocalPath(localPath: string, excludingRef?: string): Promise<number>
 }
 
+type TTransferGate = (operation: 'metadata' | 'bytes' | 'confirm' | 'remove') => Promise<boolean>
+
 type TAttachmentQueueDeps = {
   store: IAttachmentStore
   config: TEngineConfig
   fileStore: IFileStore
   transfer: ITransfer
+  canTransfer?: TTransferGate
 
   /** The engine's local write, which `fromFile` puts the ref onto the row with. */
   apply: (mutation: TLocalMutation) => Promise<void>
@@ -355,6 +359,8 @@ type TQueueState = {
   uuid: () => string
   logger: ILogger
   watchers: Map<string, Set<(status: TAttachmentStatus) => void>>
+  canTransfer: TTransferGate
+  resolutions: Map<string, Promise<string | null>>
 
   /**
    * The upload handles a drive currently holds, keyed by reference. `cancel`
@@ -385,6 +391,8 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     uuid,
     logger,
     watchers: new Map(),
+    canTransfer: deps.canTransfer ?? (async () => true),
+    resolutions: new Map(),
     inFlightUploads: new Map(),
     cancelling: new Set(),
     // Crash recovery: a process that died mid-transfer leaves a row `in_flight = 1` forever invisible to the candidate SELECT. Fired once, synchronously, at construction, before the queue takes its first call. Opens `pendingWrite`, the chain that orders store writes this queue issues without awaiting them ahead of later calls. The NAPI bridge sends every call from its own tokio task, so arrival order at the engine is the scheduler's, not the caller's. Every entry point awaits the chain before its first store call. A failed write is logged and never propagates: the contract both document.
@@ -439,7 +447,7 @@ async function getStatus(state: TQueueState, ref: string): Promise<TAttachmentSt
   if (entry === null) {
     return null
   }
-  const localUri = entry.localPath !== null ? await state.fileStore.toUri(entry.localPath) : null
+  const localUri = await verifiedUri(state.fileStore, entry)
 
   return {
     state: entry.state,
@@ -600,12 +608,14 @@ async function driveUpload(state: TQueueState, entry: TAttachmentEntry): Promise
   try {
     const sandbox = await guardUpload(state, entry)
 
-    if (sandbox !== null) {
+    if (sandbox !== null && await mayContinue(state, { entry, operation: 'bytes' })) {
       await transferUpload(state, { entry, ...sandbox })
     }
   } catch (error) {
     logger.error('upload failed', { ref: entry.ref, error: errorMessage(error) })
     await state.pendingWrite
+
+    if (!(await holdsClaim(state, entry))) return
     await store.updateAttachment(entry.ref, uploadFailurePatch(state, entry, error), now())
     notify(state, entry.ref)
   } finally {
@@ -631,6 +641,13 @@ function uploadFailurePatch(state: TQueueState, entry: TAttachmentEntry, error: 
   }
   if (errorStatus(error) === HTTP_UNAUTHORIZED) {
     return { state: 'queued', inFlight: false, error: null, errorCode: null, fingerprint }
+  }
+  const code = failureCode(error)
+
+  if (code === EEngineErrorCode.STORE || code === EEngineErrorCode.STORE_UNAVAILABLE ||
+      code === EEngineErrorCode.ATTACHMENT_HASH_MISMATCH || code === EEngineErrorCode.ATTACHMENT_UNVERIFIED) {
+    // A restored file can still upload. A local refusal spends no network attempt.
+    return { state: 'failed', inFlight: false, error: errorMessage(error), errorCode: code }
   }
   return { ...failurePatch(entry, error), fingerprint }
 }
@@ -698,23 +715,41 @@ async function guardUpload(
 
     return null
   }
-  if (entry.localPath === null || entry.sha256 === null) {
-    await store.updateAttachment(
-      entry.ref,
-      { state: 'failed', inFlight: false, error: 'missing sandbox bytes', errorCode: EEngineErrorCode.STORE },
-      now(),
-    )
-    notify(state, entry.ref)
+  const file = await inspectBytes(state.fileStore, entry)
 
-    return null
-  }
-  return { localPath: entry.localPath, sha256: entry.sha256 }
+  if (file instanceof TEngineError) throw file
+
+  return file
 }
 
 type TReadyUpload = {
   entry: TAttachmentEntry
   localPath: string
   sha256: string
+}
+
+/** A late completion cannot reclaim an entry canceled by the user or retired by a pull. */
+async function holdsClaim(state: TQueueState, entry: TAttachmentEntry): Promise<boolean> {
+  const live = await state.store.getAttachment(entry.ref)
+  const expected = entry.direction === 'upload' ? EAttachmentState.uploading : EAttachmentState.downloading
+
+  return live !== null && live.inFlight && live.state === expected && live.uploadId === entry.uploadId &&
+    live.direction === entry.direction && !state.cancelling.has(entry.ref)
+}
+
+type TTransferStep = { entry: TAttachmentEntry; operation: 'bytes' | 'confirm' }
+
+/** Signing out or going offline between requests leaves the claim retryable without spending an attempt. */
+async function mayContinue(state: TQueueState, { entry, operation }: TTransferStep): Promise<boolean> {
+  const allowed = await state.canTransfer(operation)
+
+  if (!(await holdsClaim(state, entry))) return false
+
+  if (allowed) return true
+  await state.store.updateAttachment(entry.ref, { state: 'queued', inFlight: false }, state.now())
+  notify(state, entry.ref)
+
+  return false
 }
 
 async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise<void> {
@@ -754,6 +789,15 @@ async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise
     notify(state, entry.ref)
   }
   await handle.done
+  await confirmUpload(state, upload)
+}
+
+async function confirmUpload(state: TQueueState, { entry, sha256 }: TReadyUpload): Promise<void> {
+  const { store, now, transfer, logger } = state
+
+  await state.pendingWrite
+
+  if (!(await mayContinue(state, { entry, operation: 'confirm' }))) return
   await transfer.confirm(
     { bucket: entry.bucket, path: entry.ref },
     {
@@ -763,8 +807,9 @@ async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise
     },
     entry.table,
   )
-  // Keep the sandbox file as the local cache (no re-download on this device); vacuum / a cache cap reclaims it later.
-  await state.pendingWrite
+
+  // The host can retire this reference while Storage confirms the upload.
+  if (!(await holdsClaim(state, entry))) return
   await store.updateAttachment(
     entry.ref,
     { state: 'synced', progress: 100, inFlight: false, error: null, errorCode: null },
@@ -787,16 +832,13 @@ async function notifyBudgetStop(state: TQueueState, ref: string): Promise<void> 
   }
 }
 
-async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
+async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promise<string | null> {
   const { store, transfer, now, logger } = state
 
-  if (entry.permanent) {
-    return
-  }
   if (!(await store.claimAttachment(entry.ref, 'downloading', now()))) {
     await notifyBudgetStop(state, entry.ref)
 
-    return
+    return null
   }
   try {
     const meta = await transfer.metadata({ bucket: entry.bucket, path: entry.ref })
@@ -808,9 +850,15 @@ async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promi
     }
     const sandboxPath = `downloads/${expectedSha}`
 
+    if (!(await mayContinue(state, { entry, operation: 'bytes' }))) return null
     await transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, {
       sha256: expectedSha,
     })
+    const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
+
+    if (stored instanceof TEngineError) throw stored
+
+    if (!(await holdsClaim(state, entry))) return null
     await store.updateAttachment(
       entry.ref,
       { state: 'synced', localPath: sandboxPath, sha256: expectedSha, inFlight: false, error: null, errorCode: null },
@@ -818,16 +866,79 @@ async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promi
     )
     logger.debug('download ok', { ref: entry.ref, path: sandboxPath })
     notify(state, entry.ref)
+
+    return sandboxPath
   } catch (error) {
     logger.error('download failed', { ref: entry.ref, error: errorMessage(error) })
+
+    if (!(await holdsClaim(state, entry))) return null
     await store.updateAttachment(entry.ref, downloadFailurePatch(entry, error), now())
     notify(state, entry.ref)
+
+    return null
   }
 }
 
 // MARK: - resolveDownload
 
-async function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
+type TStoredBytes = Pick<TAttachmentEntry, 'localPath' | 'sha256'>
+type TVerifiedBytes = { localPath: string; sha256: string }
+
+/** A path can survive a purge or an interrupted replacement. A matching length alone cannot identify a drawing. */
+async function inspectBytes(fileStore: IFileStore, file: TStoredBytes): Promise<TVerifiedBytes | TEngineError> {
+  const { localPath, sha256 } = file
+
+  if (localPath === null || !(await fileStore.exists(localPath))) {
+    return new TEngineError(EEngineErrorCode.STORE, 'missing sandbox bytes')
+  }
+  if (!isSha256(sha256)) {
+    return new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'missing sandbox SHA-256')
+  }
+  if ((await fileStore.sha256(localPath)) !== sha256) {
+    return new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'sandbox bytes changed')
+  }
+  return { localPath, sha256 }
+}
+
+async function verifiedUri(fileStore: IFileStore, file: TStoredBytes): Promise<string | null> {
+  if (file.localPath === null) return null
+  const stored = await inspectBytes(fileStore, file)
+
+  return stored instanceof TEngineError ? null : fileStore.toUri(stored.localPath)
+}
+
+function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
+  const pending = state.resolutions.get(ref)
+
+  if (pending !== undefined) return pending
+  const resolution = resolveOnce(state, ref).finally(() => state.resolutions.delete(ref))
+
+  state.resolutions.set(ref, resolution)
+
+  return resolution
+}
+
+function canFetch(entry: TAttachmentEntry): boolean {
+  if (entry.inFlight || entry.permanent) return false
+
+  return entry.state === 'synced' ||
+    (entry.direction === 'download' && (entry.state === 'queued' || entry.state === 'failed'))
+}
+
+/** Only a confirmed upload can become a download. Pending edits keep their source path and transfer budget. */
+async function prepareDownload(state: TQueueState, entry: TAttachmentEntry): Promise<TAttachmentEntry> {
+  if (entry.state !== 'synced') return entry
+  const patch = {
+    direction: 'download', state: EAttachmentState.queued, localPath: null, attempts: 0,
+    progress: 0, fingerprint: null, error: null, errorCode: null,
+  } satisfies TAttachmentPatch
+
+  await state.store.updateAttachment(entry.ref, patch, state.now())
+
+  return { ...entry, ...patch }
+}
+
+async function resolveOnce(state: TQueueState, ref: string): Promise<string | null> {
   const { store, fileStore } = state
 
   await state.pendingWrite
@@ -837,18 +948,16 @@ async function resolveDownload(state: TQueueState, ref: string): Promise<string 
     // No locator on this device: the pull-apply schedules a download entry for any peer ref it sees, so a missing entry means the ref never arrived.
     return null
   }
-  if (entry.localPath !== null) {
-    return fileStore.toUri(entry.localPath)
-  }
-  if (entry.direction === 'download' && (entry.state === 'queued' || entry.state === 'failed')) {
-    await driveDownload(state, entry)
-    const refreshed = await store.getAttachment(ref)
+  const uri = await verifiedUri(fileStore, entry)
 
-    if (refreshed !== null && refreshed.localPath !== null) {
-      return fileStore.toUri(refreshed.localPath)
-    }
-  }
-  return null
+  if (uri !== null || !canFetch(entry) || !(await state.canTransfer('metadata'))) return uri
+  // Session refresh and file I/O can outlive a replacement, removal or vacuum.
+  const current = await store.getAttachment(ref)
+
+  if (current === null || current.uploadId !== entry.uploadId || !canFetch(current)) return null
+  const path = await driveDownload(state, await prepareDownload(state, current))
+
+  return path === null ? null : fileStore.toUri(path)
 }
 
 // MARK: - vacuum
@@ -861,7 +970,12 @@ async function vacuum(state: TQueueState): Promise<void> {
       await evictLocally(state, entry)
       continue
     }
-    await vacuumOrphan(state, entry)
+    if (!(await state.canTransfer('remove'))) return
+    const current = await state.store.getAttachment(entry.ref)
+
+    if (current?.state === EAttachmentState.orphaned && current.uploadId === entry.uploadId) {
+      await vacuumOrphan(state, current)
+    }
   }
 }
 

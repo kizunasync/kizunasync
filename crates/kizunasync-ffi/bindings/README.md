@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">multiplatform bindings</span>
 </h1>
 
-Swift and Kotlin sources for the `kizunasync-ffi` crate. Source of the two release lanes: `release-swift.yml` attaches `KizunaSyncFfi.xcframework.zip` and renders `kizunasync/kizunasync-swift`; `release-kotlin.yml` publishes `com.kizunasync:kizunasync` to Maven Central.
+The `kizunasync-ffi` crate supplies the Swift and Kotlin bindings. The Swift workflow publishes the XCFramework and [Swift package](https://github.com/kizunasync/kizunasync-swift). The Kotlin workflow publishes the client and engine to Maven Central under [channel-specific coordinates](../../../docs/resources/native-packaging.md#kotlin-release).
 
 ## Source of truth
 
@@ -46,10 +46,10 @@ Each language implements its own thin adapter; all three read the same steps and
 ## Native packaging
 
 - `bun run cargo:xcframework` builds `swift/KizunaSyncFfi.xcframework` with the Rust `http` feature (iOS device, iOS Simulator, macOS). Output is gitignored; `release-swift.yml` builds it again for the GitHub Release
-- `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 with `http`, then assembles two AARs: `kotlin/engine` (`com.kizunasync:kizunasync-engine`, the native library only) and `kotlin/android` (`com.kizunasync:kizunasync`, the Kotlin app client, which depends on the engine). JNI and AAR outputs are gitignored
+- `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a and x86_64 with `http`. The `kotlin/engine` AAR contains the library and the `kotlin/android` client depends on it. The Turso channel publishes them as `com.kizunasync:kizunasync-engine-turso` and `com.kizunasync:kizunasync-turso`.
 - Plain `cargo build -p kizunasync-ffi` does not enable `http`. Omitting `remote` selects the offline `ScriptedRemote`; providing `remote` returns an error
 
-The React Native bridge is the private in-repo [`@kizunasync/rn-uniffi`](../../../packages/rn-uniffi) workspace, published inside the `kizunasync` npm package.
+The `kizunasync` npm package includes the [Expo SDK 58 host](../../../packages/expo) and the separate [React Native Turbo Module](../../../packages/rn-uniffi). Expo uses the typed bindings, and the Turbo Module links the engine library directly.
 
 ## Related
 

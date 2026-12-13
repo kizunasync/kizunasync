@@ -106,7 +106,9 @@ const splitClient = async (script: TScript = {}): Promise<TSplitClient> => {
 
   opened.push(engine)
   // The queue reaches Storage only under a session, so the client signs in the way a host does.
-  await engine.setRemoteAccessToken?.('token')
+  const claims = Buffer.from(JSON.stringify({ sub: 'test-owner' })).toString('base64url')
+
+  await engine.setRemoteAccessToken?.(`e30.${claims}.fixture`)
 
   return { engine, syncCalls: () => calls.filter((method) => SYNC_METHODS.includes(method)) }
 }

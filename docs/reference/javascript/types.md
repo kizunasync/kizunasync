@@ -104,7 +104,7 @@ import type { IKizunaSync, ISyncHealth, TKizunaSyncConfig, TOverwriteRecord, TRe
 | `IConnectivity` | `interface` | — | The network signal, implemented by [Browser connectivity](./create-web-connectivity.md), which the browser driver hands over as `platformPorts.connectivity`. `alwaysOnline` is the default when neither the options nor the driver supply one. |
 | `IForeground` | `interface` | — | The app-became-visible signal. The Expo driver hands one over as `platformPorts.foreground` on a device, and the Supabase composition observes the document in a browser. |
 | `ILogger` and `ILoggerOptions` | `interface` | — | The diagnostics sink and the `logging` option that builds it. |
-| `TUniffiHandle` and `TUniffiEventObserver` | `type` | — | The React Native engine contract: what [`uniffiHandle`](./initializing.md#parameters) has to implement, and what the linked Turbo Module hands the observer. |
+| `TUniffiHandle` and `TUniffiEventObserver` | `type` | — | The interface [`uniffiHandle`](./initializing.md#parameters) implements and the events the Expo host or React Native Turbo Module sends to the observer. |
 
 ## Diagnostics and utilities
 

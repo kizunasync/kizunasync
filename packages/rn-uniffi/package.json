@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/rn-uniffi",
-  "version": "0.2.6-alpha.3",
+  "version": "0.2.7-turso.2",
   "private": true,
   "license": "Apache-2.0",
   "author": "Kizuna Sync",
@@ -53,11 +53,11 @@
     "uniffi-bindgen-react-native": "0.31.0-8"
   },
   "peerDependencies": {
-    "react-native": ">=0.86.0 <0.88.0"
+    "react-native": ">=0.86.0 <0.89.0"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "react-native": "0.87.1",
+    "react-native": "0.88.0",
     "typescript": "~7.0.2"
   }
 }

@@ -16,7 +16,7 @@ import type { IAppClientEngine } from './select-engine'
 import { EEngineErrorCode, EEngineEventType, TEngineError, type TEngineDeps } from '../wire/types'
 
 /**
- * One engine event as the Turbo Module delivers it, mirroring the generated
+ * One engine event as the native host delivers it, mirroring the generated
  * `FfiEngineEvent` union: `tag` names the variant and `inner` carries its
  * fields. Declared here because `@kizunasync/core` imports no adapter, so the shape
  * the bridge hands over is written down on both sides of it.
@@ -63,8 +63,8 @@ export type TUniffiEventObserver = {
 }
 
 /**
- * The Turbo Module handle `@kizunasync/rn-uniffi` loads, and the whole contract a
- * host injecting one through `TEngineDeps.uniffiHandle` takes on: the app client
+ * The Expo host, React Native Turbo Module and hosts injecting a handle
+ * through `TEngineDeps.uniffiHandle` share this contract. The app client
  * runs every engine call through `callAsync`, subscribes to every engine event
  * through it, and releases the engine's store and runtime through it.
  * `isUniffiHandle` requires the same six members.

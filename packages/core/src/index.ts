@@ -55,7 +55,7 @@ export { type ITypeMismatch } from './query/result-types'
 export { type TContainsValue } from './query/filter-clauses'
 /**
  * The React Native engine contract: what `deps.uniffiHandle` has to implement
- * and what the Turbo Module hands the observer.
+ * and what the native host sends to the observer.
  */
 export { EUniffiEngineEventTag, type TUniffiEngineEvent, type TUniffiEngineEventTag, type TUniffiEventObserver, type TUniffiHandle } from './query/rust-uniffi-engine'
 export { arrayRemove, arrayUnion, increment, isArrayRemove, isArrayUnion, isIncrement, type TArrayRemoveSentinel, type TArrayUnionSentinel, type TFieldTransformSentinel, type TIncrementSentinel, type TUpdateValues } from './query/transforms'

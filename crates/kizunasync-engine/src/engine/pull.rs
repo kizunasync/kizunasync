@@ -10,6 +10,8 @@ use kizunasync_protocol::{
 use kizunasync_store::NewOverwrite;
 use std::collections::BTreeSet;
 
+pub(super) const REGISTRATION_KEY: &str = "pull_registration_v1";
+
 impl SyncEngine {
     /// One pull request/response cycle: single-page apply, or one page of a
     /// multi-page checkpoint staged toward [`Self`]'s atomic commit.
@@ -45,6 +47,7 @@ impl SyncEngine {
 
         self.fill_unset_owner_buckets()?;
         let (buckets, generation) = self.pull_buckets()?;
+        self.ensure_registration()?;
         // The in-progress keyset position (mid-pagination or mid-rehydration) wins
         // over the durable checkpoint.
         let cursor = match self.page_cursor()? {
@@ -70,11 +73,11 @@ impl SyncEngine {
         let resp = match answer {
             Ok(resp) => resp,
             Err(err) => {
-                // A transport (or any remote) fault mid-sequence must abandon
-                // the keyset, same as `pullOnce` in pull-loop.ts: the next poll
-                // resumes from the durable checkpoint, not the mid-flight
-                // cursor (fencing/001, D-visibility-horizon).
+                // A snapshot must restart from zero even after a transport failure.
                 self.store.transaction(|| {
+                    if self.is_rehydrating()? {
+                        return self.arm_rehydration();
+                    }
                     self.store.clear_pull_pages()?;
                     self.clear_pagination_state()
                 })?;
@@ -130,6 +133,39 @@ impl SyncEngine {
         }
         let rehydrating = self.is_rehydrating()?;
         self.commit_staged_pull(rehydrating)
+    }
+
+    pub(super) fn registration(&self) -> Result<String, EngineError> {
+        let tables = self
+            .config
+            .tables
+            .iter()
+            .map(|(name, table)| {
+                let params: BTreeSet<_> = table.bucket_params.keys().collect();
+                (
+                    name,
+                    &table.key,
+                    &table.bucket_column,
+                    table.bucket_owner,
+                    params,
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string(&tables)?)
+    }
+
+    fn ensure_registration(&self) -> Result<(), EngineError> {
+        let registration = self.registration()?;
+        if self.meta_get(REGISTRATION_KEY)? == registration {
+            return Ok(());
+        }
+        // A global cursor says nothing about history for a newly registered table.
+        self.store.transaction(|| {
+            if self.store.get_cursor()? != "0" || self.page_cursor()?.is_some() {
+                self.arm_rehydration()?;
+            }
+            self.meta_set(REGISTRATION_KEY, &registration)
+        })
     }
 
     /// The buckets the next pull names, one per configured table, and the

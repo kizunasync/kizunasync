@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/supabase",
-  "version": "0.2.6-alpha.3",
+  "version": "0.2.7-turso.2",
   "private": true,
   "description": "Supabase client integration for Kizuna: the fenced `kizunasync.pull`/`push` RPC remote (createRpcRemote), the Supabase Storage transfer adapter (createSupabaseTransfer), and the Realtime doorbell wakeup (createRealtimeWakeup).",
   "license": "Apache-2.0",

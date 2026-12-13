@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { callEngine, openEngine, PAGE_PATH } from './harness'
+import { callEngine, insertRow, openEngine, PAGE_PATH, readRowIds, readStoreKind } from './harness'
 
 // MARK: - One engine per database, not per tab
 
@@ -104,4 +104,36 @@ test('a closing leader says goodbye, so a follower promotes without waiting out 
   expect(elapsedMs).toBeLessThan(HAND_OVER_BUDGET_MS)
   expect(await callEngine(follower, 'ping')).toBe('pong')
   expect(follower.workers().length).toBe(1)
+})
+
+const DURABLE = 'multi-tab-durable'
+
+const OPFS = { kind: 'opfs-sahpool', durability: 'full' }
+
+test('a second tab keeps the recorded store and the queued edit', async ({ context }) => {
+  const leader = await context.newPage()
+
+  await leader.goto(PAGE_PATH)
+  await openEngine(leader, { name: DURABLE, databasePath: DURABLE, table: 'items' })
+  await insertRow(leader, { name: DURABLE, table: 'items', columns: { id: 'from-the-leader' } })
+  expect(await readStoreKind(leader)).toEqual(OPFS)
+
+  const follower = await context.newPage()
+
+  await follower.goto(PAGE_PATH)
+  await openEngine(follower, { name: DURABLE, databasePath: DURABLE, table: 'items' })
+  expect(follower.workers()).toEqual([])
+  expect(await readRowIds(follower, DURABLE, 'items')).toEqual(['from-the-leader'])
+
+  const promoted = follower.waitForEvent('worker', { timeout: HANDOVER_TIMEOUT_MS })
+
+  await leader.close()
+  await promoted
+  expect(await readStoreKind(follower)).toEqual(OPFS)
+  expect(await readRowIds(follower, DURABLE, 'items')).toEqual(['from-the-leader'])
+  expect(await callEngine(follower, 'outbox_depth')).toBe(1)
+
+  const names = await follower.evaluate(async () => (await indexedDB.databases()).map((entry) => entry.name ?? ''))
+
+  expect(names.some((name) => name.startsWith('kizunasync-turso-v1:'))).toBe(false)
 })

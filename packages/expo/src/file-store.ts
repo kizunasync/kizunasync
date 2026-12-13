@@ -150,31 +150,48 @@ type TWrite = {
 }
 
 async function writeAtomic(state: IExpoFileStoreState, write: TWrite): Promise<void> {
-  const { path, data } = write
-  const dest = fullPath(state, path)
+  const path = write.path.split('/').filter(Boolean).join('/')
+  const bytes = new Uint8Array(write.data)
+  const expected = /^(?:content|downloads)\/([a-f0-9]{64})$/.exec(path)?.[1]
 
+  if (expected !== undefined && sha256Hex(bytes) !== expected) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'attachment bytes do not match the storage key')
+  }
+  await writeEncoded(state, { path, base64: bytesToBase64(bytes) })
+}
+
+type TEncodedFile = { path: string; base64: string }
+
+/** A cache hit needs the original bytes. A damaged file still has the right name. */
+async function matchesFile(file: TEncodedFile): Promise<boolean> {
+  if (!(await FileSystem.getInfoAsync(file.path)).exists) return false
+  const stored = await FileSystem.readAsStringAsync(file.path, { encoding: FileSystem.EncodingType.Base64 })
+
+  return stored === file.base64
+}
+
+async function writeEncoded(state: IExpoFileStoreState, { path, base64 }: TEncodedFile): Promise<void> {
+  const dest = fullPath(state, path)
+  const file = { path: dest, base64 }
+
+  if (await matchesFile(file)) return
   await ensureParent(state, path)
   const tmp = `${dest}.${nextTmpId()}.tmp`
 
-  await FileSystem.writeAsStringAsync(tmp, bytesToBase64(new Uint8Array(data)), {
-    encoding: FileSystem.EncodingType.Base64,
-  })
-
-  // Content-addressed: a concurrent writer may have already produced these exact bytes at dest. Skip rather than collide on the move.
-  if ((await FileSystem.getInfoAsync(dest)).exists) {
-    await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined)
-
-    return
-  }
   try {
+    await FileSystem.writeAsStringAsync(tmp, base64, { encoding: FileSystem.EncodingType.Base64 })
+
+    // On iOS a move removes its destination first. Preserve a matching copy that another writer just committed.
+    if (await matchesFile(file)) {
+      await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined)
+
+      return
+    }
     await FileSystem.moveAsync({ from: tmp, to: dest })
   } catch (error) {
-    // Lost the race between the check and the move: the bytes are identical (same sha), so the existing dest is correct; otherwise rethrow.
     await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined)
 
-    if (!(await FileSystem.getInfoAsync(dest)).exists) {
-      throw error
-    }
+    if (!(await matchesFile(file))) throw error
   }
 }
 
@@ -212,29 +229,7 @@ async function importFromUri(state: IExpoFileStoreState, uri: string): ReturnTyp
   const ext = uri.split('.').pop()?.toLowerCase() ?? ''
   const result = { path, sha256: sha, size: bytes.length, contentType: mimeForExt(ext) }
 
-  await ensureParent(state, path)
-  const dest = fullPath(state, path)
+  await writeEncoded(state, { path, base64 })
 
-  // Content-addressed: identical bytes may already be committed. Skip rather than collide on the move (which on iOS deletes dest first).
-  if ((await FileSystem.getInfoAsync(dest)).exists) {
-    return result
-  }
-  // Per-import temp suffix so two concurrent imports of the SAME file never share a `.tmp` and destroy each other's committed content/<sha>.
-  const tmp = `${dest}.${nextTmpId()}.tmp`
-
-  await FileSystem.writeAsStringAsync(tmp, base64, {
-    encoding: FileSystem.EncodingType.Base64,
-  })
-
-  try {
-    await FileSystem.moveAsync({ from: tmp, to: dest })
-  } catch (error) {
-    // Lost the race between the check and the move: the same sha means the existing dest is correct; otherwise the failure is real.
-    await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => undefined)
-
-    if (!(await FileSystem.getInfoAsync(dest)).exists) {
-      throw error
-    }
-  }
   return result
 }

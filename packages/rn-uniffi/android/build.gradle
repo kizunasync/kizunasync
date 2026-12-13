@@ -146,9 +146,12 @@ if (!localEngine) {
     kizunasyncEngineAar
   }
 
+  def engineVersion = kizunasyncVersion()
+  def engineArtifact = engineVersion.contains("-turso.") ? "kizunasync-engine-turso" : "kizunasync-engine"
+  def engineCoordinate = "com.kizunasync:${engineArtifact}:${engineVersion}"
   dependencies {
-    implementation "com.kizunasync:kizunasync-engine:${kizunasyncVersion()}"
-    kizunasyncEngineAar "com.kizunasync:kizunasync-engine:${kizunasyncVersion()}@aar"
+    implementation engineCoordinate
+    kizunasyncEngineAar "${engineCoordinate}@aar"
   }
 
   // The app packages the engine from the implementation dependency above, so this copy only feeds the linker.

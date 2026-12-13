@@ -856,6 +856,38 @@ async fn download_writes_signed_bytes_and_verifies_sha256() {
 }
 
 #[tokio::test]
+async fn staged_download_writes_the_open_file_and_refuses_corruption() {
+    use std::io::{Read, Seek};
+
+    let bytes = b"drawing bytes";
+    let (transfer, transport) = signing_transfer("/object/sign/media/u1/p1.bin?token=test", bytes);
+    let (writer, staged) = tempfile::NamedTempFile::new().unwrap().into_parts();
+    let mut observed = writer.try_clone().unwrap();
+    let error = transfer
+        .download_staged(&object_target(), &staged, writer, &sha256_hex(b"other"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransferError::HashMismatch { .. }));
+    assert_eq!(observed.metadata().unwrap().len(), 0);
+
+    transfer
+        .download_staged(
+            &object_target(),
+            &staged,
+            observed.try_clone().unwrap(),
+            &sha256_hex(bytes),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.requests().len(), 4);
+    observed.rewind().unwrap();
+    let mut downloaded = Vec::new();
+    observed.read_to_end(&mut downloaded).unwrap();
+    assert_eq!(downloaded, bytes);
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn download_refuses_bytes_that_miss_the_expected_sha256() {
     let (transfer, _) = signing_transfer("/object/sign/media/u1/p1.bin?token=t0k", b"tampered");
     let dir = tempfile::tempdir().expect("temp dir");

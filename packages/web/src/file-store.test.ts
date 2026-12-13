@@ -302,6 +302,25 @@ describe('createWebFileStore', () => {
 // MARK: - Writes and reads
 
 describe('writes and reads', () => {
+  test.each(['content', 'downloads'])('refuses mismatched bytes without disturbing a shared %s file', async (folder) => {
+    const { store } = await openStore()
+    const good = bytesOf('original')
+    const digest = sha256Hex(good)
+    const path = `${folder}/${digest}`
+
+    await store.writeAtomic(path, good)
+    const uri = await store.toUri(path)
+
+    for (const key of [path, `${folder}//${digest}`]) {
+      await expect(store.writeAtomic(key, bytesOf('tampered'))).rejects.toMatchObject({
+        code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+      })
+    }
+    expect(await store.sha256(path)).toBe(digest)
+    expect(await store.toUri(path)).toBe(uri)
+    await store.delete(path)
+  })
+
   test('writeAtomic then read returns the committed bytes', async () => {
     const { store } = await openStore()
 
@@ -447,6 +466,26 @@ describe('delete and list', () => {
 // MARK: - Imports
 
 describe('importFromUri', () => {
+  test('reimporting after damage replaces the stale preview only on commit', async () => {
+    const { store, opfs } = await openStore()
+    const picked = 'data:application/octet-stream;base64,AQIDBA=='
+    const { path, sha256 } = await store.importFromUri(picked)
+    const root = await opfs.root.getDirectoryHandle('kizunasync-attachments')
+    const file = await (await root.getDirectoryHandle('content')).getFileHandle(sha256)
+
+    file.bytes[0] = 0
+    const stale = await store.toUri(path)
+
+    opfs.controls.failWrites = true
+    await expect(store.importFromUri(picked)).rejects.toThrow('quota exceeded')
+    expect(await store.toUri(path)).toBe(stale)
+    opfs.controls.failWrites = false
+    await store.importFromUri(picked)
+    expect(await store.sha256(path)).toBe(sha256)
+    expect(await store.toUri(path)).not.toBe(stale)
+    await store.delete(path)
+  })
+
   test('fetches the picked file and stores it under its content key', async () => {
     const { store, opfs } = await openStore()
     const picked = bytesOf('picked image bytes')

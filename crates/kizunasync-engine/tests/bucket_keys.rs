@@ -14,6 +14,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
@@ -21,7 +22,6 @@ use kizunasync_engine::{
 };
 use kizunasync_protocol::{Op, PullResponse, RowChange};
 use kizunasync_store::{LocalMutation, LocalStore};
-use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -607,4 +607,148 @@ async fn a_configured_scope_the_store_cannot_keep_leaves_the_bucket_unset() {
     assert_eq!(pulled_owner(&remote), json!("team-a"));
     assert_eq!(engine.get_checkpoint().expect("cursor"), "5");
     assert_eq!(local_pks(&engine), vec!["a1"]);
+}
+
+// MARK: - Changes to the registered tables
+
+fn with_catalog(path: &Path, remote: &Arc<ScriptedRemote>) -> SyncEngine {
+    let store = LocalStore::open_path(path).expect("store");
+    let mut tables = todos_tables();
+    let mut catalog = table("", Map::new());
+    catalog.sync_mode = SyncMode::PullOnly;
+    catalog.key = vec!["key".into()];
+    tables.insert("catalog".into(), catalog);
+    let engine = engine_with_store(store, tables, Arc::clone(remote));
+    set_owner(&engine, "u1");
+    engine
+}
+
+fn historical_catalog() -> RowChange {
+    RowChange {
+        table: "catalog".into(),
+        pk: "inks".into(),
+        seq: "2".into(),
+        columns: params(&[("key", "inks"), ("title", "One")]),
+        deleted: false,
+    }
+}
+
+fn queue_edit(engine: &SyncEngine) {
+    engine
+        .apply(LocalMutation {
+            table: "todos".into(),
+            pk: "p1".into(),
+            op: Op::Update,
+            columns: params(&[("title", "offline")]),
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: Some("pending".into()),
+        })
+        .expect("queued update");
+}
+
+fn assert_queued_edit(engine: &SyncEngine) {
+    assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+    let row = engine.read_row("todos", "p1").unwrap().unwrap();
+    assert_eq!(row.columns["title"], "offline");
+}
+
+#[tokio::test]
+async fn adding_a_global_table_fetches_history_once_and_replays_the_pending_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let engine = launch(&path, "u1", &remote);
+        remote.enqueue_pull(page("80", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        queue_edit(&engine);
+        remote.enqueue_pull(page("old-next", true, &[("old-page", "u1")]));
+        engine.pull_once().await.unwrap();
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        assert_queued_edit(&engine);
+        let mut first = page("new-next", true, &[]);
+        first.rows.push(historical_catalog());
+        remote.enqueue_pull(first);
+        engine.pull_once().await.unwrap();
+        assert_eq!(pulled_cursor(&remote), "0");
+        assert_eq!(engine.get_checkpoint().unwrap(), "80");
+        assert!(engine.read_row("catalog", "inks").unwrap().is_none());
+        assert_queued_edit(&engine);
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        remote.enqueue_pull(page("81", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        assert_eq!(pulled_cursor(&remote), "new-next");
+        assert_eq!(local_pks(&engine), ["p1"]);
+        assert_eq!(
+            engine.read_row("catalog", "inks").unwrap().unwrap().columns["title"],
+            "One"
+        );
+        assert_queued_edit(&engine);
+    }
+    let engine = with_catalog(&path, &remote);
+    remote.enqueue_pull(page("82", false, &[]));
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "81");
+    assert_queued_edit(&engine);
+}
+
+#[tokio::test]
+async fn a_registration_change_survives_a_failed_bootstrap_and_an_offline_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let engine = launch(&path, "u1", &remote);
+        remote.enqueue_pull(page("55", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        queue_edit(&engine);
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        remote.fail_next_pull("offline");
+        engine.pull_once().await.expect_err("offline");
+        assert_eq!(pulled_cursor(&remote), "0");
+        assert_eq!(engine.get_checkpoint().unwrap(), "55");
+        assert_queued_edit(&engine);
+    }
+    let engine = with_catalog(&path, &remote);
+    assert_queued_edit(&engine);
+    let mut answer = page("56", false, &[("p1", "u1")]);
+    answer.rows.push(historical_catalog());
+    remote.enqueue_pull(answer);
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "0");
+    assert!(engine.read_row("catalog", "inks").unwrap().is_some());
+    assert_queued_edit(&engine);
+}
+
+#[tokio::test]
+async fn a_legacy_cursor_without_registration_history_bootstraps_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let store = LocalStore::open_path(&path).unwrap();
+        store.set_cursor("91").unwrap();
+    }
+    let engine = with_catalog(&path, &remote);
+    assert_eq!(engine.get_checkpoint().unwrap(), "91");
+    let mut answer = page("92", false, &[]);
+    answer.rows.push(historical_catalog());
+    remote.enqueue_pull(answer);
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "0");
+    drop(engine);
+    let engine = with_catalog(&path, &remote);
+    assert!(engine.read_row("catalog", "inks").unwrap().is_some());
+    remote.enqueue_pull(page("93", false, &[]));
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "92");
 }
