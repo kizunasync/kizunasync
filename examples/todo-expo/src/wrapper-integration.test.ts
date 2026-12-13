@@ -28,6 +28,8 @@ import { makeTodosConfig, makeUuid, type TServerRow } from './test-helpers'
 
 const OWNER = 'user-1'
 const TODOS = 'todos'
+// A shared runner can spend nearly three seconds opening each of the two stores.
+const TWO_DEVICE_COLD_START_MS = 15_000
 
 /**
  * Fake supabase-js, the EXACT surface createRpcRemote touches.
@@ -230,7 +232,7 @@ describe('the demo works through the wrapper in front of supabase', () => {
     const titles = (await deviceB.from(TODOS).select()).data.map((row) => row.title)
 
     expect(titles).toEqual(['buy ink'])
-  })
+  }, TWO_DEVICE_COLD_START_MS)
 
   test('the supabase stub is touched ONLY by the adapter (pull + push), never on a local read', async () => {
     const device = makeKizunaSync(backend)
