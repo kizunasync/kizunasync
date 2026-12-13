@@ -23,7 +23,7 @@ Options:
           - read-write: Bidirectional
 
       --workdir <PATH>
-          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
 
       --bucket-column <COL>
           Column every added table's rows are scoped by (default: none)
@@ -95,7 +95,7 @@ Options:
           [default: public]
 
       --db-url <URL>
-          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
 
       --project-ref <REF>
           Configure the hosted project over the Management API

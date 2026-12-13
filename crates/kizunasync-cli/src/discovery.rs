@@ -9,7 +9,7 @@
 //! 1. the project the Supabase CLI is linked to (`SUPABASE_PROJECT_ID`, else
 //!    `supabase/.temp/project-ref`),
 //! 2. connection strings declared in the project's `.env` files,
-//! 3. the local stack on the port `supabase/config.toml` gives it,
+//! 3. the local stack on the port in the active Supabase config,
 //! 4. the user's Supabase account, always offered last.
 //!
 //! A linked ref is checked where it is read ([`ProjectRef`]): one that is not
@@ -29,7 +29,7 @@
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::db::{URL_KEYS, parse_config_toml_port, redact_db_url};
+use crate::db::{URL_KEYS, config_port, redact_db_url};
 use crate::env::Env;
 use crate::env_file::EnvFileValues;
 use crate::project_ref::{InvalidProjectRef, ProjectRef};
@@ -324,12 +324,13 @@ fn non_blank(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// The local Postgres port, or `None` when this project has no
-/// `supabase/config.toml` to give it one.
+/// The local Postgres port for a project with a Supabase config.
 fn local_port(paths: &ProjectPaths) -> Option<u16> {
-    let body = std::fs::read_to_string(&paths.config_toml).ok()?;
-
-    Some(parse_config_toml_port(&body))
+    paths
+        .config_file
+        .is_file()
+        .then(|| config_port(paths).ok())
+        .flatten()
 }
 
 /// Whether a TCP connect to `host:port` succeeds within `timeout`, trying

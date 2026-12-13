@@ -40,8 +40,9 @@ ctrlc = "3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 # Keyring values arrive base64-wrapped behind go-keyring's `go-keyring-base64:` marker; already in the lockfile under reqwest, so decoding them adds no supply-chain surface.
 base64 = "0.22"
-# supabase/config.toml: parsed, not scanned; already in the lockfile through uniffi.
+# Both config parsers retain byte ranges so edits preserve comments.
 toml = "0.9"
+jsonc-parser = "0.34.2"
 # Migration timestamps: a calendar the standard library lacks, the way the Supabase CLI uses Go's time package.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 

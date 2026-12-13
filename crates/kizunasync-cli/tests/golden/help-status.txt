@@ -23,10 +23,10 @@ Options:
           Print only the pack state on stdout (docker-cli -q)
 
       --workdir <PATH>
-          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
 
       --db-url <URL>
-          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
 
       --project-ref <REF>
           Drive the Supabase Management API against this project instead

@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Added a dark KizunaSearch banner below the homepage hero.
 - Added README badges for the npm package and the new Kizuna Sync agent skill.
-- Documented how to recognize a Supabase CLI v3 project when Kizuna looks for a TOML file.
+- Added support for Supabase CLI v3 projects that use `config.jsonc` or `config.json`.
 
 ### Changed
 

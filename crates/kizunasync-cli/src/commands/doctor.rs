@@ -121,7 +121,7 @@ impl Check {
 /// PostgREST serves only the schemas listed in `[api].schemas`, so a project
 /// that never lists ours answers every `kizunasync` RPC with PGRST106. The same
 /// hint fixes both the local file and the hosted project.
-const API_SCHEMAS_FIX_HINT: &str = "add \"kizunasync\" to [api].schemas in supabase/config.toml, then run `supabase config push` (hosted-only setups: Dashboard → Settings → API → Exposed schemas)";
+const API_SCHEMAS_FIX_HINT: &str = "add \"kizunasync\" to api.schemas in your Supabase config and review `supabase config push`, or update Exposed schemas in the Dashboard";
 
 /// The engine ships as a platform package, so a project whose install skipped
 /// the optional dependency has no addon to load and `createKizunaSync` throws
@@ -177,7 +177,7 @@ pub fn run_checks(
             "supabase-dir",
             "supabase/ project directory",
             "run `supabase init` so migrations have a home",
-            paths.config_toml.exists(),
+            paths.config_file.exists(),
         ),
         Check::new(
             "migrations-dir",
@@ -398,29 +398,33 @@ pub(crate) fn under_the_arrow(cause: &str) -> String {
 }
 
 fn check_api_schemas(paths: &ProjectPaths) -> Check {
-    let label = format!("{SCHEMA} exposed in supabase/config.toml ([api].schemas)");
-    let Ok(body) = std::fs::read_to_string(&paths.config_toml) else {
+    use crate::supabase_config::{filename, schemas_key};
+    let file = filename(&paths.config_file);
+    let key = schemas_key(&paths.config_file);
+    let label = format!("{SCHEMA} exposed in {file} ({key})");
+    let hint = format!(
+        "add \"{SCHEMA}\" to {key} in {file}, then run `supabase config push` (hosted-only setups: Dashboard → Settings → API → Exposed schemas)"
+    );
+    let Ok(body) = std::fs::read_to_string(&paths.config_file) else {
         return Check::new(
             "api-schemas",
             &label,
-            &format!("run `supabase init` first, then {API_SCHEMAS_FIX_HINT}"),
+            &format!("run `supabase init` first, then {hint}"),
             false,
         );
     };
 
-    match crate::supabase_config::parse(&body) {
+    match crate::supabase_config::parse_file(&paths.config_file, &body) {
         Err(cause) => Check::new(
             "api-schemas",
             &label,
-            &format!(
-                "supabase/config.toml does not parse ({cause}): fix it, then {API_SCHEMAS_FIX_HINT}"
-            ),
+            &format!("{file} does not parse ({cause}): fix it, then {hint}"),
             false,
         ),
         Ok(config) => Check::new(
             "api-schemas",
             &label,
-            API_SCHEMAS_FIX_HINT,
+            &hint,
             config.api.schemas.is_some_and(|schemas| {
                 schemas
                     .get_ref()
@@ -1251,6 +1255,21 @@ mod tests {
     }
 
     #[test]
+    fn doctor_reads_jsonc_and_names_the_key_to_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("supabase");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("config.jsonc");
+        std::fs::write(&file, r#"{"api":{"schemas":["public",]},}"#).unwrap();
+        let paths = paths_for(dir.path());
+        let check = check_api_schemas(&paths);
+        assert!(!check.passed());
+        assert!(check.hint.contains("api.schemas in supabase/config.jsonc"));
+        std::fs::write(&file, r#"{"api":{"schemas":["kizunasync"]}}"#).unwrap();
+        assert!(check_api_schemas(&paths).passed());
+    }
+
+    #[test]
     fn a_config_toml_that_does_not_list_the_schema_fails_the_api_check() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("supabase")).unwrap();
@@ -1262,7 +1281,7 @@ mod tests {
         let check = check_api_schemas(&paths_for(dir.path()));
 
         assert!(!check.passed());
-        assert_eq!(check.hint, API_SCHEMAS_FIX_HINT);
+        assert!(check.hint.contains("[api].schemas in supabase/config.toml"));
     }
 
     #[test]

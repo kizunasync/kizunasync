@@ -175,7 +175,7 @@ pub struct Detection {
     pub kizuna: KizunaPackages,
     /// The package manager, from `packageManager` or the nearest lockfile.
     pub package_manager: Option<PackageManager>,
-    /// Whether `supabase/config.toml` exists.
+    /// Whether the project includes a Supabase config.
     pub has_supabase_dir: bool,
     /// Where generated `Database` types were found, relative to the project.
     pub database_types_path: Option<String>,
@@ -379,7 +379,7 @@ pub fn detect_project(cwd: &Path, paths: &ProjectPaths) -> Detection {
         },
         package_manager: detect_package_manager(cwd, manifest.as_ref()),
         integrations,
-        has_supabase_dir: paths.config_toml.exists(),
+        has_supabase_dir: paths.config_file.exists(),
         database_types_path: detect_database_types(cwd),
     }
 }

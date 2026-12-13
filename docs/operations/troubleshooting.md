@@ -272,7 +272,7 @@ bunx supabase status
 ```
 :::
 
-On a physical device, `127.0.0.1` is the device itself. Set the URL in your app's `.env.local` to the Project URL that `supabase status` prints, with `127.0.0.1` replaced by the development machine's reachable LAN address, and keep the device on a network that allows peer traffic. The port is `54321` unless your `supabase/config.toml` sets another one:
+On a physical device, `127.0.0.1` is the device itself. Set the URL in your app's `.env.local` to the Project URL that `supabase status` prints, with `127.0.0.1` replaced by the development machine's reachable LAN address, and keep the device on a network that allows peer traffic. The port is `54321` unless your Supabase config sets another one:
 
 ```bash
 EXPO_PUBLIC_SUPABASE_URL=http://<development-machine-lan-ip>:54321

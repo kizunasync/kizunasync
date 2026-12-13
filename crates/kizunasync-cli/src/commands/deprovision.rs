@@ -41,12 +41,12 @@
 //!   nothing else in this binary removes. Before the purge runs, `kizunasync`
 //!   leaves the Data API's exposed schemas, the inverse of `init`'s step:
 //!   PostgREST cannot build its schema cache while an exposed schema is
-//!   missing (PGRST002). That is the project's PostgREST config over the
-//!   Management API, read back until it no longer lists the schema;
-//!   `[api].schemas` in `supabase/config.toml` locally; and a warning to do
-//!   it by hand anywhere else. A purge that then fails puts the entry back.
+//!   missing (PGRST002). For a hosted project, the CLI checks the Management
+//!   API until the schema leaves the list. For a local stack, it edits the
+//!   active Supabase config. Other connections require a manual change.
+//!   A failed purge restores the entry only if the schema still exists.
 //!
-//! In a Supabase CLI project (a `supabase/config.toml` at the root) the
+//! In a project with a Supabase config at the root, the
 //! teardown is a migration, `<ts>_kizunasync_deprovision.sql`, applied with
 //! `supabase db push` the way `init` applies its own: the migration history
 //! records it, and replaying the directory reproduces the state. Each
@@ -60,7 +60,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::api_schemas::{UnpatchOutcome, unpatch_api_schemas};
+use crate::api_schemas::{UnpatchOutcome, unpatch_file};
 use crate::applier::Applier;
 use crate::catalog::SchemaSource;
 use crate::clock::migration_version;
@@ -81,6 +81,7 @@ use crate::project_ref::ProjectRef;
 use crate::provision::{is_ledger_present, read_ledger_rows};
 use crate::row::{optional_string, require_bool, require_number, require_string};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
+use crate::supabase_config::{filename, is_json, schemas_key};
 use crate::ui::Ui;
 use crate::workdir::ProjectPaths;
 
@@ -196,8 +197,8 @@ fn user_and_host(url: &str) -> (&str, &str) {
 /// the database the teardown reaches, never by the files beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExposureTarget {
-    /// The local stack, whose `supabase/config.toml` lists the schemas.
-    ConfigToml,
+    /// The local stack, whose Supabase config lists the schemas.
+    ConfigFile,
     /// The hosted project with this ref, through the Management API.
     ManagementApi(ProjectRef),
     /// Neither: the plan warns to do it by hand.
@@ -206,7 +207,7 @@ pub enum ExposureTarget {
 
 /// Where a purge over `connection` takes `kizunasync` out of the exposed
 /// schemas. The local stack (`--local`, or a URL to this machine) edits
-/// `supabase/config.toml` when there is one. A hosted project goes through
+/// the Supabase config when there is one. A hosted project goes through
 /// the Management API when the run `has_token` and the ref is known:
 /// `linked` for a `--linked` push, else the one the URL names. A pooler user
 /// (`postgres.<ref>`) names a hosted project even on this machine's address,
@@ -225,8 +226,8 @@ pub fn exposure_target(
             hosted_project_ref(url).and_then(|reference| ProjectRef::parse(reference).ok())
         }
         PushTarget::Local | PushTarget::DbUrl(_) => {
-            return if paths.config_toml.is_file() {
-                ExposureTarget::ConfigToml
+            return if paths.config_file.is_file() {
+                ExposureTarget::ConfigFile
             } else {
                 ExposureTarget::ByHand
             };
@@ -678,8 +679,8 @@ pub enum Exposure<'a> {
         /// The project, which the next step after an unknown outcome names.
         project_ref: &'a ProjectRef,
     },
-    /// `[api].schemas` in this `supabase/config.toml`.
-    ConfigToml(&'a Path),
+    /// The schema list in the active Supabase config.
+    ConfigFile(&'a Path),
     /// A connection no config file describes: the plan warns to do it by hand.
     ByHand,
 }
@@ -694,8 +695,8 @@ enum Unexposed<'a> {
         api: &'a dyn ExposedSchemas,
         project_ref: &'a ProjectRef,
     },
-    /// `supabase/config.toml` held `body` before the step.
-    ConfigToml { path: &'a Path, body: String },
+    /// The Supabase config held `body` before the step.
+    ConfigFile { path: &'a Path, body: String },
 }
 
 /// The label `init` puts before its exposure line.
@@ -704,23 +705,38 @@ const DATA_API: &str = "  Data API:         ";
 /// The warning a purge over a connection no config file describes prints.
 const BY_HAND: &str = "  Data API:         remove kizunasync from this project's Data API exposed schemas (dashboard: Project Settings, Data API) before this purge, or the Data API stops serving every schema (PGRST002) until you do; or run the purge with --project-ref, which does it for you";
 
-/// What follows the removal from `supabase/config.toml`.
+/// Local PostgREST reads its configuration on startup.
 const RESTART: &str = "the local stack reads it at start, so restart it (`supabase stop`, then `supabase start`) after the purge";
 
 /// The refusal when the schema is the only one the project exposes.
 const ONLY_EXPOSED: &str = "kizunasync deprovision: refusing, kizunasync is the only exposed schema of this project, and the Data API cannot run with none. Expose the schemas your app uses in its place (Project Settings, Data API), then run this again. Nothing was applied.";
 
-/// The refusal when the schema is the only entry of `[api].schemas`.
-const ONLY_ENTRY: &str = "kizunasync deprovision: refusing, kizunasync is the only entry in [api].schemas of supabase/config.toml, and the Data API cannot run with none. Put the schemas your app uses in its place, then run this again. Nothing was applied.";
+/// PostgREST requires at least one exposed schema.
+fn only_entry(path: &Path) -> String {
+    let file = filename(path);
+    let key = schemas_key(path);
+    format!(
+        "kizunasync deprovision: refusing, kizunasync is the only entry in {key} of {file}, and the Data API cannot run with none. Put the schemas your app uses in its place, then run this again. Nothing was applied."
+    )
+}
 
 /// The line for a schema the Management API's list does not hold.
 const NOT_EXPOSED: &str = "  Data API:         kizunasync is not exposed";
 
-/// The line for a `supabase/config.toml` that does not list the schema.
-const NOT_IN_CONFIG: &str = "  Data API:         supabase/config.toml does not expose kizunasync";
+/// The line for a Supabase config that does not list the schema.
+fn not_in_config(path: &Path) -> String {
+    let file = filename(path);
+    format!("  Data API:         {file} does not expose kizunasync")
+}
 
-/// The line for a `supabase/config.toml` that does not parse, left untouched.
-const CONFIG_UNPARSEABLE: &str = "  Data API:         supabase/config.toml does not parse: left untouched. Remove \"kizunasync\" from [api].schemas by hand.";
+/// The line for a Supabase config that does not parse, left untouched.
+fn config_unparseable(path: &Path) -> String {
+    let file = filename(path);
+    let key = schemas_key(path);
+    format!(
+        "  Data API:         {file} does not parse: left untouched. Remove \"kizunasync\" from {key} by hand."
+    )
+}
 
 /// The wait between two reads while a removal reaches the Management API's
 /// list.
@@ -754,7 +770,7 @@ pub const MIGRATION_LABEL: &str = "kizunasync_deprovision";
 /// one `supabase db push` applies, as `init` writes it.
 #[must_use]
 pub fn delivers_by_migration(paths: &ProjectPaths) -> bool {
-    paths.config_toml.is_file()
+    paths.config_file.is_file()
 }
 
 /// The whole command over a connection the caller already resolved: read the
@@ -938,7 +954,7 @@ enum Preview {
     /// The schema is the only one the Management API's list holds.
     OnlyExposed,
     /// The schema is the only entry of `[api].schemas`.
-    OnlyEntry,
+    OnlyEntry(String),
     /// The list could not be read, for this reason.
     Unreadable(String),
 }
@@ -953,12 +969,15 @@ fn read_preview(exposure: &Exposure<'_>) -> Preview {
             },
             Err(cause) => Preview::Unreadable(cause.to_string()),
         },
-        Exposure::ConfigToml(path) => match read_config(path) {
-            Ok(body) => match unpatch_api_schemas(&body).outcome {
-                UnpatchOutcome::Removed => Preview::Line(config_removed_line("would remove")),
-                UnpatchOutcome::NotPresent => Preview::Line(NOT_IN_CONFIG.to_owned()),
-                UnpatchOutcome::Unparseable => Preview::Line(CONFIG_UNPARSEABLE.to_owned()),
-                UnpatchOutcome::OnlyEntry => Preview::OnlyEntry,
+        Exposure::ConfigFile(path) => match read_config(path) {
+            Ok(body) => match unpatch_file(path, &body).outcome {
+                UnpatchOutcome::Removed => Preview::Line(config_removed_line(path, "would remove")),
+                UnpatchOutcome::NotPresent => Preview::Line(not_in_config(path)),
+                UnpatchOutcome::Unparseable if is_json(path) => {
+                    Preview::Unreadable(config_unparseable(path))
+                }
+                UnpatchOutcome::Unparseable => Preview::Line(config_unparseable(path)),
+                UnpatchOutcome::OnlyEntry => Preview::OnlyEntry(only_entry(path)),
             },
             Err(cause) => Preview::Unreadable(cause),
         },
@@ -982,7 +1001,7 @@ fn preview_exposure(exposure: &Exposure<'_>, ui: &mut Ui) -> Option<i32> {
             None
         }
         Preview::OnlyExposed => Some(refuse(ONLY_EXPOSED, ui)),
-        Preview::OnlyEntry => Some(refuse(ONLY_ENTRY, ui)),
+        Preview::OnlyEntry(reason) => Some(refuse(&reason, ui)),
         Preview::Unreadable(cause) => Some(unreadable(&cause, ui)),
     }
 }
@@ -998,9 +1017,7 @@ pub fn announce_exposure(exposure: &Exposure<'_>, ui: &mut Ui) {
         Preview::OnlyExposed => ui.warn(&format!(
             "{DATA_API}{SCHEMA} is the only exposed schema of this project, so a purge would be refused"
         )),
-        Preview::OnlyEntry => ui.warn(&format!(
-            "{DATA_API}{SCHEMA} is the only entry in [api].schemas, so a purge would be refused"
-        )),
+        Preview::OnlyEntry(reason) => ui.warn(&reason),
         Preview::Unreadable(cause) => ui.warn(&format!(
             "{DATA_API}could not read the exposed schemas: {cause}"
         )),
@@ -1029,7 +1046,7 @@ fn unexpose_first<'a>(
 ) -> std::result::Result<Unexposed<'a>, i32> {
     match exposure {
         Exposure::ManagementApi { api, project_ref } => unexpose_over_api(*api, project_ref, ui),
-        Exposure::ConfigToml(path) => unexpose_in_config(path, ui),
+        Exposure::ConfigFile(path) => unexpose_in_config(path, ui),
         Exposure::ByHand => Ok(Unexposed::Nothing),
     }
 }
@@ -1081,30 +1098,31 @@ fn unexpose_over_api<'a>(
 /// Take the schema out of `[api].schemas` before the purge.
 fn unexpose_in_config<'a>(path: &'a Path, ui: &mut Ui) -> std::result::Result<Unexposed<'a>, i32> {
     let body = read_config(path).map_err(|cause| not_removed(&cause, ui))?;
-    let unpatch = unpatch_api_schemas(&body);
+    let unpatch = unpatch_file(path, &body);
     match unpatch.outcome {
         UnpatchOutcome::Removed => {
             std::fs::write(path, &unpatch.body).map_err(|cause| {
-                not_removed(
-                    &format!("could not write supabase/config.toml: {cause}"),
-                    ui,
-                )
+                not_removed(&format!("could not write {}: {cause}", filename(path)), ui)
             })?;
-            ui.log(&format!("{}; {RESTART}", config_removed_line("removed")));
+            ui.log(&format!(
+                "{}; {RESTART}",
+                config_removed_line(path, "removed")
+            ));
 
-            Ok(Unexposed::ConfigToml { path, body })
+            Ok(Unexposed::ConfigFile { path, body })
         }
         UnpatchOutcome::NotPresent => {
-            ui.log(NOT_IN_CONFIG);
+            ui.log(&not_in_config(path));
 
             Ok(Unexposed::Nothing)
         }
+        UnpatchOutcome::Unparseable if is_json(path) => Err(refuse(&config_unparseable(path), ui)),
         UnpatchOutcome::Unparseable => {
-            ui.log(CONFIG_UNPARSEABLE);
+            ui.log(&config_unparseable(path));
 
             Ok(Unexposed::Nothing)
         }
-        UnpatchOutcome::OnlyEntry => Err(refuse(ONLY_ENTRY, ui)),
+        UnpatchOutcome::OnlyEntry => Err(refuse(&only_entry(path), ui)),
     }
 }
 
@@ -1128,8 +1146,9 @@ fn expose_again(unexposed: &Unexposed<'_>, read: &dyn Applier, unapplied: &Unapp
         Unexposed::Listed { project_ref, .. } => format!(
             "so {SCHEMA} stays unexposed; run `kizunasync status --project-ref {project_ref}`: if the schema is still there, `kizunasync init --project-ref {project_ref}` exposes it again"
         ),
-        Unexposed::ConfigToml { .. } => format!(
-            "so supabase/config.toml stays without {SCHEMA}; run `kizunasync status`: if the schema is still there, `kizunasync init` exposes it again"
+        Unexposed::ConfigFile { path, .. } => format!(
+            "so {} stays without {SCHEMA}; run `kizunasync status`: if the schema is still there, `kizunasync init` exposes it again",
+            filename(path)
         ),
     };
     if let Committed::Unknown(cause) = &unapplied.committed {
@@ -1165,7 +1184,7 @@ fn expose_again(unexposed: &Unexposed<'_>, read: &dyn Applier, unapplied: &Unapp
                     "{DATA_API}exposed {SCHEMA} again, since the purge did not apply"
                 ));
 
-                "the project's exposed schemas list"
+                "the project's exposed schemas list".to_owned()
             }
             Err(cause) => {
                 ui.error(&format!(
@@ -1175,17 +1194,18 @@ fn expose_again(unexposed: &Unexposed<'_>, read: &dyn Applier, unapplied: &Unapp
                 return;
             }
         },
-        Unexposed::ConfigToml { path, body } => match std::fs::write(path, body) {
+        Unexposed::ConfigFile { path, body } => match std::fs::write(path, body) {
             Ok(()) => {
                 ui.log(&format!(
-                    "{DATA_API}put supabase/config.toml back, since the purge did not apply"
+                    "{DATA_API}put {} back, since the purge did not apply",
+                    filename(path)
                 ));
 
-                "supabase/config.toml lists"
+                format!("{} lists", filename(path))
             }
             Err(cause) => {
                 ui.error(&format!(
-                    "{DATA_API}could not put supabase/config.toml back:\n    {cause}\n  add \"{SCHEMA}\" to [api].schemas again by hand."
+                    "{DATA_API}could not put {} back:\n    {cause}\n  add \"{SCHEMA}\" to {} again by hand.",filename(path), schemas_key(path)
                 ));
 
                 return;
@@ -1215,7 +1235,7 @@ fn schema_present(read: &dyn Applier) -> Result<bool> {
 
 fn read_config(path: &Path) -> std::result::Result<String, String> {
     std::fs::read_to_string(path)
-        .map_err(|cause| format!("could not read supabase/config.toml: {cause}"))
+        .map_err(|cause| format!("could not read {}: {cause}", filename(path)))
 }
 
 /// The Management API line for the removal, `removal` naming it as planned
@@ -1224,10 +1244,12 @@ fn removed_line(removal: &str) -> String {
     format!("{DATA_API}{removal} {SCHEMA} from the exposed schemas")
 }
 
-/// The `supabase/config.toml` line for the removal, `removal` naming it as
+/// The Supabase config line for the removal, `removal` naming it as
 /// planned or as done.
-fn config_removed_line(removal: &str) -> String {
-    format!("{DATA_API}{removal} \"{SCHEMA}\" from [api].schemas in supabase/config.toml")
+fn config_removed_line(path: &Path, removal: &str) -> String {
+    let file = filename(path);
+    let key = schemas_key(path);
+    format!("{DATA_API}{removal} \"{SCHEMA}\" from {key} in {file}")
 }
 
 /// Write `sql` as the next migration, named past every version the project
@@ -2558,7 +2580,7 @@ mod tests {
             &Env::default(),
             &read_port(),
             &delivery,
-            &Exposure::ConfigToml(&paths.config_toml),
+            &Exposure::ConfigFile(&paths.config_file),
             &mut ui,
         );
         let name = "20231114221320_kizunasync_deprovision.sql";
@@ -2626,7 +2648,7 @@ mod tests {
             &Env::default(),
             &read_port(),
             &delivery,
-            &Exposure::ConfigToml(&paths.config_toml),
+            &Exposure::ConfigFile(&paths.config_file),
             &mut ui,
         );
 
@@ -3357,7 +3379,7 @@ mod tests {
     fn exposing_project(config: &str) -> (tempfile::TempDir, ProjectPaths) {
         let project = cli_project();
         let paths = ProjectPaths::rooted_at(project.path().to_path_buf());
-        std::fs::write(&paths.config_toml, config).unwrap();
+        std::fs::write(&paths.config_file, config).unwrap();
 
         (project, paths)
     }
@@ -3413,7 +3435,7 @@ mod tests {
             &Env::default(),
             read,
             &delivery,
-            &Exposure::ConfigToml(&paths.config_toml),
+            &Exposure::ConfigFile(&paths.config_file),
             &mut ui,
         );
 
@@ -3446,7 +3468,7 @@ mod tests {
     #[test]
     fn a_local_purge_takes_the_schema_out_of_config_toml_before_the_push() {
         let (_project, paths) = exposing_project(EXPOSING);
-        let cli = RecordingCli::new().snapshotting(&paths.config_toml);
+        let cli = RecordingCli::new().snapshotting(&paths.config_file);
         let (code, capture) = purge_by_migration(&paths, &purge_flags(), &cli);
         let stderr = capture.stderr();
         let unexposed = "project_id = \"x\"\n\n[api]\nschemas = [\"public\", \"graphql_public\"]\n";
@@ -3454,7 +3476,7 @@ mod tests {
         assert_eq!(code, OK, "{stderr}");
         assert_eq!(*cli.snapshots.borrow(), [unexposed]);
         assert_eq!(
-            std::fs::read_to_string(&paths.config_toml).unwrap(),
+            std::fs::read_to_string(&paths.config_file).unwrap(),
             unexposed
         );
         assert!(
@@ -3474,12 +3496,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_push_restores_the_selected_jsonc_and_never_writes_to_toml() {
+        let (project, original) = exposing_project(EXPOSING);
+        let file = original.supabase_dir.join("config.jsonc");
+        let body =
+            "{\r\n  \"api\":{\"schemas\":[\"public\", /* keep, */ \"kizunasync\",]},\r\n}\r\n";
+        std::fs::write(&file, body).unwrap();
+        let paths = ProjectPaths::rooted_at(project.path().to_path_buf());
+        let cli = failing_push().snapshotting(&file);
+        let (code, capture) =
+            purge_by_migration_over(&paths, &purge_flags(), &cli, &schema_present("t"));
+
+        assert_eq!(code, FAILURE, "{}", capture.stderr());
+        assert!(!cli.snapshots.borrow()[0].contains("kizunasync"));
+        assert!(cli.snapshots.borrow()[0].contains("/* keep, */"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), body);
+        assert_eq!(
+            std::fs::read_to_string(original.config_file).unwrap(),
+            EXPOSING
+        );
+        assert!(capture.stderr().contains("put supabase/config.jsonc back"));
+        assert!(!capture.stderr().contains("config.toml"));
+    }
+
     /// A push that fails after the surgery puts the file back byte for byte,
     /// and says the migration it left drops the schema the file lists again.
     #[test]
     fn a_failed_push_puts_config_toml_back() {
         let (_project, paths) = exposing_project(EXPOSING);
-        let cli = failing_push().snapshotting(&paths.config_toml);
+        let cli = failing_push().snapshotting(&paths.config_file);
         let (code, capture) =
             purge_by_migration_over(&paths, &purge_flags(), &cli, &schema_present("t"));
         let stderr = capture.stderr();
@@ -3487,7 +3533,7 @@ mod tests {
         assert_eq!(code, FAILURE, "{stderr}");
         assert!(!cli.snapshots.borrow()[0].contains("kizunasync"));
         assert_eq!(
-            std::fs::read_to_string(&paths.config_toml).unwrap(),
+            std::fs::read_to_string(&paths.config_file).unwrap(),
             EXPOSING
         );
         assert!(
@@ -3526,7 +3572,7 @@ mod tests {
 
             assert_eq!(code, FAILURE, "{unreadable}: {stderr}");
             assert!(
-                !std::fs::read_to_string(&paths.config_toml)
+                !std::fs::read_to_string(&paths.config_file)
                     .unwrap()
                     .contains("kizunasync"),
                 "{stderr}"
@@ -3565,7 +3611,7 @@ mod tests {
 
             assert_eq!(code, FAILURE, "{stderr}");
             assert!(
-                !std::fs::read_to_string(&paths.config_toml)
+                !std::fs::read_to_string(&paths.config_file)
                     .unwrap()
                     .contains("kizunasync"),
                 "{stderr}"
@@ -3579,7 +3625,7 @@ mod tests {
     #[test]
     fn a_purge_that_warns_never_edits_config_toml() {
         let (_project, paths) = exposing_project(EXPOSING);
-        let cli = RecordingCli::new().snapshotting(&paths.config_toml);
+        let cli = RecordingCli::new().snapshotting(&paths.config_file);
         let direct = DirectConnection {
             url: "postgres://postgres.abcdefghijklmnopqrst:pw@aws-0-eu-central-1.pooler.supabase.com:5432/postgres".to_owned(),
             push: PushTarget::Linked,
@@ -3607,7 +3653,7 @@ mod tests {
         assert_eq!(code, OK, "{stderr}");
         assert_eq!(*cli.snapshots.borrow(), [EXPOSING]);
         assert_eq!(
-            std::fs::read_to_string(&paths.config_toml).unwrap(),
+            std::fs::read_to_string(&paths.config_file).unwrap(),
             EXPOSING
         );
         assert_eq!(stderr.matches(BY_HAND).count(), 1, "{stderr}");
@@ -3631,7 +3677,7 @@ mod tests {
 
             assert_eq!(code, OK, "{flags:?}: {}", capture.stderr());
             assert_eq!(
-                std::fs::read_to_string(&paths.config_toml).unwrap(),
+                std::fs::read_to_string(&paths.config_file).unwrap(),
                 EXPOSING,
                 "{flags:?}"
             );
@@ -3653,7 +3699,7 @@ mod tests {
         let stderr = capture.stderr();
 
         assert_eq!(code, UNUSABLE, "{stderr}");
-        assert_eq!(std::fs::read_to_string(&paths.config_toml).unwrap(), only);
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), only);
         assert!(cli.pushes.borrow().is_empty());
         assert!(
             stderr.contains("kizunasync is the only entry in [api].schemas"),
@@ -3671,7 +3717,7 @@ mod tests {
         let stderr = capture.stderr();
 
         assert_eq!(code, OK, "{stderr}");
-        assert_eq!(std::fs::read_to_string(&paths.config_toml).unwrap(), broken);
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), broken);
         assert!(
             stderr.contains("  Data API:         supabase/config.toml does not parse"),
             "{stderr}"
@@ -3735,7 +3781,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let bare = ProjectPaths::rooted_at(empty.path().to_path_buf());
         let local_pooler = "postgres://postgres.pooler-dev:postgres@127.0.0.1:54329/postgres";
-        let config = ExposureTarget::ConfigToml;
+        let config = ExposureTarget::ConfigFile;
         assert_targets(vec![
             (
                 connection(PushTarget::Local),

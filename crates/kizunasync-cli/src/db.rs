@@ -4,7 +4,7 @@
 //! Connection resolution order (`resolve_db_url`): the `--db-url` flag, then
 //! [`URL_KEYS`] from the process environment, the same keys from the project's
 //! `.env` files, then a local fallback parsed from the project's
-//! `supabase/config.toml` (`[db] port`, defaulting to Supabase's documented
+//! the active Supabase config (`db.port`, defaulting to Supabase's documented
 //! 54322 when the key is absent): a plain file read, never a CLI spawn. The
 //! process environment always outranks a file, so an explicit shell export is
 //! never shadowed by a checked-in default. Every URL handed back for logging
@@ -47,7 +47,7 @@ pub enum DbUrlSource {
     DotenvDatabaseUrl(&'static str),
     /// `POSTGRES_URL`, in the named `.env` file.
     DotenvPostgresUrl(&'static str),
-    /// The project's `supabase/config.toml` `[db] port`.
+    /// The project’s local Supabase database port.
     LocalConfig,
 }
 
@@ -64,7 +64,7 @@ impl DbUrlSource {
             }
             Self::EnvDatabaseUrl | Self::DotenvDatabaseUrl(_) => "DATABASE_URL",
             Self::EnvPostgresUrl | Self::DotenvPostgresUrl(_) => "POSTGRES_URL",
-            Self::LocalConfig => "supabase/config.toml",
+            Self::LocalConfig => "local Supabase config",
         }
     }
 
@@ -162,7 +162,7 @@ impl fmt::Debug for ResolvedDbUrl {
     }
 }
 
-/// Supabase's documented default local Postgres port (used when config.toml
+/// Supabase's documented default local Postgres port (used when the config
 /// exists but its `[db]` section omits `port`, or the file does not parse).
 const LOCAL_DEFAULT_PORT: u16 = 54322;
 
@@ -202,9 +202,8 @@ pub fn resolve_db_url(
         }
     }
 
-    if paths.config_toml.exists() {
-        let port = std::fs::read_to_string(&paths.config_toml)
-            .map_or(LOCAL_DEFAULT_PORT, |text| parse_config_toml_port(&text));
+    if paths.config_file.exists() {
+        let port = config_port(paths)?;
 
         return Ok(ResolvedDbUrl {
             url: format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres"),
@@ -213,7 +212,7 @@ pub fn resolve_db_url(
     }
 
     Err(Error::Db(resolution_error(
-        &paths.config_toml.display().to_string(),
+        &paths.config_file.display().to_string(),
     )))
 }
 
@@ -227,12 +226,28 @@ fn resolution_error(config_path: &str) -> String {
          \x20   2. the environment variables {keys}: not set\n\
          \x20   3. the same keys in {files}: not set\n\
          \x20   4. {config_path}: not found\n\
-         \x20 Set one of the above, or run this from a directory with a supabase/config.toml.\n\
+         \x20 Set one of the above, or run this from a project with supabase/config.json, config.jsonc or config.toml.\n\
          \x20 For a hosted project, use the session pooler URL (not the transport pooler on 6543,\n\
          \x20 and not the IPv6 direct host):\n\
          \x20   postgres://postgres.<project-ref>:[PASSWORD]@aws-<region>.pooler.supabase.com:5432/postgres\n\
          \x20 Hosted URLs always connect over TLS: the CLI refuses sslmode=disable and sslmode=allow to remote hosts."
     )
+}
+
+pub(crate) fn config_port(paths: &ProjectPaths) -> Result<u16> {
+    use crate::supabase_config::{filename, is_json, parse_file};
+
+    let path = &paths.config_file;
+    let body = std::fs::read_to_string(path);
+    if !is_json(path) {
+        return Ok(body.map_or(LOCAL_DEFAULT_PORT, |text| parse_config_toml_port(&text)));
+    }
+    let name = filename(path);
+    let body = body.map_err(|err| Error::Db(format!("could not read {name}: {err}")))?;
+    let config = parse_file(path, &body)
+        .map_err(|err| Error::Db(format!("{name} does not parse ({err})")))?;
+
+    Ok(config.db.port.unwrap_or(LOCAL_DEFAULT_PORT))
 }
 
 /// The `[db]` section's `port` from a `supabase/config.toml` body, or
@@ -925,6 +940,27 @@ mod tests {
 
         assert_eq!(resolved.url, "from-env-local");
         assert_eq!(resolved.source.to_string(), "DATABASE_URL from .env.local");
+    }
+
+    #[test]
+    fn json_ports_override_toml_and_invalid_ports_cannot_redirect_to_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("supabase");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("config.toml"), "[db]\nport = 55432\n").unwrap();
+        let json = root.join("config.json");
+        std::fs::write(&json, r#"{"api":{"port":5000},"db":{"port":51000}}"#).unwrap();
+        let paths = project_at(dir.path());
+        let resolve = || resolve_db_url(None, &Env::default(), &EnvFileValues::default(), &paths);
+
+        assert_eq!(
+            resolve().unwrap().url,
+            "postgresql://postgres:postgres@127.0.0.1:51000/postgres"
+        );
+        std::fs::write(&json, r#"{"db":{"port":0}}"#).unwrap();
+        assert!(resolve().is_err());
+        std::fs::write(&json, "{}").unwrap();
+        assert_eq!(config_port(&paths).unwrap(), LOCAL_DEFAULT_PORT);
     }
 
     #[test]
