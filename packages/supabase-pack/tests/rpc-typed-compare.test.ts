@@ -14,9 +14,10 @@
  * is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
 
 const STORED_AT = '2026-01-01T00:00:00+00:00'
 const SAME_INSTANT_ELSEWHERE = '2026-01-01T02:00:00+02:00'
@@ -26,27 +27,11 @@ const JOURNAL_TABLE = '_typed_compare_journal'
 
 const { db, reachable } = await connectOrSkip('rpc-typed-compare')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Types
 
-/** Rollback sentinel: aborts db.begin() so the case leaves the DB untouched. */
-class Rollback extends Error {}
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
-
 type TColumns = Record<string, unknown>
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: TColumns | null
-}
 
 interface ITodoFixture {
   actor: string
@@ -70,11 +55,6 @@ const update = (pk: string, columns: TColumns, precondition?: TColumns): TColumn
   ...(precondition === undefined ? {} : { precondition }),
 })
 
-async function becomeActor(tx: SQL, actor: string): Promise<void> {
-  await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: actor, role: 'authenticated' })}, true)`
-  await tx`set local role authenticated`
-}
-
 async function push(tx: SQL, mutations: TColumns[]): Promise<IVerdict[]> {
   const batch = { atomic: false, mutations }
   const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
@@ -87,33 +67,19 @@ async function push(tx: SQL, mutations: TColumns[]): Promise<IVerdict[]> {
  * a rolled-back transaction. `body` starts as the table owner.
  */
 async function inTodoTxn<T>(body: (tx: SQL, fx: ITodoFixture) => Promise<T>): Promise<T> {
-  let out: T | undefined
+  return inRolledBackTxn(db!, async (tx) => {
+    const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const [todo] = await tx`
+      insert into public.todos (id, user_id, title, created_at)
+      values (gen_random_uuid(), ${actor.id}, 'typed', ${STORED_AT}::timestamptz)
+      returning id`
+    const [sibling] = await tx`
+      insert into public.todos (id, user_id, title, created_at)
+      values (gen_random_uuid(), ${actor.id}, 'sibling', ${STORED_AT}::timestamptz)
+      returning id`
 
-  try {
-    await db!.begin(async (tx) => {
-      const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, created_at)
-        values (gen_random_uuid(), ${actor.id}, 'typed', ${STORED_AT}::timestamptz)
-        returning id`
-      const [sibling] = await tx`
-        insert into public.todos (id, user_id, title, created_at)
-        values (gen_random_uuid(), ${actor.id}, 'sibling', ${STORED_AT}::timestamptz)
-        returning id`
-
-      out = await body(tx as unknown as SQL, { actor: actor.id as string, todo: todo.id as string, sibling: sibling.id as string })
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (out === undefined) {
-    throw new Error('rpc-typed-compare: no result captured from the transaction')
-  }
-  return out
+    return body(tx, { actor: actor.id as string, todo: todo.id as string, sibling: sibling.id as string })
+  })
 }
 
 async function readTodo(tx: SQL, pk: string): Promise<TColumns | null> {
@@ -141,7 +107,7 @@ async function hideColumn(tx: SQL, hidden: string): Promise<void> {
 describe.skipIf(!reachable)('a precondition compares through the column type', () => {
   test('a precondition written in another rendering of the stored values holds', async () => {
     const { verdicts, row } = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
       const pushed = await push(tx, [
         update(fx.todo, { title: 'renamed' }, { created_at: SAME_INSTANT_ELSEWHERE, user_id: fx.actor.toUpperCase() }),
       ])
@@ -155,7 +121,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
 
   test('a precondition naming another instant still answers PRECONDITION', async () => {
     const { verdicts, row } = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
       const pushed = await push(tx, [update(fx.todo, { title: 'renamed' }, { created_at: ANOTHER_INSTANT })])
 
       return { verdicts: pushed, row: await readTodo(tx, fx.todo) }
@@ -168,7 +134,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
 
   test('a precondition key that names no column of the table answers PRECONDITION, whatever its value', async () => {
     const verdicts = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
 
       return push(tx, [
         update(fx.todo, { title: 'renamed' }, { no_such_column: null }),
@@ -182,7 +148,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
   test('a precondition on a column the caller may not read answers PRECONDITION even when it names the stored value', async () => {
     const verdicts = await inTodoTxn(async (tx, fx) => {
       await hideColumn(tx, 'likes')
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
 
       return push(tx, [update(fx.todo, { title: 'renamed' }, { likes: 0 })])
     })
@@ -193,7 +159,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
 
   test('a precondition value the column type refuses is CONSTRAINT, and the sibling mutation still applies', async () => {
     const { verdicts, row, sibling } = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
       const pushed = await push(tx, [
         update(fx.todo, { title: 'renamed' }, { likes: 'not a number' }),
         update(fx.sibling, { done: true }),
@@ -213,7 +179,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
 
   test('a delete whose precondition is written in another rendering applies', async () => {
     const { verdicts, row } = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
       const pushed = await push(tx, [
         {
           mutation_id: crypto.randomUUID(),
@@ -234,7 +200,7 @@ describe.skipIf(!reachable)('a precondition compares through the column type', (
 
   test('a delete whose precondition names another instant answers PRECONDITION and the row survives', async () => {
     const { verdicts, row } = await inTodoTxn(async (tx, fx) => {
-      await becomeActor(tx, fx.actor)
+      await actAs(tx, fx.actor)
       const pushed = await push(tx, [
         { mutation_id: crypto.randomUUID(), table: 'todos', pk: fx.todo, op: 'delete', columns: {}, precondition: { created_at: ANOTHER_INSTANT } },
       ])
@@ -294,8 +260,7 @@ async function withJournalRow<T>(body: (conn: TConn, fx: { owner: string; pk: st
 /** Pushes one update as the owner and reads the journal and the queued changes before the transaction rolls back. */
 async function pushJournaled(conn: TConn, fx: { owner: string; pk: string }, columns: TColumns): Promise<{ verdict: IVerdict | undefined; journal: IJournalRow[]; queued: number }> {
   await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: fx.owner, role: 'authenticated' })}, true)`
-  await conn`set local role authenticated`
+  await actAs(conn, fx.owner)
   const batch = { atomic: false, mutations: [{ mutation_id: crypto.randomUUID(), table: JOURNAL_TABLE, pk: fx.pk, op: 'update', columns }] }
   const [row] = await conn`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 

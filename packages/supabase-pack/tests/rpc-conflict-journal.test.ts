@@ -8,25 +8,14 @@
  * loudly when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-conflict-journal')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-}
+closeAfterAll(db)
 
 interface IJournalRow {
   column_name: string
@@ -42,10 +31,7 @@ async function pushUpdate(
   pk: string,
   columns: Record<string, unknown>,
 ): Promise<{ resp: Record<string, unknown>; verdict: IVerdict }> {
-  const claims = JSON.stringify({ sub: actorId, role: 'authenticated' })
-
-  await tx`select set_config('request.jwt.claims', ${claims}, true)`
-  await tx`set local role authenticated`
+  await actAs(tx, actorId)
   const mutationId = crypto.randomUUID()
   const batch = {
     atomic: false,
@@ -88,30 +74,22 @@ async function journalFor(tx: SQL, pk: string): Promise<IJournalRow[]> {
 
 describe.skipIf(!reachable)('kizunasync._conflict_journal (opt-in, D-conflict-journal-visibility on pull)', () => {
   test('default off: a same-column overwrite is not journalled', async () => {
-    let rows: IJournalRow[] | undefined
-
-    try {
-      await db!.begin(async (tx) => {
-        const [actor] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const [todo] = await tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${actor.id}, 'original', false)
-          returning id`
-        const { verdict } = await pushUpdate(tx as unknown as SQL, actor.id, todo.id, {
-          title: 'overwritten',
-        })
-
-        expect(verdict.verdict).toBe('applied')
-        rows = await journalFor(tx as unknown as SQL, todo.id)
-
-        throw new Rollback()
+    const rows = await inRolledBackTxn(db!, async (tx) => {
+      const [actor] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+      const [todo] = await tx`
+        insert into public.todos (id, user_id, title, done)
+        values (gen_random_uuid(), ${actor.id}, 'original', false)
+        returning id`
+      const { verdict } = await pushUpdate(tx, actor.id, todo.id, {
+        title: 'overwritten',
       })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
+
+      expect(verdict.verdict).toBe('applied')
+
+      return journalFor(tx, todo.id)
+    })
+
     expect(rows).toEqual([])
   })
 
@@ -179,63 +157,46 @@ describe.skipIf(!reachable)('kizunasync._conflict_journal (opt-in, D-conflict-jo
   })
 
   test('opt-in: an equal-value update is not an overwrite', async () => {
-    let rows: IJournalRow[] | undefined
-
-    try {
-      await db!.begin(async (tx) => {
-        await tx`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
-        const [actor] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const [todo] = await tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${actor.id}, 'same', false)
-          returning id`
-        const { verdict } = await pushUpdate(tx as unknown as SQL, actor.id, todo.id, {
-          title: 'same',
-        })
-
-        expect(verdict.verdict).toBe('applied')
-        rows = await journalFor(tx as unknown as SQL, todo.id)
-
-        throw new Rollback()
+    const rows = await inRolledBackTxn(db!, async (tx) => {
+      await tx`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
+      const [actor] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+      const [todo] = await tx`
+        insert into public.todos (id, user_id, title, done)
+        values (gen_random_uuid(), ${actor.id}, 'same', false)
+        returning id`
+      const { verdict } = await pushUpdate(tx, actor.id, todo.id, {
+        title: 'same',
       })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
+
+      expect(verdict.verdict).toBe('applied')
+
+      return journalFor(tx, todo.id)
+    })
+
     expect(rows).toEqual([])
   })
 
   test('opt-in: a rejected write does not journal', async () => {
-    let captured: { verdict: IVerdict; rows: IJournalRow[] } | undefined
-
-    try {
-      await db!.begin(async (tx) => {
-        await tx`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
-        const [actor] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const [owner] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id`
-        const [todo] = await tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${owner.id}, 'owned', false)
-          returning id`
-        const { verdict } = await pushUpdate(tx as unknown as SQL, actor.id, todo.id, {
-          title: 'stolen',
-        })
-
-        captured = { verdict, rows: await journalFor(tx as unknown as SQL, todo.id) }
-
-        throw new Rollback()
+    const captured = await inRolledBackTxn(db!, async (tx) => {
+      await tx`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
+      const [actor] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+      const [owner] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id`
+      const [todo] = await tx`
+        insert into public.todos (id, user_id, title, done)
+        values (gen_random_uuid(), ${owner.id}, 'owned', false)
+        returning id`
+      const { verdict } = await pushUpdate(tx, actor.id, todo.id, {
+        title: 'stolen',
       })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
-    expect(captured?.verdict.verdict).toBe('rejected')
-    expect(captured?.verdict.reason).toBe('RLS_DENIED')
-    expect(captured?.rows).toEqual([])
+
+      return { verdict, rows: await journalFor(tx, todo.id) }
+    })
+
+    expect(captured.verdict.verdict).toBe('rejected')
+    expect(captured.verdict.reason).toBe('RLS_DENIED')
+    expect(captured.rows).toEqual([])
   })
 })

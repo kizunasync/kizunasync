@@ -9,22 +9,15 @@
  * untouched. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('realtime-doorbell')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-/** Thrown to abort `db.begin()` so the transaction never commits. */
-// MARK: - Rollback sentinel
-class Rollback extends Error {}
+closeAfterAll(db)
 
 /**
  * Update a todo the actor owns, as that actor under a real JWT and the
@@ -35,54 +28,37 @@ class Rollback extends Error {}
  * rolled-back txn.
  */
 async function ringDeltaAfterOwnUpdate(conn: SQL): Promise<number> {
-  let delta: number | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    // The fixture insert skips the capture triggers, so the update below is the first write of this transaction to ring kizunasync:todos.
+    await tx`set local session_replication_role = replica`
+    const [todo] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${actor.id}, 'doorbell row', false)
+      returning id`
 
-      // The fixture insert skips the capture triggers, so the update below is the first write of this transaction to ring kizunasync:todos.
-      await tx`set local session_replication_role = replica`
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${actor.id}, 'doorbell row', false)
-        returning id`
+    await tx`set local session_replication_role = origin`
+    const doorbells = tx`
+      select count(*)::int as n
+      from realtime.messages
+      where topic = 'kizunasync:todos' and extension = 'broadcast' and event = 'changed'`
+    const [before] = await doorbells
 
-      await tx`set local session_replication_role = origin`
-      const doorbells = tx`
-        select count(*)::int as n
-        from realtime.messages
-        where topic = 'kizunasync:todos' and extension = 'broadcast' and event = 'changed'`
-      const [before] = await doorbells
+    // Become the actor: request JWT claims populate auth.uid(), then drop to the authenticated role so the AFTER-UPDATE tracker emits the doorbell under the same RLS the real client hits.
+    await actAs(tx, actor.id as string)
 
-      // Become the actor: request JWT claims populate auth.uid(), then drop to the authenticated role so the AFTER-UPDATE tracker emits the doorbell under the same RLS the real client hits.
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
+    await tx`update public.todos set done = true where id = ${todo.id}::uuid`
 
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
+    await tx`reset role`
+    const [after] = await tx`
+      select count(*)::int as n
+      from realtime.messages
+      where topic = 'kizunasync:todos' and extension = 'broadcast' and event = 'changed'`
 
-      await tx`update public.todos set done = true where id = ${todo.id}::uuid`
-
-      await tx`reset role`
-      const [after] = await tx`
-        select count(*)::int as n
-        from realtime.messages
-        where topic = 'kizunasync:todos' and extension = 'broadcast' and event = 'changed'`
-
-      delta = after.n - before.n
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (delta === undefined) {
-    throw new Error('no doorbell delta captured')
-  }
-  return delta
+    return after.n - before.n
+  })
 }
 
 describe.skipIf(!reachable)('the realtime doorbell rings on an owned write', () => {
@@ -109,13 +85,11 @@ describe.skipIf(!reachable)('the realtime doorbell rings on an owned write', () 
     let insertDenied = false
 
     try {
-      await conn.begin(async (tx) => {
+      await inRolledBackTxn(conn, async (tx) => {
         const [actor] = await tx`
           insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const jwt = JSON.stringify({ sub: actor.id, role: 'authenticated' })
 
-        await tx`select set_config('request.jwt.claims', ${jwt}, true)`
-        await tx`set local role authenticated`
+        await actAs(tx, actor.id as string)
 
         try {
           await tx`
@@ -124,13 +98,10 @@ describe.skipIf(!reachable)('the realtime doorbell rings on an owned write', () 
         } catch {
           insertDenied = true
         }
-        // Always abort: a policy regression must not commit the probe INSERT.
-        throw new Rollback()
+        return true
       })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        insertDenied = true
-      }
+    } catch {
+      insertDenied = true
     }
     expect(insertDenied).toBe(true)
   })
@@ -150,27 +121,6 @@ async function countDoorbells(tx: SQL, topic: string): Promise<number> {
     where topic = ${topic} and extension = 'broadcast' and event = 'changed'`
 
   return (row as { n: number }).n
-}
-
-/** Runs `body` in a transaction that always rolls back, and returns what it captured. */
-async function inRolledBackTxn<T>(conn: SQL, body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await conn.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
 }
 
 describe.skipIf(!reachable)('a transaction rings each topic once', () => {
@@ -214,10 +164,8 @@ describe.skipIf(!reachable)('a transaction rings each topic once', () => {
       const [actor] = await tx`
         insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
       const before = await countDoorbells(tx, 'kizunasync:clients')
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
 
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
+      await actAs(tx, actor.id as string)
       await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10, ${crypto.randomUUID()}::uuid)`
       await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10, ${crypto.randomUUID()}::uuid)`
       await tx`reset role`

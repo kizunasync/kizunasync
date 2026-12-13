@@ -4,29 +4,15 @@
  * so the DB is untouched. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('rpc-verdict')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-/** Thrown to abort `db.begin()` so the transaction never commits. */
-// MARK: - Rollback sentinel
-class Rollback extends Error {}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: unknown
-}
+closeAfterAll(db)
 
 type TOwnerKind = 'self' | 'anon' | 'registered'
 
@@ -63,61 +49,44 @@ async function provisionStrictTable(tx: SQL): Promise<void> {
 async function pushUpdateToHiddenRow(
   conn: SQL,
 ): Promise<{ verdict: IVerdict; rowSurvived: boolean }> {
-  let out: { verdict: IVerdict; rowSurvived: boolean } | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    await provisionStrictTable(tx)
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const [owner] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const pk = crypto.randomUUID()
 
-  try {
-    await conn.begin(async (tx) => {
-      await provisionStrictTable(tx as unknown as SQL)
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const [owner] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const pk = crypto.randomUUID()
+    await tx.unsafe(
+      `insert into public.${STRICT_TABLE} (id, user_id, title) values ($1, $2, $3)`,
+      [pk, owner.id as string, 'hidden row'],
+    )
 
-      await tx.unsafe(
-        `insert into public.${STRICT_TABLE} (id, user_id, title) values ($1, $2, $3)`,
-        [pk, owner.id as string, 'hidden row'],
-      )
+    await actAs(tx, actor.id as string)
 
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: STRICT_TABLE,
-            pk,
-            op: 'update',
-            columns: { title: 'hijacked' },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
-
-      await tx`reset role`
-      const [survival] = await tx.unsafe(
-        `select count(*)::int as n from public.${STRICT_TABLE} where id = $1 and title = 'hidden row'`,
-        [pk],
-      )
-
-      out = { verdict, rowSurvived: (survival.n as number) > 0 }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+    const batch = {
+      atomic: false,
+      mutations: [
+        {
+          mutation_id: crypto.randomUUID(),
+          table: STRICT_TABLE,
+          pk,
+          op: 'update',
+          columns: { title: 'hijacked' },
+        },
+      ],
     }
-  }
-  if (out === undefined) {
-    throw new Error('no verdict captured')
-  }
-  return out
+    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+    const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
+
+    await tx`reset role`
+    const [survival] = await tx.unsafe(
+      `select count(*)::int as n from public.${STRICT_TABLE} where id = $1 and title = 'hidden row'`,
+      [pk],
+    )
+
+    return { verdict, rowSurvived: (survival.n as number) > 0 }
+  })
 }
 
 /**
@@ -128,67 +97,50 @@ async function pushUpdate(
   conn: SQL,
   ownerKind: TOwnerKind,
 ): Promise<{ verdict: IVerdict; rowSurvived: boolean }> {
-  let out: { verdict: IVerdict; rowSurvived: boolean } | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    let ownerId = actor.id
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      let ownerId = actor.id
-
-      if (ownerKind !== 'self') {
-        const [owner] = await tx`
-          insert into auth.users (id, is_anonymous)
-          values (gen_random_uuid(), ${ownerKind === 'anon'})
-          returning id`
-
-        ownerId = owner.id
-      }
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${ownerId}, 'shared row', false)
+    if (ownerKind !== 'self') {
+      const [owner] = await tx`
+        insert into auth.users (id, is_anonymous)
+        values (gen_random_uuid(), ${ownerKind === 'anon'})
         returning id`
 
-      // Become the actor: populate auth.uid() via the request JWT claims, then drop to the authenticated role so RLS applies to the gate's trial write.
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      // Pass the batch as an OBJECT: Bun.sql encodes it as a json param, so `::jsonb` yields a real object. A JSON string would cast to a jsonb string scalar (double-encoded) and the gate would see zero mutations.
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: todo.id,
-            op: 'update',
-            columns: { done: true },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
-
-      // Read the row back as the table owner, outside the authenticated RLS role, so the check measures the ROW's survival rather than what the denied actor may see.
-      await tx`reset role`
-      const [survival] =
-        await tx`select count(*)::int as n from public.todos where id = ${todo.id}::uuid`
-
-      out = { verdict, rowSurvived: survival.n > 0 }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+      ownerId = owner.id
     }
-  }
-  if (out === undefined) {
-    throw new Error('no verdict captured')
-  }
-  return out
+    const [todo] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${ownerId}, 'shared row', false)
+      returning id`
+
+    // Become the actor: populate auth.uid() via the request JWT claims, then drop to the authenticated role so RLS applies to the gate's trial write.
+    await actAs(tx, actor.id as string)
+
+    // Pass the batch as an OBJECT: Bun.sql encodes it as a json param, so `::jsonb` yields a real object. A JSON string would cast to a jsonb string scalar (double-encoded) and the gate would see zero mutations.
+    const batch = {
+      atomic: false,
+      mutations: [
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: todo.id,
+          op: 'update',
+          columns: { done: true },
+        },
+      ],
+    }
+    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+    const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
+
+    // Read the row back as the table owner, outside the authenticated RLS role, so the check measures the ROW's survival rather than what the denied actor may see.
+    await tx`reset role`
+    const [survival] =
+      await tx`select count(*)::int as n from public.todos where id = ${todo.id}::uuid`
+
+    return { verdict, rowSurvived: survival.n > 0 }
+  })
 }
 
 interface IOffenderBatch {
@@ -245,74 +197,57 @@ const BARE_RAISE: IOffenderCase = {
  * in Postgres, so it reverts along with everything else, leaving no trace.
  */
 async function pushOffenderBatch(conn: SQL, offenderCase: IOffenderCase): Promise<IOffenderBatch> {
-  let out: IOffenderBatch | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    await offenderCase.prepare(tx)
 
-      await offenderCase.prepare(tx as unknown as SQL)
+    const [offender] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${actor.id}, 'ok for now', false)
+      returning id`
+    const [sibling] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${actor.id}, 'sibling row', false)
+      returning id`
 
-      const [offender] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${actor.id}, 'ok for now', false)
-        returning id`
-      const [sibling] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${actor.id}, 'sibling row', false)
-        returning id`
+    await actAs(tx, actor.id as string)
 
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: offender.id,
-            op: 'update',
-            columns: offenderCase.offenderColumns,
-          },
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: sibling.id,
-            op: 'update',
-            columns: { done: true },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdicts = (row.resp as { verdicts: IVerdict[] }).verdicts
-
-      await tx`reset role`
-      const [offenderRow] = await tx`select title, likes from public.todos where id = ${offender.id}::uuid`
-      const [siblingRow] = await tx`select done from public.todos where id = ${sibling.id}::uuid`
-
-      out = {
-        verdicts,
-        offenderId: offender.id as string,
-        offenderTitle: offenderRow.title as string,
-        offenderLikes: offenderRow.likes as number,
-        siblingDone: siblingRow.done as boolean,
-      }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+    const batch = {
+      atomic: false,
+      mutations: [
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: offender.id,
+          op: 'update',
+          columns: offenderCase.offenderColumns,
+        },
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: sibling.id,
+          op: 'update',
+          columns: { done: true },
+        },
+      ],
     }
-  }
-  if (out === undefined) {
-    throw new Error('no verdicts captured')
-  }
-  return out
+    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+    const verdicts = (row.resp as { verdicts: IVerdict[] }).verdicts
+
+    await tx`reset role`
+    const [offenderRow] = await tx`select title, likes from public.todos where id = ${offender.id}::uuid`
+    const [siblingRow] = await tx`select done from public.todos where id = ${sibling.id}::uuid`
+
+    return {
+      verdicts,
+      offenderId: offender.id as string,
+      offenderTitle: offenderRow.title as string,
+      offenderLikes: offenderRow.likes as number,
+      siblingDone: siblingRow.done as boolean,
+    }
+  })
 }
 
 /** The rejection every offender case shares: CONSTRAINT with the pre-image, the offender untouched, the sibling applied. */

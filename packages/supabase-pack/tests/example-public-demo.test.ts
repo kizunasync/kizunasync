@@ -33,11 +33,12 @@
  * truncates. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { becomeUser, closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 const MARY_ID = '11111111-1111-4111-8111-111111111111'
 
@@ -61,14 +62,7 @@ const FIXTURE_SQL = readFileSync(
 
 const { db, reachable } = await connectOrSkip('example-public-demo')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-/** Rollback sentinel: thrown to abort db.begin() so the txn never commits. */
-class Rollback extends Error {}
+closeAfterAll(db)
 
 interface IPublicDemoTxn {
   tx: SQL
@@ -118,95 +112,78 @@ interface IPublicDemoTxn {
 type TRejection = { sqlstate: string; message: string } | null
 
 async function inTxn<T>(conn: SQL, fn: (ctx: IPublicDemoTxn) => Promise<T>): Promise<T> {
-  let out: T | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    // The hardening file flips the todos bucket private rather than deleting its row (Supabase guards direct deletes on Storage tables); seed it the way 0002 does so the flip has a deterministic row to act on even when 0002's own insert has not landed on this connection.
+    await tx`
+      insert into storage.buckets (id, name, public)
+      values ('todos', 'todos', true)
+      on conflict (id) do nothing`
+    await tx.unsafe(FIXTURE_SQL)
 
-  try {
-    await conn.begin(async (tx) => {
-      // The hardening file flips the todos bucket private rather than deleting its row (Supabase guards direct deletes on Storage tables); seed it the way 0002 does so the flip has a deterministic row to act on even when 0002's own insert has not landed on this connection.
-      await tx`
-        insert into storage.buckets (id, name, public)
-        values ('todos', 'todos', true)
-        on conflict (id) do nothing`
-      await tx.unsafe(FIXTURE_SQL)
+    const mint = async (anonymous: boolean, age?: string): Promise<string> => {
+      const [user] = await tx`
+        insert into auth.users (id, is_anonymous, created_at)
+        values (gen_random_uuid(), ${anonymous}, now() - ${age ?? '0 seconds'}::interval)
+        returning id`
 
-      const mint = async (anonymous: boolean, age?: string): Promise<string> => {
-        const [user] = await tx`
-          insert into auth.users (id, is_anonymous, created_at)
-          values (gen_random_uuid(), ${anonymous}, now() - ${age ?? '0 seconds'}::interval)
+      return user.id as string
+    }
+
+    return fn({
+      tx,
+      mintVisitor: (age) => mint(true, age),
+      mintRegistered: () => mint(false),
+      stampSignIn: async (visitorId, ago) => {
+        await tx`update auth.users set last_sign_in_at = now() - ${ago}::interval where id = ${visitorId}::uuid`
+      },
+      stampRefresh: async (visitorId, ago) => {
+        await tx`
+          insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
+          values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
+      },
+      stampClientSeen: async (visitorId, ago) => {
+        await tx`
+          insert into kizunasync._clients (client_id, user_id, last_seen)
+          values (gen_random_uuid(), ${visitorId}::uuid, now() - ${ago}::interval)`
+      },
+      ensureMary: async () => {
+        await tx`
+          insert into auth.users (id, is_anonymous)
+          values (${MARY_ID}::uuid, false)
+          on conflict (id) do nothing`
+      },
+      become: async (visitorId) => {
+        await becomeUser(tx, visitorId)
+      },
+      becomeSuperuser: async () => {
+        await tx`reset role`
+      },
+      seedTodo: async (ownerId, title) => {
+        const [todo] = await tx`
+          insert into public.todos (id, user_id, title, done)
+          values (gen_random_uuid(), ${ownerId}, ${title}, false)
           returning id`
 
-        return user.id as string
-      }
-      out = await fn({
-        tx: tx as unknown as SQL,
-        mintVisitor: (age) => mint(true, age),
-        mintRegistered: () => mint(false),
-        stampSignIn: async (visitorId, ago) => {
-          await tx`update auth.users set last_sign_in_at = now() - ${ago}::interval where id = ${visitorId}::uuid`
-        },
-        stampRefresh: async (visitorId, ago) => {
-          await tx`
-            insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
-            values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
-        },
-        stampClientSeen: async (visitorId, ago) => {
-          await tx`
-            insert into kizunasync._clients (client_id, user_id, last_seen)
-            values (gen_random_uuid(), ${visitorId}::uuid, now() - ${ago}::interval)`
-        },
-        ensureMary: async () => {
-          await tx`
-            insert into auth.users (id, is_anonymous)
-            values (${MARY_ID}::uuid, false)
-            on conflict (id) do nothing`
-        },
-        become: async (visitorId) => {
-          await tx`reset role`
-          const claims = JSON.stringify({ sub: visitorId, role: 'authenticated' })
+        return todo.id as string
+      },
+      attempt: async (run) => {
+        try {
+          await tx.savepoint(async (sp) => {
+            await run(sp as unknown as SQL)
+          })
 
-          await tx`select set_config('request.jwt.claims', ${claims}, true)`
-          await tx`set local role authenticated`
-        },
-        becomeSuperuser: async () => {
-          await tx`reset role`
-        },
-        seedTodo: async (ownerId, title) => {
-          const [todo] = await tx`
-            insert into public.todos (id, user_id, title, done)
-            values (gen_random_uuid(), ${ownerId}, ${title}, false)
-            returning id`
+          return null
+        } catch (error) {
+          const pg = error as { errno?: unknown; message?: unknown }
 
-          return todo.id as string
-        },
-        attempt: async (run) => {
-          try {
-            await tx.savepoint(async (sp) => {
-              await run(sp as unknown as SQL)
-            })
-
-            return null
-          } catch (error) {
-            const pg = error as { errno?: unknown; message?: unknown }
-
-            return {
-              sqlstate: typeof pg.errno === 'string' ? pg.errno : String(pg.errno),
-              message: typeof pg.message === 'string' ? pg.message : String(error),
-            }
+          return {
+            sqlstate: typeof pg.errno === 'string' ? pg.errno : String(pg.errno),
+            message: typeof pg.message === 'string' ? pg.message : String(error),
           }
-        },
-      })
-
-      throw new Rollback()
+        }
+      },
     })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (out === undefined) {
-    throw new Error('inTxn: no result captured')
-  }
-  return out
+  })
 }
 
 describe.skipIf(!reachable)('demo fixture: public-demo hardening', () => {

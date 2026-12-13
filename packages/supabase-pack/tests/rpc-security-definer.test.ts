@@ -7,19 +7,14 @@
  * Skips loudly when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-security-definer')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const claims = (sub: string, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ sub, role: 'authenticated', ...extra })
@@ -29,20 +24,14 @@ async function withUsers(
   conn: SQL,
   body: (tx: SQL, a: string, b: string) => Promise<void>,
 ): Promise<void> {
-  try {
-    await conn.begin(async (tx) => {
-      const [a] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const [b] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+  await inRolledBackTxn(conn, async (tx) => {
+    const [a] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const [b] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-      await body(tx as unknown as SQL, a.id as string, b.id as string)
+    await body(tx, a.id as string, b.id as string)
 
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
+    return true
+  })
 }
 
 const become = async (tx: SQL, sub: string, extra: Record<string, unknown> = {}): Promise<void> => {
