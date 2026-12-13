@@ -468,10 +468,8 @@ describe('delete and list', () => {
 describe('importFromUri', () => {
   test('reimporting after damage replaces the stale preview only on commit', async () => {
     const { store, opfs } = await openStore()
-    const picked = bytesOf('picked image bytes')
-
-    globalThis.fetch = (async () => new Response(picked)) as typeof fetch
-    const { path, sha256 } = await store.importFromUri('blob:picked/1')
+    const picked = 'data:application/octet-stream;base64,AQIDBA=='
+    const { path, sha256 } = await store.importFromUri(picked)
     const root = await opfs.root.getDirectoryHandle('kizunasync-attachments')
     const file = await (await root.getDirectoryHandle('content')).getFileHandle(sha256)
 
@@ -479,10 +477,10 @@ describe('importFromUri', () => {
     const stale = await store.toUri(path)
 
     opfs.controls.failWrites = true
-    await expect(store.importFromUri('blob:picked/1')).rejects.toThrow('quota exceeded')
+    await expect(store.importFromUri(picked)).rejects.toThrow('quota exceeded')
     expect(await store.toUri(path)).toBe(stale)
     opfs.controls.failWrites = false
-    await store.importFromUri('blob:picked/1')
+    await store.importFromUri(picked)
     expect(await store.sha256(path)).toBe(sha256)
     expect(await store.toUri(path)).not.toBe(stale)
     await store.delete(path)
