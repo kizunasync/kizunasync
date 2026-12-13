@@ -25,7 +25,7 @@ fancy-regex = "0.14"
 postgres = "0.19"
 # rustls TLS for every hosted connection, no OpenSSL toolchain, same posture as kizunasync-remote-http.
 tokio-postgres-rustls = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 webpki-roots = "1"
 # The Management API transport (`--project-ref`) and doctor's live Data API probe: blocking reqwest, rustls only.
 reqwest = { workspace = true, features = ["blocking"] }

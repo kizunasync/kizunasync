@@ -22,6 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Integrated the Turso engine and Expo SDK 58 with the changes on `develop`.
 - Updated the JavaScript, Rust, and Kotlin dependencies and carried migration approvals through to Supabase CLI 3.5.0.
 
+### Fixed
+
+- Switched the CLI’s PostgreSQL connections to the AWS-LC provider supported by Rustls 0.23.49.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added

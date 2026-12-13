@@ -245,16 +245,15 @@ fn map_rows(messages: &[SimpleQueryMessage]) -> Vec<Row> {
     rows
 }
 
-/// [`root_store`] behind rustls' ring provider. Built per connection: the CLI
-/// opens a handful of them per run, so caching it would buy nothing and would
-/// keep a process-wide default provider installed as a side effect.
+/// Choose the PostgreSQL TLS provider per connection so reqwest can use its own provider.
 fn make_tls(root_cert: Option<&Path>) -> Result<MakeRustlsConnect> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|cause| Error::Db(format!("could not configure TLS: {cause}")))?
-            .with_root_certificates(root_store(root_cert)?)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|cause| Error::Db(format!("could not configure TLS: {cause}")))?
+    .with_root_certificates(root_store(root_cert)?)
+    .with_no_client_auth();
 
     Ok(MakeRustlsConnect::new(config))
 }
@@ -494,7 +493,7 @@ mod tests {
             .unwrap();
         assert_eq!(certificates.len(), 1);
 
-        let sha256 = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .unwrap()
             .common
