@@ -241,12 +241,12 @@ impl SyncEngine {
         };
 
         let dest = sandbox_download_path(root, &expected_sha);
-        let staged = match stage_download(root, &expected_sha) {
-            Ok(path) => path,
+        let mut staged = match stage_download(root, &expected_sha) {
+            Ok(file) => file,
             Err(error) => return self.record_transfer_failure(entry, &error, &now),
         };
         let downloaded = transfer
-            .download(&object, &staged.to_string_lossy(), Some(&expected_sha))
+            .download_staged(&object, &mut staged, &expected_sha)
             .await;
         if !self.holds_transfer_claim(entry, AttachmentState::Downloading)? {
             return Ok(());
@@ -307,7 +307,7 @@ fn local_failure(error: &std::io::Error) -> TransferError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn stage_download(root: &Path, digest: &str) -> Result<tempfile::TempPath, TransferError> {
+fn stage_download(root: &Path, digest: &str) -> Result<tempfile::NamedTempFile, TransferError> {
     if matches!(
         super::managed_entry(root, "downloads", digest),
         super::ManagedEntry::Unsafe
@@ -318,18 +318,17 @@ fn stage_download(root: &Path, digest: &str) -> Result<tempfile::TempPath, Trans
     }
     let downloads = root.join("downloads");
     fs::create_dir_all(&downloads).map_err(|error| local_failure(&error))?;
-    Ok(tempfile::NamedTempFile::new_in(downloads)
-        .map_err(|error| local_failure(&error))?
-        .into_temp_path())
+    tempfile::NamedTempFile::new_in(downloads).map_err(|error| local_failure(&error))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn publish_verified(
-    staged: tempfile::TempPath,
+    staged: tempfile::NamedTempFile,
     dest: &Path,
     hash: &str,
     reference: &str,
 ) -> Result<(), TransferError> {
+    let staged = staged.into_temp_path();
     // An adapter can return success after a partial write. Keep shared cache entries intact.
     if !fs::symlink_metadata(&staged)
         .map_err(|error| local_failure(&error))?

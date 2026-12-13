@@ -122,6 +122,13 @@ or a change of account can invalidate a reply while it is in flight.
 Reconnect as the same user and inspect the queue before retrying. Vacuum
 checks live references and pending edits before removing an orphan.
 
+On native clients, the HTTP adapter writes verified bytes into a private
+file that the queue has already opened. The queue checks that the transfer still
+belongs to the current session, verifies the file on disk and syncs it before
+renaming it into the cache. Existing Rust adapters can keep implementing
+`Transfer::download`. The default `download_staged` implementation delegates
+to that method.
+
 ## Expo SDK 58 and Modules API 2.0
 
 The native host is `KizunaSyncExpo`, implemented with Swift `@ExpoModule`, `@JS`,

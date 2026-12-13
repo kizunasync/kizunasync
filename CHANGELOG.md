@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added

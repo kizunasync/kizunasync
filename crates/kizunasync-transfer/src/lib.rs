@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
@@ -200,7 +200,15 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
+    let mut buffer = [0; 8192];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(hex::encode(hash.finalize()))
 }
 
@@ -316,6 +324,28 @@ pub trait Transfer: Send + Sync {
         to_local_path: &str,
         sha256: Option<&str>,
     ) -> Result<(), TransferError>;
+
+    /// Fetch into the queue's empty, private file. The queue checks the saved
+    /// bytes, syncs them and publishes them only if the job is still current.
+    /// Path-based adapters can keep implementing just [`Self::download`].
+    ///
+    /// # Errors
+    /// Returns the download error or [`TransferError::LocalIo`] for an invalid path.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn download_staged(
+        &self,
+        target: &ObjectTarget,
+        staged: &mut tempfile::NamedTempFile,
+        sha256: &str,
+    ) -> Result<(), TransferError> {
+        let path = staged
+            .path()
+            .to_str()
+            .ok_or_else(|| TransferError::LocalIo {
+                detail: "download path is not UTF-8".into(),
+            })?;
+        self.download(target, path, Some(sha256)).await
+    }
 
     /// Expected sha256 for an object, or `None` if the server has no record yet.
     ///
@@ -725,6 +755,21 @@ mod tests {
         assert_eq!(fs::read(external).unwrap(), b"original");
         assert!(dir.path().join("object.tmp").is_symlink());
         assert_eq!(fs::read(target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn file_hash_covers_empty_files_and_partial_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing");
+        for size in [0, 55, 56, 64, 65, 8191, 8192, 8193, 262_144] {
+            let bytes = vec![0x5a; size];
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(sha256_file(&path).unwrap(), sha256_hex(&bytes));
+        }
+        assert_eq!(
+            sha256_file(&path).unwrap(),
+            "81d0141af58569f91edf2d036b67a6b82c062d1829fd93aec50ed96b4773d225"
+        );
     }
 
     #[test]

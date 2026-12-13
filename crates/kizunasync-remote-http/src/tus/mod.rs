@@ -16,6 +16,8 @@ use kizunasync_transfer::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -730,15 +732,24 @@ impl Transfer for TusTransfer {
         to_local_path: &str,
         sha256: Option<&str>,
     ) -> Result<(), TransferError> {
-        let bytes = self.fetch_object_bytes(target).await?;
-        if let Some(expected) = sha256
-            && sha256_hex(&bytes) != expected
-        {
-            return Err(TransferError::HashMismatch {
-                path: target.path.clone(),
-            });
-        }
+        let bytes = self.verified_bytes(target, sha256).await?;
         atomic_write(Path::new(to_local_path), &bytes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn download_staged(
+        &self,
+        target: &ObjectTarget,
+        staged: &mut tempfile::NamedTempFile,
+        sha256: &str,
+    ) -> Result<(), TransferError> {
+        let bytes = self.verified_bytes(target, Some(sha256)).await?;
+        // The queue owns this private file and the only durable rename.
+        staged
+            .write_all(&bytes)
+            .map_err(|error| TransferError::LocalIo {
+                detail: error.to_string(),
+            })
     }
 
     /// Reads `kizunasync.attachment_metadata`, not the table: the table is
@@ -838,6 +849,22 @@ impl fmt::Debug for SignedUrlResponse {
 }
 
 impl TusTransfer {
+    async fn verified_bytes(
+        &self,
+        target: &ObjectTarget,
+        sha256: Option<&str>,
+    ) -> Result<Vec<u8>, TransferError> {
+        let bytes = self.fetch_object_bytes(target).await?;
+        if let Some(expected) = sha256
+            && sha256_hex(&bytes) != expected
+        {
+            return Err(TransferError::HashMismatch {
+                path: target.path.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
     async fn fetch_object_bytes(&self, target: &ObjectTarget) -> Result<Vec<u8>, TransferError> {
         let mut headers = supabase_http_headers(&self.bearer()?, self.publishable_key());
         headers.push(("Content-Type".into(), "application/json".into()));
