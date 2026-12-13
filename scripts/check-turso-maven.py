@@ -10,7 +10,7 @@ import zipfile
 GROUP = "com.kizunasync"
 
 
-def check_aar(path, variants, engine):
+def check_aar(path, variants, engine, main):
     with zipfile.ZipFile(path) as archive:
         required = {"AndroidManifest.xml", "classes.jar"}
         if engine:
@@ -19,6 +19,10 @@ def check_aar(path, variants, engine):
         for name in required:
             if archive.getinfo(name).file_size == 0:
                 raise ValueError(f"Empty {name} in {path.name}")
+        if main:
+            native = sorted(name for name in archive.namelist() if name.endswith(".so"))
+            if native != sorted(name for name in required if name.endswith(".so")):
+                raise ValueError(f"Unexpected native libraries in {path.name}: {native}")
 
     with path.open("rb") as stream:
         digest = hashlib.sha256()
@@ -71,7 +75,7 @@ def verify(repo, version, main=False):
         }
         if dependencies != expected:
             raise ValueError(f"Unexpected Gradle engine dependency in {name}: {dependencies}")
-        check_aar(directory / f"{base}.aar", metadata["variants"], name == engine)
+        check_aar(directory / f"{base}.aar", metadata["variants"], name == engine, main)
         print(f"Verified {GROUP}:{name}:{version}")
 
 

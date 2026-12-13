@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Removed two unused Turso libraries per architecture from the Android engine package and reduced its size by 61%.
 - Updated `@noble/hashes` to 2.5.0 for faster attachment sync and removed a Metro import warning.
 - Switched opt-in JavaScript diagnostics to the existing console logger. Kept log levels local to each client and removed a deprecated dependency.
 - Updated the JavaScript workspaces, Supabase CLI to 3.6.0 and Turbo to 2.11.14. Matched the native dependencies to Expo SDK 58.1.

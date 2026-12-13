@@ -8,6 +8,8 @@ plugins {
 android {
     namespace = "com.kizunasync.kizunasync.engine"
     compileSdk = 35
+    // cargo-ndk also copies Turso's standalone SDKs. The engine already links their Rust code.
+    packaging.jniLibs.excludes += setOf("**/libturso_sdk_kit*.so", "**/libturso_sync_sdk_kit*.so")
     defaultConfig {
         // The API level cargo-ndk links the library against; the manifest merge rejects a floor above the consumer's minSdk.
         minSdk = 21

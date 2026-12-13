@@ -104,7 +104,7 @@ class MavenGuard(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name)
 
-    def stage(self, version=MAIN, suffix="", *, dep_suffix=None, omit_abi=None):
+    def stage(self, version=MAIN, suffix="", *, dep_suffix=None, omit_abi=None, extra_library=None):
         client = f"kizunasync{suffix}"
         engine = f"kizunasync-engine{suffix}"
         for name in (client, engine):
@@ -119,6 +119,8 @@ class MavenGuard(unittest.TestCase):
                     for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
                         if abi != omit_abi:
                             archive.writestr(f"jni/{abi}/libkizunasync_ffi.so", abi)
+                    if extra_library:
+                        archive.writestr(f"jni/arm64-v8a/{extra_library}", "unused")
             component = {"group": "com.kizunasync", "module": name, "version": version}
             variant = {"files": [{"name": aar.name, "url": aar.name, "size": aar.stat().st_size,
                                   "sha256": hashlib.sha256(aar.read_bytes()).hexdigest()}]}
@@ -165,6 +167,10 @@ class MavenGuard(unittest.TestCase):
     def test_engine_must_contain_each_supported_native_library(self):
         self.stage(omit_abi="arm64-v8a")
         self.verify(error="jni/arm64-v8a/libkizunasync_ffi.so")
+
+    def test_mainline_engine_must_only_include_the_app_library(self):
+        self.stage(extra_library="libturso_sync_sdk_kit.so")
+        self.verify(error="Unexpected native libraries")
 
     def test_gradle_must_match_the_pom_and_the_actual_bytes(self):
         self.stage()
