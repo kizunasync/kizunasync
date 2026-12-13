@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an Expo Android hang on the first checkpoint by keeping UniFFI polls off the native callback thread.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added

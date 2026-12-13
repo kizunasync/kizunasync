@@ -85,7 +85,7 @@ class KizunaSyncExpoModule : Module() {
 
   @JS
   suspend fun callAsync(id: String, method: String, paramsJson: String): String =
-    engine(id).callAsync(method, paramsJson)
+    engine(id).callFromExpo(method, paramsJson)
 
   @JS
   suspend fun closeEngine(id: String) = withContext(Dispatchers.IO) {
