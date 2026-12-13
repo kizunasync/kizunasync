@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed the React Native podspec tests on Macs with Ruby 2.6.
 - Closed the staging file before a download adapter replaced it on Windows.
 
 ## [0.2.7-turso.2] - 2026-12-13

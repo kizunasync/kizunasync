@@ -32,14 +32,16 @@ module Pod
     end
 
     def method_missing(name, *args)
-      return @attributes[name.to_s.delete_suffix("=")] = args.first if name.end_with?("=")
-      return @attributes.fetch(name.to_s) if args.empty? && @attributes.key?(name.to_s)
+      key = name.to_s
+      return @attributes[key.delete_suffix("=")] = args.first if key.end_with?("=")
+      return @attributes.fetch(key) if args.empty? && @attributes.key?(key)
 
       super
     end
 
     def respond_to_missing?(name, include_private = false)
-      name.end_with?("=") || @attributes.key?(name.to_s) || super
+      key = name.to_s
+      key.end_with?("=") || @attributes.key?(key) || super
     end
   end
 end
