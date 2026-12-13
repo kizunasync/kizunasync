@@ -95,15 +95,16 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: bash scripts/build-android-aar.sh
 
-      - name: Verify isolated Turso coordinates before signing
-        if: inputs.turso
+      - name: Verify the staged Android artifacts and channel before signing
         run: |
           set -euo pipefail
-          repo="$RUNNER_TEMP/alpha-maven"
+          repo="$(mktemp -d "$RUNNER_TEMP/kizunasync-maven.XXXXXX")"
           kt=crates/kizunasync-ffi/bindings/kotlin
           "$kt/gradlew" -p "$kt" :engine:publishToMavenLocal :android:publishToMavenLocal \
             --no-daemon --no-configuration-cache -Dmaven.repo.local="$repo" -PkizunasyncVersion="$VERSION"
-          python3 scripts/check-turso-maven.py "$repo" "$VERSION"
+          channel=()
+          if [[ "$TURSO" == false ]]; then channel+=(--main); fi
+          python3 scripts/check-turso-maven.py "$repo" "$VERSION" "${channel[@]}"
 
       - name: Publish to Maven Central
         env:

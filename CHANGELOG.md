@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Checked Android package names, native libraries and Gradle checksums before signing a mainline release.
 - Added a dark KizunaSearch banner below the homepage hero.
 - Added README badges for the npm package and the new Kizuna Sync agent skill.
 - Added support for Supabase CLI v3 projects that use `config.jsonc` or `config.json`.

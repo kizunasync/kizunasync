@@ -1031,7 +1031,7 @@ jobs:
         with:
           name: wasm-glue
           path: packages/web/src/wasm
-      - name: Build and publish the current Turso AARs locally
+      - name: Build and verify the Android artifacts for the current channel
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
@@ -1039,9 +1039,9 @@ jobs:
           cd crates/kizunasync-ffi/bindings/kotlin
           ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
           version=$(node -p "require('../../../../package.json').version")
-          if [[ "$version" == *-turso.* ]]; then
-            python3 ../../../../scripts/check-turso-maven.py "$HOME/.m2/repository" "$version"
-          fi
+          channel=()
+          if [[ "$version" != *-turso.* ]]; then channel+=(--main); fi
+          python3 ../../../../scripts/check-turso-maven.py "$HOME/.m2/repository" "$version" "${channel[@]}"
           echo "KIZUNASYNC_MAVEN_REPO=$HOME/.m2/repository" >> "$GITHUB_ENV"
       - name: Prebuild the SDK 58 app and compile the Modules API 2.0 host
         working-directory: examples/todo-expo
