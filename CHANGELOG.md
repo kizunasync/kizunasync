@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -21,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
 - Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
 - Limited two RustSec maintenance exceptions to the locked Turso and UniFFI dependencies in this alpha. Kept vulnerability checks in place.
 - Updated the Rust lockfile to replace yanked crates and address advisories in certificate verification, Tokio, URL parsing, JSON and cryptographic utilities.
