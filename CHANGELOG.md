@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated eight pinned GitHub Actions for builds, artifact transfers and the Supabase CLI.
 - Integrated the Turso engine and Expo SDK 58 with the changes on `develop`.
 - Updated the JavaScript, Rust, and Kotlin dependencies and carried migration approvals through to Supabase CLI 3.5.0.
 
