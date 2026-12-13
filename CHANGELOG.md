@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
