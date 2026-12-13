@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -21,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
 - Limited two RustSec maintenance exceptions to the locked Turso and UniFFI dependencies in this alpha. Kept vulnerability checks in place.
 - Updated the Rust lockfile to replace yanked crates and address advisories in certificate verification, Tokio, URL parsing, JSON and cryptographic utilities.
 - Replaced the shared native and browser SQLite backends with Turso 0.8.3, with native migration snapshots, integrity checks, and imports from the previous browser OPFS/IndexedDB layouts.
