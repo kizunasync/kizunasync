@@ -1,10 +1,9 @@
 // MARK: - Native addon loader
 
 /**
- * Engine selection for `createKizunaSync` is handled in this module, which is also
- * used by web and React Native bundles. This code imports nothing from Node core
- * (`fs`, `module`, `path`): every native interaction goes through `globalThis`,
- * guarded at runtime, so bundlers never see a `node:` import to shim.
+ * Node and Bun need the module URL to find the installed addon. Metro and
+ * browser bundlers select `no-napi.ts` before parsing this file. Runtimes
+ * without those conditions still get a guarded probe without Node imports.
  *
  * Loading tries `dlopen` and catches the error rather than checking file
  * existence first: a missing addon, a wrong architecture, and a mismatched ABI

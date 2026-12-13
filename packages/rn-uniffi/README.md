@@ -15,6 +15,8 @@ The generated module is committed and exports `KizunaSyncEngine`. `isUniffiNativ
 
 A React Native host can supply this handle through `uniffiHandle` or a locator’s `loadNativeEngine`. The host needs a native build that links one of the [engine libraries](#engine-library). Expo SDK 58 uses its own `KizunaSyncExpo` module through Expo Modules API 2.0. Its drivers call `loadExpoNativeEngine`.
 
+For a custom Android locator, get the app’s private directory from `context.filesDir` and check that the parent directory exists before opening the database. Android may create that directory on first access. A hard-coded path can fail even on a fresh install. If a known replica goes missing, follow the [recovery guide](../../docs/operations/turso-migration.md) before opening another store. The Expo driver already resolves its directory through the native module.
+
 The `simulator-smoke` job in `.github/workflows/rust-ci.yml` launches `examples/todo-expo` on an iOS simulator and checks for `rust` in `Documents/kizunasync-engine.txt`. That check covers the Expo host. To test the separate Turbo Module in an app, run a native build with a locator that loads its handle. The unit tests in this workspace cover the loader and the availability probe.
 
 ## Engine library
@@ -71,7 +73,9 @@ Two ubrn 0.31.0-8 details shape this package:
 
 The ubrn Android template writes a `package` attribute into `AndroidManifest.xml`, and Android Gradle Plugin 8 requires it absent. `ubrn.config.yaml` lists the manifest under `noOverwrite`, so an `--and-generate` run leaves the committed manifest alone. The build files ubrn would otherwise rewrite, `RnUniffi.podspec`, `android/build.gradle`, and `android/CMakeLists.txt`, sit under `noOverwrite` as well, because they choose where the engine library comes from.
 
-The repository commits `src/generated/**`, `ios/`, and `android/` as generated output, apart from the four `noOverwrite` files, which are maintained by hand. After regenerating the bindings, review the diff in `src/generated` before committing. `build/KizunaSyncFfi.xcframework` and `android/src/main/jniLibs` are compiled libraries and do not belong in a commit. When the app builds, it runs React Native codegen for `NativeRnUniffi` from `codegenConfig` in `package.json`, so the package ships none of that codegen output. The `codegenConfig.ios.modulesProvider` entry maps the module name `RnUniffi` to the ObjC class `RnUniffi`, which is how React Native registers the Turbo Module on iOS.
+The Android release build also reads `android/proguard-rules.pro`. Its rule keeps the class and method names that JNI uses to find the two native functions in `cpp-adapter.cpp` when R8 shrinks the app. The npm package must include this file even when the app disables shrinking.
+
+The repository commits `src/generated/**`, `ios/`, and `android/` as generated output, apart from the files under `noOverwrite`, which are maintained by hand. After regenerating the bindings, review the diff in `src/generated` before committing. `build/KizunaSyncFfi.xcframework` and `android/src/main/jniLibs` are compiled libraries and do not belong in a commit. When the app builds, it runs React Native codegen for `NativeRnUniffi` from `codegenConfig` in `package.json`, so the package ships none of that codegen output. The `codegenConfig.ios.modulesProvider` entry maps the module name `RnUniffi` to the ObjC class `RnUniffi`, which is how React Native registers the Turbo Module on iOS.
 
 ## Pins
 

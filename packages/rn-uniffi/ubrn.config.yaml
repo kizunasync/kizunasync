@@ -41,4 +41,5 @@ noOverwrite:
   - "*.podspec"
   - android/build.gradle
   - android/CMakeLists.txt
+  - android/proguard-rules.pro
   - android/src/main/AndroidManifest.xml

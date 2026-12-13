@@ -142,7 +142,7 @@ const WEB_WASM_ASSETS = [
 const WEB_PACKAGE_NAME = '@kizunasync/web'
 
 /** What the React Native module needs to autolink and compile from the installed package. */
-const RN_MODULE_FILES = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'src/generated/NativeRnUniffi.ts']
+const RN_MODULE_FILES = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'android/proguard-rules.pro', 'src/generated/NativeRnUniffi.ts']
 
 /** ubrn's generated C++ bindings, git-ignored, which the podspec and CMake compile. */
 const RN_GENERATED_CPP_DIR = 'src/generated/cpp'
@@ -258,6 +258,7 @@ export interface IPackageJson {
   version: string
   bin?: Record<string, string>
   exports?: Record<string, TExportTarget>
+  imports?: Record<string, Record<string, string>>
   engines?: Record<string, string>
   dependencies?: TDependencyMap
   peerDependencies?: TDependencyMap
@@ -315,6 +316,29 @@ export interface IComposeOptions {
   files: string[]
 }
 
+function mapStagedImports(packages: IPackageJson[]): NonNullable<IPackageJson['imports']> {
+  const imports: NonNullable<IPackageJson['imports']> = {}
+
+  for (const pkg of packages) {
+    for (const [specifier, conditions] of Object.entries(pkg.imports ?? {})) {
+      if (specifier in imports) {
+        throw new Error(`duplicate package import ${specifier}`)
+      }
+      const layout = layoutOf(pkg.name)
+
+      imports[specifier] = Object.fromEntries(Object.entries(conditions).map(([condition, target]) => {
+        const path = stagedPathOf(layout, packedPathOfExport(layout, target))
+
+        if (path === undefined) {
+          throw new Error(`no placement for ${specifier} (${condition}) in ${pkg.name}`)
+        }
+        return [condition, `./${path}`]
+      }))
+    }
+  }
+  return imports
+}
+
 /** The published `kizunasync` manifest: its own CLI fields plus what the private workspaces need at runtime. */
 export function composePublishedPackageJson(options: IComposeOptions): IPackageJson {
   const { version, publicPackage, privatePackages, files } = options
@@ -339,6 +363,7 @@ export function composePublishedPackageJson(options: IComposeOptions): IPackageJ
     type: 'module',
     bin: publicPackage.bin,
     exports,
+    imports: mapStagedImports(privatePackages),
     files,
     engines: publicPackage.engines,
     dependencies: unionDependencies(privatePackages, 'dependencies'),
@@ -669,7 +694,7 @@ function stagePublicPackage(version: string, outDir: string): void {
   validateStagedWebAssets(stagedRoot)
   validateStagedReactNativeModule(stagedRoot)
   validateStagedPack(stagedRoot, join(REPO_ROOT, SUPABASE_PACK_DIR))
-  validatePublishedExports(stagedRoot, pkg.exports ?? {})
+  validatePublishedExports(stagedRoot, { ...pkg.exports, ...pkg.imports })
 }
 
 // MARK: - Platform package generation

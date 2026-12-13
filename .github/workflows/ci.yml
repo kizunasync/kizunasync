@@ -98,6 +98,9 @@ jobs:
           bun run turbo run type-check test build --ui stream
           ${{ (inputs.full != true && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') && '--affected' || '' }}
 
+      - name: Check npm layout and React Native package resolution
+        run: bun test ./scripts/prepare-npm-release.test.ts
+
       # Check that all generated artifacts are up-to-date and committed.
       # Each generator's output must be consistent (wire types, decision index, etc.).
       # `bun run` takes one script and passes any further words to it as arguments, so each check gets its own invocation.

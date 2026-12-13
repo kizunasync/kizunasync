@@ -3,6 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { build } from 'esbuild'
+import core from '../packages/core/package.json'
+import { getRuntimeBuildOptions } from './build-package'
 import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
@@ -228,7 +231,7 @@ describe('app client autolinking', () => {
 })
 
 describe('React Native module validation', () => {
-  const RN_MODULE = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'src/generated/NativeRnUniffi.ts', 'src/generated/cpp/kizunasync_ffi.cpp']
+  const RN_MODULE = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'android/proguard-rules.pro', 'src/generated/NativeRnUniffi.ts', 'src/generated/cpp/kizunasync_ffi.cpp']
 
   test('a staged tree with the podspec, native sources, and generated bindings passes', () => {
     const root = tempRoot('kizunasync-release-rn-')
@@ -302,6 +305,64 @@ describe('SQL pack validation', () => {
 })
 
 describe('published layout', () => {
+  test('two workspaces cannot claim the same conditional import', () => {
+    const conflict = { ...readPackageJson('packages/supabase'), imports: core.imports }
+
+    expect(() => composePublishedPackageJson({
+      version: '1.2.3',
+      publicPackage: PUBLIC_PACKAGE,
+      privatePackages: [...PRIVATE_PACKAGES, conflict],
+      files: ['dist'],
+    })).toThrow('duplicate package import #kizunasync/napi-loader')
+  })
+
+  test('a private import cannot point outside the packed files', () => {
+    const invalid = { ...readPackageJson('packages/core'), imports: { '#missing': { default: './src/missing.js' } } }
+
+    expect(() => composePublishedPackageJson({
+      version: '1.2.3',
+      publicPackage: PUBLIC_PACKAGE,
+      privatePackages: [...PRIVATE_PACKAGES, invalid],
+      files: ['dist'],
+    })).toThrow('no placement for #missing (default) in @kizunasync/core')
+  })
+
+  test('Hermes and browsers skip the Node loader while Node keeps its installed addon lookup', async () => {
+    const root = tempRoot('kizunasync-release-conditions-')
+    const pkg = composePublishedPackageJson({ version: '1.2.3', publicPackage: PUBLIC_PACKAGE, privatePackages: PRIVATE_PACKAGES, files: ['dist'] })
+
+    await build({
+      ...getRuntimeBuildOptions(core),
+      absWorkingDir: join(REPO_ROOT, 'packages/core'),
+      outdir: join(root, 'dist/core'),
+      logLevel: 'silent',
+    })
+    writeFixture(root, 'package.json', JSON.stringify(pkg))
+    validatePublishedExports(root, pkg.imports ?? {})
+    const bundle = async (conditions: string[]): Promise<string> => {
+      const result = await build({
+        absWorkingDir: root,
+        stdin: { contents: "export { createKizunaSync } from 'kizunasync'", resolveDir: root },
+        bundle: true,
+        format: 'esm',
+        platform: 'neutral',
+        conditions,
+        external: ['@noble/hashes/*'],
+        write: false,
+      })
+
+      return result.outputFiles.map((file) => file.text).join('\n')
+    }
+    const [native, web, node] = await Promise.all([bundle(['react-native']), bundle(['browser']), bundle(['node'])])
+
+    for (const client of [native, web]) {
+      expect(client).toContain('createKizunaSync')
+      expect(client).not.toMatch(/import\.meta|\.dlopen\b|KSYNC_NAPI_PATH/)
+    }
+    expect(node).toContain('createRequire(import.meta.url)')
+    expect(node).toContain('KSYNC_NAPI_PATH')
+  })
+
   test('every published exports target sits under a placement of the layout table', () => {
     const placed = PUBLISHED_LAYOUT.flatMap(({ placements }) => placements.map(({ to }) => to))
     const uncovered = exportTargets(PUBLISHED_EXPORTS)
