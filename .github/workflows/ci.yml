@@ -131,7 +131,7 @@ jobs:
       - name: Setup Supabase CLI
         uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
         with:
-          version: 3.5.0
+          version: 3.6.0
 
       # supabase/setup-cli installs its own Bun into ~/.bun/bin, so the pinned Bun is set up after it.
       - name: Setup Bun

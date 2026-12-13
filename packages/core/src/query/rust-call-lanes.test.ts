@@ -433,7 +433,7 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
   }
 
   test('a write and a query each answer in under 50 ms while the pull is held', async () => {
-    /** A file on tmpfs exercises the WAL without timing a shared runner's physical disk. */
+    // A file on tmpfs exercises the WAL without timing a shared runner's physical disk.
     const directory = process.platform === 'linux' && existsSync('/dev/shm') ? '/dev/shm' : tmpdir()
     const { kizunasync, entered, release, syncing } = holdPull(join(directory, `kizunasync-latency-${randomUUID()}.sqlite`))
 

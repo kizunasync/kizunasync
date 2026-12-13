@@ -12,11 +12,11 @@ Native-side adapters for Kizuna on Expo and bare React Native. The package point
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/expo`, `kizunasync/expo/file-store`, `kizunasync/expo/transfer`, and `kizunasync/expo/op-sqlite`.
 
 ```bash
-npm install kizunasync@0.2.7-turso.2 --save-exact
+npm install kizunasync@0.3.0-alpha.1 --save-exact
 npx expo install expo-modules-core expo-file-system @react-native-community/netinfo @supabase/supabase-js
 ```
 
-The Expo Modules API 2.0 host inside `kizunasync` autolinks and carries the Rust engine for iOS and Android. A native rebuild links the engine at the same version: the `KizunaSyncFfi` product of the [`kizunasync-swift`](https://github.com/kizunasync/kizunasync-swift) Swift package on iOS 16.4 or later, and `com.kizunasync:kizunasync-turso` from Maven Central on Android. Published artifacts must include the Turso migration; see the unreleased-source note below. Expo Go cannot load the engine, so iOS and Android need a development build. `@op-engineering/op-sqlite` remains an optional compatibility helper.
+The Expo Modules API 2.0 host inside `kizunasync` autolinks and carries the Rust engine for iOS and Android. A native rebuild links the engine at the same version: the `KizunaSyncFfi` product of the [`kizunasync-swift`](https://github.com/kizunasync/kizunasync-swift) Swift package on iOS 16.4 or later, and `com.kizunasync:kizunasync` from Maven Central on Android. Expo Go cannot load the engine, so iOS and Android need a development build. `@op-engineering/op-sqlite` remains an optional compatibility helper.
 
 ## Exports
 
@@ -116,10 +116,10 @@ const kizunasync = createKizunaSync(driver, remote, config, { fileStore, transfe
 
 | Package | Required | Constraint |
 |---|---|---|
-| `expo-modules-core` | Yes | `~58.0.21` |
+| `expo-modules-core` | Yes | `>=58.0.21 <59` |
 | `react-native` | Yes | `>=0.86.0 <0.89.0` |
 | `@react-native-community/netinfo` | Yes | `>=11` |
-| `expo` | Yes | `~58.0.13` |
+| `expo` | Yes | `>=58.0.13 <59` |
 | `expo-file-system` | Only with `openExpoFileStore` | `~58.0.9` |
 | `@supabase/supabase-js` | Only with `createExpoSupabaseDownload` | `^2.0.0` |
 | `@op-engineering/op-sqlite` | Only with `openOpSqliteDriver` | any (optional) |

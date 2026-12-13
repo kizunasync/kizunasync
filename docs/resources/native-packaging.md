@@ -119,7 +119,7 @@ Render the tree locally with `bun run cargo:swift-package <dir> --version <X.Y.Z
 
 ### Kotlin release
 
-For `0.2.7-turso.N`, the Android client is `com.kizunasync:kizunasync-turso` and its native dependency is `com.kizunasync:kizunasync-engine-turso`. Kotlin imports stay the same. Keep a single client and engine pair on the classpath. The [Turso release workflow](../operations/ci-cd.md#turso-prereleases) verifies these coordinates in a local Maven repository before publishing.
+The earlier `0.2.7-turso.N` pilot uses `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso`. When upgrading to `0.3.0-alpha.1`, switch both dependencies to the regular coordinates above. Kotlin imports stay the same. Keep a single client and engine pair on the classpath. The [Turso release workflow](../operations/ci-cd.md#turso-prereleases) verifies these coordinates in a local Maven repository before publishing.
 
 The regular channel uses the following names.
 

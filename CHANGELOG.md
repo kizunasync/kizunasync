@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Switched opt-in JavaScript diagnostics to the existing console logger. Kept log levels local to each client and removed a deprecated dependency.
+- Updated the JavaScript workspaces, Supabase CLI to 3.6.0 and Turbo to 2.11.14. Matched the native dependencies to Expo SDK 58.1.
+- Made Turso the default local engine in the 0.3.0 alpha and kept the original Android coordinates for regular releases.
 - Updated Turso to 0.8.4 and refreshed the Rust dependencies. Kept the browser clock patch and the original marker for existing replicas.
 - Updated eight pinned GitHub Actions for builds, artifact transfers and the Supabase CLI.
 - Integrated the Turso engine and Expo SDK 58 with the changes on `develop`.

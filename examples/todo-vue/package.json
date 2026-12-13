@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/example-todo-vue",
-  "version": "0.2.7-turso.2",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna Vue 3 example: normal todo CRUD uses Kizuna over browser SQLite; explicit edge-case probes may call Supabase directly. Visual and behavioral twin of the React example, using kizunasync/vue.",
@@ -18,14 +18,14 @@
     "@kizunasync/utilities": "workspace:*",
     "@supabase/supabase-js": "^2.120.0",
     "kizunasync": "workspace:*",
-    "vue": "^3.5.46",
-    "vue-sonner": "^2.0.9"
+    "vue": "^3.5.47",
+    "vue-sonner": "^2.1.0"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "@vitejs/plugin-vue": "^6.0.11",
+    "@vitejs/plugin-vue": "^6.1.1",
     "typescript": "~6.0.3",
-    "vite": "^8.4.0",
-    "vue-tsc": "^3.3.14"
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.4.1"
   }
 }

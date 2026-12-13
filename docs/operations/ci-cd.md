@@ -34,9 +34,9 @@ The repository has eight GitHub Actions workflows. A push to `develop` and every
 | [Bun](https://bun.sh/docs/installation), workspace | `bun@1.4.5`, with `engines.bun` at `>=1.3.0` | Root `packageManager` and `engines` |
 | Bun, workflows | `1.4.5` | `BUN_VERSION` in `ci.yml`, `rust-ci.yml`, `release-npm.yml`, `release-swift.yml`, `release-kotlin.yml`, `deploy-demo.yml`, and `deploy-website.yml` |
 | [Node](https://grokipedia.com/page/Node.js) | `^20.19.0 \|\| >=22.12.0` | Root `engines` |
-| Turbo | `2.11.13`, with private Cargo task adapters (`kizunasync-cargo` and `kizunasync-napi`) | Root `package.json` workspaces and `turbo.json` |
-| Supabase CLI | `3.5.0` | `@kizunasync/supabase-pack` dev dependency; the workflow installs the same version through `supabase/setup-cli@v3` |
-| Next.js | `^16.4.6` | Website and sync-inspector dependency |
+| Turbo | `2.11.14`, with private Cargo task adapters (`kizunasync-cargo` and `kizunasync-napi`) | Root `package.json` workspaces and `turbo.json` |
+| Supabase CLI | `3.6.0` | `@kizunasync/supabase-pack` dev dependency; the workflow installs the same version through `supabase/setup-cli@v3` |
+| Next.js | `^16.5.1` | Website and sync-inspector dependency |
 | Rust | Stable, plus rustfmt, clippy, and `llvm-tools` | `rust-toolchain.toml`, which rustup reads to install all three locally and in CI; `scripts/build-wasm.ts` archives the wasm32 SQLite objects with the `llvm-ar` that `llvm-tools` ships |
 | Gradle | `8.7` wrapper, for the Kotlin binding and the Android example | The Rust workflow uses the committed wrapper |
 | Android Gradle Plugin | `8.6.1` | Kotlin binding and Android example settings; wrapper 8.7 satisfies this pin |
@@ -75,7 +75,7 @@ The `db-tests` job starts the repository's Supabase stack rather than a bare [Po
 The job:
 
 1. Checks out the repository;
-2. Installs Supabase CLI `3.5.0` through `supabase/setup-cli@v3`, which also installs its own Bun;
+2. Installs Supabase CLI `3.6.0` through `supabase/setup-cli@v3`, which also installs its own Bun;
 3. Installs Bun `1.4.5` after it, so later steps run the pinned version;
 4. Fails unless `bun --version` prints `1.4.5`;
 5. Runs `bun install --frozen-lockfile`;

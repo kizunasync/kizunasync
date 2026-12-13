@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync/react` `0.2.7-turso.2` (Alpha). npm package `kizunasync`, import path `kizunasync/react`; React 19 optional peer. See [Installing](./installing.md).
+`kizunasync/react` `0.3.0-alpha.1` (Alpha). npm package `kizunasync`, import path `kizunasync/react`; React 19 optional peer. See [Installing](./installing.md).
 
 ## What this reference covers
 

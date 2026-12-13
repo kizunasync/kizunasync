@@ -183,6 +183,7 @@ describe('app client autolinking', () => {
       const packed = tempRoot('kizunasync-release-module-')
 
       packFixture(packed, layout, undefined)
+
       if (layout.dir === 'packages/expo') {
         writeFixture(packed, 'expo-module.config.json', readFileSync(join(REPO_ROOT, layout.dir, 'expo-module.config.json'), 'utf8'))
       }

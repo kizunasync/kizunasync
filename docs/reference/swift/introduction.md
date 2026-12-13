@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.2.7-turso.2` (Alpha). Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
+`kizunasync-ffi` `0.3.0-alpha.1` (Alpha). Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

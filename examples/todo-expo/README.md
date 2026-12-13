@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">example: todo-expo</span>
 </h1>
 
-Private workspace. Expo SDK 58, React Native 0.88.0, and React 19.3.0. Native storage runs through Expo Modules API 2.0 and the shared Rust Turso engine. Dependencies follow Expo 58's published bundled-module versions. Supabase supplies authentication and transport.
+Private workspace. Expo SDK 58, React Native 0.88.2, and React 19.3.0. Native storage runs through Expo Modules API 2.0 and the shared Rust Turso engine. Dependencies follow Expo 58's published bundled-module versions. Supabase supplies authentication and transport.
 
 Routes live under `app/`. [`src/kizunasync-shim.ts`](./src/kizunasync-shim.ts) owns the database driver, Kizuna/Supabase composition, attachment ports, session-aware owner state, live-sync gates, and lab controls.
 

@@ -18,7 +18,7 @@ Build a native iOS or Android app that reads and writes a local database and syn
 
 ## 1. Install
 
-Add the dependencies as described in [Swift: Installing](../reference/swift/installing.md) or [Kotlin: Installing](../reference/kotlin/installing.md). An iOS app adds the Swift packages `https://github.com/kizunasync/kizunasync-swift` (product `KizunaSync`) and `https://github.com/supabase/supabase-swift.git` (product `Supabase`). An Android app adds `com.kizunasync:kizunasync-turso`, the supabase-kt BOM `io.github.jan-tennert.supabase:bom` with `auth-kt` and `realtime-kt`, and the Ktor engine `io.ktor:ktor-client-okhttp`. An Android app also declares `android.permission.INTERNET` in its own `AndroidManifest.xml`, because the library manifest adds only `ACCESS_NETWORK_STATE`. You should now resolve `KizunaSyncClient` or `com.kizunasync.kizunasync.KizunaSyncClient`.
+Add the dependencies as described in [Swift: Installing](../reference/swift/installing.md) or [Kotlin: Installing](../reference/kotlin/installing.md). An iOS app adds the Swift packages `https://github.com/kizunasync/kizunasync-swift` (product `KizunaSync`) and `https://github.com/supabase/supabase-swift.git` (product `Supabase`). An Android app adds `com.kizunasync:kizunasync`, the supabase-kt BOM `io.github.jan-tennert.supabase:bom` with `auth-kt` and `realtime-kt`, and the Ktor engine `io.ktor:ktor-client-okhttp`. An Android app also declares `android.permission.INTERNET` in its own `AndroidManifest.xml`, because the library manifest adds only `ACCESS_NETWORK_STATE`. You should now resolve `KizunaSyncClient` or `com.kizunasync.kizunasync.KizunaSyncClient`.
 
 ## 2. Connect Supabase
 

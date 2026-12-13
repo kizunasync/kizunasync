@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/web",
-  "version": "0.2.7-turso.2",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna web driver: the Rust sync engine (kizunasync-wasm) in a dedicated worker over OPFS, with an IndexedDB fallback; no SharedArrayBuffer, COOP or COEP required.",
@@ -30,10 +30,10 @@
   },
   "devDependencies": {
     "@kizunasync/protocol": "workspace:*",
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.66.0",
     "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.2"
   }
 }

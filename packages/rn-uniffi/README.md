@@ -5,7 +5,7 @@
 
 A [UniFFI](https://mozilla.github.io/uniffi-rs/) Turbo Module for `crates/kizunasync-ffi`. `uniffi-bindgen-react-native` 0.31.0-8 generates it against UniFFI 0.31.2.
 
-This workspace is private at version `0.2.7-turso.2`. Its module ships inside the `kizunasync` npm package and autolinks in Expo and React Native apps, so an app installs `kizunasync` and never imports it. Its loader API and generated bridge are not a stable public application API.
+This workspace is private at version `0.3.0-alpha.1`. Its module ships inside the `kizunasync` npm package and autolinks in Expo and React Native apps, so an app installs `kizunasync` and never imports it. Its loader API and generated bridge are not a stable public application API.
 
 This package stays separate from `@kizunasync/expo` because ubrn names the ObjC/Java module from the npm package suffix. Hosting it under `@kizunasync/expo` produced `Expo.mm` and collided with the Expo SDK.
 
@@ -29,7 +29,7 @@ On iOS, `RnUniffi.podspec` uses the first available engine source.
 
 The second and third sources go through React Native's `spm_dependency`, so the podspec raises an error when `pod install` runs outside a React Native Podfile. The podspec declares iOS 16.0, the floor of the Swift package. `src/podspec.test.ts` evaluates the podspec for each source with Ruby and checks that floor against `scripts/swift-package/ios-floor.sh`.
 
-On Android, `android/build.gradle` packages `android/src/main/jniLibs/<abi>/libkizunasync_ffi.so` when `bun run ubrn:android` has written it. Otherwise it depends on `com.kizunasync:kizunasync-engine-turso` at this package's version, links against the library inside that AAR, and leaves packaging to the dependency, so each ABI carries the library once. Both paths cover `arm64-v8a`, `armeabi-v7a`, and `x86_64`, limited to the architectures the app builds.
+On Android, `android/build.gradle` packages `android/src/main/jniLibs/<abi>/libkizunasync_ffi.so` when `bun run ubrn:android` has written it. Otherwise it depends on `com.kizunasync:kizunasync-engine` at this package's version, links against the library inside that AAR, and leaves packaging to the dependency, so each ABI carries the library once. Both paths cover `arm64-v8a`, `armeabi-v7a`, and `x86_64`, limited to the architectures the app builds.
 
 `release.yml` publishes the Swift package and the Maven artifact before npm, so the engine version this package names exists on both registries by the time the package reaches npm.
 

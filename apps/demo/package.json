@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/demo",
-  "version": "0.2.7-turso.2",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "A demo app that live-syncs two browser-based databases with a Supabase backend. See real-time engine events and pull/push byte counts for each side, displayed clearly for easy comparison.",
@@ -14,8 +14,8 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@heroui/react": "^3.2.8",
-    "@heroui/styles": "^3.2.8",
+    "@heroui/react": "^3.2.9",
+    "@heroui/styles": "^3.2.9",
     "@kizunasync/ui": "workspace:*",
     "@kizunasync/utilities": "workspace:*",
     "@supabase/supabase-js": "^2.120.0",
@@ -28,9 +28,9 @@
     "@types/bun": "^1.4.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.2"
   }
 }

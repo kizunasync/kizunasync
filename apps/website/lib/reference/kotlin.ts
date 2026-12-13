@@ -6,7 +6,7 @@ import { SWIFT } from './swift'
 export const KOTLIN: IReferenceLibrary = {
   id: 'kotlin',
   title: 'Kotlin',
-  packageName: 'com.kizunasync:kizunasync-turso',
+  packageName: 'com.kizunasync:kizunasync',
   description:
     'KizunaSyncClient over UniFFI for Android apps: typed config, optimistic writes, local queries, sync, rejections, events, and attachments',
   codeLangs: ['kotlin'],

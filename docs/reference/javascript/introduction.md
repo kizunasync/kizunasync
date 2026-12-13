@@ -14,7 +14,7 @@ This reference documents `kizunasync`, the `kizunasync/supabase` adapters, and t
 
 ## Version
 
-`kizunasync` `0.2.7-turso.2` (Alpha). npm package `kizunasync`, import paths `kizunasync`, `kizunasync/supabase`, and `kizunasync/web`. See [Installing](./installing.md).
+`kizunasync` `0.3.0-alpha.1` (Alpha). npm package `kizunasync`, import paths `kizunasync`, `kizunasync/supabase`, and `kizunasync/web`. See [Installing](./installing.md).
 
 ## What this reference covers
 

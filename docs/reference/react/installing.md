@@ -16,19 +16,19 @@ The React hooks ship in the `kizunasync` package as the `kizunasync/react` subpa
 
 :::tabs{group=pm}
 ```bash tab=npm
-npm install kizunasync@0.2.7-turso.2 --save-exact @supabase/supabase-js
+npm install kizunasync@0.3.0-alpha.1 --save-exact @supabase/supabase-js
 ```
 
 ```bash tab=pnpm
-pnpm add kizunasync@0.2.7-turso.2 --exact @supabase/supabase-js
+pnpm add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=yarn
-yarn add kizunasync@0.2.7-turso.2 --exact @supabase/supabase-js
+yarn add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=bun
-bun add kizunasync@0.2.7-turso.2 --exact @supabase/supabase-js
+bun add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
 ```
 :::
 

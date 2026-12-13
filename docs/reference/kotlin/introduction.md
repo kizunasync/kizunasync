@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.2.7-turso.2` (Alpha). Maven Central `com.kizunasync:kizunasync-turso`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
+`kizunasync-ffi` `0.3.0-alpha.1` (Alpha). Maven Central `com.kizunasync:kizunasync`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

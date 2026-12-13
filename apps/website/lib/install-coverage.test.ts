@@ -10,6 +10,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { detectImportedFramework, isPackageListing, listRepositoryFiles, parseDocBlocks, readImportSpecifiers, REPO_ROOT, resolvePackageName, type IDocBlock } from './doc-code-blocks'
+import { KOTLIN } from './reference/kotlin'
 
 // MARK: - Types
 
@@ -71,7 +72,7 @@ const TEMPLATE_PROVIDED: Record<TLibrary, string[]> = {
 
 /** Kotlin import prefix → the Gradle coordinate or artifact the Installing page declares for it; first match wins. */
 const KOTLIN_ARTIFACTS: Array<[string, string]> = [
-  ['com.kizunasync.kizunasync.', 'com.kizunasync:kizunasync-turso'],
+  ['com.kizunasync.kizunasync.', KOTLIN.packageName],
   ['io.github.jan.supabase.auth.', 'auth-kt'],
   ['io.github.jan.supabase.realtime.', 'realtime-kt'],
   ['io.github.jan.supabase.', 'io.github.jan-tennert.supabase:bom'],
@@ -243,7 +244,7 @@ describe('install coverage checks', () => {
       'auth-kt',
       'realtime-kt',
       'io.github.jan-tennert.supabase:bom',
-      'com.kizunasync:kizunasync-turso',
+      'com.kizunasync:kizunasync',
       null,
       null,
       'io.ktor.client.HttpClient',

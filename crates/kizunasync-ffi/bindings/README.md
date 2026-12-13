@@ -46,7 +46,7 @@ Each language implements its own thin adapter; all three read the same steps and
 ## Native packaging
 
 - `bun run cargo:xcframework` builds `swift/KizunaSyncFfi.xcframework` with the Rust `http` feature (iOS device, iOS Simulator, macOS). Output is gitignored; `release-swift.yml` builds it again for the GitHub Release
-- `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a and x86_64 with `http`. The `kotlin/engine` AAR contains the library and the `kotlin/android` client depends on it. The Turso channel publishes them as `com.kizunasync:kizunasync-engine-turso` and `com.kizunasync:kizunasync-turso`.
+- `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a and x86_64 with `http`. The `kotlin/engine` AAR contains the library and the `kotlin/android` client depends on it. The main release publishes them as `com.kizunasync:kizunasync-engine` and `com.kizunasync:kizunasync`.
 - Plain `cargo build -p kizunasync-ffi` does not enable `http`. Omitting `remote` selects the offline `ScriptedRemote`; providing `remote` returns an error
 
 The `kizunasync` npm package includes the [Expo SDK 58 host](../../../packages/expo) and the separate [React Native Turbo Module](../../../packages/rn-uniffi). Expo uses the typed bindings, and the Turbo Module links the engine library directly.

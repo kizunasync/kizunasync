@@ -8,17 +8,17 @@ audience: contributor
 
 # Turso migration and recovery
 
-The `0.2.7-turso.2` alpha uses Turso 0.8.3 for the local store on native clients and in the browser. Supabase still handles remote sync. You can keep the SQL pack installed by `0.2.6-alpha.3`. Only the version labels in the pack changed. Leave the existing migration history in place.
+KizunaSync `0.3.0-alpha.1` uses Turso 0.8.4 for the local store on native clients and in the browser. Supabase still handles remote sync. You can keep the SQL pack installed by `0.2.6-alpha.3`. Only the version labels in the pack changed. Leave the existing migration history in place.
 
 ## Choose a compatible client
 
 | Platform | Exact dependency |
 | --- | --- |
-| JavaScript, browser, Expo and React Native | `npm install --save-exact kizunasync@0.2.7-turso.2` |
-| Swift | [kizunasync-swift](https://github.com/kizunasync/kizunasync-swift), exact version `0.2.7-turso.2` |
-| Android | `com.kizunasync:kizunasync-turso:0.2.7-turso.2`, which brings in `com.kizunasync:kizunasync-engine-turso:0.2.7-turso.2` |
+| JavaScript, browser, Expo and React Native | `npm install --save-exact kizunasync@0.3.0-alpha.1` |
+| Swift | [kizunasync-swift](https://github.com/kizunasync/kizunasync-swift), exact version `0.3.0-alpha.1` |
+| Android | `com.kizunasync:kizunasync:0.3.0-alpha.1`, which brings in `com.kizunasync:kizunasync-engine:0.3.0-alpha.1` |
 
-The npm tag is `turso`. Rebuild the app and deploy the worker, WASM and storage adapter together. On Android, remove any direct dependency on the regular client or engine when you switch coordinates. The two channels contain the same class and native library names.
+The default npm package now includes Turso. If you used `0.2.7-turso.2`, replace the pilot coordinates `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso` with their regular counterparts. Loading both versions brings duplicate classes and native libraries into the app. Rebuild native clients and deploy the worker, WASM and storage adapter together. A database committed by the pilot keeps its original readiness marker.
 
 Before the first open, stop other writers and preserve a copy of the replica, its sidecars and its attachment directory. Record the account, database name, checkpoint, pending edits and queued transfers. Test an offline reopen on a copy before rolling out the upgrade.
 
@@ -68,7 +68,7 @@ On native clients, the HTTP adapter writes verified bytes into a private file th
 
 The native host, `KizunaSyncExpo`, uses Swift `@ExpoModule`, `@JS` and `@Event`, plus Android's Modules API 2.0 annotations and compiler plugin. It initializes the engine, handles asynchronous calls, forwards events in order and shuts the engine down. Native code uses 64-bit observer identifiers. JavaScript uses strings or bigints. Browser and SSR imports do not initialize JSI.
 
-The example uses Expo 58.0.13, React Native 0.88.0 and React 19.3.0. Rebuild the development client because Expo Go and an over-the-air JavaScript update cannot install the host or replace the engine binary. The host checks `store_kind.engine == "turso"` and rejects an old binary.
+The example uses Expo 58.1.2, React Native 0.88.2 and React 19.3.0. Rebuild the development client because Expo Go and an over-the-air JavaScript update cannot install the host or replace the engine binary. The host checks `store_kind.engine == "turso"` and rejects an old binary.
 
 On Android, the Expo module dispatches UniFFI calls on Kotlin’s I/O dispatcher. Older hosts could hang on the first checkpoint when a native callback resumed its own poll. If the first read stalls, check the installed build before trying to recover the database. Verify that the app can read its outbox, close and reopen offline.
 

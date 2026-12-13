@@ -50,9 +50,9 @@ select kizunasync._seed_changelog('widgets');
 -- ledger the per-app provisioning so deprovision is exact
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.widgets', md5('widgets:read-write:workspace_id'), '0.2.7-turso.2'),
-  ('trigger', 'public.widgets.kizunasync_track_change', md5('track_change'), '0.2.7-turso.2'),
-  ('trigger', 'public.widgets.kizunasync_track_delete', md5('track_delete'), '0.2.7-turso.2')
+  ('config',  'public.widgets', md5('widgets:read-write:workspace_id'), '0.3.0-alpha.1'),
+  ('trigger', 'public.widgets.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
+  ('trigger', 'public.widgets.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- notes unsync: drop the change-capture triggers, the config row, the ledger rows

@@ -133,7 +133,7 @@ The factory behind the client's `logging` option, documented on [Initializing](.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `createLogger(options?)` | `(options?: ILoggerOptions) => ILogger` | — | Returns `options.logger` verbatim when supplied, the built-in `adze`-backed logger for any level but `'silent'`, and `noopLogger` for `'silent'` or when `options` is omitted. |
+| `createLogger(options?)` | `(options?: ILoggerOptions) => ILogger` | — | Returns the supplied `options.logger`. Otherwise it creates a console logger at the selected level. Each client keeps its own level. Omitting the level or setting it to `'silent'` returns `noopLogger`. |
 | `noopLogger` | `ILogger` | — | The sink every method on it drops silently, `.child()` included, which returns itself. What `createLogger()` returns by default. |
 | `ILoggerOptions` | `type` | — | `{ level?: TLogLevel; logger?: ILogger }`, the shape `createLogger` and the client's `logging` option share. |
 | `TLogLevel` | `type` | — | `'debug' \| 'info' \| 'warn' \| 'error' \| 'silent'`, also what [`createConsoleLogger`](./types.md#diagnostics-and-utilities) takes. |

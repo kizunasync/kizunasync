@@ -14,9 +14,9 @@ Kizuna has no product account, API token, dashboard signup, or hosted sync endpo
 
 ## Before you begin
 
-- The repository is Alpha. Every JavaScript workspace and Rust crate is version `0.2.7-turso.2`.
-- The CLI reports the workspace version `0.2.7-turso.2` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
-- For a Turso pilot, use the exact `kizunasync@0.2.7-turso.2` package. Keep the existing database path, account and origin. Read [Turso migration and recovery](../operations/turso-migration.md) before upgrading.
+- The repository is Alpha. Every JavaScript workspace and Rust crate is version `0.3.0-alpha.1`.
+- The CLI reports the workspace version `0.3.0-alpha.1` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
+- For this release, use the exact `kizunasync@0.3.0-alpha.1` package. Keep the existing database path, account and origin. Read [Turso migration and recovery](../operations/turso-migration.md) before upgrading.
 - Invoke the product [CLI](../cli/cli.md) through the user's package manager: `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`. Do not tell the user to run a Cargo debug binary.
 - The CLI implementation is the Rust binary in `crates/kizunasync-cli`; `packages/kizunasync` is the published npm package, with a resolver shim for that binary.
 - Product topology: Rust kernel (`kizunasync-engine`), [UniFFI](https://mozilla.github.io/uniffi-rs/)/[N-API](https://nodejs.org/api/n-api.html)/[WebAssembly](https://grokipedia.com/page/WebAssembly) bridges, peer app clients (`createKizunaSync`, Swift/Kotlin `KizunaSyncClient`). Do not put `selectEngine` at the root. There is no public Rust app SDK. Read [Repository layout](../resources/repository-layout.md).
