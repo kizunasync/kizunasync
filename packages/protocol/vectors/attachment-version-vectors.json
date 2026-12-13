@@ -1,0 +1,103 @@
+{
+  "versionId": "archived-revision",
+  "sha256": "2b7b53872bb036a7d7e637ee29525d246159272e452812289522b1fab49df87f",
+  "bytes": "ink A",
+  "cases": [
+    {
+      "name": "restore verified bytes",
+      "requests": 2,
+      "outcome": "ok"
+    },
+    {
+      "name": "reject same length replacement",
+      "bytes": "ink B",
+      "requests": 2,
+      "outcome": "mismatch"
+    },
+    {
+      "name": "blank version",
+      "versionId": "  ",
+      "requests": 0,
+      "outcome": "invalid"
+    },
+    {
+      "name": "missing digest",
+      "sha256": "",
+      "requests": 0,
+      "outcome": "invalid"
+    },
+    {
+      "name": "invalid digest",
+      "sha256": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "requests": 0,
+      "outcome": "invalid"
+    },
+    {
+      "name": "empty signature",
+      "signedUrl": "",
+      "requests": 1,
+      "outcome": "invalid"
+    },
+    {
+      "name": "expired before signing",
+      "signStatus": 400,
+      "refusal": {
+        "code": "NoSuchKey",
+        "message": "missing"
+      },
+      "requests": 1,
+      "outcome": "http",
+      "status": 404
+    },
+    {
+      "name": "denied before signing",
+      "signStatus": 400,
+      "refusal": {
+        "statusCode": "403",
+        "message": "private"
+      },
+      "requests": 1,
+      "outcome": "http",
+      "status": 403
+    },
+    {
+      "name": "expired session",
+      "signStatus": 400,
+      "refusal": {
+        "error": "InvalidJWT",
+        "message": "expired"
+      },
+      "requests": 1,
+      "outcome": "http",
+      "status": 401
+    },
+    {
+      "name": "lost access before fetch",
+      "fetchStatus": 403,
+      "refusal": {
+        "message": "private"
+      },
+      "requests": 2,
+      "outcome": "http",
+      "status": 403
+    },
+    {
+      "name": "removed after signing",
+      "fetchStatus": 400,
+      "refusal": {
+        "statusCode": "404",
+        "message": "gone"
+      },
+      "requests": 2,
+      "outcome": "http",
+      "status": 404
+    },
+    {
+      "name": "missing retained object",
+      "fetchStatus": 404,
+      "requests": 2,
+      "outcome": "http",
+      "status": 404
+    }
+  ]
+}

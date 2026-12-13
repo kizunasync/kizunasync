@@ -764,7 +764,7 @@ impl Transfer for TusTransfer {
         to_local_path: &str,
         sha256: Option<&str>,
     ) -> Result<(), TransferError> {
-        let bytes = self.verified_bytes(target, sha256).await?;
+        let bytes = self.verified_bytes(target, sha256, None).await?;
         atomic_write(Path::new(to_local_path), &bytes)
     }
 
@@ -776,7 +776,7 @@ impl Transfer for TusTransfer {
         mut staged: std::fs::File,
         sha256: &str,
     ) -> Result<(), TransferError> {
-        let bytes = self.verified_bytes(target, Some(sha256)).await?;
+        let bytes = self.verified_bytes(target, Some(sha256), None).await?;
         // The queue owns this private file and the only durable rename.
         staged
             .write_all(&bytes)
@@ -882,12 +882,46 @@ impl fmt::Debug for SignedUrlResponse {
 }
 
 impl TusTransfer {
+    /// Downloads a retained Storage version to a separate local file. Supply
+    /// the trusted SHA-256 for that revision. A missing version never falls
+    /// back to the live object, even when the key still exists.
+    ///
+    /// # Errors
+    /// Returns [`TransferError::Protocol`] for invalid inputs or a missing
+    /// signature, [`TransferError::Http`] for a refusal (including an expired
+    /// version), or [`TransferError::HashMismatch`] for different bytes.
+    /// Transport and local I/O errors propagate to the caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn download_version(
+        &self,
+        target: &ObjectTarget,
+        dest: &Path,
+        version_id: &str,
+        sha256: &str,
+    ) -> Result<(), TransferError> {
+        if version_id.trim().is_empty()
+            || sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(TransferError::Protocol {
+                detail: "a versioned download requires its version ID and lowercase SHA-256".into(),
+            });
+        }
+        let bytes = self
+            .verified_bytes(target, Some(sha256), Some(version_id))
+            .await?;
+        atomic_write(dest, &bytes)
+    }
+
     async fn verified_bytes(
         &self,
         target: &ObjectTarget,
         sha256: Option<&str>,
+        version_id: Option<&str>,
     ) -> Result<Vec<u8>, TransferError> {
-        let bytes = self.fetch_object_bytes(target).await?;
+        let bytes = self.fetch_object_bytes(target, version_id).await?;
         if let Some(expected) = sha256
             && sha256_hex(&bytes) != expected
         {
@@ -898,9 +932,17 @@ impl TusTransfer {
         Ok(bytes)
     }
 
-    async fn fetch_object_bytes(&self, target: &ObjectTarget) -> Result<Vec<u8>, TransferError> {
+    async fn fetch_object_bytes(
+        &self,
+        target: &ObjectTarget,
+        version_id: Option<&str>,
+    ) -> Result<Vec<u8>, TransferError> {
         let mut headers = supabase_http_headers(&self.bearer()?, self.publishable_key());
         headers.push(("Content-Type".into(), "application/json".into()));
+        let mut options = serde_json::json!({ "expiresIn": 60 });
+        if let Some(version) = version_id {
+            options["versionId"] = serde_json::Value::String(version.to_owned());
+        }
         let sign = self
             .send(HttpRequest {
                 method: HttpMethod::Post,
@@ -911,12 +953,14 @@ impl TusTransfer {
                     encode_object_path(&target.path)
                 ),
                 headers: headers.clone(),
-                body: serde_json::to_vec(&serde_json::json!({ "expiresIn": 60 }))
+                body: serde_json::to_vec(&options)
                     .map_err(|e| TransferError::Failed(format!("sign json: {e}")))?,
                 timeout: None,
             })
             .await?;
-        if storage_status(&sign) == 404 {
+        if version_id.is_some() {
+            require_version_response(&sign)?;
+        } else if storage_status(&sign) == 404 {
             return Err(TransferError::NotYetAvailable);
         }
         if sign.is_success() {
@@ -924,7 +968,7 @@ impl TusTransfer {
                 serde_json::from_slice(&sign.body).map_err(|e| TransferError::Protocol {
                     detail: format!("object sign response json: {e}"),
                 })?;
-            if let Some(signed) = payload.signed_url.filter(|url| !url.is_empty()) {
+            if let Some(signed) = payload.signed_url.filter(|url| !url.trim().is_empty()) {
                 let get = self
                     .send(HttpRequest {
                         method: HttpMethod::Get,
@@ -934,8 +978,16 @@ impl TusTransfer {
                         timeout: Some(DEFAULT_BYTES_TIMEOUT),
                     })
                     .await?;
+                if version_id.is_some() {
+                    require_version_response(&get)?;
+                }
                 return read_object_get(get);
             }
+        }
+        if version_id.is_some() {
+            return Err(TransferError::Protocol {
+                detail: "Storage returned no signed URL for this version".into(),
+            });
         }
         let get = self
             .send(HttpRequest {
@@ -988,6 +1040,16 @@ impl TusTransfer {
         }
         Ok(url)
     }
+}
+
+fn require_version_response(response: &HttpResponse) -> Result<(), TransferError> {
+    if response.is_success() {
+        return Ok(());
+    }
+    Err(TransferError::Http {
+        status: storage_status(response),
+        detail: "attachment version unavailable. Check access and retention.".into(),
+    })
 }
 
 fn read_object_get(response: HttpResponse) -> Result<Vec<u8>, TransferError> {

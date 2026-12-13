@@ -15,6 +15,12 @@ cargo test -p kizunasync-remote-http --offline
 
 Live tests in `tests/live_e2e.rs` need a reachable project and stay ignored without one.
 
+## Recover a retained attachment
+
+For a native Rust client, call `TusTransfer::download_version(&target, &destination, version_id, sha256)` with an `ObjectTarget`, a new local path, and the version ID and lowercase SHA-256 you saved together. Await the result before showing a preview. The request uses the user's session. It signs that version once and verifies all the bytes before replacing the destination.
+
+A missing version returns an HTTP error. It may have expired, or the caller may have lost read access. Keep the local file and any pending edits while you check access and retention. This method leaves the sync queue and the remote object alone. See [Recover an earlier file](../../docs/attachments/media-and-attachments.md#recover-an-earlier-file) for the steps to import the verified copy.
+
 ## Related
 
 - [kizunasync-transfer](../kizunasync-transfer/README.md)

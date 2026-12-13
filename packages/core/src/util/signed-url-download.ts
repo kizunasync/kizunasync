@@ -126,11 +126,10 @@ async function signObjectUrl(settings: TDownloadSettings, target: { bucket: stri
   )
 
   if (error !== null || signed === null) {
-    if (versionId !== undefined && storageErrorStatus(error) === 404) {
-      throw unavailableVersion()
-    }
-
-    throw signRefusal(error)
+    throw versionId === undefined ? signRefusal(error) : versionRefusal(error)
+  }
+  if (versionId !== undefined && (typeof signed.signedUrl !== 'string' || signed.signedUrl.trim() === '')) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'Storage returned no signed URL for this version')
   }
   return signed.signedUrl
 }
@@ -141,6 +140,15 @@ type TSignError = { status?: number | string; message: string } | null
 /** Storage also returns 404 when the current session can no longer read the version. */
 function unavailableVersion(): Error {
   return Object.assign(new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'attachment version unavailable. Check access and retention.'), { status: 404 })
+}
+
+function versionRefusal(error: TSignError): Error {
+  const status = storageErrorStatus(error)
+
+  if (status === 404) {
+    return unavailableVersion()
+  }
+  return Object.assign(new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'Storage could not sign this attachment version'), { status })
 }
 
 function signRefusal(error: TSignError): Error {
