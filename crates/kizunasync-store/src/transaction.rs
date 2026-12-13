@@ -1,7 +1,16 @@
 use crate::error::StoreError;
 use kizunasync_db::Connection;
 
-/// A `BEGIN IMMEDIATE` scope that rolls back unless it is committed.
+/// Takes the write lock up front rather than at the first write.
+#[cfg(not(target_arch = "wasm32"))]
+const BEGIN: &str = "BEGIN IMMEDIATE";
+/// Turso backs an immediate transaction with a temporary database whose clock
+/// panics on `wasm32-unknown-unknown`. A browser store has one connection, so
+/// nothing can take the lock before its first write.
+#[cfg(target_arch = "wasm32")]
+const BEGIN: &str = "BEGIN";
+
+/// A write scope that rolls back unless it is committed.
 ///
 /// `kizunasync_db::Connection::transaction` needs `&mut Connection` while every store
 /// method takes `&self`, so the scope is driven by raw statements instead. `Drop`
@@ -13,15 +22,14 @@ pub(crate) struct TransactionScope<'a> {
 }
 
 impl<'a> TransactionScope<'a> {
-    /// Opens the scope with `BEGIN IMMEDIATE`, taking the write lock up front
-    /// rather than at the first write.
+    /// Opens the scope with [`BEGIN`].
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlite`] when the transaction cannot begin, which includes
     /// another connection already holding the write lock.
     pub(crate) fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
-        conn.execute("BEGIN IMMEDIATE", [])?;
+        conn.execute(BEGIN, [])?;
         Ok(Self {
             conn,
             committed: false,

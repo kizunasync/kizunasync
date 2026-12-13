@@ -1,5 +1,4 @@
 [workspace]
-exclude = ["vendor/turso-core"]
 resolver = "2"
 members = [
   "crates/kizunasync-db",
@@ -106,8 +105,3 @@ strip = "symbols"
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
-
-# Turso 0.8.4 temporary databases use a native-only clock even with custom IO.
-# Keep the upstream source pinned; vendor/README.md records the browser fix.
-[patch.crates-io]
-turso_core = { path = "vendor/turso-core" }

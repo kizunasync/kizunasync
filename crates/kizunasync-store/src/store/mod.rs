@@ -29,7 +29,7 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
-    /// Run `work` as ONE all-or-nothing store transaction (`BEGIN IMMEDIATE`).
+    /// Run `work` as ONE all-or-nothing store transaction.
     ///
     /// The transaction is ambient on the store's connection, so `work` calls the
     /// ordinary `&self` methods and no signature has to carry a handle. `work`

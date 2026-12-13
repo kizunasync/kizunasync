@@ -68,7 +68,6 @@ jobs:
           base: develop
           filters: |
             bindings:
-              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -76,7 +75,6 @@ jobs:
               - 'scripts/cargo-bindgen.sh'
               - '.github/workflows/rust-ci.yml'
             examples:
-              - 'vendor/**'
               - 'examples/**'
               - 'packages/core/**'
               - 'crates/**'
@@ -85,7 +83,6 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/workflows/rust-ci.yml'
             simulator:
-              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -96,7 +93,6 @@ jobs:
               - 'scripts/check-android-engine.py'
               - '.github/workflows/rust-ci.yml'
             prebuild:
-              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -105,7 +101,6 @@ jobs:
               - 'packages/core/src/native/**'
               - '.github/workflows/rust-ci.yml'
             ffi_ios:
-              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -114,7 +109,6 @@ jobs:
               - 'crates/kizunasync-ffi/bindings/swift/**'
               - '.github/workflows/rust-ci.yml'
             ffi_android:
-              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
