@@ -6,14 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Added a Gradle stack trace to the Android example build so CI records the cause of packaging failures.
-
-### Fixed
-
-- Verified queued and cached attachments in JavaScript, repaired damaged files on Expo and the web, and stopped stale transfers after sign-out or cancellation.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -25,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Added a Gradle stack trace to the Android example build so CI records the cause of packaging failures.
 - Corrected the Android package names and documented which native bindings Expo SDK 58 and the React Native Turbo Module use.
 - Separated the 50 ms local call check from shared Linux disk latency and verified that disk writes stayed queued during a blocked pull.
 - Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
@@ -42,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Verified queued and cached attachments in JavaScript, repaired damaged files on Expo and the web, and stopped stale transfers after sign-out or cancellation.
 - Fixed the React Native podspec tests on Macs with Ruby 2.6.
 - Closed the staging file before a download adapter replaced it on Windows.
 - Fixed an Expo Android hang on the first checkpoint by keeping UniFFI polls off the native callback thread.
