@@ -36,19 +36,16 @@
  * truncates. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { becomeUser, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('example-shared-board')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 /** The caps are one row per visitor per minute, so they must not be shared. */
 const ROW_CAP = 100
@@ -121,9 +118,6 @@ function exampleSection(from: string, to: string): string {
   return EXAMPLE_SQL.slice(start, end)
 }
 
-/** Rollback sentinel: thrown to abort db.begin() so the txn never commits. */
-class Rollback extends Error {}
-
 interface IVisitorTxn {
   tx: SQL
 
@@ -150,58 +144,41 @@ interface IVisitorTxn {
 }
 
 async function inTxn<T>(conn: SQL, fn: (ctx: IVisitorTxn) => Promise<T>): Promise<T> {
-  let out: T | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const mint = async (anonymous: boolean, age?: string): Promise<string> => {
+      const [user] = await tx`
+        insert into auth.users (id, is_anonymous, created_at)
+        values (gen_random_uuid(), ${anonymous}, now() - ${age ?? '0 seconds'}::interval)
+        returning id`
 
-  try {
-    await conn.begin(async (tx) => {
-      const mint = async (anonymous: boolean, age?: string): Promise<string> => {
-        const [user] = await tx`
-          insert into auth.users (id, is_anonymous, created_at)
-          values (gen_random_uuid(), ${anonymous}, now() - ${age ?? '0 seconds'}::interval)
+      return user.id as string
+    }
+
+    return fn({
+      tx,
+      mintVisitor: (age) => mint(true, age),
+      mintRegistered: () => mint(false),
+      become: async (visitorId) => {
+        await becomeUser(tx, visitorId)
+      },
+      becomeSuperuser: async () => {
+        await tx`reset role`
+      },
+      seedTodo: async (ownerId, title) => {
+        const [todo] = await tx`
+          insert into public.todos (id, user_id, title, done)
+          values (gen_random_uuid(), ${ownerId}, ${title}, false)
           returning id`
 
-        return user.id as string
-      }
-      out = await fn({
-        tx: tx as unknown as SQL,
-        mintVisitor: (age) => mint(true, age),
-        mintRegistered: () => mint(false),
-        become: async (visitorId) => {
-          await tx`reset role`
-          const claims = JSON.stringify({ sub: visitorId, role: 'authenticated' })
-
-          await tx`select set_config('request.jwt.claims', ${claims}, true)`
-          await tx`set local role authenticated`
-        },
-        becomeSuperuser: async () => {
-          await tx`reset role`
-        },
-        seedTodo: async (ownerId, title) => {
-          const [todo] = await tx`
-            insert into public.todos (id, user_id, title, done)
-            values (gen_random_uuid(), ${ownerId}, ${title}, false)
-            returning id`
-
-          return todo.id as string
-        },
-        stampRefresh: async (visitorId, ago) => {
-          await tx`
-            insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
-            values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
-        },
-      })
-
-      throw new Rollback()
+        return todo.id as string
+      },
+      stampRefresh: async (visitorId, ago) => {
+        await tx`
+          insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
+          values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
+      },
     })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (out === undefined) {
-    throw new Error('inTxn: no result captured')
-  }
-  return out
+  })
 }
 
 /**
@@ -224,12 +201,6 @@ async function rejectionOf(run: () => Promise<unknown>): Promise<TRejection> {
       message: typeof pg.message === 'string' ? pg.message : String(error),
     }
   }
-}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
 }
 
 /** One non-atomic push batch as the current role; the verdicts come back in mutation order. */

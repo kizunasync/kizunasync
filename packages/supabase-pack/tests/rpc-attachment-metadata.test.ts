@@ -11,30 +11,17 @@
  * reason when no database is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { becomeUser, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-attachment-metadata')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const BUCKET = 'todos'
 const SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
-
-const become = async (tx: SQL, sub: string): Promise<void> => {
-  await tx`reset role`
-  await tx`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-  await tx`set local role authenticated`
-}
 
 interface IMetadata {
   sha256: string | null
@@ -42,40 +29,11 @@ interface IMetadata {
   media_type: string | null
 }
 
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
-
-/** A fresh auth.users row: anonymous by default, registered on request. */
-async function newUser(tx: SQL, options: { anonymous: boolean } = { anonymous: true }): Promise<string> {
-  const [user] = await tx`
-    insert into auth.users (id, is_anonymous) values (gen_random_uuid(), ${options.anonymous})
-    returning id`
-
-  return (user as { id: string }).id
-}
-
 /** Stores the object as `owner`'s upload and confirms it as `owner`, recording `table` when one is named. */
 async function confirmObject(tx: SQL, owner: string, path: string, table: string | null): Promise<void> {
   await tx`reset role`
   await tx`insert into storage.objects (bucket_id, name, owner_id) values (${BUCKET}, ${path}, ${owner})`
-  await become(tx, owner)
+  await becomeUser(tx, owner)
 
   if (table === null) {
     await tx`select kizunasync.attachment_confirm(${BUCKET}, ${path}, ${SHA}, 4096, 'image/jpeg')`
@@ -175,11 +133,11 @@ async function readMetadata(tx: SQL, path: string): Promise<IMetadata | null> {
 
 describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   test('the owner reads the integrity metadata of its own object', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: true })
 
-      await become(tx, owner)
+      await becomeUser(tx, owner)
 
       return readMetadata(tx, path)
     })
@@ -190,12 +148,12 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('a peer that can read the referencing row reads the metadata', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx, { anonymous: false })
-      const peer = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx, { anonymous: false })
+      const peer = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: true })
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
 
       return readMetadata(tx, path)
     })
@@ -205,12 +163,12 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
 
   // On the shared board an anonymous visitor's todo is readable, and so is its image.
   test("a peer reads the metadata of an ANONYMOUS visitor's todo image", async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const peer = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx)
+      const peer = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: true })
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
 
       return readMetadata(tx, path)
     })
@@ -219,12 +177,12 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('a peer that sees the row but no reference to the object reads nothing', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx, { anonymous: false })
-      const peer = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx, { anonymous: false })
+      const peer = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: false })
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
 
       return readMetadata(tx, path)
     })
@@ -234,16 +192,16 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
 
   // The owner's read is the control: the same path, the same call, one visible row. Only the SELECT policy differs, so the peer's empty result is RLS and not a malformed key or an unconfirmed object.
   test('a peer whose RLS hides the referencing row reads nothing, while its owner reads it', async () => {
-    const seen = await inRolledBackTxn(async (tx) => {
+    const seen = await inRolledBackTxn(db!, async (tx) => {
       await provisionStrictTable(tx)
-      const owner = await newUser(tx)
-      const peer = await newUser(tx)
+      const owner = await insertUser(tx)
+      const peer = await insertUser(tx)
       const { objectPath: path } = await seedHiddenAttachment(tx, owner)
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
       const byPeer = await readMetadata(tx, path)
 
-      await become(tx, owner)
+      await becomeUser(tx, owner)
       const byOwner = await readMetadata(tx, path)
 
       return { byPeer, byOwner: byOwner?.sha256 ?? null }
@@ -253,15 +211,15 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('a row confirmed without a table gives a peer nothing, even when a readable row carries the path', async () => {
-    const seen = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx, { anonymous: false })
-      const peer = await newUser(tx)
+    const seen = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx, { anonymous: false })
+      const peer = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: true, recordTable: false })
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
       const byPeer = await readMetadata(tx, path)
 
-      await become(tx, owner)
+      await becomeUser(tx, owner)
       const byOwner = await readMetadata(tx, path)
 
       return { byPeer, byOwner: byOwner?.sha256 ?? null }
@@ -272,18 +230,18 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
 
   // The attacker cannot read the victim's STRICT row, so the planted row is the only one that carries the path where the attacker can see it.
   test("a row of another table carrying the victim's pk and path reveals no metadata", async () => {
-    const seen = await inRolledBackTxn(async (tx) => {
+    const seen = await inRolledBackTxn(db!, async (tx) => {
       await provisionStrictTable(tx)
       await provisionCraftedTable(tx)
-      const victim = await newUser(tx)
-      const attacker = await newUser(tx)
+      const victim = await insertUser(tx)
+      const attacker = await insertUser(tx)
       const { objectPath: path, pk } = await seedHiddenAttachment(tx, victim)
 
-      await become(tx, attacker)
+      await becomeUser(tx, attacker)
       await tx.unsafe(`insert into public.${CRAFTED_TABLE} (id, user_id, image_path) values ($1, $2, $3)`, [pk, attacker, path])
       const byAttacker = await readMetadata(tx, path)
 
-      await become(tx, victim)
+      await becomeUser(tx, victim)
       const byVictim = await readMetadata(tx, path)
 
       return { byAttacker, byVictim: byVictim?.sha256 ?? null }
@@ -293,12 +251,12 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('a peer naming another bucket for the same path reads nothing', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx, { anonymous: false })
-      const peer = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx, { anonymous: false })
+      const peer = await insertUser(tx)
       const path = await seedAttachment(tx, owner, { linkRow: true })
 
-      await become(tx, peer)
+      await becomeUser(tx, peer)
       const rows = await tx`select sha256 from kizunasync.attachment_metadata('another-bucket', ${path})`
 
       return { rows: rows.length }
@@ -308,10 +266,10 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('an object nobody confirmed has no metadata', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const caller = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const caller = await insertUser(tx)
 
-      await become(tx, caller)
+      await becomeUser(tx, caller)
 
       return readMetadata(tx, `${caller}/${crypto.randomUUID()}/absent.jpg`)
     })
@@ -320,10 +278,10 @@ describe.skipIf(!reachable)('kizunasync.attachment_metadata', () => {
   })
 
   test('a malformed object key is refused without an error', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const caller = await newUser(tx)
+    const row = await inRolledBackTxn(db!, async (tx) => {
+      const caller = await insertUser(tx)
 
-      await become(tx, caller)
+      await becomeUser(tx, caller)
 
       return readMetadata(tx, 'not-a-key')
     })

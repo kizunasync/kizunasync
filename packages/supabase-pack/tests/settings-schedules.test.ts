@@ -12,10 +12,11 @@
  * Every write runs in a rolled-back transaction.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 const DB_URL =
   process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
@@ -80,13 +81,7 @@ if (reachable && !cronCreatable) {
   )
 }
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const vectors = JSON.parse(
   readFileSync(join(import.meta.dir, 'fixtures/cron-schedule-vectors.json'), 'utf8'),
@@ -148,13 +143,13 @@ describe.skipIf(!reachable)('kizunasync._is_cron_schedule', () => {
     let refused = false
 
     try {
-      await db!.begin(async (tx) => {
+      await inRolledBackTxn(db!, async (tx) => {
         await tx`update kizunasync._settings set reap_schedule = '@midnight' where id`
 
-        throw new Rollback()
+        return true
       })
-    } catch (error) {
-      refused = !(error instanceof Rollback)
+    } catch {
+      refused = true
     }
     expect(refused).toBe(true)
   })
@@ -162,32 +157,25 @@ describe.skipIf(!reachable)('kizunasync._is_cron_schedule', () => {
 
 describe.skipIf(!reachable || !cronInstalled)('kizunasync._schedule_jobs', () => {
   test('schedules the three jobs from _settings and reports what it applied', async () => {
-    let applied: { pg_cron: boolean; jobs: Record<string, string> } | undefined
-    let scheduled: { jobname: string; schedule: string }[] = []
+    const captured = await inRolledBackTxn(db!, async (tx) => {
+      await tx`
+        update kizunasync._settings
+           set reap_schedule = '11 2 * * *',
+               compact_schedule = '22 2 * * *',
+               client_prune_schedule = '33 2 * * *'
+         where id`
+      const [row] = await tx`select kizunasync._schedule_jobs() as applied`
+      const applied = (row as { applied: { pg_cron: boolean; jobs: Record<string, string> } }).applied
+      const scheduled = (await tx`
+        select jobname, schedule from cron.job
+         where jobname in ('kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients')
+         order by jobname`) as unknown as { jobname: string; schedule: string }[]
 
-    try {
-      await db!.begin(async (tx) => {
-        await tx`
-          update kizunasync._settings
-             set reap_schedule = '11 2 * * *',
-                 compact_schedule = '22 2 * * *',
-                 client_prune_schedule = '33 2 * * *'
-           where id`
-        const [row] = await tx`select kizunasync._schedule_jobs() as applied`
+      return { applied, scheduled }
+    })
+    const applied = captured.applied
+    const scheduled = captured.scheduled
 
-        applied = (row as { applied: { pg_cron: boolean; jobs: Record<string, string> } }).applied
-        scheduled = (await tx`
-          select jobname, schedule from cron.job
-           where jobname in ('kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients')
-           order by jobname`) as unknown as { jobname: string; schedule: string }[]
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
     expect(applied?.pg_cron).toBe(true)
     expect(applied?.jobs).toEqual({
       'kizunasync-compact-changelog': '22 2 * * *',
@@ -217,27 +205,20 @@ describe('the pg_cron install block', () => {
 
 describe.skipIf(!reachable || !cronCreatable)('the pg_cron install block on a database cron runs in', () => {
   test('_schedule_jobs() schedules the three jobs right after the block', async () => {
-    let applied: { pg_cron: boolean } | undefined
-    let jobs: string[] = []
+    const captured = await inRolledBackTxn(db!, async (tx) => {
+      await tx.unsafe(cronInstallBlock(PACK_SQL))
+      const [row] = await tx`select kizunasync._schedule_jobs() as applied`
+      const applied = (row as { applied: { pg_cron: boolean } }).applied
+      const jobs = ((await tx`
+        select jobname from cron.job
+         where jobname in ('kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients')
+         order by jobname`) as unknown as { jobname: string }[]).map((job) => job.jobname)
 
-    try {
-      await db!.begin(async (tx) => {
-        await tx.unsafe(cronInstallBlock(PACK_SQL))
-        const [row] = await tx`select kizunasync._schedule_jobs() as applied`
+      return { applied, jobs }
+    })
+    const applied = captured.applied
+    const jobs = captured.jobs
 
-        applied = (row as { applied: { pg_cron: boolean } }).applied
-        jobs = ((await tx`
-          select jobname from cron.job
-           where jobname in ('kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients')
-           order by jobname`) as unknown as { jobname: string }[]).map((job) => job.jobname)
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
     expect(applied?.pg_cron).toBe(true)
     expect(jobs).toEqual(['kizunasync-compact-changelog', 'kizunasync-prune-clients', 'kizunasync-reap-tombstones'])
   })
@@ -320,7 +301,7 @@ describe.skipIf(!reachable || !hasJobsStatus)('kizunasync.jobs_status', () => {
   // Two layers refuse a client, and both matter. The EXECUTE grant stops a request that has already become `authenticated` or `anon`, and the in-body guard stops a caller that can execute but carries a client JWT. The operator passes both: it arrives as service_role with a service_role claim.
   const callAs = async (role: string | null, claimRole: string): Promise<string> => {
     try {
-      await db!.begin(async (tx) => {
+      await inRolledBackTxn(db!, async (tx) => {
         const claims = JSON.stringify({ sub: crypto.randomUUID(), role: claimRole })
 
         await tx`select set_config('request.jwt.claims', ${claims}, true)`
@@ -330,14 +311,11 @@ describe.skipIf(!reachable || !hasJobsStatus)('kizunasync.jobs_status', () => {
         }
         await tx`select * from kizunasync.jobs_status()`
 
-        throw new Rollback()
+        return true
       })
 
       return 'returned'
     } catch (error) {
-      if (error instanceof Rollback) {
-        return 'returned'
-      }
       return error instanceof Error ? error.message : String(error)
     }
   }

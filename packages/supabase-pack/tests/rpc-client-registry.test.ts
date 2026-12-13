@@ -9,19 +9,14 @@
  * reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { becomeUser, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-client-registry')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const claims = (sub: string, sessionId: string): string =>
   JSON.stringify({ sub, role: 'authenticated', session_id: sessionId })
@@ -32,54 +27,15 @@ const become = async (tx: SQL, sub: string, sessionId: string): Promise<void> =>
   await tx`set local role authenticated`
 }
 
-/**
- * No `session_id` key at all, not a null one: the JWT that D-client-identity says a request
- * client_id needs no session match against.
- */
-const claimsWithoutSession = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
-
-const becomeWithoutSession = async (tx: SQL, sub: string): Promise<void> => {
-  await tx`reset role`
-  await tx`select set_config('request.jwt.claims', ${claimsWithoutSession(sub)}, true)`
-  await tx`set local role authenticated`
-}
-
 const BUCKETS = [{ table: 'todos', params: {} }]
 
 /** The registrations `_register_client` keeps per user. */
 const MAX_REGISTRATIONS = 100
 
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
-
-async function newUser(tx: SQL): Promise<string> {
-  const [user] =
-    await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-
-  return (user as { id: string }).id
-}
-
 describe.skipIf(!reachable)('client identity on pull and push', () => {
   test('pull registers under the request client_id, not the session', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const session = crypto.randomUUID()
       const clientId = crypto.randomUUID()
 
@@ -100,8 +56,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('pull without a client_id registers under the JWT session id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const session = crypto.randomUUID()
 
       await become(tx, user, session)
@@ -124,8 +80,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('push records the last mutation the server accepted, not the requested one', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const session = crypto.randomUUID()
       const clientId = crypto.randomUUID()
       const [todo] = await tx`
@@ -175,9 +131,9 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('a client_id registered to another user is refused, not silently rewritten', async () => {
-    const failure = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const attacker = await newUser(tx)
+    const failure = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx)
+      const attacker = await insertUser(tx)
       const clientId = crypto.randomUUID()
 
       await become(tx, owner, crypto.randomUUID())
@@ -197,11 +153,11 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('pull registers under a request client_id even when the JWT carries no session_id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const clientId = crypto.randomUUID()
 
-      await becomeWithoutSession(tx, user)
+      await becomeUser(tx, user)
       await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10, ${clientId}::uuid)`
       await tx`reset role`
       const [rows] = await tx`
@@ -215,8 +171,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('push registers under a request client_id even when the JWT carries no session_id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const clientId = crypto.randomUUID()
       const [todo] = await tx`
         insert into public.todos (id, user_id, title, done)
@@ -230,7 +186,7 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
         ],
       }
 
-      await becomeWithoutSession(tx, user)
+      await becomeUser(tx, user)
       await tx`select kizunasync.push(${batch}::jsonb, ${crypto.randomUUID()}::uuid, 1, ${clientId}::uuid)`
       await tx`reset role`
       const [rows] = await tx`
@@ -244,9 +200,9 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('a user keeps at most 100 registrations, and the least recently seen goes first', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const bystander = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
+      const bystander = await insertUser(tx)
       const clientId = crypto.randomUUID()
 
       await tx`
@@ -281,8 +237,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('a known client registering again at the cap evicts nobody', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
 
       await tx`
         insert into kizunasync._clients (client_id, user_id, last_seen)
@@ -308,10 +264,10 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('without a client_id, a JWT with no session_id registers nobody', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
 
-      await becomeWithoutSession(tx, user)
+      await becomeUser(tx, user)
       await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10)`
       await tx`reset role`
       const [rows] = await tx`

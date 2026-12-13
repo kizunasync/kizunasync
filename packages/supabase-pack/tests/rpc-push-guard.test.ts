@@ -8,33 +8,21 @@
  * reports no row. Every case rolls back. Skips loudly when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, sqlstateOf, type IVerdict } from './support/transaction'
 
 const INVALID_PARAMETER_VALUE = '22023'
 const PUSH_HLC = '2026-01-01T00:00:00.000Z|0|00000000-0000-4000-8000-c10000000001'
 
 const { db, reachable } = await connectOrSkip('rpc-push-guard')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Types
 
-/** Rollback sentinel: aborts db.begin() so the case leaves the DB untouched. */
-class Rollback extends Error {}
-
 type TColumns = Record<string, unknown>
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-}
 
 interface IFixture {
   actor: string
@@ -52,16 +40,6 @@ interface IMalformedCase {
 
 // MARK: - Helpers
 
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`; `code` is its own transport tag. */
-const sqlstateOf = (error: unknown): string | null => {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  const { errno } = error
-
-  return typeof errno === 'string' ? errno : null
-}
-
 const mutation = (fx: IFixture, fields: TColumns): TColumns => ({
   mutation_id: crypto.randomUUID(),
   table: 'todos',
@@ -77,39 +55,24 @@ const mutation = (fx: IFixture, fields: TColumns): TColumns => ({
  * point the fixture at another todo.
  */
 async function attempt(build: (fx: IFixture) => TColumns[], prepare?: (tx: SQL, fx: IFixture) => Promise<void>): Promise<TOutcome> {
-  let out: TOutcome | undefined
+  return inRolledBackTxn(db!, async (tx) => {
+    const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const [todo] = await tx`
+      insert into public.todos (id, user_id, title, labels) values (gen_random_uuid(), ${actor.id}, 'guarded', '{a,b}') returning id`
+    const fx: IFixture = { actor: actor.id as string, todo: todo.id as string }
 
-  try {
-    await db!.begin(async (tx) => {
-      const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, labels) values (gen_random_uuid(), ${actor.id}, 'guarded', '{a,b}') returning id`
-      const fx: IFixture = { actor: actor.id as string, todo: todo.id as string }
+    await prepare?.(tx, fx)
+    await actAs(tx, fx.actor)
+    const batch = { atomic: false, mutations: build(fx) }
 
-      await prepare?.(tx as unknown as SQL, fx)
-      await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: fx.actor, role: 'authenticated' })}, true)`
-      await tx`set local role authenticated`
-      const batch = { atomic: false, mutations: build(fx) }
+    try {
+      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
-      try {
-        const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-
-        out = { raised: false, verdicts: (row.resp as { verdicts: IVerdict[] }).verdicts }
-      } catch (error) {
-        out = { raised: true, sqlstate: sqlstateOf(error), message: error instanceof Error ? error.message : String(error) }
-      }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+      return { raised: false, verdicts: (row.resp as { verdicts: IVerdict[] }).verdicts }
+    } catch (error) {
+      return { raised: true, sqlstate: sqlstateOf(error), message: error instanceof Error ? error.message : String(error) }
     }
-  }
-  if (out === undefined) {
-    throw new Error('rpc-push-guard: no outcome captured from the transaction')
-  }
-  return out
+  })
 }
 
 const toHlcTable = async (tx: SQL): Promise<void> => {
@@ -217,22 +180,13 @@ describe.skipIf(!reachable)('the push guard requires an hlc on every write to an
 
 describe.skipIf(!reachable)('the apply primitives count rows right after each statement', () => {
   test('an arrayRemove with no values reports no row, rather than the count of its column-type lookup', async () => {
-    let affected: number | undefined
+    const affected = await inRolledBackTxn(db!, async (tx) => {
+      await tx`select set_config('kizunasync.rpc', '1', true)`
+      const [row] = await tx`select kizunasync._apply_array_remove('todos', gen_random_uuid()::text, 'labels', '[]'::jsonb) as n`
 
-    try {
-      await db!.begin(async (tx) => {
-        await tx`select set_config('kizunasync.rpc', '1', true)`
-        const [row] = await tx`select kizunasync._apply_array_remove('todos', gen_random_uuid()::text, 'labels', '[]'::jsonb) as n`
+      return row.n as number
+    })
 
-        affected = row.n as number
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
     expect(affected).toBe(0)
   })
 

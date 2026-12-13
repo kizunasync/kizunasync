@@ -17,32 +17,20 @@
  * reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
 
 const FIXTURE_TABLE = '_replay_ownership'
 
 const { db, reachable } = await connectOrSkip('rpc-replay-ownership')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Types
 
-type TConn = Awaited<ReturnType<SQL['reserve']>>
-
 type TColumns = Record<string, unknown>
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: TColumns | null
-}
 
 interface IMutation {
   mutation_id: string
@@ -77,8 +65,6 @@ interface IActors {
   owner: string
   reader: string
 }
-
-class Rollback extends Error {}
 
 // MARK: - Fixture
 
@@ -169,16 +155,15 @@ const mutation = (fields: Omit<IMutation, 'mutation_id' | 'table'>): IMutation =
 })
 
 /** Opens a transaction under the user's JWT and the authenticated role; the caller commits it. */
-const actAs = async (session: TConn, userId: string): Promise<void> => {
+const beginAs = async (session: TConn, userId: string): Promise<void> => {
   await session`begin`
-  await session`select set_config('request.jwt.claims', ${JSON.stringify({ sub: userId, role: 'authenticated' })}, true)`
-  await session`set local role authenticated`
+  await actAs(session, userId)
 }
 
 /** Pushes one mutation as the user in its own committed transaction and returns its verdict. */
 const pushAs = async (session: TConn, userId: string, pushed: IMutation): Promise<IVerdict> => {
   pushedMutationIds.add(pushed.mutation_id)
-  await actAs(session, userId)
+  await beginAs(session, userId)
   const batch = { atomic: false, mutations: [pushed] }
   const [row] = await session`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
@@ -195,7 +180,7 @@ const pushAs = async (session: TConn, userId: string, pushed: IMutation): Promis
 const pullAs = async (session: TConn, userId: string): Promise<IPullPage> => {
   const buckets = [{ table: FIXTURE_TABLE, params: {} }]
 
-  await actAs(session, userId)
+  await beginAs(session, userId)
   const [row] = await session`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as page`
 
   await session`commit`
@@ -220,27 +205,6 @@ const foreignReplay = (mutationId: string): IVerdict => ({ mutation_id: mutation
 
 /** The recorded form of a verdict: its `server_row`, when it carries the key, is null. */
 const recordedForm = (verdict: IVerdict): IVerdict => ('server_row' in verdict ? { ...verdict, server_row: null } : verdict)
-
-/** Runs `body` in a transaction that always rolls back, returning what it captured. */
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
 
 // MARK: - A replay by another user
 
@@ -425,7 +389,7 @@ describe.skipIf(!reachable)('kizunasync.prune_clients and the verdict ledger', (
   test('deletes verdicts older than client_ttl_days and still counts only the clients it pruned', async () => {
     const aged = [crypto.randomUUID(), crypto.randomUUID()]
     const fresh = crypto.randomUUID()
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._settings set client_ttl_days = 30 where id`
       const [user] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`

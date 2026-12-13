@@ -11,40 +11,14 @@
  * is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('retention')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
-
-/** Run `body` in a transaction that always rolls back, returning what it captured. */
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
+closeAfterAll(db)
 
 /** A tombstone for a table nothing declares, aged by `days`. */
 async function seedTombstone(tx: SQL, table: string, days: number): Promise<string> {
@@ -71,16 +45,9 @@ async function seedSuperseded(tx: SQL): Promise<string> {
   return pk
 }
 
-async function newUser(tx: SQL): Promise<string> {
-  const [user] =
-    await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
-
-  return (user as { id: string }).id
-}
-
 describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
   test('reaps a configured table on its own TTL and leaves a fresh tombstone', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`update kizunasync._config set tombstone_ttl_days = 7 where table_name = 'todos'`
       const expired = await seedTombstone(tx, 'todos', 9)
       const fresh = await seedTombstone(tx, 'todos', 2)
@@ -100,7 +67,7 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
   })
 
   test('a null per-table TTL inherits the project default from _settings', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`update kizunasync._config set tombstone_ttl_days = null where table_name = 'todos'`
       await tx`update kizunasync._settings set tombstone_ttl_days = 3 where id`
       const expired = await seedTombstone(tx, 'todos', 5)
@@ -121,7 +88,7 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
   })
 
   test('reaps a table removed from _config, with its changelog and row HLC', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`update kizunasync._settings set tombstone_ttl_days = 30 where id`
       const removed = 'retired_table'
       const pk = await seedTombstone(tx, removed, 90)
@@ -148,7 +115,7 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
   })
 
   test('writes reaped_at on a run that expires nothing', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`update kizunasync._reap_state set reaped_at = null, reaped_seq = 0 where id`
       await tx`select kizunasync.reap_tombstones()`
       const [state] = await tx`select reaped_at, reaped_seq::text as reaped_seq from kizunasync._reap_state where id`
@@ -161,7 +128,7 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
   })
 
   test('raises the watermark to the highest reaped tombstone seq', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`update kizunasync._settings set tombstone_ttl_days = 1 where id`
       await tx`update kizunasync._reap_state set reaped_seq = 0, reaped_at = null where id`
       await seedTombstone(tx, 'retired_table', 10)
@@ -180,7 +147,7 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
 
 describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   test('an empty registry compacts up to the sequence high-water', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       const [first] = await tx`
         insert into kizunasync._changelog (seq, table_name, pk, op)
@@ -203,7 +170,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a live client holds its cursor: the superseded row stays', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._reap_state set reaped_seq = 0 where id`
       const [first] = await tx`
@@ -232,7 +199,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a client silent past client_ttl_days stops holding the floor', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._settings set client_ttl_days = 30 where id`
       const [first] = await tx`
@@ -264,11 +231,11 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a registration still at cursor 0 does not hold the floor', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._reap_state set reaped_seq = 0 where id`
       const pk = await seedSuperseded(tx)
-      const owner = await newUser(tx)
+      const owner = await insertUser(tx)
 
       await tx`
         insert into kizunasync._clients (client_id, user_id, cursor, last_seen)
@@ -283,13 +250,13 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('the floor never sits below the reap horizon', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       const pk = await seedSuperseded(tx)
       const [oldest] = await tx`
         select min(seq)::text as seq from kizunasync._changelog where pk = ${pk}`
       const older = (oldest as { seq: string }).seq
-      const owner = await newUser(tx)
+      const owner = await insertUser(tx)
 
       await tx`
         insert into kizunasync._clients (client_id, user_id, cursor, last_seen)
@@ -305,7 +272,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a changelog row a newer tombstone supersedes goes, and a row newer than the tombstone stays', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       const [deleted] = await tx`
         insert into kizunasync._changelog (seq, table_name, pk, op)
@@ -350,7 +317,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a live client below the row still holds a row a tombstone supersedes', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._reap_state set reaped_seq = 0 where id`
       const [row] = await tx`
@@ -358,7 +325,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
         values (nextval('kizunasync._change_seq'), 'todos', gen_random_uuid(), 'upsert')
         returning pk::text as pk, seq::text as seq`
       const pk = (row as { pk: string }).pk
-      const owner = await newUser(tx)
+      const owner = await insertUser(tx)
 
       await tx`
         insert into kizunasync._tombstones (seq, table_name, pk, bucket_value)
@@ -376,7 +343,7 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
   })
 
   test('a conflict-journal row whose winning changelog row is gone goes with it', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       const [first] = await tx`
         insert into kizunasync._changelog (seq, table_name, pk, op)
@@ -414,8 +381,8 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
 
 describe.skipIf(!reachable)('kizunasync.track_delete', () => {
   test('a direct delete clears the row HLC state', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx)
       const [todo] = await tx`
         insert into public.todos (id, user_id, title)
         values (gen_random_uuid(), ${owner}::uuid, 'stamped')
@@ -437,7 +404,7 @@ describe.skipIf(!reachable)('kizunasync.track_delete', () => {
 
 describe.skipIf(!reachable)('kizunasync.prune_clients', () => {
   test('deletes the clients past client_ttl_days and keeps the live ones', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._settings set client_ttl_days = 30 where id`
       const [user] =
@@ -470,7 +437,7 @@ describe.skipIf(!reachable)('kizunasync.prune_clients', () => {
   })
 
   test('deletes the bucket grants of users missing from auth.users, and keeps the rest however old', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       const [user] =
         await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
       const kept = (user as { id: string }).id
