@@ -22,7 +22,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import type { IFileStore } from '@kizunasync/core'
+import { sha256Hex, type IFileStore } from '@kizunasync/core'
 import { createSupabaseTransfer } from './transfer-supabase'
 import { SINGLE_SHOT_MAX_BYTES } from './tus-client'
 
@@ -89,7 +89,7 @@ describe.skipIf(!enabled)('createSupabaseTransfer live Storage (opt-in)', () => 
     const handle = await transfer.createUpload(
       'small.bin',
       { bucket: BUCKET, path, contentType: 'application/octet-stream' },
-      { sha256: 'live-small' },
+      { sha256: sha256Hex(bytes) },
     )
 
     expect(handle.resumable).toBe(false)
@@ -118,7 +118,7 @@ describe.skipIf(!enabled)('createSupabaseTransfer live Storage (opt-in)', () => 
       const handle = await transfer.createUpload(
         'large.bin',
         { bucket: BUCKET, path, contentType: 'application/octet-stream' },
-        { sha256: 'live-large' },
+        { sha256: sha256Hex(bytes) },
       )
 
       expect(handle.resumable).toBe(true)

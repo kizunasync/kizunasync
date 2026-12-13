@@ -15,7 +15,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { ETransferError, type IFileStore, type IUploadHandle } from '@kizunasync/core'
+import { EEngineErrorCode, ETransferError, sha256Hex, type IFileStore, type IUploadHandle } from '@kizunasync/core'
 import { AUTH_SESSION_TIMEOUT } from './session-errors'
 import { createSupabaseTransfer } from './transfer-supabase'
 import { TUS_CHUNK_SIZE } from './tus-client'
@@ -169,6 +169,28 @@ const makeClient = (opts: {
 }
 
 describe('createSupabaseTransfer dual-path upload', () => {
+  for (const singleShotMaxBytes of [8, 1]) {
+    test(`the adapter checks the exact upload buffer before Storage at threshold ${singleShotMaxBytes}`, async () => {
+      const bytes = new Uint8Array([1, 2, 3, 4])
+      const sha256 = sha256Hex(bytes)
+      const uploadCalls: TUploadCall[] = []
+      const transfer = createSupabaseTransfer({
+        client: makeClient({ uploadCalls }),
+        fileStore: memoryFileStore(new Map([['local.bin', bytes]])),
+        singleShotMaxBytes,
+        tusEndpoint: 'http://127.0.0.1:0/storage/v1/upload/resumable',
+      })
+
+      bytes[3] = 5
+      const target = { bucket: 'media', path: 'u1/p1.bin', contentType: 'application/octet-stream' }
+
+      await expect(transfer.createUpload('local.bin', target, { sha256 })).rejects.toMatchObject({
+        code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+      })
+      expect(uploadCalls).toHaveLength(0)
+    })
+  }
+
   test('small file uses single-shot storage.upload and is not resumable', async () => {
     const files = new Map<string, Uint8Array>([['local.bin', new Uint8Array([1, 2, 3, 4])]])
     const uploadCalls: TUploadCall[] = []
@@ -181,7 +203,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const handle = await transfer.createUpload(
       'local.bin',
       { bucket: 'media', path: 'u1/p1.bin', contentType: 'application/octet-stream' },
-      { sha256: 'deadbeef' },
+      { sha256: sha256Hex(files.get('local.bin')!) },
     )
 
     expect(handle.resumable).toBe(false)
@@ -273,7 +295,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
       const handle = await transfer.createUpload(
         'big.bin',
         { bucket: 'media', path: 'u1/big.bin', contentType: 'application/octet-stream' },
-        { sha256: 'cafebabe' },
+        { sha256: sha256Hex(files.get('big.bin')!) },
       )
 
       expect(handle.resumable).toBe(true)
@@ -362,7 +384,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
       const handle = await transfer.createUpload(
         'resume.bin',
         { bucket: 'media', path: 'u1/resume.bin', contentType: 'application/octet-stream' },
-        { sha256: 'resume-sha', resumeFingerprint: resumeUrl },
+        { sha256: sha256Hex(files.get('resume.bin')!), resumeFingerprint: resumeUrl },
       )
 
       expect(handle.resumable).toBe(true)
@@ -392,7 +414,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const handle = await transfer.createUpload(
       'edge.bin',
       { bucket: 'b', path: 'p', contentType: 'application/octet-stream' },
-      { sha256: 'x' },
+      { sha256: sha256Hex(files.get('edge.bin')!) },
     )
 
     expect(handle.resumable).toBe(false)
@@ -455,7 +477,7 @@ describe('createSupabaseTransfer TUS termination', () => {
         const handle = await transfer.createUpload(
           'huge.bin',
           { bucket: 'media', path: 'u1/huge.bin', contentType: 'application/octet-stream' },
-          { sha256: 'huge-sha' },
+          { sha256: sha256Hex(files.get('huge.bin')!) },
         )
 
         const seen: number[] = []
@@ -518,7 +540,7 @@ describe('createSupabaseTransfer TUS termination', () => {
         const handle = await transfer.createUpload(
           'aborted.bin',
           { bucket: 'media', path: 'u1/aborted.bin', contentType: 'application/octet-stream' },
-          { sha256: 'abort-sha' },
+          { sha256: sha256Hex(files.get('aborted.bin')!) },
         )
 
         inFlight = handle
@@ -724,7 +746,7 @@ describe('createSupabaseTransfer deadlines', () => {
       const handle = await transfer.createUpload(
         'local.bin',
         { bucket: 'media', path: 'u1/p1.bin', contentType: 'application/octet-stream' },
-        { sha256: 'deadbeef' },
+        { sha256: sha256Hex(files.get('local.bin')!) },
       )
 
       const progress: number[] = []
@@ -783,7 +805,7 @@ describe('createSupabaseTransfer deadlines', () => {
         const handle = await transfer.createUpload(
           'huge.bin',
           { bucket: 'media', path: 'u1/huge.bin', contentType: 'application/octet-stream' },
-          { sha256: 'huge-sha' },
+          { sha256: sha256Hex(files.get('huge.bin')!) },
         )
 
         const sessions: string[] = []
@@ -856,7 +878,7 @@ describe('createSupabaseTransfer deadlines', () => {
       const handle = await transfer.createUpload(
         'big.bin',
         { bucket: 'media', path: 'u1/big.bin', contentType: 'application/octet-stream' },
-        { sha256: 'big-sha' },
+        { sha256: sha256Hex(files.get('big.bin')!) },
       )
       const failure = await handle.done.then(
         () => null,
@@ -958,7 +980,7 @@ describe('createSupabaseTransfer confirm and refusals', () => {
     const handle = await transfer.createUpload(
       'small.bin',
       { bucket: 'todos', path: 'p', contentType: 'application/octet-stream' },
-      { sha256: 'x' },
+      { sha256: sha256Hex(files.get('small.bin')!) },
     )
     const status = await handle.done.then(
       () => 'resolved',
@@ -1046,7 +1068,7 @@ describe('createSupabaseTransfer: the status Storage means', () => {
       const handle = await transfer.createUpload(
         'small.bin',
         { bucket: 'todos', path: 'p', contentType: 'application/octet-stream' },
-        { sha256: 'x' },
+        { sha256: sha256Hex(files.get('small.bin')!) },
       )
 
       return (await failureOf(handle.done)).status

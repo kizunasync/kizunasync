@@ -12,7 +12,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
+import { EEngineErrorCode, sha256Hex, TEngineError } from '@kizunasync/core'
 
 type TFsCalls = { writes: string[]; moves: Array<{ from: string; to: string }>; directories: string[] }
 let files: Map<string, string>
@@ -161,6 +161,34 @@ describe('expo file-store (real module)', () => {
     await store.writeAtomic('content/dup', bytes([5, 5])) // identical bytes already there
     expect(calls.moves).toHaveLength(0)
     expect(await readBack(store, 'content/dup')).toEqual([5, 5])
+  })
+
+  test('a verified download repairs a same-length damaged file and refuses a different payload', async () => {
+    const store = openExpoFileStore()
+    const payload = bytes([5, 6, 7])
+    const path = `downloads/${sha256Hex(payload)}`
+    const uri = await store.toUri(path)
+
+    files.set(uri, Buffer.from([5, 6, 0]).toString('base64'))
+    await store.writeAtomic(path, payload)
+    expect(await readBack(store, path)).toEqual([5, 6, 7])
+    await expect(store.writeAtomic(path, bytes([5, 6, 8]))).rejects.toMatchObject({
+      code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+    })
+    expect(await readBack(store, path)).toEqual([5, 6, 7])
+  })
+
+  test('reimporting the original repairs a damaged upload even when the path still exists', async () => {
+    const store = openExpoFileStore()
+
+    files.set(EXTERNAL_URI, EXTERNAL_B64)
+    const { path } = await store.importFromUri(EXTERNAL_URI)
+
+    files.set(await store.toUri(path), Buffer.from([9, 8, 7, 0]).toString('base64'))
+    const repaired = await store.importFromUri(EXTERNAL_URI)
+
+    expect(repaired.path).toBe(path)
+    expect(await readBack(store, path)).toEqual([9, 8, 7, 6])
   })
 
   test('a path that leaves the attachment root is refused, and nothing outside it is touched', async () => {

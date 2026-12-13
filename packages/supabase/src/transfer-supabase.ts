@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, noopLogger, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
+import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, noopLogger, sha256Hex, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 import { sessionTimeoutError } from './session-errors'
 import { SINGLE_SHOT_MAX_BYTES, storageErrorStatus, storageResponseStatus, tusEndpointFromSupabaseUrl, tusUpload, type TTusUploadResult } from './tus-client'
@@ -247,6 +247,10 @@ async function startUpload(context: ITransferContext, request: TUploadRequest): 
   const buffer = await context.fileStore.read(localPath)
   const bytes = new Uint8Array(buffer)
 
+  // The file can change after the queue checks it. Verify the same buffer both upload modes send.
+  if (sha256Hex(bytes) !== request.uploadOptions.sha256) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'upload bytes changed')
+  }
   context.logger.debug('upload bytes', { bytes: bytes.byteLength, path: target.path })
 
   const abort: IUploadAbort = { aborted: false, controller: new AbortController() }

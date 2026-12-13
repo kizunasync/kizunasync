@@ -1260,6 +1260,129 @@ const enqueuePeerDownload = async (store: ITestAttachmentStore): Promise<string>
   return ref
 }
 
+describe('attachment integrity after a local file changes', () => {
+  for (const damage of ['missing', 'changed'] as const) {
+    test(`a ${damage} pending file stays local without spending a transfer attempt`, async () => {
+      const { store, queue, files, transfer } = setupWith(makeTransfer, 1)
+      const ref = await enqueueApplied(store, queue)
+      const path = `sandbox/${sha256Hex(PNG.bytes)}`
+
+      if (damage === 'missing') files.delete(path)
+      else files.set(path, new Uint8Array([1, 2, 3, 4, 6]))
+
+      await queue.drive()
+      await queue.drive()
+      expect(transfer.objects.size).toBe(0)
+      expect(transfer.meta.size).toBe(0)
+      expect(await queue.resolveDownload(ref)).toBeNull()
+      expect(await queue.getStatus(ref)).toMatchObject({
+        state: EAttachmentState.failed,
+        errorCode: damage === 'missing' ? EEngineErrorCode.STORE : EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+        attempts: 0,
+        permanent: false,
+        localUri: null,
+      })
+      expect(await store.getAttachment(ref)).toMatchObject({ localPath: path, direction: 'upload', inFlight: false })
+
+      files.set(path, PNG.bytes)
+      await queue.drive()
+      expect(transfer.objects.get(`todos/${ref}`)).toEqual(PNG.bytes)
+      expect(transfer.meta.get(ref)?.sha256).toBe(sha256Hex(PNG.bytes))
+      expect(await queue.getStatus(ref)).toMatchObject({ state: EAttachmentState.synced, localUri: `mem://${path}` })
+    })
+  }
+
+  test('a damaged confirmed upload gets a fresh download budget and one shared repair', async () => {
+    const { store, queue, files, transfer } = setupWith(makeTransfer, 2)
+    const ref = await enqueueApplied(store, queue)
+    const sha = sha256Hex(PNG.bytes)
+
+    await store.updateAttachment(ref, { attempts: 1 }, 'T')
+    await queue.drive()
+    files.set(`sandbox/${sha}`, new Uint8Array([1, 2, 3, 4, 6]))
+    expect((await queue.getStatus(ref))?.localUri).toBeNull()
+    const download = transfer.download
+    let runs = 0
+
+    transfer.download = async (target, path, options) => {
+      runs += 1
+
+      if (runs === 1) throw new Error('interrupted')
+
+      return download(target, path, options)
+    }
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      direction: 'download', localPath: null, attempts: 1, permanent: false, state: EAttachmentState.failed,
+    })
+    expect(await store.pendingAttachments('upload')).toHaveLength(0)
+    const results = await Promise.all([queue.resolveDownload(ref), queue.resolveDownload(ref)])
+
+    expect(results).toEqual([`mem://downloads/${sha}`, `mem://downloads/${sha}`])
+    expect(files.get(`downloads/${sha}`)).toEqual(PNG.bytes)
+    expect(runs).toBe(2)
+    expect(await queue.resolveDownload(ref)).toBe(results[0]!)
+    expect(runs).toBe(2)
+  })
+
+  test('a transfer that returns the wrong bytes cannot bind them as a verified download', async () => {
+    const { store, queue, files, transfer } = setupWith(makeTransfer, 1)
+    const ref = await enqueuePeerDownload(store)
+
+    transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
+    transfer.download = async (_, path) => {
+      files.set(path, new Uint8Array([1, 2, 3, 4, 6]))
+    }
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.failed,
+      localPath: null,
+      attempts: 1,
+      errorCode: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+    })
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect((await queue.getStatus(ref))?.permanent).toBe(true)
+  })
+
+  test('an upload that finishes after cancellation cannot confirm bytes or change the retry budget', async () => {
+    const { store, queue, transfer } = setupWith(makeTransfer, 1)
+    const ref = await enqueueApplied(store, queue)
+    const send = transfer.createUpload
+
+    transfer.createUpload = async (path, target, options) => {
+      const handle = await send(path, target, options)
+
+      await queue.cancel(ref)
+
+      return handle
+    }
+    await queue.drive()
+    expect(transfer.meta.size).toBe(0)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.failed, attempts: 0, inFlight: false, permanent: false,
+    })
+  })
+
+  for (const result of ['success', 'failure'] as const) {
+    test(`a late download ${result} leaves the replacement and its vacuum decision alone`, async () => {
+      const { store, queue, files, transfer } = setupWith(makeTransfer)
+      const ref = await enqueuePeerDownload(store)
+
+      transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
+      transfer.download = async (_, path) => {
+        await store.markAttachmentOrphaned(ref, 'T')
+
+        if (result === 'failure') throw new Error('transfer interrupted')
+        files.set(path, PNG.bytes)
+      }
+      expect(await queue.resolveDownload(ref)).toBeNull()
+      expect(await store.getAttachment(ref)).toMatchObject({
+        state: EAttachmentState.orphaned, attempts: 0, inFlight: false, localPath: null,
+      })
+    })
+  }
+})
+
 describe('attachment session refusals and the confirm table', () => {
   test('an upload refused with 401 releases its claim without charging an attempt', async () => {
     const { store, queue } = setupWith(makeRefusingTransfer(401))

@@ -20,6 +20,8 @@
 import { contentKey, createSha256, EEngineErrorCode, sha256Hex, TEngineError, type IFileStat, type IFileStore } from '@kizunasync/core'
 
 const ROOT_DIR = 'kizunasync-attachments'
+/** SubtleCrypto buffers the entire input. Stream larger files through the incremental hasher. */
+const MAX_DIGEST_BYTES = 1024 * 1024
 
 /** A `.` or `..` path segment, which would resolve a key outside the attachment subtree. */
 const ESCAPING_SEGMENT = /^\.{1,2}$/
@@ -161,9 +163,21 @@ type TWrite = {
 }
 
 async function writeAtomic(state: IWebFileStoreState, write: TWrite): Promise<void> {
-  const { path, data } = write
+  const path = write.path.split('/').filter(Boolean).join('/')
+  const expected = /^(?:content|downloads)\/([a-f0-9]{64})$/.exec(path)?.[1]
 
-  revoke(state, path)
+  if (expected === undefined) return commitFile(state, write)
+  // Keep the hashed bytes private while OPFS opens the writable.
+  const data = write.data.slice(0)
+
+  if ((await hashBuffer(data)) !== expected) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'attachment bytes do not match the storage key')
+  }
+  await commitFile(state, { path, data })
+}
+
+async function commitFile(state: IWebFileStoreState, write: TWrite): Promise<void> {
+  const { path, data } = write
   const handle = await fileHandle(state, { path, create: true })
 
   if (handle === null) {
@@ -180,6 +194,7 @@ async function writeAtomic(state: IWebFileStoreState, write: TWrite): Promise<vo
   }
   // close() commits the swap file atomically, so partial writes never show.
   await writable.close()
+  revoke(state, path)
 }
 
 async function statFile(state: IWebFileStoreState, path: string): Promise<IFileStat | null> {
@@ -224,8 +239,19 @@ async function listPrefix(state: IWebFileStoreState, prefix: string): Promise<st
   return names
 }
 
+async function hashBuffer(buffer: ArrayBuffer): Promise<string> {
+  const subtle = globalThis.crypto?.subtle
+
+  if (subtle === undefined || buffer.byteLength > MAX_DIGEST_BYTES) return sha256Hex(buffer)
+  const digest = new Uint8Array(await subtle.digest('SHA-256', buffer))
+
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 async function hashFile(state: IWebFileStoreState, path: string): Promise<string> {
   const file = await getFile(state, path)
+
+  if (file.size <= MAX_DIGEST_BYTES) return hashBuffer(await file.arrayBuffer())
   const hasher = createSha256()
   const reader = file.stream().getReader()
 
@@ -247,27 +273,13 @@ async function importFromUri(state: IWebFileStoreState, uri: string): ReturnType
     throw new Error(`kizunasync/web file store: cannot read ${uri} (${response.status})`)
   }
   const buffer = await response.arrayBuffer()
-  const bytes = new Uint8Array(buffer)
-  const sha = sha256Hex(bytes)
+  const sha = await hashBuffer(buffer)
   const path = contentKey(sha)
-  const handle = await fileHandle(state, { path, create: true })
 
-  if (handle === null) {
-    throw new Error(`kizunasync/web file store: cannot create ${path}`)
-  }
-  const writable = await handle.createWritable()
-
-  try {
-    await writable.write(buffer)
-  } catch (error) {
-    await writable.abort().catch(() => undefined)
-
-    throw error
-  }
-  await writable.close()
+  await commitFile(state, { path, data: buffer })
   const contentType = response.headers.get('content-type')
 
-  return { path, sha256: sha, size: bytes.length, contentType }
+  return { path, sha256: sha, size: buffer.byteLength, contentType }
 }
 
 async function toUri(state: IWebFileStoreState, path: string): Promise<string> {
