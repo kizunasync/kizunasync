@@ -131,14 +131,14 @@ let backend: FakeBackend
 const open: IKizunaSync[] = []
 
 /**
- * One device. `pollIntervalMs: 0` keeps the app client's 15 s scheduler out of a
- * test that drives every sync itself; afterEach releases what each one holds.
+ * The test controls each sync, including the first one after opening a device.
  */
 const makeDevice = (owner = OWNER): IKizunaSync => {
   const device = createKizunaSync(createTempDatabase().driver, backend.remoteFor(owner), makeTodosConfig(), {
     uuid: makeUuid(),
     now: () => new Date(1_900_000_000_000).toISOString(),
     pollIntervalMs: 0,
+    shouldSyncAutomatically: () => false,
   })
 
   open.push(device)

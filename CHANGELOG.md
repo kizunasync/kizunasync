@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept automatic sync from racing the manual sync tests in the Expo, React and Vue examples.
 - Switched the CLI’s PostgreSQL connections to the AWS-LC provider supported by Rustls 0.23.49.
 
 ## [0.2.7-turso.2] - 2026-12-13

@@ -1,6 +1,6 @@
 /// <reference types="bun" />
-import { beforeEach, describe, expect, test } from 'bun:test'
-import { createKizunaSync } from 'kizunasync'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createKizunaSync, type IKizunaSync } from 'kizunasync'
 import { createTempDatabase } from 'kizunasync/testing'
 import { createRpcRemote } from 'kizunasync/supabase'
 import { makeTodosConfig, makeUuid, type TServerRow } from './test-helpers'
@@ -173,21 +173,36 @@ class FakeSupabase {
 
 // MARK: - Deterministic id minting
 
-const makeKizunaSync = (backend: FakeSupabase, owner = OWNER) => {
+const devices: IKizunaSync[] = []
+
+const makeKizunaSync = (backend: FakeSupabase, owner = OWNER): IKizunaSync => {
   // The fake structurally satisfies the .schema().rpc() surface the adapter uses.
   const remote = createRpcRemote(backend.clientFor(owner) as never)
 
-  return createKizunaSync(createTempDatabase().driver, remote, makeTodosConfig(), {
+  const device = createKizunaSync(createTempDatabase().driver, remote, makeTodosConfig(), {
     schemaVersion: 1,
     uuid: makeUuid(),
     now: () => new Date(1_900_000_000_000).toISOString(),
+    // Only explicit sync calls should cross the device boundary in these tests.
+    pollIntervalMs: 0,
+    shouldSyncAutomatically: () => false,
   })
+
+  devices.push(device)
+
+  return device
 }
 
 let backend: FakeSupabase
 
 beforeEach(() => {
   backend = new FakeSupabase()
+})
+
+afterEach(() => {
+  while (devices.length > 0) {
+    devices.pop()?.dispose()
+  }
 })
 
 // MARK: - Tests
