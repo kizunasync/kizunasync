@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Documented the Android API 26 requirement and Expo configuration before the first native build.
 - Checked the pilot’s audit rules against its original dependency graph and kept the mainline audit strict.
 - Ran Swift and Kotlin binding tests with the offline remote before checking the HTTP build in CI.
 - Isolated manual retry tests from automatic sync and clarified which events still trigger sync when polling is off.

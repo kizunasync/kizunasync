@@ -10,7 +10,7 @@ audience: app-developer
 
 This guide wires Kizuna Sync into an [Expo Router](https://docs.expo.dev/router/introduction/) app, from the Supabase client to a screen that reads and writes todos offline. You create the app client once in `src/kizunasync.ts` with [`openExpoDriver`](../reference/expo/open-expo-driver.md) and [`createSupabaseKizunaSync`](../reference/javascript/initializing.md), wrap the navigator in `src/app/_layout.tsx`, and read and write through the [`kizunasync/react`](../reference/react/introduction.md) hooks.
 
-After that wiring, screens read and write the on-device [SQLite](https://grokipedia.com/page/SQLite) database, and the app client pushes and pulls in the background on its own.
+Screens read and write the local Turso database. The client syncs those changes with Supabase when it has a connection.
 
 ## Before you begin
 
@@ -22,7 +22,9 @@ After that wiring, screens read and write the on-device [SQLite](https://grokipe
 
 ## 1. Install
 
-Install `kizunasync` from npm, which carries the `kizunasync/expo`, `kizunasync/supabase`, and `kizunasync/react` subpaths, then `expo-modules-core`, `@react-native-async-storage/async-storage`, `expo-file-system`, `@react-native-community/netinfo`, `@supabase/supabase-js`, `react-native-url-polyfill` with `npx expo install`, as shown in [Expo: Installing](../reference/expo/installing.md). That page gives the reason for each package.
+Follow the [Expo installation instructions](../reference/expo/installing.md) to install `kizunasync` and its Expo dependencies. The npm package includes `kizunasync/expo`, `kizunasync/supabase` and `kizunasync/react`.
+
+For Android, [set the minimum SDK to API 26 or higher](../reference/expo/installing.md#set-the-android-minimum-sdk) before building. Expo SDK 58 projects that use Prebuild can set this with `expo-build-properties`.
 
 Use Expo SDK 58, which includes UIKit scene support. Remove the SDK 57 `enableSceneSupport` workaround when upgrading, then regenerate and rebuild the native projects as [Upgrading an installed app](../reference/expo/installing.md#upgrading-an-installed-app) describes. You should now resolve `openExpoDriver` from `kizunasync/expo`.
 

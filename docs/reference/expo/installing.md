@@ -49,7 +49,7 @@ npx expo install expo-modules-core expo-file-system @react-native-async-storage/
 | [`@supabase/supabase-js`](https://supabase.com/docs/reference/javascript/installing) | Supabase's JavaScript client, which `src/supabase-client.ts` creates and `kizunasync/supabase` takes as a peer. [Native download](./create-expo-supabase-download.md) from `kizunasync/expo/transfer` runs on it too. |
 | [`react-native-url-polyfill`](https://github.com/charpeni/react-native-url-polyfill) | A `URL` that follows the WHATWG URL Standard, in place of React Native's partial one. `src/supabase-client.ts` imports `react-native-url-polyfill/auto` first, as Supabase's [Expo quickstart](https://supabase.com/docs/guides/getting-started/quickstarts/expo-react-native) does. |
 
-`expo` and [React Native](https://reactnative.dev) `>=0.86.0 <0.89.0` are required peers too, which any Expo app already satisfies.
+Use Expo SDK 58 (`>=58.0.13 <59`) and [React Native](https://reactnative.dev) `>=0.86.0 <0.89.0`. Check both versions before upgrading an existing app.
 
 The Expo Modules API 2.0 module inside `kizunasync` autolinks and links the native engine on iOS and Android, as [Native engine](#native-engine) describes. `@op-engineering/op-sqlite` is an optional peer for the [op-sqlite driver](./open-op-sqlite-driver.md), and nothing loads it until that path is imported.
 
@@ -68,13 +68,37 @@ module.exports = config
 
 TypeScript resolves `openExpoDriver` from `kizunasync/expo`.
 
+## Set the Android minimum SDK
+
+Kizuna Sync requires Android API 26 or later. Expo SDK 58 starts at API 24, so a new Android app fails at `processDebugMainManifest` until you raise its minimum. If the app already requires a higher API level, keep it.
+
+For an app that generates its native projects with Expo Prebuild, install [BuildProperties](https://docs.expo.dev/versions/v58.0.0/sdk/build-properties/).
+
+```bash
+npx expo install expo-build-properties
+```
+
+Add this entry to `expo.plugins` in `app.json`. If the plugin is already present, merge the Android setting into its existing options. Keep the app’s other plugins and configuration.
+
+```json
+{
+  "expo": {
+    "plugins": [
+      ["expo-build-properties", { "android": { "minSdkVersion": 26 } }]
+    ]
+  }
+}
+```
+
+Run `npx expo prebuild --platform android` and check that `android/gradle.properties` contains `android.minSdkVersion=26` or higher. Rebuild the development client with `npx expo run:android`. If you maintain the Android project yourself, set `minSdk` in the app module’s Gradle configuration and rebuild it directly.
+
 ## Native engine
 
 The Expo Modules API 2.0 host inside `kizunasync` links a prebuilt engine library on iOS and Android. Both platforms fetch the library at the exact version of `kizunasync` from the registries the Swift and Kotlin clients use. The Turso engine needs native artifacts built from the same source version; [Turso migration and recovery](../../operations/turso-migration.md) describes the local build overrides and release checks.
 
 On iOS, `pod install` adds the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift` to the Pods project through React Native's `spm_dependency` helper, and Xcode fetches that package when it builds the app. The library requires iOS 16 or later. Expo SDK 58 sets its own floor at iOS 16.4, above that minimum, so an Expo app needs no change for it.
 
-On Android, Gradle resolves `com.kizunasync:kizunasync` and its transitive `kizunasync-engine` dependency from Maven Central. That artifact carries the library for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, and the module builds for the architectures in that list that the app also targets. A 32-bit `x86` emulator cannot load the engine, so run an emulator image for `x86_64` or `arm64-v8a`. The library requires Android API 26 (minSdk 26), and Expo SDK 58 apps default to 24, so add the `expo-build-properties` plugin with `android: { minSdkVersion: 26 }` to the app config before running `npx expo prebuild`.
+On Android, Gradle resolves `com.kizunasync:kizunasync` and its transitive `kizunasync-engine` dependency from Maven Central. The engine supports `arm64-v8a`, `armeabi-v7a` and `x86_64`. Choose an `x86_64` or `arm64-v8a` emulator image and [set the Android minimum SDK](#set-the-android-minimum-sdk) before building.
 
 Expo Go cannot run the engine, because it loads no custom native code. A development build (`npx expo run:ios` / `npx expo run:android`, or EAS Build) is required on iOS and Android, and the engine joins the app during that build; a JavaScript reload or a plain install does not add it. [Rust engine](./rust-engine.md) covers when the client selects it.
 

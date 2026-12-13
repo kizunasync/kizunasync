@@ -7,7 +7,7 @@
   <a href="https://socket.dev/npm/package/kizunasync"><img src="https://socket.dev/api/badge/npm/package/kizunasync" alt="Socket" /></a>
 </p>
 
-Kizuna Sync gives a Supabase app a local SQLite database, so the app keeps reading and writing while the device is offline. A durable outbox holds the writes until they reach your Supabase project, pull is incremental and fenced, push is transactional, and conflict resolution is column-level. The server half is a readable SQL pack that the `kizunasync` CLI installs into the project you own.
+Kizuna Sync gives a Supabase app a local Turso database, so the app keeps reading and writing while the device is offline. A durable outbox holds writes until the server accepts them. The client pulls incremental changes and resolves conflicts by column. The `kizunasync` CLI installs the server’s SQL pack in your Supabase project.
 
 `kizunasync` is the one npm package an app installs. It holds the CLI, the SQL pack, every JavaScript entry point as a subpath, and the React Native module that autolinks in Expo and React Native apps. npm also installs the single `@kizunasync/<platform>` package that matches the machine, which carries the CLI binary and the Rust engine for Node and Bun.
 
@@ -17,7 +17,7 @@ Kizuna Sync gives a Supabase app a local SQLite database, so the app keeps readi
 npm install kizunasync @supabase/supabase-js
 ```
 
-The framework peers (`react`, `vue`, `react-native`, `expo`, `expo-sqlite`, and the other native modules the Expo entry points wrap) are optional. Install the ones your platform uses.
+Install the framework peers your app uses. For [Expo SDK 58](https://kizunasync.com/docs/reference/expo/installing), set the Android minimum SDK to API 26 or higher and rebuild the native app. Before upgrading an app with offline data, read [Turso migration and recovery](https://kizunasync.com/docs/operations/turso-migration).
 
 ## Entry points
 
@@ -31,7 +31,7 @@ The framework peers (`react`, `vue`, `react-native`, `expo`, `expo-sqlite`, and 
 | `kizunasync/web` | The browser driver, which runs the Rust engine as WebAssembly in a worker |
 | `kizunasync/react` | `KizunaSyncProvider` and the React hooks |
 | `kizunasync/vue` | `createKizunaSyncPlugin` and the Vue composables |
-| `kizunasync/expo` | The Expo SQLite driver, connectivity, and foreground signals |
+| `kizunasync/expo` | The Expo driver for the Turso engine, connectivity and foreground signals |
 | `kizunasync/expo/op-sqlite` | The op-sqlite driver (opt-in) |
 | `kizunasync/expo/file-store` | The attachment file store for Expo |
 | `kizunasync/expo/transfer` | The native attachment download over Supabase Storage |

@@ -298,6 +298,24 @@ describe('install coverage checks', () => {
 // MARK: - The check
 
 describe('install coverage', () => {
+  test('the Expo setup sets an Android minimum compatible with both native modules', () => {
+    const read = (file: string): string => readFileSync(join(REPO_ROOT, file), 'utf8')
+    const file = 'docs/reference/expo/installing.md'
+    const blocks = parseDocBlocks(file, read(file))
+    const plugin = 'expo-build-properties'
+    const config = blocks.find(block => block.lang === 'json' && block.lines.join('').includes(plugin))
+    const commands = blocks.filter(block => block.lang === 'bash').flatMap(block => block.lines)
+    const expo = read('packages/expo/android/build.gradle').match(/^\s*minSdkVersion\s+(\d+)/m)
+    const client = read('crates/kizunasync-ffi/bindings/kotlin/android/build.gradle.kts').match(/^\s*minSdk\s*=\s*(\d+)/m)
+    const minSdkVersion = Math.max(Number(expo?.[1]), Number(client?.[1]))
+
+    expect(Number.isInteger(minSdkVersion)).toBe(true)
+    expect(commands).toContain(`npx expo install ${plugin}`)
+    expect(JSON.parse(config?.lines.join('\n') ?? '{}')).toMatchObject({
+      expo: { plugins: [[plugin, { android: { minSdkVersion } }]] },
+    })
+  })
+
   test('every Installing page lists each package its library docs import', () => {
     const files = listRepositoryFiles(['docs/**/*.md'])
     const blocks = files.flatMap((file) => parseDocBlocks(file, readFileSync(join(REPO_ROOT, file), 'utf8')))
