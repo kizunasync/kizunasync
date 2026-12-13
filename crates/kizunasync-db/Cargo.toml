@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 fs2 = "0.4"
+tempfile = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 
@@ -24,9 +25,6 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-time = "1.1.0"
-
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,8 +1,9 @@
 require 'json'
 
-package = JSON.parse(File.read(File.join(__dir__, 'package.json')))
+manifest = File.join(__dir__, 'package.json')
+manifest = File.join(__dir__, '..', 'package.json') unless File.file?(manifest)
+package = JSON.parse(File.read(manifest))
 engine_package_path = ENV.fetch('KIZUNASYNC_SWIFT_PACKAGE_PATH', '')
-source_root = File.directory?(File.join(__dir__, 'expo/ios')) ? 'expo/ios' : 'ios'
 
 Pod::Spec.new do |s|
   s.name = 'KizunaSyncExpo'
@@ -15,7 +16,7 @@ Pod::Spec.new do |s|
   s.platforms = { :ios => '16.4' }
   s.swift_version = '5.9'
   s.static_framework = true
-  s.source_files = "#{source_root}/**/*.swift"
+  s.source_files = 'ios/**/*.swift'
   s.dependency 'ExpoModulesCore'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'SWIFT_COMPILATION_MODE' => 'wholemodule' }
 

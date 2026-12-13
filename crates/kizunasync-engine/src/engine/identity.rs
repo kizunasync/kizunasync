@@ -25,14 +25,8 @@ impl SyncEngine {
     /// without a readable subject and a cleared token change neither the owner
     /// nor the block.
     pub fn set_remote_access_token(&self, token: Option<String>) {
-        match token.as_deref() {
-            None => self.remember_token_subject(None),
-            Some(token) => {
-                if let Some(subject) = subject_claim(token) {
-                    self.remember_token_subject(Some(subject));
-                }
-            }
-        }
+        // An opaque replacement must never inherit the previous session's Storage access.
+        self.remember_token_subject(token.as_deref().and_then(subject_claim));
         self.remote.set_access_token(token.clone());
         if let Some(transfer) = &self.transfer {
             transfer.set_access_token(token);

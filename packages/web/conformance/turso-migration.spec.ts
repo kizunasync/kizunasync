@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
-import { callEngineOn, closeEngines, openEngine, openEngineExpectingFailure, PAGE_PATH, readRowIds, readStoreKindOn } from './harness'
+import { callEngineOn, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readPoolDirectories, readRowIds, readStoreKindOn } from './harness'
 
 const fixture = (name: string): number[] =>
   Array.from(
@@ -107,3 +107,155 @@ test('refuses divergent legacy backends instead of choosing one and hiding pendi
   expect(error?.code).toBe('STORE_UNAVAILABLE')
   expect(error?.message).toContain('reconcile')
 })
+
+async function rewriteMarker(
+  page: Page,
+  backend: 'opfs' | 'idb',
+  path: string,
+  damaged: boolean,
+): Promise<void> {
+  await page.evaluate(
+    async (marker) => {
+      if (marker.backend === 'opfs') {
+        let location = await navigator.storage.getDirectory()
+
+        for (const component of ['.kizunasync', marker.path, 'turso-v1'])
+          location = await location.getDirectoryHandle(component)
+
+        const entry = await location.getFileHandle('ready')
+        const writable = entry as unknown as {
+          createWritable: () => Promise<{
+            write: (data: Uint8Array) => Promise<void>
+            close: () => Promise<void>
+          }>
+        }
+        const out = await writable.createWritable()
+
+        await out.write(new Uint8Array([marker.damaged ? 2 : 1]))
+        await out.close()
+
+        return
+      }
+
+      const found = (await indexedDB.databases()).filter((entry) =>
+        entry.name?.startsWith('kizunasync-turso-v1:'),
+      )
+
+      if (found.length !== 1) throw new Error('Expected one synthetic store')
+
+      const storeName = found[0]?.name
+
+      if (!storeName) throw new Error('Expected one synthetic store')
+
+      await new Promise<void>((resolve, reject) => {
+        const opening = indexedDB.open(storeName)
+
+        opening.onerror = () => reject(opening.error ?? new Error('IndexedDB open failed'))
+        opening.onsuccess = () => {
+          const db = opening.result
+          const tx = db.transaction('files', 'readwrite')
+
+          tx.oncomplete = () => {
+            db.close()
+            resolve()
+          }
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'))
+          tx.objectStore('files').put(marker.damaged ? 'invalid' : true, 'ready')
+        }
+      })
+    },
+    { backend, path, damaged },
+  )
+}
+
+for (const backend of ['opfs', 'idb'] as const) {
+  test(`a pending edit stays stored when the readiness marker is damaged on ${backend}`, async ({
+    page,
+  }) => {
+    const name = `synthetic-probe-${backend}`
+    const opened = { name, databasePath: name, table: 'items' }
+    const url = backend === 'opfs' ? PAGE_PATH : `${PAGE_PATH}?opfs=absent`
+
+    await page.goto(url)
+    await openEngine(page, opened)
+    await insertRow(page, { name, table: 'items', columns: { id: 'only-copy' } })
+    expect(await callEngineOn(page, name, 'outbox_depth')).toBe(1)
+    expect(await readRowIds(page, name, 'items')).toEqual(['only-copy'])
+    await closeEngines(page)
+
+    const listed = backend === 'opfs' ? await readPoolDirectories(page) : []
+    const path = listed[0] ?? ''
+
+    await rewriteMarker(page, backend, path, true)
+    await page.goto(url)
+
+    const failure = await openEngineExpectingFailure(page, opened)
+
+    expect(failure?.code).toBe('STORE_UNAVAILABLE')
+    await page.goto(url)
+    await rewriteMarker(page, backend, path, false)
+    await openEngine(page, opened)
+    expect(await readRowIds(page, name, 'items')).toEqual(['only-copy'])
+    expect(await callEngineOn(page, name, 'outbox_depth')).toBe(1)
+    await closeEngines(page)
+  })
+}
+
+for (const interruption of ['before-main', 'partial-wal', 'divergent-wal'] as const) {
+  test(`interrupted OPFS import handles ${interruption}`, async ({ page }) => {
+    const name = `interruption-${interruption}`
+    const opened = { name, databasePath: name, table: 'todos' }
+
+    await page.goto(PAGE_PATH)
+    await seed(page, name, 'opfs', true)
+    await page.goto(`${PAGE_PATH}?opfs=${interruption === 'before-main' ? 'before-main' : 'partial-wal'}`)
+    const failure = await openEngineExpectingFailure(page, opened)
+
+    expect(failure?.code).toBe('STORE_UNAVAILABLE')
+    await page.goto(PAGE_PATH)
+    const readPrefix = (flip: boolean) => page.evaluate(async (change) => {
+      const root = await navigator.storage.getDirectory()
+      const pool = await root.getDirectoryHandle('.kizunasync')
+
+      for await (const entry of pool.values()) {
+        if (entry.kind !== 'directory') continue
+        const destination = await entry.getDirectoryHandle('turso-v1')
+        const wal = await destination.getFileHandle('database-wal')
+        const bytes = new Uint8Array(await (await wal.getFile()).arrayBuffer())
+
+        if (change) {
+          bytes[0] = (bytes[0] ?? 0) ^ 1
+          const writer = await wal.createWritable()
+
+          await writer.write(bytes)
+          await writer.close()
+        }
+
+        return Array.from(bytes)
+      }
+      throw new Error('Missing import directory')
+    }, flip)
+
+    if (interruption !== 'before-main') {
+      expect(await readPrefix(false)).toEqual(fixture('dirty-wal.fixture-wal').slice(0, 8))
+    }
+    if (interruption === 'divergent-wal') {
+      const altered = await readPrefix(true)
+      const refused = await openEngineExpectingFailure(page, opened)
+
+      expect(refused?.code).toBe('STORE_UNAVAILABLE')
+      expect(refused?.message).toContain('diverges')
+      expect(await readPrefix(false)).toEqual(altered)
+      await readPrefix(true)
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await page.reload()
+      await openEngine(page, opened)
+      expect(await readRowIds(page, name, 'todos')).toHaveLength(10)
+      expect(await callEngineOn(page, name, 'outbox_depth')).toBe(9)
+      expect(await callEngineOn(page, name, 'checkpoint')).toMatchObject({ cursor: '900719925474099312345' })
+      await closeEngines(page)
+    }
+  })
+}

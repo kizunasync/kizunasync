@@ -62,7 +62,7 @@ fn state(pack: PackState, has_migrations: bool) -> PanelState {
     PanelState {
         title: "local stack".to_owned(),
         pack,
-        pack_version: Some("0.2.6-alpha.3".to_owned()),
+        pack_version: Some("0.2.7-turso.2".to_owned()),
         tables: vec![
             SyncedTable {
                 name: "todos".to_owned(),
@@ -292,7 +292,7 @@ fn the_header_names_the_pack_tables_jobs_and_clients() {
     assert_eq!(title, "Kizuna Sync · local stack");
     assert_eq!(
         body,
-        "Pack        0.2.6-alpha.3 · matches this CLI\n\
+        "Pack        0.2.7-turso.2 · matches this CLI\n\
          Tables      2 synced · todos (read-write, key id) · notes (pull-only, key id)\n\
          Jobs        3 scheduled · last compact 12 min ago\n\
          Clients     4 registered · 1 active in the last hour"
@@ -355,11 +355,11 @@ fn the_pack_line_names_every_state() {
     assert_eq!(line(PackState::NotInstalled), "Pack        not installed");
     assert_eq!(
         line(PackState::Pending(2)),
-        "Pack        0.2.6-alpha.3 · this CLI ships 2 pack file(s) the ledger does not record"
+        "Pack        0.2.7-turso.2 · this CLI ships 2 pack file(s) the ledger does not record"
     );
     assert_eq!(
         line(PackState::Changed),
-        "Pack        0.2.6-alpha.3 · this CLI ships a different pack"
+        "Pack        0.2.7-turso.2 · this CLI ships a different pack"
     );
     assert_eq!(
         line(PackState::Unversioned),
@@ -367,7 +367,7 @@ fn the_pack_line_names_every_state() {
     );
     assert_eq!(
         line(PackState::NoPackOnDisk),
-        "Pack        0.2.6-alpha.3 · no pack on disk to compare"
+        "Pack        0.2.7-turso.2 · no pack on disk to compare"
     );
 }
 
@@ -1036,7 +1036,7 @@ fn exit_closes_the_panel_after_one_header_and_one_menu() {
     assert_eq!(run.headers().len(), 1);
     assert_eq!(
         run.headers()[0].1,
-        "Pack        0.2.6-alpha.3 · matches this CLI".replace("0.2.6-alpha.3", crate::VERSION)
+        "Pack        0.2.7-turso.2 · matches this CLI".replace("0.2.7-turso.2", crate::VERSION)
             + "\nTables      2 synced · notes (pull-only, key slug) ·\n\
                \x20           todos (read-write, key id)\n\
                Jobs        3 scheduled · last compact 12 min ago\n\

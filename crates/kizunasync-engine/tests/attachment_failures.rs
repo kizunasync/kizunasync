@@ -14,20 +14,23 @@
 mod attachment_fixtures;
 
 use async_trait::async_trait;
-use attachment_fixtures::{NOW, Setup, engine, sign_in};
+use attachment_fixtures::{NOW, Setup, engine, page, sign_in};
 use kizunasync_engine::{
-    DEFAULT_ATTACHMENT_ATTEMPTS, MapAttachmentBytes, ScriptedRemote, SyncEngine,
+    DEFAULT_ATTACHMENT_ATTEMPTS, MapAttachmentBytes, ScriptedRemote, SyncEngine, rpc,
 };
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
     ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget, sha256_hex,
 };
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::path::Path;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 const UPLOAD: &str = "u1/p1/up.png";
 const DOWNLOAD: &str = "u2/p9/peer.png";
@@ -41,6 +44,11 @@ struct ScriptedFailures {
     uploads: Mutex<VecDeque<TransferError>>,
     downloads: Mutex<VecDeque<TransferError>>,
     upload_calls: AtomicUsize,
+    download_calls: AtomicUsize,
+    metadata_calls: AtomicUsize,
+    remove_calls: AtomicUsize,
+    confirm_calls: AtomicUsize,
+    received: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl ScriptedFailures {
@@ -67,11 +75,19 @@ impl Transfer for ScriptedFailures {
 
     async fn upload_single_shot(
         &self,
-        _target: &UploadTarget,
-        _bytes: &[u8],
+        target: &UploadTarget,
+        bytes: &[u8],
     ) -> Result<(), TransferError> {
         self.upload_calls.fetch_add(1, Ordering::SeqCst);
-        self.uploads.lock().unwrap().pop_front().map_or(Ok(()), Err)
+        tokio::task::yield_now().await;
+        if let Some(error) = self.uploads.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.received
+            .lock()
+            .unwrap()
+            .push((target.path.clone(), bytes.to_vec()));
+        Ok(())
     }
 
     async fn upload_resumable(
@@ -94,6 +110,7 @@ impl Transfer for ScriptedFailures {
         _meta: &ConfirmMeta,
         _table: &str,
     ) -> Result<(), TransferError> {
+        self.confirm_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -103,6 +120,7 @@ impl Transfer for ScriptedFailures {
         to_local_path: &str,
         _sha256: Option<&str>,
     ) -> Result<(), TransferError> {
+        self.download_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.downloads.lock().unwrap().pop_front() {
             return Err(error);
         }
@@ -111,10 +129,14 @@ impl Transfer for ScriptedFailures {
     }
 
     async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+        self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
         Ok(Some(sha256_hex(PAYLOAD)))
     }
 
     async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        self.remove_calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
         Ok(())
     }
 }
@@ -424,4 +446,242 @@ async fn a_download_refused_with_a_client_error_ends_for_good() {
     assert!(stopped.permanent);
     assert_eq!(stopped.attempts, 1);
     assert_eq!(stopped.error_code.as_deref(), Some("TRANSFER"));
+}
+
+// MARK: - In-flight changes
+
+async fn assert_pending<F: Future>(mut task: Pin<&mut F>) {
+    let answer = poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx))).await;
+    assert!(answer.is_pending());
+}
+
+#[tokio::test]
+async fn concurrent_misses_refetch_a_synced_upload_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = ScriptedFailures::downloads_failing(vec![]);
+    let engine = signed_in(transfer.clone(), dir.path());
+    let mut missing = queued_row(UPLOAD, "upload", Some(LOCAL_PATH));
+    missing.state = AttachmentState::Synced;
+    engine.put_attachment(&missing).unwrap();
+
+    let mut first = pin!(engine.resolve_download(UPLOAD));
+    let mut second = pin!(engine.resolve_download(UPLOAD));
+    assert_pending(first.as_mut()).await;
+    assert_pending(second.as_mut()).await;
+    let path = first.await.unwrap().unwrap();
+    assert_eq!(second.await.unwrap(), Some(path.clone()));
+    assert_eq!(std::fs::read(path).unwrap(), PAYLOAD);
+    assert_eq!(transfer.download_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transfer.metadata_calls.load(Ordering::SeqCst), 1);
+    let done = row(&engine, UPLOAD);
+    assert_eq!(done.state, AttachmentState::Synced);
+    assert_eq!(done.direction, "download");
+    assert_eq!(done.attempts, 1);
+}
+
+#[tokio::test]
+async fn vacuum_rechecks_the_job_and_the_session_after_a_storage_call() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let transfer = Arc::new(ScriptedFailures::default());
+        let engine = signed_in(transfer.clone(), dir.path());
+        let cached = dir.path().join("pending.png");
+        std::fs::write(&cached, PAYLOAD).unwrap();
+        let mut job = queued_row(UPLOAD, "upload", cached.to_str());
+        job.state = AttachmentState::Orphaned;
+        engine.put_attachment(&job).unwrap();
+        let mut vacuum = pin!(engine.vacuum_attachments());
+        assert_pending(vacuum.as_mut()).await;
+        if replace {
+            job.upload_id = "fresh".into();
+            job.state = AttachmentState::Queued;
+            engine.put_attachment(&job).unwrap();
+        } else {
+            sign_in(&engine, "u2");
+        }
+        let kept = row(&engine, UPLOAD);
+        vacuum.await.unwrap();
+        assert_eq!(transfer.remove_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(row(&engine, UPLOAD), kept);
+        assert_eq!(std::fs::read(&cached).unwrap(), PAYLOAD);
+    }
+}
+
+#[tokio::test]
+async fn the_vacuum_keeps_a_ref_reintroduced_by_a_pending_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(ScriptedFailures::default());
+    let engine = signed_in(transfer.clone(), dir.path());
+    with_queued_upload(&engine, Some(LOCAL_PATH));
+    let mut orphan = row(&engine, UPLOAD);
+    orphan.state = AttachmentState::Orphaned;
+    engine.put_attachment(&orphan).unwrap();
+    engine.vacuum_attachments().await.unwrap();
+    assert_eq!(transfer.remove_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+    assert!(engine.get_attachment(UPLOAD).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn switching_users_during_metadata_does_not_fetch_an_object_for_the_old_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = ScriptedFailures::downloads_failing(vec![]);
+    let engine = signed_in(transfer.clone(), dir.path());
+    engine
+        .put_attachment(&queued_row(DOWNLOAD, "download", None))
+        .unwrap();
+    let mut waiting = pin!(engine.resolve_download(DOWNLOAD));
+    assert_pending(waiting.as_mut()).await;
+    sign_in(&engine, "u2");
+    assert_eq!(waiting.await.unwrap(), None);
+    let untouched = row(&engine, DOWNLOAD);
+    assert!(!untouched.in_flight);
+    assert_eq!(untouched.attempts, 0);
+    assert_eq!(untouched.state, AttachmentState::Queued);
+    assert_eq!(transfer.download_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_or_replaced_claim_cannot_confirm_a_late_upload() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let transfer = ScriptedFailures::uploads_failing(vec![]);
+        let engine = signed_in(transfer.clone(), dir.path());
+        with_queued_upload(&engine, Some(LOCAL_PATH));
+        let mut upload = pin!(drive(&engine));
+        assert_pending(upload.as_mut()).await;
+        assert!(row(&engine, UPLOAD).in_flight);
+        let mut pull = pin!(engine.sync_pull());
+        assert_pending(pull.as_mut()).await;
+        if replace {
+            let mut replacement = queued_row(UPLOAD, "upload", Some("/sandbox/new.png"));
+            replacement.upload_id = "different".into();
+            engine.put_attachment(&replacement).unwrap();
+        } else {
+            assert!(engine.cancel_attachment(UPLOAD).unwrap());
+        }
+        let after_change = row(&engine, UPLOAD);
+        upload.await;
+        pull.await.unwrap();
+        assert_eq!(row(&engine, UPLOAD), after_change);
+        assert_eq!(transfer.confirm_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_acquired_during_the_previous_upload_keeps_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = ScriptedFailures::uploads_failing(vec![]);
+    let engine = signed_in(transfer.clone(), dir.path());
+    with_queued_upload(&engine, Some(LOCAL_PATH));
+    let next = "u1/p2/other.png";
+    let mut later = queued_row(next, "upload", Some(LOCAL_PATH));
+    later.pk = "p2".into();
+    engine.put_attachment(&later).unwrap();
+    let mut upload = pin!(drive(&engine));
+    assert_pending(upload.as_mut()).await;
+    assert!(
+        engine
+            .claim_attachment(next, AttachmentState::Uploading)
+            .unwrap()
+    );
+    let claimed = row(&engine, next);
+    upload.await;
+    assert_eq!(row(&engine, next), claimed);
+    assert_eq!(transfer.upload_calls.load(Ordering::SeqCst), 1);
+    assert!(engine.cancel_attachment(next).unwrap());
+    assert_eq!(row(&engine, next).state, AttachmentState::Failed);
+}
+
+#[tokio::test]
+async fn successive_syncs_retry_transient_uploads_and_leave_permanent_failures_observable() {
+    for (status, permanent) in [(503, false), (413, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let transfer = ScriptedFailures::uploads_failing(vec![http(status)]);
+        let remote = Arc::new(ScriptedRemote::new());
+        let bytes = Arc::new(MapAttachmentBytes::new());
+        bytes.insert(LOCAL_PATH, PAYLOAD.to_vec());
+        let engine = engine(Setup {
+            remote: remote.clone(),
+            transfer: transfer.clone(),
+            root: Some(dir.path().into()),
+            attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+        })
+        .with_attachment_bytes(bytes);
+        sign_in(&engine, "u1");
+        engine.seed_checkpoint("1").await.unwrap();
+        with_queued_upload(&engine, Some(LOCAL_PATH));
+
+        for cursor in ["2", "3", "4"] {
+            remote.enqueue_pull(page(cursor, vec![], vec![]));
+            engine.sync().await.unwrap();
+            assert_eq!(engine.get_checkpoint().unwrap(), cursor);
+            let waiting = engine.pending_attachments("upload").unwrap();
+            assert_eq!(waiting.len(), usize::from(!permanent && cursor == "2"));
+            if cursor == "2" {
+                let failed = row(&engine, UPLOAD);
+                assert_eq!(failed.state, AttachmentState::Failed);
+                assert_eq!(failed.permanent, permanent);
+            }
+        }
+
+        let query = json!({"reference": UPLOAD}).to_string();
+        let status: Value =
+            serde_json::from_str(&rpc::dispatch(&engine, "attachment_status", &query).await)
+                .unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["value"]["permanent"], permanent);
+        let received = transfer.received.lock().unwrap();
+        if permanent {
+            assert_eq!(status["value"]["state"], "failed");
+            assert_eq!(transfer.upload_calls.load(Ordering::SeqCst), 1);
+            assert!(received.is_empty());
+        } else {
+            assert_eq!(status["value"]["state"], "synced");
+            assert_eq!(transfer.upload_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                received.as_slice(),
+                &[(UPLOAD.to_owned(), PAYLOAD.to_vec())]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_successful_upload_does_not_spend_the_budget_of_a_later_cache_refill() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(ScriptedFailures::default());
+    let engine = signed_in(transfer.clone(), dir.path());
+    let mut missing = queued_row(UPLOAD, "upload", Some(LOCAL_PATH));
+    missing.state = AttachmentState::Synced;
+    engine.put_attachment(&missing).unwrap();
+    let mut budget = Map::new();
+    budget.insert("attempts".into(), json!(DEFAULT_ATTACHMENT_ATTEMPTS));
+    engine.patch_attachment(UPLOAD, &budget).unwrap();
+    assert_eq!(row(&engine, UPLOAD).attempts, DEFAULT_ATTACHMENT_ATTEMPTS);
+    let local = engine
+        .resolve_download(UPLOAD)
+        .await
+        .unwrap()
+        .expect("refetch");
+    assert_eq!(std::fs::read(local).unwrap(), PAYLOAD);
+    assert_eq!(row(&engine, UPLOAD).attempts, 1);
+    assert_eq!(transfer.download_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_opaque_token_cannot_borrow_the_previous_upload_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = ScriptedFailures::uploads_failing(vec![]);
+    let engine = signed_in(transfer.clone(), dir.path());
+    with_queued_upload(&engine, Some(LOCAL_PATH));
+    let before = row(&engine, UPLOAD);
+    engine.set_remote_access_token(Some("unreadable".into()));
+    drive(&engine).await;
+    assert_eq!(transfer.upload_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(row(&engine, UPLOAD), before);
+    sign_in(&engine, "u1");
+    drive(&engine).await;
+    assert_eq!(transfer.confirm_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(row(&engine, UPLOAD).state, AttachmentState::Synced);
 }

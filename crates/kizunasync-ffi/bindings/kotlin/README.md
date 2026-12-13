@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Kotlin bindings</span>
 </h1>
 
-Gradle project that is the source of two Maven artifacts and hosts the JVM tests. `com.kizunasync:kizunasync` (module `:android`) is the Kotlin app client. `com.kizunasync:kizunasync-engine` (module `:engine`) carries only the native library, and `@kizunasync/rn-uniffi` depends on it too when built outside the monorepo. `release-kotlin.yml` publishes both coordinates to Maven Central. App developers add `com.kizunasync:kizunasync`, not this path, and Gradle pulls in the engine through that artifact's POM.
+This Gradle project runs the JVM tests and publishes two AARs. For the Turso alpha, add `com.kizunasync:kizunasync-turso:0.2.7-turso.2` to the app. Gradle resolves `com.kizunasync:kizunasync-engine-turso` at the same version. The Expo SDK 58 host uses the client, and the separate React Native Turbo Module depends directly on the engine. Keep only one channel on the classpath.
 
 ## Surfaces
 
@@ -68,7 +68,7 @@ A remote works only when the loaded library was built with `http`, as the test b
 
 ## Publishing
 
-`release-kotlin.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release-kotlin.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
+For the regular channel, `release-kotlin.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=0.2.7-turso.2` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release-kotlin.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
 
 ## Regenerate
 

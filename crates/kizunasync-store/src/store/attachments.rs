@@ -5,6 +5,9 @@ use crate::types::{AttachmentEntry, AttachmentFailure, AttachmentState};
 use kizunasync_db::{OptionalExtension, ToSql, params};
 use kizunasync_protocol::ColumnValues;
 
+const PENDING: &str = "direction = ?1 AND state IN ('queued', 'failed')
+                       AND in_flight = 0 AND permanent = 0";
+
 impl LocalStore {
     /// Records how far a transfer has moved, so a resumed one restarts from the
     /// last chunk instead of from zero.
@@ -134,6 +137,40 @@ impl LocalStore {
         rows.next()?.map(map_attachment).transpose()
     }
 
+    /// Checks the original job after an await without decoding the entire queue row.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when the claim cannot be read.
+    #[doc(hidden)]
+    pub fn holds_attachment_claim(
+        &self,
+        entry: &AttachmentEntry,
+        state: AttachmentState,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT in_flight, state, attempts, upload_id, bucket, owner, sha256,
+                    table_name, pk, column_name FROM _kizunasync_attachments WHERE ref = ?1",
+                params![entry.reference],
+                |row| {
+                    Ok(row.get::<_, i64>(0)? == 1
+                        && row.get::<_, String>(1)? == state.as_str()
+                        && row.get::<_, i64>(2)? == entry.attempts.saturating_add(1)
+                        && row.get::<_, String>(3)? == entry.upload_id
+                        && row.get::<_, String>(4)? == entry.bucket
+                        && row.get::<_, String>(5)? == entry.owner
+                        && row.get::<_, Option<String>>(6)? == entry.sha256
+                        && row.get::<_, String>(7)? == entry.table
+                        && row.get::<_, String>(8)? == entry.pk
+                        && row.get::<_, String>(9)? == entry.column)
+                },
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Insert-or-replace one queue row with the embedder queue's semantics
     /// (`enqueueAttachment` in `packages/core/src/host/attachment-queue.ts`): a
     /// re-enqueue of the same ref is a FRESH job, so every piece of transfer
@@ -195,24 +232,59 @@ impl LocalStore {
         direction: &str,
         limit: usize,
     ) -> Result<Vec<AttachmentEntry>, StoreError> {
+        self.pending_attachments_after(direction, limit, None)
+    }
+
+    /// A bounded drive continues past an unchanged row even when it cannot be claimed.
+    ///
+    /// # Errors
+    /// Returns the same read and decoding errors as [`Self::list_pending_attachments`].
+    #[doc(hidden)]
+    pub fn pending_attachments_after(
+        &self,
+        direction: &str,
+        limit: usize,
+        after: Option<&(String, String)>,
+    ) -> Result<Vec<AttachmentEntry>, StoreError> {
         let sql = format!(
-            "{ATTACHMENT_SELECT}
-             WHERE direction = ?1
-               AND state IN ('queued', 'failed')
-               AND in_flight = 0
-               AND permanent = 0
+            "{ATTACHMENT_SELECT} WHERE {PENDING}
+               AND (?3 IS NULL OR created_at > ?3 OR (created_at = ?3 AND ref > ?4))
              ORDER BY created_at ASC, ref ASC
              LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        // `usize::MAX` is how the in-Rust drive asks for the whole queue, so an
-        // over-i64 limit saturates into "no bound" rather than failing the read.
-        let mut rows = stmt.query(params![direction, i64::try_from(limit).unwrap_or(i64::MAX)])?;
+        let mut rows = stmt.query(params![
+            direction,
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            after.map(|key| key.0.as_str()),
+            after.map(|key| key.1.as_str()),
+        ])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(map_attachment(row)?);
         }
         Ok(out)
+    }
+
+    /// The current end of a drive, so new arrivals cannot postpone retries indefinitely.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] when the key cannot be read.
+    #[doc(hidden)]
+    pub fn last_pending_attachment_key(
+        &self,
+        direction: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let sql = format!(
+            "SELECT created_at, ref FROM _kizunasync_attachments WHERE {PENDING}
+             ORDER BY created_at DESC, ref DESC LIMIT 1"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, params![direction], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
     }
 
     /// The rows the vacuum works on, oldest first: every orphaned row, whose

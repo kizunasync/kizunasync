@@ -124,7 +124,7 @@ const upload = (ref: string, localPath: string): TAttachmentInsert => ({
   column: 'image_path',
   bucket: 'media',
   owner: 'u1',
-  sha256: 'abc',
+  sha256: sha256Hex(SHARED_BYTES),
   contentType: 'image/png',
   size: 3,
   localPath,

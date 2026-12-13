@@ -13,6 +13,10 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { byOwner, defineConfig } from '../config/config'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon, type INapiAddon, type INapiEngine } from './napi-loader'
@@ -391,7 +395,8 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
     }
   })
 
-  test('a write and a query each answer in under 50 ms while the pull is held', async () => {
+  const holdPull = (databasePath: string) => {
+    const pushed: string[] = []
     let signalEntered: () => void = () => undefined
     let release: () => void = () => undefined
     const entered = new Promise<void>((resolve) => {
@@ -407,18 +412,30 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
 
         return EMPTY_PULL
       },
-      push: async (request) => ({
-        verdicts: request.batch.mutations.map((mutation) => ({
-          mutation_id: mutation.mutation_id,
-          verdict: EVerdictKind.applied,
-        })),
-      }),
+      push: async (request) => {
+        pushed.push(...request.batch.mutations.map((mutation) => mutation.pk))
+
+        return {
+          verdicts: request.batch.mutations.map((mutation) => ({
+            mutation_id: mutation.mutation_id,
+            verdict: EVerdictKind.applied,
+          })),
+        }
+      },
     }
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, appConfig, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync({ databasePath }, remote, appConfig, { pollIntervalMs: 0 })
 
     open.push(kizunasync)
     kizunasync.setBucket({ user_id: 'u1' })
     const syncing = kizunasync.sync()
+
+    return { kizunasync, entered, release, syncing, pushed }
+  }
+
+  test('a write and a query each answer in under 50 ms while the pull is held', async () => {
+    /** A file on tmpfs exercises the WAL without timing a shared runner's physical disk. */
+    const directory = process.platform === 'linux' && existsSync('/dev/shm') ? '/dev/shm' : tmpdir()
+    const { kizunasync, entered, release, syncing } = holdPull(join(directory, `kizunasync-latency-${randomUUID()}.sqlite`))
 
     try {
       await within(entered)
@@ -438,5 +455,25 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
       release()
     }
     await within(syncing)
+  })
+
+  test('a disk-backed edit stays readable and queued until the held pull finishes', async () => {
+    const { kizunasync, entered, release, syncing, pushed } = holdPull(createTempDatabase().path)
+
+    try {
+      await entered
+      await kizunasync.from('items').insert({ id: 'p1', title: 'works on a plane', user_id: 'u1' })
+      const { data } = await kizunasync.from('items').select()
+
+      expect(data).toMatchObject([{ id: 'p1', title: 'works on a plane' }])
+      expect(await kizunasync.getOutboxDepth()).toBe(1)
+      expect(pushed).toEqual([])
+    } finally {
+      release()
+    }
+    await syncing
+    await kizunasync.pushOnce()
+    expect(pushed).toEqual(['p1'])
+    expect(await kizunasync.getOutboxDepth()).toBe(0)
   })
 })

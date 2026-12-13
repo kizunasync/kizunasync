@@ -34,7 +34,7 @@ Direct Swift and Kotlin hosts opt in to attachment bytes with `attachmentRoot` o
 ### Rust and native clients
 
 - Rust crates cover protocol, store, query, engine, transfer, HTTP remote, [N-API](https://nodejs.org/api/n-api.html), [UniFFI](https://mozilla.github.io/uniffi-rs/), [wasm](https://grokipedia.com/page/WebAssembly), CLI, bindgen, and conformance, and [Repository layout](./repository-layout.md#crates) names each one.
-- `createKizunaSync` runs the Rust core on every runtime. It uses a driver-provided transport when the driver carries the engine, which is the browser worker driver. It uses UniFFI on [React Native](https://reactnative.dev) when the React Native [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) is linked, and N-API on Node and [Bun](https://bun.sh) when the addon loads. The app client makes that choice on its first engine call, and when nothing resolves, that call fails with `ENGINE_UNAVAILABLE` naming the artifact to install, and the client keeps that failure. The driver names the store as `databasePath`, or `null` for a private in-memory database.
+- `createKizunaSync` selects the Rust engine on the first call. The browser driver carries its worker transport. The Expo Modules API 2.0 host and the separate React Native [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) provide UniFFI handles. Node and [Bun](https://bun.sh) load the N-API addon. The driver reports a `databasePath`, or `null` for a private in-memory store. If no engine loads, the client retains the `ENGINE_UNAVAILABLE` error and names the missing artifact.
 - `kizunasync/web` runs `kizunasync-wasm` in a dedicated worker over the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) sahpool VFS, one pool per database. It falls back to [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) only where OPFS is unsupported. It elects one leader tab per database, and the other tabs relay calls to it over a [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API).
 - Generated Swift and Kotlin bindings expose typed `KizunaSyncClient` app clients, with fluent select and write builders, `inspect()`/`dispose()`, and a host `KizunaSyncScheduler` that publishes `health()`/`onHealth`.
 - Native iOS and Android example projects build against those bindings.
@@ -70,12 +70,12 @@ Physical-device release evidence remains future work.
 
 ### Distribution
 
-A `v*` tag on `main` publishes every channel below, as [CI and CD](../operations/ci-cd.md#release-workflows) records.
+A `v*` tag on `main` publishes the regular packages below. The [Turso prerelease channel](../operations/ci-cd.md#turso-prereleases) uses the npm tag `turso`, the Swift `turso` branch and [separate Maven coordinates](./native-packaging.md#kotlin-release).
 
 - npm publishes `kizunasync` and the five per-platform `@kizunasync/<platform>` packages through the lane described in [npm release](./native-packaging.md#npm-release).
-- The Swift package `kizunasync/kizunasync-swift` ships with the `KizunaSyncFfi` [XCFramework](./native-packaging.md#xcframework) attached to a GitHub Release and pinned by checksum, and exports the `KizunaSync` and `KizunaSyncEngine` products.
+- The Swift package `kizunasync/kizunasync-swift` ships with the `KizunaSyncFfi` [XCFramework](./native-packaging.md#xcframework) attached to a GitHub Release and pinned by checksum, and exports the `KizunaSync`, `KizunaSyncFfi` and `KizunaSyncEngine` products.
 - Kotlin `com.kizunasync:kizunasync` goes to Maven Central as an [AAR](./native-packaging.md#android-aar) that depends on `com.kizunasync:kizunasync-engine`, the AAR bundling the native library for each ABI.
-- The React Native module inside `kizunasync` links the engine from the `KizunaSyncEngine` product of that Swift package and from Maven Central `com.kizunasync:kizunasync-engine`, so npm publishes after both, at the same version.
+- The Expo host links the typed `KizunaSyncFfi` Swift product and the Kotlin client. The separate React Native Turbo Module links `KizunaSyncEngine` and the matching Android engine AAR. Both depend on native artifacts at the version npm publishes, so the npm release waits for both registries.
 
 ## Remaining Alpha release work
 

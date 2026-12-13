@@ -56,7 +56,7 @@ A failed row whose budget is not spent goes back out on the next run, so `sync()
 |---|---|---|---|
 | `state` | `TAttachmentState` | — | Where the entry stands in its lifecycle, from the seven values below. |
 | `progress` | `number` | — | Percent complete for the transfer in flight. A single-shot upload reports `100` once, rather than a rising series. |
-| `localUri` | `string \| null` | — | A renderable URI for the sandbox copy, or `null` when this device holds no bytes. |
+| `localUri` | `string \| null` | — | A renderable URI for the verified sandbox copy, or `null` when the file is absent or fails verification. |
 | `error` | `string \| null` | — | The message from the last failed attempt, or `null`. |
 | `permanent` | `boolean` | — | `true` when `state` is `failed` because the transfer budget is spent: no drive claims this row again until [`retry`](./attachment-retry.md) forgives it. `false` for every other reason a transfer can fail, including one the app itself stopped with [`cancel`](./attachment-cancel.md). |
 | `attempts` | `number` | — | Transfer attempts this row has consumed, out of the [`attachmentAttempts`](./define-config.md#parameters) budget. |
@@ -69,7 +69,7 @@ A failed row whose budget is not spent goes back out on the next run, so `sync()
 | `queued` | `TAttachmentState` | — | Waiting. An upload waits for the outbox to drain; a download waits for [Resolve a download](./resolve-download.md) to ask for it. |
 | `uploading` | `TAttachmentState` | — | Bytes are moving out, claimed by one worker so a second run cannot send them again. |
 | `downloading` | `TAttachmentState` | — | Bytes are moving in, under the same claim. |
-| `synced` | `TAttachmentState` | — | The server has the object and confirmed its hash, or the download completed and verified. The sandbox copy is kept as the local cache. |
+| `synced` | `TAttachmentState` | — | The upload was confirmed or the download passed verification. If the cached file disappears, [Resolve a download](./resolve-download.md) can fetch it again. |
 | `failed` | `TAttachmentState` | — | The last attempt failed, with the reason in `error` and the attempt count recorded. While `permanent` is `false`, the next [Sync](./sync.md) retries an upload and the next resolve retries a download; once it is `true`, the transfer budget is spent and nothing claims the row until [`retry`](./attachment-retry.md) forgives it. |
 | `orphaned` | `TAttachmentState` | — | The object is not referenced by any local row or queued write, on evidence from the server: a pulled tombstone for its row, a pulled row that now carries a different object, an applied push verdict that removed or replaced it, or a rejected verdict for the write that introduced it. [Vacuum attachments](./vacuum.md) removes the object next. |
 | `evicted` | `TAttachmentState` | — | This device dropped the reference: a rehydration or a bucket-scope change left it with no server evidence of remote garbage, the object belongs to a peer, or a removal this device attempted could not complete before the attachment budget ran out. [Vacuum attachments](./vacuum.md) deletes the cached bytes without asking Storage. |
@@ -79,6 +79,8 @@ A failed row whose budget is not spent goes back out on the next run, so `sync()
 On an app client built with attachment ports, the call opens the engine when it is the client's first use. When that open fails, on this call or an earlier one, the call rejects with the open's typed error, such as `ENGINE_UNAVAILABLE` or `STORE_BUSY`, which [Initializing](./initializing.md#errors) lists. A row with a local copy asks the file store for its URI, so a store that cannot open its sandbox rejects the call with `STORE_UNAVAILABLE`, as [Browser file store](./create-web-file-store.md#errors) describes. On an app client built without both the `fileStore` and `transfer` ports, the call rejects with `ATTACHMENT_PORTS_MISSING`, as every attachment method does; [Troubleshooting](../../operations/troubleshooting.md#attachment_ports_missing) shows the fix.
 
 ## Notes
+
+If a pending upload loses its source file, the queue records `STORE`. A changed file produces `ATTACHMENT_HASH_MISMATCH`. Neither local failure uses a transfer attempt. Preserve the reference and restore the original bytes at the same path. The next sync checks them before sending the file.
 
 The state describes the bytes, not the row. A row with its reference column set is already pushed and visible to peers while its object remains `queued`, which is why a peer sees the reference before it can render the file.
 

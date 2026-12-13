@@ -26,8 +26,8 @@ Each artifact has one source directory and one script. [Repository layout](./rep
 |---|---|---|
 | UniFFI crate and C ABI | `crates/kizunasync-ffi` | Built as a workspace crate |
 | Swift generated module and app client | `crates/kizunasync-ffi/bindings/swift` | Host tests, and the source of the `kizunasync/kizunasync-swift` package through `scripts/sync-swift-package.sh` |
-| Kotlin generated module and app client | `crates/kizunasync-ffi/bindings/kotlin` | JVM and [JNA](https://grokipedia.com/page/Java_Native_Access) host tests when the Android SDK variables are unset, and the source of the `com.kizunasync:kizunasync` artifact |
-| iOS packaging | `scripts/build-xcframework.sh` | Script and workflow lane; no published XCFramework |
+| Kotlin generated module and app client | `crates/kizunasync-ffi/bindings/kotlin` | The project runs JVM and [JNA](https://grokipedia.com/page/Java_Native_Access) host tests when the Android SDK variables are unset. With the SDK, it builds the [client and engine AARs](#kotlin-release). |
+| iOS packaging | `scripts/build-xcframework.sh` | The Swift workflow publishes the XCFramework and checksum with the GitHub release. |
 | Android packaging | `scripts/build-android-aar.sh` | Script and workflow lane; wrapper 8.7 satisfies AGP 8.6.1 |
 | React Native loader | `packages/rn-uniffi` | UniFFI 0.31 with the ubrn code generator |
 
@@ -119,13 +119,17 @@ Render the tree locally with `bun run cargo:swift-package <dir> --version <X.Y.Z
 
 ### Kotlin release
 
+For `0.2.7-turso.N`, the Android client is `com.kizunasync:kizunasync-turso` and its native dependency is `com.kizunasync:kizunasync-engine-turso`. Kotlin imports stay the same. Keep a single client and engine pair on the classpath. The [Turso release workflow](../operations/ci-cd.md#turso-prereleases) verifies these coordinates in a local Maven repository before publishing.
+
+The regular channel uses the following names.
+
 `release-kotlin.yml` builds two AARs. `com.kizunasync:kizunasync-engine:<X.Y.Z>` carries only the native library for the same three ABIs, and `com.kizunasync:kizunasync:<X.Y.Z>` carries the Kotlin client and depends on it. The workflow publishes both to Maven Central and attaches `kizunasync-engine-<X.Y.Z>.aar` and `kizunasync-<X.Y.Z>.aar` to the GitHub Release. Check them locally with `crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin :engine:publishToMavenLocal :android:publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>`.
 
 ### npm release
 
-`release.yml` starts `release-npm.yml` after the Swift and Kotlin releases, because the React Native module inside `kizunasync` resolves its engine from `KizunaSyncEngine` and `com.kizunasync:kizunasync-engine` at the version it publishes. `release-npm.yml` builds the [N-API](https://nodejs.org/api/n-api.html) library and the `kizunasync` binary for five platform triples, then builds the browser glue with `bun run cargo:wasm`. It stages the six packages with `bun scripts/prepare-npm-release.ts <X.Y.Z> --binaries dist/binaries`, publishes the five platform packages and then `kizunasync`, in the order given by `dist/npm/publish-order.txt`, and attaches the `kizunasync-<X.Y.Z>-<triple>` binaries to the GitHub Release. The publish step installs npm 11.20.0 and authenticates with GitHub OIDC.
+`release.yml` starts `release-npm.yml` after the matching Swift and [Android artifacts](#kotlin-release) are available. The Expo host links the typed bindings, and the separate React Native Turbo Module links the engine library directly. `release-npm.yml` builds the [N-API](https://nodejs.org/api/n-api.html) library and the `kizunasync` binary for five platform triples, then builds the browser glue with `bun run cargo:wasm`. It stages the six packages with `bun scripts/prepare-npm-release.ts <X.Y.Z> --binaries dist/binaries`, publishes the five platform packages and then `kizunasync`, in the order given by `dist/npm/publish-order.txt`, and attaches the `kizunasync-<X.Y.Z>-<triple>` binaries to the GitHub Release. The publish step installs npm 11.20.0 and authenticates with GitHub OIDC.
 
-Staging turns each triple into one `@kizunasync/<triple>` package that carries the `kizunasync` binary under `bin/` and the N-API library at the package root, with `os` and `cpu` set. It assembles `kizunasync` from `packages/kizunasync` and the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, so the package holds the CLI shim, the SQL pack, one entry point per subpath, the React Native module, and the browser engine under `dist/web/wasm/`. Two of the four wasm files are generated rather than tracked, so the staging script refuses to continue when they are absent instead of producing a package whose worker cannot instantiate the engine.
+Staging turns each triple into one `@kizunasync/<triple>` package that carries the `kizunasync` binary under `bin/` and the N-API library at the package root, with `os` and `cpu` set. It assembles `kizunasync` from `packages/kizunasync` and the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, so the package holds the CLI shim, the SQL pack, one entry point per subpath, the React Native module, and the browser engine under `dist/web/wasm/`. Staging also checks that the generated glue imports the same `browser-storage.js` as the engine source.
 
 Run `bun run cargo:wasm` first, then stage it locally with `bun run release:npm:prepare <X.Y.Z> --smoke` to inspect the published shape without building the platform binaries.
 

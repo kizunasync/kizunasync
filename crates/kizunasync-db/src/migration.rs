@@ -8,6 +8,7 @@ use std::{
 };
 
 const MARKER: &[u8] = b"kizunasync turso 0.8.3; schema initialized\n";
+const HEADER_LEN: usize = 100;
 
 const FILES: [(&str, &str); 4] = [
     ("", "database"),
@@ -34,17 +35,180 @@ fn parent(path: &Path) -> &Path {
 }
 
 fn initialized(marker: &Path) -> Result<bool> {
-    match fs::read(marker) {
-        Ok(bytes) if bytes == MARKER => Ok(true),
-        Ok(_) => Err(Error::Value(
-            "invalid Turso migration marker; inspect the preserved database before retrying".into(),
-        )),
+    let metadata = match fs::symlink_metadata(marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.is_file() && metadata.len() == MARKER.len() as u64 {
+        let mut bytes = [0; MARKER.len()];
+        File::open(marker)?.read_exact(&mut bytes)?;
+        if bytes == MARKER {
+            return Ok(true);
+        }
+    }
+    Err(Error::Value(
+        "invalid Turso migration marker; inspect the preserved database before retrying".into(),
+    ))
+}
+
+fn image_error(detail: &str) -> Error {
+    Error::Value(format!(
+        "committed database image is {detail}; inspect the preserved database before retrying"
+    ))
+}
+
+fn committed_image(path: &Path) -> Result<()> {
+    let mut file = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => File::open(path)?,
+        Ok(_) => return Err(image_error("invalid")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(image_error("missing"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let size = file.metadata()?.len();
+    if size == 0 {
+        return Err(image_error("zero-length"));
+    }
+
+    let mut header = [0; HEADER_LEN];
+    if let Err(error) = file.read_exact(&mut header) {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(image_error("truncated"));
+        }
+        return Err(error.into());
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(image_error("invalid"));
+    }
+    if sqlite_header_truncated(&header, size) {
+        return Err(image_error("truncated"));
+    }
+
+    Ok(())
+}
+
+fn sqlite_header_truncated(header: &[u8; HEADER_LEN], size: u64) -> bool {
+    let Some(page) = sqlite_page_size(header) else {
+        return true;
+    };
+    if size < page || !size.is_multiple_of(page) {
+        return true;
+    }
+
+    // SQLite's page count is authoritative only when both change counters agree.
+    if header[24..28] != header[92..96] {
+        return false;
+    }
+    let pages = u64::from(u32::from_be_bytes([
+        header[28], header[29], header[30], header[31],
+    ]));
+    pages > 0 && size < page.saturating_mul(pages)
+}
+
+fn vacant(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(metadata.len() == 0),
+        Ok(_) => Err(image_error("invalid")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn no_pages(path: &Path) -> Result<bool> {
+    Ok(vacant(path)? && vacant(&appended(path, "-wal"))?)
+}
+
+fn nonempty(path: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.len() > 0),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
 
+fn directory(path: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prior_evidence(path: &Path) -> Result<bool> {
+    if nonempty(&appended(path, "-wal"))?
+        || nonempty(&appended(path, "-shm"))?
+        || nonempty(&appended(path, "-journal"))?
+        || nonempty(&appended(path, ".kizunasync-turso-v1.tmp"))?
+        || directory(&appended(path, ".kizunasync-pre-turso"))?
+    {
+        return Ok(true);
+    }
+    staged_snapshot(path)
+}
+
+fn staged_snapshot(path: &Path) -> Result<bool> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let entries = match fs::read_dir(parent(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_name_owned = entry.file_name();
+        let Some(name) = file_name_owned.to_str() else {
+            continue;
+        };
+        if temporary_stage_name(name, file_name) && entry.file_type()?.is_dir() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn temporary_stage_name(name: &str, file_name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(file_name) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(".kizunasync-pre-turso.") else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((pid, stamp)) = body.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && stamp.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn absent_main(path: &Path) -> Result<()> {
+    if !prior_evidence(path)? {
+        return Ok(());
+    }
+    match path.metadata() {
+        Ok(metadata) if metadata.len() == 0 => Err(image_error("zero-length")),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(image_error("missing")),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sqlite_page_size(header: &[u8; HEADER_LEN]) -> Option<u64> {
+    let raw = u16::from_be_bytes([header[16], header[17]]);
+    let page = if raw == 1 { 65_536 } else { u64::from(raw) };
+    (page >= 512 && page.is_power_of_two()).then_some(page)
+}
+
 pub(crate) struct Migration {
+    database: PathBuf,
     marker: PathBuf,
     lock: Option<File>,
 }
@@ -75,9 +239,16 @@ impl Migration {
     }
     pub(crate) fn prepare(path: &Path) -> Result<Self> {
         let marker = appended(path, ".kizunasync-turso-v1");
+        // Check before Turso can create a replacement, without checkpointing a live WAL.
         if initialized(&marker)? && !hot_journal(path)? {
-            return Ok(Self { marker, lock: None });
+            committed_image(path)?;
+            return Ok(Self {
+                database: path.to_path_buf(),
+                marker,
+                lock: None,
+            });
         }
+
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -86,6 +257,7 @@ impl Migration {
             .open(appended(path, ".kizunasync-turso.lock"))?;
         lock.try_lock_exclusive()?;
         let migration = Self {
+            database: path.to_path_buf(),
             marker,
             lock: Some(lock),
         };
@@ -93,25 +265,33 @@ impl Migration {
             preserve(path)?;
             return Err(Error::Value("unfinished SQLite rollback journal; recover this database with the previous app before upgrading to Turso".into()));
         }
+        // A previous lock holder may have published the marker.
         if initialized(&migration.marker)? {
+            committed_image(path)?;
             return Ok(migration);
         }
-        if path.metadata().is_ok_and(|metadata| metadata.len() > 0) {
+        if vacant(path)? {
+            absent_main(path)?;
+        } else {
             preserve(path)?;
         }
         Ok(migration)
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
-        if !initialized(&self.marker)? {
+        // A first open that never wrote a page must stay eligible for initialization.
+        if !initialized(&self.marker)? && !no_pages(&self.database)? {
             let temporary = appended(&self.marker, ".tmp");
-            let mut marker = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temporary)?;
+            if fs::symlink_metadata(&temporary).is_ok_and(|meta| !meta.is_file()) {
+                return Err(Error::Value(
+                    "invalid temporary Turso migration marker".into(),
+                ));
+            }
+            // A stale staging name may be hard-linked to the database or another replica.
+            let mut marker = tempfile::NamedTempFile::new_in(parent(&self.marker))?;
             marker.write_all(MARKER)?;
-            marker.sync_all()?;
+            marker.as_file().sync_all()?;
+            marker.persist(&temporary).map_err(|error| error.error)?;
             fs::rename(temporary, &self.marker)?;
             #[cfg(unix)]
             File::open(parent(&self.marker))?.sync_all()?;

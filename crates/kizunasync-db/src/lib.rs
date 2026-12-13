@@ -134,10 +134,10 @@ impl Connection {
         if path == std::path::Path::new(":memory:") {
             return Self::open_in_memory();
         }
-        let migration = migration::Migration::prepare(path)?;
         let text = path
             .to_str()
             .ok_or_else(|| Error::Value("database path is not UTF-8".into()))?;
+        let migration = migration::Migration::prepare(path)?;
         let database = wait(turso::Builder::new_local(text).build())?;
         let conn = database.connect()?;
         Ok(Self {

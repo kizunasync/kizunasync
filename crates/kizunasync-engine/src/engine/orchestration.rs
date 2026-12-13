@@ -9,7 +9,7 @@ use crate::error::EngineError;
 // the budget drops a write (parity with `sync-engine.ts`); the catalog owns it.
 use crate::error_catalog::PERMANENT_TRANSPORT;
 use crate::{AttachmentBytes, FsAttachmentBytes};
-use kizunasync_store::{DeadLetterRecord, OutboxEntry};
+use kizunasync_store::{AttachmentEntry, DeadLetterRecord, OutboxEntry};
 use std::sync::{Arc, PoisonError};
 
 /// Consecutive PERMANENT push failures charged to the same head (a lone
@@ -38,6 +38,11 @@ const MAX_PUSH_ROUNDS: u32 = MAX_PULL_PAGES;
 /// How many pending attachment rows one `sync()` drives. Matches a small
 /// in-process batch, not the whole table: a later tick continues.
 const ATTACHMENT_DRIVE_LIMIT: usize = 32;
+
+pub(super) struct UploadCursor {
+    after: (String, String),
+    through: (String, String),
+}
 
 /// Whether a permanent failure of the slice that was SENT names its write. A
 /// lone unbatched write does, and an atomic batch is one request, so the whole
@@ -132,7 +137,7 @@ impl SyncEngine {
     /// bucket or token change, and a journal read answer between the awaits of
     /// a `sync()` in flight. The calls that pull or push (`sync`,
     /// [`Self::sync_push`], [`Self::sync_pull`], [`Self::push_once`],
-    /// [`Self::pull_once`]), [`Self::resolve_download`],
+    /// [`Self::pull_once`]), remote fetches in [`Self::resolve_download`],
     /// [`Self::vacuum_attachments`], [`Self::reset`] and
     /// [`Self::seed_checkpoint`] run one at a time: each waits, in arrival
     /// order, until the one before it returned. So two `sync()` calls never
@@ -166,12 +171,57 @@ impl SyncEngine {
                 .attachment_bytes
                 .clone()
                 .unwrap_or_else(|| Arc::new(FsAttachmentBytes));
-            self.drive_attachment_queue(bytes, ATTACHMENT_DRIVE_LIMIT)
-                .await?;
+            self.drive_uploads(bytes, ATTACHMENT_DRIVE_LIMIT).await?;
         }
 
         let pulled = self.pull_sequence().await;
         pushed.and(pulled)
+    }
+
+    /// One lookahead row distinguishes a full page from the end of this pass.
+    pub(crate) fn upload_page(&self, limit: usize) -> Result<Vec<AttachmentEntry>, EngineError> {
+        let mut cursor = self
+            .upload_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = limit.saturating_add(1);
+        let pending = self.store.pending_attachments_after(
+            "upload",
+            count,
+            cursor.as_ref().map(|window| &window.after),
+        )?;
+        if pending.is_empty() && cursor.is_some() {
+            *cursor = None;
+            return Ok(self.store.list_pending_attachments("upload", count)?);
+        }
+        Ok(pending)
+    }
+
+    /// Skip a stalled prefix on the next wake, without advancing if the drive was cancelled.
+    pub(crate) fn finish_upload_page(
+        &self,
+        page: &[AttachmentEntry],
+        limit: usize,
+        completed: usize,
+    ) -> Result<(), EngineError> {
+        let mut cursor = self
+            .upload_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if limit == 0 || page.len() <= limit || (completed == limit && cursor.is_none()) {
+            *cursor = None;
+            return Ok(());
+        }
+        let last = &page[limit - 1];
+        let after = (last.created_at.clone(), last.reference.clone());
+        let through = match cursor.take() {
+            Some(window) => Some(window.through),
+            None => self.store.last_pending_attachment_key("upload")?,
+        };
+        *cursor = through
+            .filter(|end| *end > after)
+            .map(|through| UploadCursor { after, through });
+        Ok(())
     }
 
     /// The push half of [`Self::sync`], callable on its own so an embedder that

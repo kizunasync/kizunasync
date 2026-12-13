@@ -33,6 +33,8 @@ if (localEngine) {
 
 repositories { mavenCentral() }
 
+def clientArtifact = version.toString().contains('-turso.') ? 'kizunasync-turso' : 'kizunasync'
 dependencies {
-  implementation "com.kizunasync:kizunasync:${version}"
+  implementation "com.kizunasync:${clientArtifact}:${version}"
+  testImplementation 'junit:junit:4.13.2'
 }

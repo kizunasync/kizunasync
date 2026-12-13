@@ -6,26 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.7-turso.2] - 2026-12-13
+
 ### Added
 
+- Added a Turso prerelease channel for npm, Swift and separate Android artifacts. Checked the staged browser adapter before publishing and refused to replace existing alpha assets.
 - Ran `kizunasync deprovision` and `kizunasync jobs` over the Management API with `--project-ref`, and made a purge take `kizunasync` off the Data API exposed schemas before it drops the schema
 - Added the FAQ, the comparison with alternatives, and the client library comparison to the docs
 - Added the `/compare` capability matrix, the home FAQ, and a share image, canonical URL, and title for every website page
 
 ### Changed
 
+- Used a local data URL to test browser cache repair with the runtime’s own fetch implementation.
+- Added a Gradle stack trace to the Android example build so CI records the cause of packaging failures.
+- Corrected the Android package names and documented which native bindings Expo SDK 58 and the React Native Turbo Module use.
+- Separated the 50 ms local call check from shared Linux disk latency and verified that disk writes stayed queued during a blocked pull.
+- Documented how to check browser storage access before upgrading and what to do if both backend records are missing.
+- Accelerated SHA-256 checks on supported devices and removed a redundant file sync and rename from native HTTP downloads.
+- Limited two RustSec maintenance exceptions to the locked Turso and UniFFI dependencies in this alpha. Kept vulnerability checks in place.
+- Updated the Rust lockfile to replace yanked crates and address advisories in certificate verification, Tokio, URL parsing, JSON and cryptographic utilities.
 - Replaced the shared native and browser SQLite backends with Turso 0.8.3, with native migration snapshots, integrity checks, and imports from the previous browser OPFS/IndexedDB layouts.
 - Upgraded the Expo integration and example to SDK 58 and added a native Expo Modules API 2.0 host for the Rust engine. Native database paths remain compatible with existing installations.
 - Added the typed `KizunaSyncFfi` Swift product used by the Expo host and native Expo build gates.
 - Added Android APK checks for the freshly built engine and 16 KB alignment; local Maven overrides now cover app runtime dependencies too.
 - Updated rustls to 0.23.46 to address RUSTSEC-2026-0346 through RUSTSEC-2026-0349.
 - Updated the Expo example to Uniwind 1.12.2 to fix circular web component imports.
-
 - Showed the bare `npx kizunasync` command in the website hero and wrote the wordmark as Kizuna Sync
-- Narrowed the React Native and Expo peer ranges of `kizunasync` to the tested versions: `react-native` `>=0.86.0 <0.88.0`, and `expo`, `expo-asset`, and `expo-file-system` `~57.0.0`
+- Updated the Expo peers for SDK 58 and allowed React Native 0.88.
 
 ### Fixed
 
+- Moved the Expo podspec into the npm package’s `expo` directory so the React Native CLI found the Turbo Module on iOS.
+- Gave the Android example a 2 GiB Gradle heap so it could package the native libraries for all three architectures.
+- Verified queued and cached attachments in JavaScript, repaired damaged files on Expo and the web, and stopped stale transfers after sign-out or cancellation.
+- Fixed the React Native podspec tests on Macs with Ruby 2.6.
+- Closed the staging file before a download adapter replaced it on Windows.
+- Fixed an Expo Android hang on the first checkpoint by keeping UniFFI polls off the native callback thread.
+- Kept automatic pushes from draining the outbox during local write assertions on slow runners.
+- Passed confirmed migration pushes and history repairs to Supabase CLI v3 when it could not prompt on a terminal.
+- Recognized the Turso Android client in Gradle scripts and version catalogs during CLI discovery.
+- Fetched historical rows after a table registration changed and replayed pending edits over the new snapshot.
+- Verified managed attachment bytes and protected transfers and cleanup against retries, cancellation and session changes.
+- Preserved pending edits when native files went missing, browser permissions changed or a migration stopped midway. Refused ambiguous storage and skipped redundant writes on clean reads.
 - Stopped the demo and the examples from stalling when the visitor's session is replaced, and reaped only idle demo visitors
 
 ## [0.2.6-alpha.3] - 2026-10-07

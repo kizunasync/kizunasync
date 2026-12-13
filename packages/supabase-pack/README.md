@@ -10,7 +10,7 @@ Private monorepo workspace for Kizuna's SQL pack and local Supabase project. No 
 `pack.manifest.json` classifies migrations:
 
 - `0001_kizuna_init.sql`: the only installable pack file
-- Object-ledger rows use `pack_version = '0.2.6-alpha.3'`, matching this workspace's private pre-release version
+- Object-ledger rows use `pack_version = '0.2.7-turso.2'`, matching this workspace's private pre-release version
 - `0002_example.sql`: the local demo fixture
 
 The base pack creates the `kizunasync` schema, its bookkeeping tables and sequence, and the `kizunasync_rls` role. It also creates trigger functions, sync and attachment RPCs, least-privilege grants, Realtime policies, and guarded `pg_cron` jobs. Bookkeeping includes the opt-in server-side `_conflict_journal`. Pull may attach matching journal rows as an optional `conflicts` array (D-conflict-journal-visibility), omitted when empty. Authenticated clients have no `SELECT` on that table. The Rust `kizunasync` CLI generates per-project `_config` rows and application-table triggers separately.

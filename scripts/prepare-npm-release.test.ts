@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -156,6 +156,73 @@ describe('dependency composition', () => {
     expect(composed.codegenConfig).toEqual(rnUniffi?.codegenConfig)
     expect(composed.exports).toEqual(PUBLISHED_EXPORTS)
     expect(composed.bin).toEqual(PUBLIC_PACKAGE.bin)
+  })
+})
+
+test('the staged WASM glue must import the current storage adapter', () => {
+  const root = tempRoot('kizunasync-release-wasm-')
+  const wasm = 'dist/web/wasm/'
+  const snippet = './snippets/kizunasync-db-test/src/browser-storage.js'
+
+  for (const suffix of ['.d.ts', '_bg.wasm', '_bg.wasm.d.ts']) {
+    writeFixture(root, wasm + 'kizunasync_wasm' + suffix)
+  }
+  writeFixture(root, wasm + 'kizunasync_wasm.js', "import { openStorage } from '" + snippet + "'")
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, 'outdated')
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, readFileSync(join(REPO_ROOT, 'crates/kizunasync-db/src/browser-storage.js'), 'utf8'))
+  expect(() => validateStagedWebAssets(root)).not.toThrow()
+})
+
+describe('app client autolinking', () => {
+  const stageModules = (): string => {
+    const root = tempRoot('kizunasync-release-modules-')
+
+    for (const layout of PRIVATE_LAYOUT.filter(({ dir }) => dir === 'packages/expo' || dir === 'packages/rn-uniffi')) {
+      const packed = tempRoot('kizunasync-release-module-')
+
+      packFixture(packed, layout, undefined)
+      if (layout.dir === 'packages/expo') {
+        writeFixture(packed, 'expo-module.config.json', readFileSync(join(REPO_ROOT, layout.dir, 'expo-module.config.json'), 'utf8'))
+      }
+      placeWorkspace(layout, packed, root)
+    }
+
+    return root
+  }
+
+  test('Expo resolves its own native module and leaves the root podspec to React Native', () => {
+    const root = stageModules()
+
+    configureStagedExpoModule(root)
+    expect(existsSync(join(root, 'RnUniffi.podspec'))).toBe(true)
+    expect(existsSync(join(root, 'KizunaSyncExpo.podspec'))).toBe(false)
+    expect(existsSync(join(root, 'expo/KizunaSyncExpo.podspec'))).toBe(true)
+    expect(JSON.parse(readFileSync(join(root, 'expo-module.config.json'), 'utf8'))).toMatchObject({
+      apple: { podspecPath: 'expo/KizunaSyncExpo.podspec', modules: ['KizunaSyncExpoModule'] },
+      android: { path: 'expo/android' },
+    })
+  })
+
+  test('a second root podspec would make the React Native CLI pick the wrong module', () => {
+    const root = stageModules()
+
+    writeFixture(root, 'KizunaSyncExpo.podspec')
+    expect(() => configureStagedExpoModule(root)).toThrow('RnUniffi.podspec')
+  })
+
+  test.each(['apple', 'android'])('an unresolved Expo %s module stops the run', (platform) => {
+    const root = stageModules()
+    const config = JSON.parse(readFileSync(join(root, 'expo-module.config.json'), 'utf8'))
+
+    if (platform === 'apple') {
+      config.apple.podspecPath = 'Missing.podspec'
+    } else {
+      config.android.path = 'missing'
+    }
+    writeFixture(root, 'expo-module.config.json', JSON.stringify(config))
+    expect(() => configureStagedExpoModule(root)).toThrow('staged Expo module')
   })
 })
 

@@ -83,6 +83,7 @@ const toPatchColumns = (patch: TAttachmentPatch): Record<string, unknown> => {
   const columns: Record<string, unknown> = {}
   const assignments: [string, unknown][] = [
     ['state', patch.state],
+    ['direction', patch.direction],
     ['progress', patch.progress],
     ['fingerprint', patch.fingerprint],
     ['sha256', patch.sha256],

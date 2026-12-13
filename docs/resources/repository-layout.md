@@ -10,7 +10,7 @@ audience: app-developer
 
 The monorepo has three product layers: the Rust kernel, the language bridges, and the app clients. [Architecture](./architecture.md) covers what those layers do while an application runs.
 
-Every workspace is version `0.2.6-alpha.3`. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
+Every workspace is version `0.2.7-turso.2`. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
 
 ## Three layers
 
