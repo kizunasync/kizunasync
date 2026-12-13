@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Kept automatic pushes from draining the outbox during local write assertions on slow runners.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -36,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept automatic pushes from draining the outbox during local write assertions on slow runners.
 - Passed confirmed migration pushes and history repairs to Supabase CLI v3 when it could not prompt on a terminal.
 - Recognized the Turso Android client in Gradle scripts and version catalogs during CLI discovery.
 - Fetched historical rows after a table registration changed and replayed pending edits over the new snapshot.
