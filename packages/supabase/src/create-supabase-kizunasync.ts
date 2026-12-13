@@ -1,9 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createKizunaSync, createLogger, withDeadline, type IForeground, type IKizunaSync, type IKizunaSyncOptions, type ILogger, type IProtocolRemote, type IStoreLocator, type ITransfer, type IWakeup, type TKizunaSyncConfig, type TPullRequest, type TPushRequest } from '@kizunasync/core'
+import { createKizunaSync, createLogger, withDeadline, type IForeground, type IKizunaSync, type IKizunaSyncOptions, type ILogger, type IProtocolRemote, type IStoreLocator, type ITimerPair, type ITransfer, type IWakeup, type TKizunaSyncConfig, type TPullRequest, type TPushRequest } from '@kizunasync/core'
 import { createRpcRemote, type IRpcRemoteOptions } from './rpc-remote'
 import { createRealtimeWakeup, type IRealtimeWakeupOptions } from './realtime-wakeup'
 import { createSupabaseTransfer } from './transfer-supabase'
-import { AUTH_SESSION_MISSING, AUTH_SESSION_TIMEOUT, DEFAULT_SESSION_TIMEOUT_MS, sessionMissingError, sessionTimeoutError } from './session-errors'
+import { DEFAULT_SESSION_TIMEOUT_MS, sessionMissingError, sessionTimeoutError } from './session-errors'
 import { recoverAnonymousSession, type IRecoverAnonymousSessionOptions } from './recover-anonymous-session'
 
 // MARK: - createSupabaseKizunaSync
@@ -201,7 +201,7 @@ const documentForeground = (): IForeground | undefined => {
   return createDocumentForeground(document)
 }
 
-interface IGatedRemoteOptions {
+interface IGatedRemoteOptions extends ITimerPair {
   /**
    * Must be a closure over the live `auth` object (e.g. `() => auth.getSession()`),
    * never the bare unbound method (`auth.getSession`): supabase-js's
@@ -213,8 +213,6 @@ interface IGatedRemoteOptions {
 
   applySession: (token: string | undefined) => void
   sessionTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** Runs when the read finds no session, before one more read; absent ⇒ a missing session fails at once. */
   recoverSession?: () => Promise<void>
@@ -392,7 +390,7 @@ function readNativeHttpRemote(supabase: SupabaseClient): IKizunaSyncOptions['nat
 // MARK: - Session
 
 /** What the gated remote, the session gate, the foreground refresh, and the auth listener share. */
-interface ISessionContext {
+interface ISessionContext extends ITimerPair {
   auth: TAuthSlice | undefined
   logger: ILogger
 
@@ -400,8 +398,6 @@ interface ISessionContext {
   setAccessToken: (token: string | null) => Promise<void>
 
   sessionTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** The anonymous sign-in the session gate runs on a missing session; absent without `anonymousSignIn`. */
   recoverSession?: () => Promise<void>

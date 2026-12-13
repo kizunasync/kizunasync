@@ -203,7 +203,7 @@ function patternList(kind: 'like' | 'ilike', column: string, patterns: readonly 
   return patterns.map((pattern) => ({ kind, column, pattern }))
 }
 
-export const createCompositeFilterMethods = <TSelf>(filters: TQueryFilter[], self: () => TSelf): ICompositeFilterMethods<TSelf> => {
+const createCompositeFilterMethods = <TSelf>(filters: TQueryFilter[], self: () => TSelf): ICompositeFilterMethods<TSelf> => {
   const push = (filter: TQueryFilter): TSelf => {
     filters.push(filter)
 

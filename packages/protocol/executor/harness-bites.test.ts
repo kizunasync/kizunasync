@@ -12,6 +12,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { asArray, asObject, type TJsonObject } from '../harness/json-guards'
 import { readCorpusFile } from '../harness/load'
 import type { TPullResponse, TPushRequest, TPushResponse } from '../spec/wire-types'
 import { runTranscript } from './executor'
@@ -24,13 +25,6 @@ import type { IProtocolServer } from './server-contract'
 // MARK: - Helpers
 
 const ROOT = join(import.meta.dir, '..')
-
-type TJsonObject = Record<string, unknown>
-
-const asObject = (value: unknown): TJsonObject | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as TJsonObject) : null
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
 
 const clone = (value: unknown): TJsonObject => JSON.parse(JSON.stringify(value)) as TJsonObject
 

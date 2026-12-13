@@ -3,14 +3,14 @@ import type { IFileStore } from '../ports/file-store'
 import { ETransferError, type ITransfer } from '../ports/transfer'
 import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { checkedVersionId } from './attachment-version'
-import { createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline } from './deadline'
+import { createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline, type ITransferDeadlineOptions } from './deadline'
 import { noopLogger, type ILogger } from './logger'
 import { storageErrorStatus, storageResponseStatus } from './storage-status'
 import { sha256Hex } from './sha256'
 
 // MARK: - createSignedUrlDownload
 
-export interface ICreateSignedUrlDownloadOptions {
+export interface ICreateSignedUrlDownloadOptions extends ITransferDeadlineOptions {
   /**
    * The Supabase client, typed by the one call made on it, so this package
    * depends on no supabase-js type.
@@ -28,26 +28,6 @@ export interface ICreateSignedUrlDownloadOptions {
 
   /** Older signers can silently discard a third argument and sign the latest object. */
   supportsVersionId?: boolean
-
-  /**
-   * Deadline for the signed-URL request. `<= 0` disables it. Defaults to
-   * {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS}.
-   */
-  controlTimeoutMs?: number
-
-  /**
-   * Deadline for the request that carries the bytes. `<= 0` disables it.
-   * Defaults to {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}.
-   */
-  bytesTimeoutMs?: number
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout. Threaded into both deadlines.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 
   /**
    * Fetches the signed URL under `signal`. Each runtime reads the body its own

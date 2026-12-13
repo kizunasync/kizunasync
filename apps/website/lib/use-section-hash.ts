@@ -4,14 +4,13 @@ import { useEffect } from 'react'
 import { activeSectionId, hashForSection, isSamePageHashLink, stickyReadLine } from './section-hash'
 
 interface ISectionHashOptions {
-  rootSelector?: string
-
   /** The section that keeps a bare URL; `hashForSection` defaults it to the home hero. */
   bareSectionId?: string
 }
 
 /** Quiet period that ends a fragment jump when no `scrollend` arrives, for example a jump that finished before hydration. */
 const SETTLE_IDLE_MS = 150
+const ROOT_SELECTOR = '#main-content'
 
 /**
  * Keeps the URL fragment in lockstep with the `section[id]` currently
@@ -22,9 +21,9 @@ const SETTLE_IDLE_MS = 150
  * target fragment stays once the scroll ends (`scrollend`, or a short quiet
  * period).
  */
-export function useSectionHash({ rootSelector = '#main-content', bareSectionId }: ISectionHashOptions = {}): void {
+export function useSectionHash({ bareSectionId }: ISectionHashOptions = {}): void {
   useEffect(() => {
-    const root = document.querySelector(rootSelector)
+    const root = document.querySelector(ROOT_SELECTOR)
 
     if (root === null) {
       return
@@ -105,7 +104,7 @@ export function useSectionHash({ rootSelector = '#main-content', bareSectionId }
       document.removeEventListener('click', onClick, true)
       observer.disconnect()
     }
-  }, [rootSelector, bareSectionId])
+  }, [bareSectionId])
 }
 
 // MARK: - Helpers

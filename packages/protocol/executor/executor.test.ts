@@ -8,6 +8,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { asObject, type TJsonObject } from '../harness/json-guards'
 import { readCorpusFile } from '../harness/load'
 import type { TPullResponse, TPushResponse } from '../spec/wire-types'
 import { runCorpus, runTranscript } from './executor'
@@ -26,8 +27,6 @@ const LIFECYCLE_006 = readCorpusFile(ROOT, 'transcripts/lifecycle/006-continuati
 
 // MARK: - Scripted stub
 
-type TJsonObject = Record<string, unknown>
-
 type TScriptedCall = { rpc: 'pull' | 'push'; response: unknown }
 
 type TLogEntry =
@@ -42,9 +41,6 @@ const DUMMY_RESPONSES: Record<'pull' | 'push', unknown> = {
   pull: { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] },
   push: { verdicts: [] },
 }
-
-const asObject = (value: unknown): TJsonObject | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as TJsonObject) : null
 
 const transcriptSteps = (transcript: unknown): TJsonObject[] => {
   const steps = asObject(transcript)?.steps

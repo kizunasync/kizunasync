@@ -372,17 +372,9 @@ export class ReferenceServer implements IProtocolServer {
   private verdicts = new Map<string, TRecordedVerdict>()
   private step = 0
 
-  /**
-   * Seed config (client_id / tombstone_ttl_days stored but behaviorally
-   * inert: identity is not wire bytes [D-client-identity]; TTL never elapses inside a
-   * ≤59-logical-second transcript: reaping happens only via elided history).
-   */
-  private clientId = ''
-
   private userId = ''
   private minSchemaVersion = 1
   private tables: Record<string, TServerTableConfig> = {}
-  private tombstoneTtlDays = 0
   private fencing: TFencing = 'visibility-horizon'
 
   // MARK: - IProtocolServer: seeding and the logical clock
@@ -399,11 +391,9 @@ export class ReferenceServer implements IProtocolServer {
     this.inflight = new Map()
     this.verdicts = new Map()
     this.step = 0
-    this.clientId = seed.client_id
     this.userId = seed.user_id
     this.minSchemaVersion = seed.min_schema_version
     this.tables = seed.tables
-    this.tombstoneTtlDays = seed.tombstone_ttl_days
     this.fencing = seed.fencing
     this.maxPullScan = seed.max_pull_scan ?? DEFAULT_MAX_PULL_SCAN
     this.nextSeq = BigInt(seed.next_seq)
