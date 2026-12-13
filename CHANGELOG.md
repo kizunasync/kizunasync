@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Gave the Android example a 2 GiB Gradle heap so it could package the native libraries for all three architectures.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
