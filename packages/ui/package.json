@@ -8,6 +8,7 @@
   "exports": {
     "./theme.css": "./src/theme.css",
     "./effects.css": "./src/effects.css",
+    "./board.css": "./src/board.css",
     "./palette": "./src/palette.ts",
     "./theme-vars": "./src/theme-vars.ts",
     "./i18n": "./src/i18n.ts",
@@ -31,7 +32,6 @@
     "@testing-library/react": "^16.3.3",
     "@types/bun": "^1.4.5",
     "@types/react": "^19.3.3",
-    "happy-dom": "^20.14.6",
     "postcss": "^8.5.34",
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",

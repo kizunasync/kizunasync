@@ -1,4 +1,4 @@
-import { Icon } from '@/components/icon'
+import { Icon } from '@kizunasync/ui'
 import { Tip } from '@/components/tip'
 import type { ITodo } from '@/lib/todo'
 import { FOREIGN_OWNER } from '@/runtime/demo-config'
