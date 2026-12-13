@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/kizunasync"><img src="https://img.shields.io/npm/v/kizunasync" alt="npm version" /></a>
+  <a href="skills/kizunasync/SKILL.md"><img src="https://img.shields.io/badge/skills.sh-kizunasync-CF3F80" alt="Agent skill" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-c2410c?style=flat-square" alt="Apache-2.0" /></a>
   <a href="https://socket.dev/npm/package/kizunasync"><img src="https://socket.dev/api/badge/npm/package/kizunasync" alt="Socket" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Status-Alpha-8b8b9e?style=flat-square" alt="Alpha" /></a>
