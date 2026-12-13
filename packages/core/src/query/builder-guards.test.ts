@@ -49,6 +49,8 @@ const makeKizunaSync = () =>
       uuid: makeUuid(),
       now: () => new Date(1_900_000_000_000).toISOString(),
       pollIntervalMs: 0,
+      // Local writes still wake the scheduler when polling is off. Keep the outbox intact for inspection.
+      shouldSyncAutomatically: () => false,
       inspector: true,
     },
   )

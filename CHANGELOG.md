@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept automatic pushes from draining the outbox during local write assertions on slow runners.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
