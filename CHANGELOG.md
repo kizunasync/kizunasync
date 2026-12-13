@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Used a local data URL to test browser cache repair with the runtime’s own fetch implementation.
-
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added
@@ -21,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Used a local data URL to test browser cache repair with the runtime’s own fetch implementation.
 - Added a Gradle stack trace to the Android example build so CI records the cause of packaging failures.
 - Corrected the Android package names and documented which native bindings Expo SDK 58 and the React Native Turbo Module use.
 - Separated the 50 ms local call check from shared Linux disk latency and verified that disk writes stayed queued during a blocked pull.
