@@ -343,7 +343,10 @@ describe('createSupabaseTransfer dual-path upload', () => {
       if (method === 'HEAD' && url === resumeUrl) {
         return new Response(null, {
           status: 200,
-          headers: { 'Upload-Offset': String(offset), 'Upload-Length': String(payload.byteLength) },
+          headers: {
+            'Upload-Offset': String(offset), 'Upload-Length': String(payload.byteLength),
+            'Upload-Metadata': 'bucketName ' + btoa('media') + ',objectName ' + btoa('u1/resume.bin'),
+          },
         })
       }
       if (method === 'PATCH' && url === resumeUrl) {

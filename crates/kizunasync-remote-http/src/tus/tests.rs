@@ -3,6 +3,7 @@ use crate::transport::{DEFAULT_BYTES_TIMEOUT, FakeTransport, HttpResponse, json_
 use kizunasync_transfer::upload_with_policy;
 
 const UPLOAD_URL: &str = "https://abc.storage.supabase.co/upload/resumable/upload-1";
+const TARGET_METADATA: &str = "bucketName bWVkaWE=,objectName dTEvcDEuYmlu";
 
 fn target() -> UploadTarget {
     UploadTarget {
@@ -70,6 +71,7 @@ impl FakeTusServer {
                 let mut headers = vec![("Upload-Offset".into(), self.offset().to_string())];
                 if let Some(length) = *self.length.lock().unwrap() {
                     headers.push(("Upload-Length".into(), length.to_string()));
+                    headers.push(("Upload-Metadata".into(), TARGET_METADATA.to_owned()));
                 }
                 empty(200, headers)
             }
@@ -115,6 +117,7 @@ impl FakeTusServer {
 /// The headers a HEAD on a live session answers with.
 fn session_head(offset: u64, length: u64) -> Vec<(String, String)> {
     vec![
+        ("Upload-Metadata".into(), TARGET_METADATA.into()),
         ("Upload-Offset".into(), offset.to_string()),
         ("Upload-Length".into(), length.to_string()),
     ]
@@ -236,9 +239,25 @@ async fn creation_sends_the_documented_tus_headers() {
     assert_eq!(patch.header("Upload-Offset"), Some("0"));
     assert_eq!(patch.header("Content-Type"), Some(OFFSET_CONTENT_TYPE));
     assert_eq!(patch.header("Content-Length"), Some("64"));
-    // Resume-only header: creation already carried the upsert intent.
-    assert_eq!(patch.header("x-upsert"), None);
+    assert_eq!(patch.header("x-upsert"), Some("true"));
     assert_eq!(server.offset(), 64);
+}
+
+#[tokio::test]
+async fn create_only_uploads_never_send_an_overwrite_header() {
+    let server = FakeTusServer::new(None);
+    let (_, transport) = transfer_against(&server);
+    let mut cfg = config();
+    cfg.upsert = false;
+    let transfer = TusTransfer::with_transport(cfg, transport.clone());
+
+    transfer
+        .upload_resumable(&target(), &[1; 64], 0, None)
+        .await
+        .expect("upload");
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.header("x-upsert").is_none()));
 }
 
 #[tokio::test]
@@ -290,6 +309,7 @@ async fn a_mid_chunk_kill_resumes_from_the_server_offset() {
         .rfind(|r| r.method == HttpMethod::Patch)
         .expect("a resumed PATCH");
     assert_eq!(last_patch.header("Upload-Offset"), Some("40"));
+    assert_eq!(last_patch.header("x-upsert"), Some("true"));
 }
 
 /// The network change / process-kill case: no HTTP response at all, so the
@@ -1172,6 +1192,64 @@ async fn a_persisted_session_on_another_origin_is_replaced_by_a_new_one() {
             .all(|r| !r.url.contains("evil.example")),
         "the foreign session must never be contacted"
     );
+}
+
+#[tokio::test]
+async fn an_overwrite_cannot_resume_a_session_for_another_key_of_the_same_length() {
+    for metadata in [
+        None,
+        Some("bucketName bWVkaWE=,objectName b3RoZXI="),
+        Some("objectName dTEvcDEuYmlu,bucketName b3RoZXI="),
+        Some("bucketName bWVkaWE=,objectName dTEvcDEuYmlu,objectName b3RoZXI="),
+    ] {
+        let transport = Arc::new(FakeTransport::new(move |request| {
+            Ok(match request.method {
+                HttpMethod::Head => {
+                    let mut headers = session_head(8, 8);
+                    headers.retain(|(key, _)| key != "Upload-Metadata");
+                    if let Some(value) = metadata {
+                        headers.push(("Upload-Metadata".into(), value.into()));
+                    }
+                    empty(200, headers)
+                }
+                HttpMethod::Post => empty(201, vec![("Location".into(), "/fresh".into())]),
+                HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "8".into())]),
+                _ => empty(405, Vec::new()),
+            })
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport.clone());
+        let progress = transfer
+            .upload_resumable(&target(), &[1; 8], 0, Some(UPLOAD_URL))
+            .await
+            .unwrap();
+        assert_eq!(
+            progress.tus_url.as_deref(),
+            Some("https://abc.storage.supabase.co/fresh")
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].body, [1; 8]);
+    }
+}
+
+#[tokio::test]
+async fn an_impossible_offset_cannot_acknowledge_the_upload() {
+    for resume in [None, Some(UPLOAD_URL)] {
+        let transport = Arc::new(FakeTransport::new(|request| {
+            Ok(match request.method {
+                HttpMethod::Head => empty(200, session_head(9, 8)),
+                HttpMethod::Post => empty(201, vec![("Location".into(), UPLOAD_URL.into())]),
+                HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "9".into())]),
+                _ => empty(405, Vec::new()),
+            })
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport);
+        let error = transfer
+            .upload_resumable(&target(), &[1; 8], 0, resume)
+            .await
+            .expect_err("the server acknowledged bytes we never sent");
+        assert!(matches!(error, TransferError::Protocol { .. }));
+    }
 }
 
 /// A session created for other bytes cannot take these: its declared length

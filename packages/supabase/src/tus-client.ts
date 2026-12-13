@@ -28,7 +28,9 @@ export type TTusUploadOptions = {
   /** Resume from a prior TUS upload URL (fingerprint). */
   resumeUrl?: string
 
+  /** Allow overwriting the target on creation and all subsequent chunks. Defaults to false. */
   upsert?: boolean
+
   cacheControl?: string
   onProgress?: (bytesUploaded: number, bytesTotal: number) => void
 
@@ -168,7 +170,7 @@ const parseUploadOffset = (header: string | null, context: string): number => {
   }
   const value = Number(header)
 
-  if (!Number.isFinite(value) || value < 0) {
+  if (!/^\d+$/.test(header) || !Number.isSafeInteger(value)) {
     throw new Error(`tus ${context} has a non-numeric Upload-Offset (${header})`)
   }
   return value
@@ -195,6 +197,7 @@ const authHeaders = (token: string, upsert: boolean): Record<string, string> => 
 type TSessionProbe = {
   offset: number
   length: number | null
+  metadata: string | null
 }
 
 /** The HEAD on a session URL, under the control deadline: an offset probe carries no bytes. */
@@ -238,11 +241,23 @@ async function probeSession(uploadUrl: string, accessToken: string, requestOptio
   if (!response.ok) {
     throw tusFailure(`tus HEAD failed: ${response.status}`, response.status)
   }
-  const length = Number(response.headers.get('Upload-Length') ?? Number.NaN)
+
+  return readProbe(response.headers)
+}
+
+function readProbe(headers: Headers): TSessionProbe {
+  const declared = headers.get('Upload-Length')
+  const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : Number.NaN
+  const offset = parseUploadOffset(headers.get('Upload-Offset'), 'HEAD')
+
+  if (Number.isSafeInteger(length) && offset > length) {
+    throw new Error('tus HEAD reported an offset beyond the declared length')
+  }
 
   return {
-    offset: parseUploadOffset(response.headers.get('Upload-Offset'), 'HEAD'),
+    offset,
     length: Number.isSafeInteger(length) && length >= 0 ? length : null,
+    metadata: headers.get('Upload-Metadata'),
   }
 }
 
@@ -279,7 +294,7 @@ const tusCreate = async (
     response = await fetch(options.endpoint, {
       method: 'POST',
       headers: {
-        ...authHeaders(options.accessToken, options.upsert !== false),
+        ...authHeaders(options.accessToken, options.upsert === true),
         'Upload-Length': String(options.size),
         'Upload-Metadata': metadata,
         'Content-Type': 'application/offset+octet-stream',
@@ -336,10 +351,19 @@ export const resolveTusLocation = (endpoint: string, location: string): string =
 type TTusPatchAllOptions = {
   uploadUrl: string
   accessToken: string
+  upsert?: boolean
   data: Uint8Array
   startOffset: number
   onProgress?: (bytesUploaded: number, bytesTotal: number) => void
   requestOptions?: ITusRequestOptions
+}
+
+function startingOffset(offset: number, total: number): number {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > total) {
+    throw new RangeError('tus starting offset is outside the upload')
+  }
+
+  return offset
 }
 
 /**
@@ -351,13 +375,14 @@ type TTusPatchAllOptions = {
 export const tusPatchAll = async (options: TTusPatchAllOptions): Promise<number> => {
   const { uploadUrl, accessToken, data, startOffset, onProgress, requestOptions = {} } = options
   const { signal: parentSignal, timeoutMs = 0, setTimer, clearTimer } = requestOptions
-  let offset = startOffset
   const total = data.byteLength
+  let offset = startingOffset(startOffset, total)
 
   while (offset < total) {
     const response = await patchChunk({
       uploadUrl,
       accessToken,
+      upsert: options.upsert === true,
       data,
       offset,
       deadline: { signal: parentSignal, timeoutMs, setTimer, clearTimer },
@@ -384,6 +409,9 @@ export const tusPatchAll = async (options: TTusPatchAllOptions): Promise<number>
     }
     const advanced = parseUploadOffset(response.headers.get('Upload-Offset'), 'PATCH')
 
+    if (advanced > Math.min(offset + TUS_CHUNK_SIZE, total)) {
+      throw new Error('tus PATCH reported an offset beyond the bytes sent')
+    }
     if (!(advanced > offset)) {
       throw new Error(`tus PATCH did not advance offset (stuck at ${offset})`)
     }
@@ -417,6 +445,7 @@ async function reprobeOffset(reprobe: TReprobe): Promise<number> {
 type TChunkPatch = {
   uploadUrl: string
   accessToken: string
+  upsert: boolean
   data: Uint8Array
   offset: number
   deadline: ITusRequestOptions & { timeoutMs: number }
@@ -437,7 +466,8 @@ async function patchChunk(patch: TChunkPatch): Promise<Response> {
     return await fetch(uploadUrl, {
       method: 'PATCH',
       headers: {
-        ...authHeaders(accessToken, false),
+        // Storage checks overwrite permission again on each chunk, including a resumed PATCH.
+        ...authHeaders(accessToken, patch.upsert),
         'Content-Type': 'application/offset+octet-stream',
         'Upload-Offset': String(offset),
         'Content-Length': String(bodyBytes.byteLength),
@@ -486,6 +516,7 @@ export const tusUpload = async (options: TTusUploadOptions): Promise<TTusUploadR
   const bytesUploaded = await tusPatchAll({
     uploadUrl: session.uploadUrl,
     accessToken: options.accessToken,
+    upsert: options.upsert,
     data: options.data,
     startOffset: session.offset,
     onProgress: options.onProgress,
@@ -507,11 +538,26 @@ type TTusResume = {
   control: ITusRequestOptions
 }
 
+/** A stale resume URL can point at a different object of the same length. */
+function matchesDestination(metadata: string | null, options: TTusUploadOptions): boolean {
+  if (metadata === null) {
+    return options.upsert !== true
+  }
+  const pairs = metadata.split(',').map((field) => field.trim().split(/\s+/))
+  const matches = (key: string, value: string): boolean => {
+    const fields = pairs.filter(([name]) => name === key)
+
+    return fields.length === 1 && fields[0]?.length === 2 && fields[0][1] === b64(value)
+  }
+
+  return matches('bucketName', options.bucket) && matches('objectName', options.objectName)
+}
+
 /**
  * The server's offset for a persisted session, or null when the upload starts
  * over on a fresh session: the URL sits off the endpoint's origin (it is never
  * probed, since the probe would carry the user's token there), the server no
- * longer has it (404/410), or it declares another length than these bytes.
+ * longer has it (404/410), or the length or destination check fails.
  * Any other probe failure propagates.
  */
 async function resumeSession(options: TTusUploadOptions, resume: TTusResume): Promise<TTusSession | null> {
@@ -523,7 +569,9 @@ async function resumeSession(options: TTusUploadOptions, resume: TTusResume): Pr
   try {
     const probe = await probeSession(uploadUrl, options.accessToken, resume.control)
 
-    return probe.length === options.data.byteLength ? { uploadUrl, offset: probe.offset } : null
+    return probe.length === options.data.byteLength && matchesDestination(probe.metadata, options)
+      ? { uploadUrl, offset: probe.offset }
+      : null
   } catch (error) {
     const status = typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined
 

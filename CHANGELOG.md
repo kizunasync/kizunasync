@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed resumable upload retries in JavaScript and Rust. Added destination and offset checks and kept direct JavaScript uploads create-only by default.
 - Allowed time for two cold database opens in the Expo integration test on shared CI runners.
 - Kept automatic sync from racing the manual sync tests in the Expo, React and Vue examples.
 - Switched the CLI’s PostgreSQL connections to the AWS-LC provider supported by Rustls 0.23.49.
