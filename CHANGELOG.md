@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Moved the Expo podspec into the npm package’s `expo` directory so the React Native CLI found the Turbo Module on iOS.
+
 ## [0.2.7-turso.2] - 2026-12-13
 
 ### Added

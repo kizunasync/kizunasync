@@ -19,7 +19,9 @@ The `simulator-smoke` job in `.github/workflows/rust-ci.yml` launches `examples/
 
 ## Engine library
 
-`RnUniffi.podspec` links the engine on iOS from the first source that applies:
+The React Native CLI looks for a podspec in the root of the installed npm package. Keep only `RnUniffi.podspec` there. Expo finds `expo/KizunaSyncExpo.podspec` through `expo-module.config.json`. Putting both files at the root can make a bare React Native app try to link `ExpoModulesCore`.
+
+On iOS, `RnUniffi.podspec` uses the first available engine source.
 
 1. `build/KizunaSyncFfi.xcframework`, which `bun run ubrn:ios` writes in this repository, is vendored as is.
 2. When `KIZUNASYNC_SWIFT_PACKAGE_PATH` holds an absolute path to a tree that `bun run cargo:swift-package <dir> --version <X.Y.Z> --local-xcframework <xcframework>` rendered, the podspec links the `KizunaSyncEngine` product of that tree. A maintainer sets it to check a release before it ships. The first source wins whenever its directory exists, so that check runs in a checkout without it.

@@ -110,7 +110,8 @@ export const PRIVATE_LAYOUT: IWorkspaceLayout[] = [
     { from: 'src', to: 'dist/expo' },
     { from: 'ios', to: 'expo/ios' },
     { from: 'android', to: 'expo/android' },
-    ...['expo-module.config.json', 'KizunaSyncExpo.podspec'].map(unmoved),
+    { from: 'KizunaSyncExpo.podspec', to: 'expo/KizunaSyncExpo.podspec' },
+    unmoved('expo-module.config.json'),
   ] },
   { name: RN_UNIFFI_PACKAGE_NAME, dir: 'packages/rn-uniffi', isBuilt: false, placements: ['src', 'ios', 'android', 'RnUniffi.podspec', 'ubrn.config.yaml'].map(unmoved) },
 ]
@@ -618,6 +619,27 @@ export function validatePublishedExports(stagedRoot: string, exports: Record<str
   }
 }
 
+export function configureStagedExpoModule(stagedRoot: string): void {
+  // React Native takes the first root podspec when none matches the package name.
+  const podspecs = readdirSync(stagedRoot).filter((file) => file.endsWith('.podspec'))
+
+  if (podspecs.length !== 1 || podspecs[0] !== 'RnUniffi.podspec') {
+    throw new Error('React Native needs RnUniffi.podspec as the only root podspec')
+  }
+  const layout = layoutOf('@kizunasync/expo')
+  const expoConfigPath = join(stagedRoot, 'expo-module.config.json')
+  const expoConfig = JSON.parse(readFileSync(expoConfigPath, 'utf8'))
+  const podspec = stagedPathOf(layout, expoConfig.apple.podspecPath)
+  const android = stagedPathOf(layout, expoConfig.android.path)
+
+  if (!podspec || !android || !existsSync(join(stagedRoot, podspec)) || !existsSync(join(stagedRoot, android))) {
+    throw new Error('The staged Expo module needs both the Apple podspec and Android module')
+  }
+  expoConfig.apple.podspecPath = podspec
+  expoConfig.android.path = android
+  writeFileSync(expoConfigPath, `${JSON.stringify(expoConfig, null, 2)}\n`)
+}
+
 function stagePublicPackage(version: string, outDir: string): void {
   const stagedRoot = join(outDir, PUBLIC_PACKAGE_NAME)
   const tmpDir = mkdtempSync(join(tmpdir(), 'kizunasync-npm-pack-'))
@@ -632,12 +654,7 @@ function stagePublicPackage(version: string, outDir: string): void {
     rmSync(tmpDir, { recursive: true, force: true })
   }
   copyRootLicense(stagedRoot)
-  const expoConfigPath = join(stagedRoot, 'expo-module.config.json')
-  const expoConfig = JSON.parse(readFileSync(expoConfigPath, 'utf8'))
-
-  expoConfig.android.path = 'expo/android'
-  writeFileSync(expoConfigPath, `${JSON.stringify(expoConfig, null, 2)}\n`)
-
+  configureStagedExpoModule(stagedRoot)
 
   const privateWorkspaces = PRIVATE_LAYOUT.map((layout) => ({ layout, pkg: readWorkspacePackageJson(layout.dir) }))
   const privatePackages = privateWorkspaces.map(({ pkg }) => pkg)

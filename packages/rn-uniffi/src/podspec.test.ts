@@ -145,7 +145,10 @@ describe('RnUniffi.podspec engine source', () => {
     const requirement = { kind: 'exactVersion', version: readPackageVersion() }
 
     expect(run.exitCode).toBe(0)
-    expect(evaluation).toMatchObject({ spm: [{ url: ENGINE_PACKAGE_URL, requirement, products: ['KizunaSyncEngine'] }] })
+    expect(evaluation).toMatchObject({
+      attributes: { source: { tag: `v${requirement.version}` } },
+      spm: [{ url: ENGINE_PACKAGE_URL, requirement, products: ['KizunaSyncEngine'] }],
+    })
     expect(evaluation).not.toHaveProperty('attributes.vendored_frameworks')
   })
 
