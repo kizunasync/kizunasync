@@ -6,11 +6,13 @@ license: Apache-2.0
 
 # Kizuna Sync
 
-Start in the app that owns the Supabase project. Find its `supabase/config.toml`, installed client version and sync configuration. In a monorepo the app and migrations may live in different workspaces. Use the app’s package manager and pinned CLI. Check `kizunasync --version` and the relevant subcommand’s `--help` before using flags.
+Start in the app that owns the Supabase project. Find its `supabase/` directory, installed client version and sync configuration. In a monorepo the app and migrations may live in different workspaces. Use the app’s package manager and pinned CLI. Check `kizunasync --version` and the relevant subcommand’s `--help` before using flags.
 
 ## Inspect the project
 
 Confirm the target before running a command that connects to Supabase. Environment variables can take precedence over the local configuration. Keep database credentials, access tokens and service keys out of client code and reports.
+
+[Supabase CLI v3](https://supabase.com/blog/supabase-cli-v3-agentic-debugging) creates `supabase/config.jsonc` by default. If Kizuna looks for `config.toml` and suggests running `supabase init` again, preserve the existing configuration. Set `SUPABASE_WORKDIR` to the project root for the command and verify the database target separately. An explicit root does not give a TOML-only CLI support for JSONC. Check the exposed Data API schemas independently before applying any migration.
 
 - Use `kizunasync status --json` to read the installed pack and table configuration as one JSON object.
 - Use `kizunasync doctor --ci` to get one JSON object per check on stdout. Parse the records even if the command exits with an error. Read each record’s `level` and `message`, and keep stderr separate. A skipped probe leaves that check unverified.
