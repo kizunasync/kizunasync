@@ -102,6 +102,25 @@ describe('createExpoSupabaseDownload', () => {
     expect(caught.code).toBe(ETransferError.notYetAvailable)
   })
 
+  test('a Storage 404 carried inside a 400 at either phase keeps an ordinary download queued', async () => {
+    const { fileStore, written } = recordingFileStore()
+    const error = { message: 'not found', status: 400, statusCode: '404' }
+    const missing = clientWith({ data: null, error })
+    const signed = clientWith({ data: { signedUrl: 'https://storage.example/attachment' }, error: null })
+
+    fetchImpl = async () => Response.json({ code: 'NoSuchKey' }, { status: 400 })
+
+    for (const client of [missing, signed]) {
+      const download = createExpoSupabaseDownload({ client, fileStore })
+
+      await expect(download({ bucket: 'art', path: 'drawing' }, 'copy')).rejects.toMatchObject({
+        code: ETransferError.notYetAvailable, status: 404,
+      })
+    }
+    expect(fetchCalls).toHaveLength(1)
+    expect(written).toHaveLength(0)
+  })
+
   test('a 403 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
     const { fileStore } = recordingFileStore()
     const client = clientWith({ data: null, error: { message: 'permission denied', status: 403 } })
