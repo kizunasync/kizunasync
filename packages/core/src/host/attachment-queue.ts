@@ -19,10 +19,11 @@
 import { EAttachmentState, EEngineErrorCode, TEngineError } from '../wire/types'
 import type { TAttachmentState, TColumnValues, TEngineConfig, TEngineErrorCode, TLocalMutation } from '../wire/types'
 import type { IFileStore } from '../ports/file-store'
-import { sha256Hex } from '../util/sha256'
+import { isSha256, sha256Hex } from '../util/sha256'
 import { ETransferError, type ITransfer, type IUploadHandle } from '../ports/transfer'
 import { noopLogger, type ILogger } from '../util/logger'
 import { extForMime } from '../util/mime'
+import { checkedVersionId } from '../util/attachment-version'
 
 // MARK: - Durable queue rows
 
@@ -312,12 +313,6 @@ type TAttachmentQueueDeps = {
  * could add path segments to the Storage key.
  */
 const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
-
-/** A SHA-256 digest in the lowercase hex every host records: the only name a downloaded file takes. */
-const SHA256_PATTERN = /^[0-9a-f]{64}$/
-
-const isSha256 = (value: string | null | undefined): value is string =>
-  typeof value === 'string' && SHA256_PATTERN.test(value)
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
@@ -899,6 +894,18 @@ function currentStorageGeneration(state: TQueueState): TStorageGeneration {
   return state.storageGeneration?.() ?? null
 }
 
+/** The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused. */
+function downloadReceipt(entry: TAttachmentEntry, meta: Awaited<ReturnType<ITransfer['metadata']>>) {
+  const versionId = checkedVersionId(meta)
+  const sha256 = [meta?.sha256, entry.sha256].find(isSha256)
+
+  if (sha256 === undefined) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
+  }
+
+  return versionId === undefined ? { sha256 } : { sha256, versionId }
+}
+
 function sessionStillOwns(state: TQueueState, generation: TStorageGeneration): boolean {
   if (state.storageGeneration === null) return true
 
@@ -978,13 +985,9 @@ async function fetchDownload(
   entry: TAttachmentEntry,
   generation: TStorageGeneration,
 ): Promise<string | null> {
-  const meta = await state.transfer.metadata({ bucket: entry.bucket, path: entry.ref })
-  // The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused.
-  const expectedSha = [meta?.sha256, entry.sha256].find(isSha256)
-
-  if (expectedSha === undefined) {
-    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
-  }
+  const target = { bucket: entry.bucket, path: entry.ref }
+  const receipt = downloadReceipt(entry, await state.transfer.metadata(target))
+  const expectedSha = receipt.sha256
   const sandboxPath = 'downloads/' + (state.fileScope ? state.fileScope + '-' : '') + expectedSha
 
   let written = false
@@ -995,7 +998,7 @@ async function fetchDownload(
   try {
     return await withPathAccess(sandboxPath, 'shared', async () => {
       if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
-      await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
+      await state.transfer.download(target, sandboxPath, receipt)
       written = true
       const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
 

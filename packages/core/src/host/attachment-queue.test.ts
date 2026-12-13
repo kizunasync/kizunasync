@@ -1294,6 +1294,40 @@ const enqueuePeerDownload = async (store: ITestAttachmentStore): Promise<string>
   return ref
 }
 
+describe('versioned attachment downloads', () => {
+  test('reuses the confirmed version and digest after a failed download', async () => {
+    const { store, queue, transfer, files } = setupWith(makeTransfer, 2)
+    const ref = await enqueuePeerDownload(store)
+    const confirmed = { sha256: sha256Hex(PNG.bytes), versionId: 'archived' }
+    const requests: Parameters<ITransfer['download']>[2][] = []
+
+    transfer.metadata = async () => confirmed
+    transfer.download = async (_, path, options) => {
+      requests.push(options)
+
+      if (requests.length === 1) throw new Error('connection closed')
+      files.set(path, PNG.bytes)
+    }
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(await queue.resolveDownload(ref)).toBe('mem://downloads/' + confirmed.sha256)
+    expect(requests).toEqual([confirmed, confirmed])
+  })
+
+  test('never repairs a partial version receipt with a cached digest', async () => {
+    for (const receipt of [{ sha256: '', versionId: 'archived' }, { sha256: sha256Hex(PNG.bytes), versionId: ' ' }]) {
+      const { store, queue, transfer, files } = setupWith(makeTransfer, 1)
+      const ref = await enqueuePeerDownload(store)
+
+      await store.updateAttachment(ref, { sha256: sha256Hex(PNG.bytes) }, 'T')
+      transfer.objects.set('todos/' + ref, PNG.bytes)
+      transfer.metadata = async () => receipt
+      expect(await queue.resolveDownload(ref)).toBeNull()
+      expect(files.size).toBe(0)
+      expect((await store.getAttachment(ref))?.errorCode).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
+    }
+  })
+})
+
 describe('attachment integrity after a local file changes', () => {
   for (const damage of ['missing', 'changed'] as const) {
     test(`a ${damage} pending file stays local without spending a transfer attempt`, async () => {

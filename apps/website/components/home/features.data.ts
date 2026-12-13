@@ -14,8 +14,8 @@ export const FEATURES = [
     icon: ICONS.imageMultiple,
     title: 'Rows and files in one engine',
     body: [
-      'attachments.fromFile imports a file into the platform sandbox, computes its sha256, and returns the reference stored in the row; bytes travel through separate file-store and transfer ports.',
-      'Uploads through 6 MiB use standard Supabase Storage; larger uploads use resumable TUS with 6 MiB chunks. Downloads verify sha256 whenever a hash is known on either side; with none known on either, the transfer fails closed with ATTACHMENT_UNVERIFIED instead of accepting unverified bytes. Normal unit tests do not prove a hosted or physical-device transfer.',
+      'Attach a photo or drawing while offline. Kizuna Sync saves a local copy and uploads it after the row syncs. Files larger than 6 MiB resume where the last upload stopped.',
+      'With Supabase Storage Versioning, JavaScript and Expo apps can list retained versions of a file. Pick a version and supply its SHA-256 digest to verify the bytes before saving a copy.',
     ],
     href: '/docs/media-and-attachments',
   },

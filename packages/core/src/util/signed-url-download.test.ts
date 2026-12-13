@@ -27,7 +27,7 @@ type TSignResult = Awaited<ReturnType<TStorageBucket['createSignedUrl']>>
 
 type TFetchResult = Awaited<ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']>>
 
-type TSignCall = { bucket: string; path: string; expiresIn: number }
+type TSignCall = { bucket: string; path: string; expiresIn: number; versionId?: string }
 
 const clientAnswering = (
   respond: () => Promise<TSignResult>,
@@ -35,8 +35,8 @@ const clientAnswering = (
 ): ICreateSignedUrlDownloadOptions['client'] => ({
   storage: {
     from: (bucket) => ({
-      createSignedUrl: (path, expiresIn) => {
-        calls.push({ bucket, path, expiresIn })
+      createSignedUrl: (path, expiresIn, options) => {
+        calls.push({ bucket, path, expiresIn, ...options })
 
         return respond()
       },
@@ -105,6 +105,45 @@ const failureOf = async (pending: Promise<void>): Promise<{ code?: string; messa
   )
 
 describe('createSignedUrlDownload', () => {
+  test('binds the signature to an exact revision and verifies its bytes', async () => {
+    const { fileStore, written } = recordingFileStore()
+    const calls: TSignCall[] = []
+    const download = createSignedUrlDownload({
+      client: clientAnswering(signed, calls),
+      supportsVersionId: true,
+      fileStore,
+      fetchBytes: async () => answer(200),
+    })
+    const target = { bucket: 'drawings', path: 'owner/row/ink.bin' }
+
+    await download(target, 'local', { versionId: 'older', sha256: sha256Hex(BYTES) })
+    expect(calls).toEqual([{ ...target, expiresIn: SIGNED_URL_TTL_SECONDS, versionId: 'older' }])
+    expect(written).toEqual([{ path: 'local', bytes: BYTES }])
+    const error = await failureOf(download(target, 'local', { versionId: 'newer', sha256: '0'.repeat(64) }))
+
+    expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH)
+    expect(written).toHaveLength(1)
+  })
+
+  test('rejects an empty version or missing digest before requesting a signed URL', async () => {
+    const { fileStore, written } = recordingFileStore()
+    const calls: TSignCall[] = []
+    const download = createSignedUrlDownload({
+      client: clientAnswering(signed, calls),
+      supportsVersionId: true,
+      fileStore,
+      fetchBytes: async () => answer(200),
+    })
+
+    for (const options of [{ versionId: '  ', sha256: sha256Hex(BYTES) }, { versionId: 'older' }]) {
+      const error = await failureOf(download({ bucket: 'drawings', path: 'ink' }, 'local', options))
+
+      expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
+    }
+    expect(calls).toHaveLength(0)
+    expect(written).toHaveLength(0)
+  })
+
   test('signs the object, fetches the signed URL, logs the size, and writes the bytes atomically', async () => {
     const { fileStore, written } = recordingFileStore()
     const signCalls: TSignCall[] = []
@@ -155,6 +194,42 @@ describe('createSignedUrlDownload', () => {
 
     await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg', { sha256: sha256Hex(BYTES) })
     expect(written).toHaveLength(1)
+  })
+
+  test('a signer without version support never requests the latest bytes', async () => {
+    const calls: TSignCall[] = []
+    const { fileStore } = recordingFileStore()
+    const download = createSignedUrlDownload({
+      client: clientAnswering(signed, calls),
+      fileStore,
+      fetchBytes: async () => answer(200),
+    })
+    const error = await failureOf(download({ bucket: 'media', path: 'drawing' }, 'local', {
+      versionId: 'old', sha256: sha256Hex(BYTES),
+    }))
+
+    expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
+    expect(calls).toHaveLength(0)
+  })
+
+  test('an inaccessible confirmed version never waits for the latest upload', async () => {
+    for (const step of ['sign', 'fetch']) {
+      const calls: TSignCall[] = []
+      const { fileStore, written } = recordingFileStore()
+      const download = createSignedUrlDownload({
+        client: clientAnswering(step === 'sign' ? () => signFailure(404, 'missing') : signed, calls),
+        supportsVersionId: true,
+        fileStore,
+        fetchBytes: async () => answer(404),
+      })
+      const error = await failureOf(download({ bucket: 'media', path: 'drawing' }, 'local', {
+        versionId: 'expired', sha256: sha256Hex(BYTES),
+      }))
+
+      expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
+      expect(calls.map((call) => call.versionId)).toEqual(['expired'])
+      expect(written).toHaveLength(0)
+    }
   })
 
   test('a 404 sign error throws the notYetAvailable transfer code (re-queueable)', async () => {

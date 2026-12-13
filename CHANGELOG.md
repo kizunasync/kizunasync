@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Added paginated attachment history and verified downloads of retained Supabase Storage versions in JavaScript and Expo.
 - Reported the Storage Versioning setting for each attachment bucket the CLI could inspect.
 - Added a test that kills two syncing clients repeatedly and compares every acknowledged write with Postgres.
 

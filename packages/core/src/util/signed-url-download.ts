@@ -1,7 +1,8 @@
 import { SIGNED_URL_TTL_SECONDS } from '../constants'
 import type { IFileStore } from '../ports/file-store'
 import { ETransferError, type ITransfer } from '../ports/transfer'
-import { EEngineErrorCode } from '../wire/types'
+import { EEngineErrorCode, TEngineError } from '../wire/types'
+import { checkedVersionId } from './attachment-version'
 import { createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline } from './deadline'
 import { noopLogger, type ILogger } from './logger'
 import { storageErrorStatus, storageResponseStatus } from './storage-status'
@@ -17,13 +18,16 @@ export interface ICreateSignedUrlDownloadOptions {
   client: {
     storage: {
       from(bucket: string): {
-        createSignedUrl(path: string, expiresIn: number): Promise<{ data: { signedUrl: string } | null; error: { status?: number | string; message: string } | null }>
+        createSignedUrl(path: string, expiresIn: number, options?: { versionId: string }): Promise<{ data: { signedUrl: string } | null; error: { status?: number | string; message: string } | null }>
       }
     }
   }
 
   fileStore: IFileStore
   logger?: ILogger
+
+  /** Older signers can silently discard a third argument and sign the latest object. */
+  supportsVersionId?: boolean
 
   /**
    * Deadline for the signed-URL request. `<= 0` disables it. Defaults to
@@ -81,8 +85,13 @@ export const createSignedUrlDownload = (options: ICreateSignedUrlDownloadOptions
   const settings: TDownloadSettings = { ...options, logger, controlTimeoutMs, bytesTimeoutMs }
 
   return async (target, toLocalPath, downloadOptions) => {
-    const signedUrl = await signObjectUrl(settings, target)
-    const buffer = await fetchSignedBytes(settings, signedUrl)
+    const versionId = checkedVersionId(downloadOptions)
+
+    if (versionId !== undefined && options.supportsVersionId !== true) {
+      throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'the Storage client cannot sign a specific version')
+    }
+    const signedUrl = await signObjectUrl(settings, target, versionId)
+    const buffer = await fetchSignedBytes(settings, signedUrl, versionId)
 
     settings.logger.debug('download bytes', { bytes: buffer.byteLength, path: target.path })
 
@@ -98,10 +107,16 @@ export const createSignedUrlDownload = (options: ICreateSignedUrlDownloadOptions
 // MARK: - Download phases
 
 /** The object's signed URL, under the control deadline. */
-async function signObjectUrl(settings: TDownloadSettings, target: { bucket: string; path: string }): Promise<string> {
+async function signObjectUrl(settings: TDownloadSettings, target: { bucket: string; path: string }, versionId?: string): Promise<string> {
   const { client, controlTimeoutMs } = settings
   const { data: signed, error } = await withDeadline(
-    () => client.storage.from(target.bucket).createSignedUrl(target.path, SIGNED_URL_TTL_SECONDS),
+    () => {
+      const bucket = client.storage.from(target.bucket)
+
+      return versionId === undefined
+        ? bucket.createSignedUrl(target.path, SIGNED_URL_TTL_SECONDS)
+        : bucket.createSignedUrl(target.path, SIGNED_URL_TTL_SECONDS, { versionId })
+    },
     {
       timeoutMs: controlTimeoutMs,
       onTimeout: () => createTransferTimeoutError({ operation: 'sign', timeoutMs: controlTimeoutMs }),
@@ -111,6 +126,10 @@ async function signObjectUrl(settings: TDownloadSettings, target: { bucket: stri
   )
 
   if (error !== null || signed === null) {
+    if (versionId !== undefined && storageErrorStatus(error) === 404) {
+      throw unavailableVersion()
+    }
+
     throw signRefusal(error)
   }
   return signed.signedUrl
@@ -118,6 +137,11 @@ async function signObjectUrl(settings: TDownloadSettings, target: { bucket: stri
 
 /** The sign request's failure as supabase-js reports it. */
 type TSignError = { status?: number | string; message: string } | null
+
+/** Storage also returns 404 when the current session can no longer read the version. */
+function unavailableVersion(): Error {
+  return Object.assign(new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'attachment version unavailable. Check access and retention.'), { status: 404 })
+}
 
 function signRefusal(error: TSignError): Error {
   const status = storageErrorStatus(error)
@@ -136,12 +160,16 @@ function signRefusal(error: TSignError): Error {
   )
 }
 
-async function readBytes(response: Awaited<ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']>>): Promise<ArrayBuffer> {
+async function readBytes(response: Awaited<ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']>>, versionId?: string): Promise<ArrayBuffer> {
   if (response.ok) {
     return response.arrayBuffer()
   }
   const body = await response.text?.().catch(() => '')
   const status = storageResponseStatus(response.status, body ?? '')
+
+  if (status === 404 && versionId !== undefined) {
+    throw unavailableVersion()
+  }
   const error = Object.assign(new Error(`attachment fetch failed: ${status}`), { status })
 
   if (status === 404) {
@@ -152,12 +180,12 @@ async function readBytes(response: Awaited<ReturnType<ICreateSignedUrlDownloadOp
 }
 
 /** A successful fetch only guarantees headers. Keep the deadline until the body settles, even when a reader ignores abort. */
-function fetchSignedBytes(settings: TDownloadSettings, signedUrl: string): Promise<ArrayBuffer> {
+function fetchSignedBytes(settings: TDownloadSettings, signedUrl: string, versionId?: string): Promise<ArrayBuffer> {
   const { bytesTimeoutMs } = settings
   const controller = new AbortController()
 
   return withDeadline(
-    async () => readBytes(await settings.fetchBytes(signedUrl, controller.signal)),
+    async () => readBytes(await settings.fetchBytes(signedUrl, controller.signal), versionId),
     {
       timeoutMs: bytesTimeoutMs,
       onTimeout: () => {

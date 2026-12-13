@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
+import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, isSha256, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 import { sessionTimeoutError } from './session-errors'
+import { versionPage, versionQuery, type ISupabaseTransfer } from './storage-versions'
 import { SINGLE_SHOT_MAX_BYTES, tusEndpointFromSupabaseUrl, tusUpload, type TTusUploadResult } from './tus-client'
 
 // MARK: - Supabase transfer adapter
@@ -154,7 +155,7 @@ export function createSupabaseTransfer(options: {
   setTimer?: (callback: () => void, delayMs: number) => unknown
 
   clearTimer?: (handle: unknown) => void
-}): ITransfer {
+}): ISupabaseTransfer {
   const {
     client,
     fileStore,
@@ -182,6 +183,8 @@ export function createSupabaseTransfer(options: {
     createUpload: (localPath, target, uploadOptions) => startUpload(context, { localPath, target, uploadOptions }),
     download: createSignedUrlDownload({
       client,
+      // supabase-js 2.116 shipped the version and lifecycle APIs together. Reading bucket rules would require extra grants.
+      supportsVersionId: typeof client.storage?.getBucketLifecycle === 'function',
       fileStore,
       logger,
       controlTimeoutMs,
@@ -192,6 +195,7 @@ export function createSupabaseTransfer(options: {
     }),
     confirm: (target, meta, table) => confirmUpload(context, { target, meta, table }),
     metadata: (target) => readMetadata(context, target),
+    listVersions: (target, options) => listVersions(context, target, options),
     remove: (target) => removeObject(context, target),
   }
 }
@@ -555,6 +559,31 @@ async function readMetadata(context: ITransferContext, target: TObjectTarget): P
   const sha = (data as { sha256: string | null }).sha256
 
   return sha === null ? null : { sha256: sha }
+}
+
+async function listVersions(context: ITransferContext, target: TObjectTarget, options: Parameters<ISupabaseTransfer['listVersions']>[1]) {
+  const query = versionQuery(target, options)
+  const storage = context.client.storage
+  const bucket = storage.from(target.bucket)
+
+  if (typeof storage.getBucketLifecycle !== 'function' || typeof bucket.listV2 !== 'function') {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'attachment history requires supabase-js 2.116.0 or later')
+  }
+  const confirmation = await readMetadata(context, target)
+
+  if (!isSha256(confirmation?.sha256)) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'no visible attachment confirmation for this path')
+  }
+  const { data, error } = await underControlDeadline(context, {
+    operation: 'version history',
+    run: (signal) => bucket.listV2(query, { signal }),
+  })
+
+  if (error !== null) {
+    throw refusal(`attachment history failed: ${error.message}`, storageErrorStatus(error))
+  }
+
+  return versionPage(query, data)
 }
 
 async function removeObject(context: ITransferContext, target: TObjectTarget): Promise<void> {
