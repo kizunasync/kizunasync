@@ -39,7 +39,7 @@ serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 kizunasync-db = { path = "crates/kizunasync-db" }
-turso = { version = "=0.8.3", default-features = false }
+turso = { version = "=0.8.4", default-features = false }
 tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }
 async-trait = "0.1"
 regex = "1"
@@ -97,7 +97,7 @@ inherits = "release"
 debug-assertions = true
 overflow-checks = true
 
-# Turso 0.8.3 temporary databases use a native-only clock even with custom IO.
+# Turso 0.8.4 temporary databases use a native-only clock even with custom IO.
 # Keep the upstream source pinned; vendor/README.md records the browser fix.
 [patch.crates-io]
 turso_core = { path = "vendor/turso-core" }

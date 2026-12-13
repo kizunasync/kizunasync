@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// This on-disk signature must still recognize stores committed by the first Turso release.
 const MARKER: &[u8] = b"kizunasync turso 0.8.3; schema initialized\n";
 const HEADER_LEN: usize = 100;
 

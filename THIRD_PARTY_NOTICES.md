@@ -1,6 +1,6 @@
 # Third-party notices
 
-## Turso 0.8.3
+## Turso 0.8.4
 
 https://github.com/tursodatabase/turso
 
