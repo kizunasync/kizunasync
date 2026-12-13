@@ -9,7 +9,7 @@
 use crate::applier::Applier;
 use crate::constants::SCHEMA;
 use crate::error::Result;
-use crate::row::{optional_number, optional_string, require_number, require_string};
+use crate::row::{optional_bool, optional_number, optional_string, require_number, require_string};
 
 use super::{AttachmentsStatus, BucketCount, JournalStatus, RetentionStatus, TableCount};
 
@@ -42,14 +42,36 @@ fn journal_query() -> String {
 
 fn attachments_query() -> String {
     format!(
-        "select\n  (select count(*) from {SCHEMA}.{ATTACHMENTS})::int as row_count,\n  (select count(*) from {SCHEMA}.{ATTACHMENTS} where sha256 is not null)::int as with_sha,\n  (select count(*) from {SCHEMA}.{ATTACHMENTS} where sha256 is null)::int as without_sha;"
+        "select count(*)::int as row_count,
+                count(sha256)::int as with_sha,
+                (count(*) - count(sha256))::int as without_sha,
+                (select count(*) = 2
+                 from pg_catalog.pg_attribute a
+                 join pg_catalog.pg_class c on c.oid = a.attrelid
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+                 where n.nspname = 'storage' and c.relname = 'buckets'
+                   and a.attname in ('id', 'versioning_status') and not a.attisdropped
+                   and pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+                   and pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+                ) as can_read_versioning
+         from {SCHEMA}.{ATTACHMENTS};"
     )
 }
 
-fn attachments_by_bucket_query() -> String {
-    format!(
-        "select bucket_id, count(*)::int as row_count from {SCHEMA}.{ATTACHMENTS} group by 1 order by 1;"
-    )
+fn attachments_by_bucket_query(can_read_versioning: bool) -> String {
+    let counts = format!(
+        "select bucket_id, count(*)::int as row_count from {SCHEMA}.{ATTACHMENTS} group by 1"
+    );
+    // A missing column fails at parse time, even in an unreachable CASE branch.
+    if can_read_versioning {
+        format!(
+            "select a.bucket_id, a.row_count, b.versioning_status
+             from ({counts}) a left join storage.buckets b on b.id = a.bucket_id
+             order by a.bucket_id;"
+        )
+    } else {
+        format!("{counts} order by 1;")
+    }
 }
 
 /// What the reaper and the compactor left, per table and in total.
@@ -115,12 +137,15 @@ pub(crate) fn read_attachments(applier: &dyn Applier) -> Result<Option<Attachmen
         return Ok(None);
     };
 
-    let bucket_rows = applier.run_query(&attachments_by_bucket_query())?;
+    let can_read_versioning = optional_bool(row, "can_read_versioning")?.unwrap_or(false);
+    let bucket_rows = applier.run_query(&attachments_by_bucket_query(can_read_versioning))?;
     let mut buckets = Vec::with_capacity(bucket_rows.len());
     for bucket in &bucket_rows {
         buckets.push(BucketCount {
             bucket: require_string(bucket, "bucket_id")?,
             rows: require_number(bucket, "row_count")?,
+            versioning_status: optional_string(bucket, "versioning_status")?
+                .filter(|s| matches!(s.as_str(), "ENABLED" | "DISABLED" | "SUSPENDED")),
         });
     }
 
