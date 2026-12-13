@@ -101,9 +101,8 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   const start = (
     remote: IProtocolRemote,
     db: IStoreLocator = createTempDatabase().driver,
-    options: { pollIntervalMs?: number } = {},
   ): IKizunaSync => {
-    const kizunasync = createKizunaSync(db, remote, config, { pollIntervalMs: 0, ...options })
+    const kizunasync = createKizunaSync(db, remote, config, { pollIntervalMs: 0, shouldSyncAutomatically: () => false })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -147,6 +146,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     const remote = recordingRemote()
     const kizunasync = createKizunaSync(createTempDatabase().driver, remote, globalConfig, {
       pollIntervalMs: 0,
+      shouldSyncAutomatically: () => false,
     })
 
     open.push(() => kizunasync.dispose())
@@ -212,11 +212,13 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     // The budget is five CONSECUTIVE permanent failures against the same head (parity with sync-engine.ts); the first four must keep the write.
     for (let attempt = 0; attempt < 4; attempt += 1) {
       await expect(kizunasync.sync()).rejects.toThrow(/duplicate key/)
+      expect(remote.pushes).toHaveLength(attempt + 1)
+      expect(await kizunasync.getOutboxDepth()).toBe(1)
     }
-    expect(await kizunasync.getOutboxDepth()).toBe(1)
 
     await kizunasync.sync()
     await flushEvents()
+    expect(remote.pushes).toHaveLength(5)
     expect(await kizunasync.getOutboxDepth()).toBe(0)
     expect(events.some((event) => event.type === EEngineEventType.DEAD_LETTER)).toBe(true)
     expect((await kizunasync.rejections())[0]?.kind).toBe(ERejectionKind.DEAD_LETTER)
@@ -548,6 +550,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     const transfer = makeTransfer(files)
     const kizunasync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
       pollIntervalMs: 0,
+      shouldSyncAutomatically: () => false,
       fileStore,
       transfer,
     })

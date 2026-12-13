@@ -13,7 +13,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { byOwner, createKizunaSync, defineConfig, EEngineEventType, type IKizunaSync, type TEngineEvent } from '@kizunasync/core'
+import { byOwner, createKizunaSync, defineConfig, EEngineEventType, ERejectionKind, type IKizunaSync, type TEngineEvent } from '@kizunasync/core'
 import { createTempDatabase } from '@kizunasync/core/testing'
 import { createRpcRemote } from './rpc-remote'
 
@@ -22,12 +22,6 @@ import { createRpcRemote } from './rpc-remote'
  * drops it (DEAD_LETTER_BUDGET in the engine's orchestration).
  */
 const DEAD_LETTER_BUDGET = 5
-
-/**
- * Engine events cross the addon boundary on the event loop, so they land a tick
- * after the call that produced them.
- */
-const flushEvents = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20))
 
 const EMPTY_PULL = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
@@ -45,11 +39,17 @@ const answering = (result: { data: unknown; error: unknown }) => {
  * A project whose `push` raises one PostgREST error and whose `pull` answers an
  * empty page, so `sync()` exercises the push half alone.
  */
-const clientRejectingPush = (error: { message: string; code: string }): SupabaseClient =>
+const clientRejectingPush = (error: { message: string; code: string }, pushes: string[]): SupabaseClient =>
   ({
     schema: () => ({
-      rpc: (fn: string) =>
-        answering(fn === 'push' ? { data: null, error } : { data: EMPTY_PULL, error: null }),
+      rpc: (fn: string) => {
+        if (fn === 'push') {
+          pushes.push(error.code)
+
+          return answering({ data: null, error })
+        }
+        return answering({ data: EMPTY_PULL, error: null })
+      },
     }),
   }) as unknown as SupabaseClient
 
@@ -59,10 +59,12 @@ const config = defineConfig({
 
 const open: Array<() => void> = []
 
-const start = (error: { message: string; code: string }): IKizunaSync => {
+const start = (error: { message: string; code: string }, pushes: string[] = []): IKizunaSync => {
   const temp = createTempDatabase('kizunasync-push-policy')
-  const kizunasync = createKizunaSync(temp.driver, createRpcRemote(clientRejectingPush(error)), config, {
+  const kizunasync = createKizunaSync(temp.driver, createRpcRemote(clientRejectingPush(error, pushes)), config, {
     pollIntervalMs: 0,
+    // The initial wake and a queued write can each spend a retry even without polling.
+    shouldSyncAutomatically: () => false,
   })
 
   open.push(() => {
@@ -102,21 +104,27 @@ describe.skipIf(!hasEngine)('a push-policy rejection reaches the dead letter', (
   })
 
   const assertDeadLetters = async (code: string, message: string): Promise<void> => {
-    const kizunasync = start({ code, message })
-    const events: TEngineEvent[] = []
+    const pushes: string[] = []
+    const kizunasync = start({ code, message }, pushes)
+    const deadLetter = new Promise<void>((resolve) => {
+      kizunasync.on((event) => {
+        if (event.type === EEngineEventType.DEAD_LETTER) resolve()
+      })
+    })
 
-    kizunasync.on((event) => events.push(event))
     await kizunasync.from('items').insert({ title: 'doomed', user_id: 'u1' })
 
     for (let attempt = 1; attempt < DEAD_LETTER_BUDGET; attempt += 1) {
       await expect(kizunasync.sync()).rejects.toThrow(message)
+      expect(pushes).toHaveLength(attempt)
+      expect(await kizunasync.getOutboxDepth()).toBe(1)
     }
-    expect(await kizunasync.getOutboxDepth()).toBe(1)
 
     await kizunasync.sync()
-    await flushEvents()
+    await deadLetter
+    expect(pushes).toHaveLength(DEAD_LETTER_BUDGET)
     expect(await kizunasync.getOutboxDepth()).toBe(0)
-    expect(events.some((event) => event.type === EEngineEventType.DEAD_LETTER)).toBe(true)
+    expect((await kizunasync.rejections()).map((entry) => entry.kind)).toEqual([ERejectionKind.DEAD_LETTER])
   }
 
   test('KZP01, a mutation against a pull-only table', async () => {
@@ -135,7 +143,8 @@ describe.skipIf(!hasEngine)('a push-policy rejection reaches the dead letter', (
 
   test('KZP03, a non-atomic push under require_atomic, stays queued', async () => {
     const message = 'kizunasync.push(): require_atomic is set, non-atomic push rejected'
-    const kizunasync = start({ code: 'KZP03', message })
+    const pushes: string[] = []
+    const kizunasync = start({ code: 'KZP03', message }, pushes)
     const events: TEngineEvent[] = []
 
     kizunasync.on((event) => events.push(event))
@@ -143,8 +152,10 @@ describe.skipIf(!hasEngine)('a push-policy rejection reaches the dead letter', (
 
     for (let attempt = 0; attempt < DEAD_LETTER_BUDGET + 1; attempt += 1) {
       await expect(kizunasync.sync()).rejects.toThrow(message)
+      expect(pushes).toHaveLength(attempt + 1)
     }
     expect(await kizunasync.getOutboxDepth()).toBe(1)
+    expect(await kizunasync.rejections()).toEqual([])
     expect(events.some((event) => event.type === EEngineEventType.DEAD_LETTER)).toBe(false)
   })
 })

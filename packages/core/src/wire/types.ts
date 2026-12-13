@@ -587,12 +587,9 @@ export type TEngineDeps = {
   beforeNetwork?: () => Promise<void>
 
   /**
-   * Opt-in jittered poll fallback (@../../../../docs/resources/architecture.md):
-   * a missed wakeup only delays the next poll. When > 0 the engine
-   * self-reschedules a sync() on a full-jittered interval in
-   * [pollIntervalMs/2, pollIntervalMs]. Absent or <= 0 ⇒ NO timer is armed and
-   * no Math.random is touched, so the conformance harness (which injects only
-   * now + uuid) stays byte-identical.
+   * A positive interval schedules the next poll between half and all of
+   * that interval. Zero disables periodic polls. The initial wake and
+   * event-driven syncs still run unless shouldSyncAutomatically vetoes them.
    */
   pollIntervalMs?: number
 
@@ -608,8 +605,8 @@ export type TEngineDeps = {
    * Injectable timer pair (testability): defaults to the platform
    * setTimeout/clearTimeout. The handle is opaque, because the engine only
    * round-trips it to clearTimer, so it is typed unknown to admit both the
-   * platform Timeout and a fake's numeric handle. Only used when
-   * pollIntervalMs > 0.
+   * platform Timeout and a fake's numeric handle. Wakeups use these
+   * timers even when polling is off.
    */
   setTimer?: (callback: () => void, delayMs: number) => unknown
 
