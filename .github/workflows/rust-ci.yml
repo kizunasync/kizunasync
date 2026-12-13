@@ -440,8 +440,19 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      - name: Build the scripted remote for Kotlin
+        run: |
+          test -f crates/kizunasync-ffi/bindings/kotlin/Generated/uniffi/kizunasync_ffi/kizunasync_ffi.kt
+          cargo build --locked -p kizunasync-ffi --no-default-features
+
+      - name: Run Kotlin scenarios with the scripted remote
+        working-directory: crates/kizunasync-ffi/bindings/kotlin
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test --no-daemon --console=plain
+
       - name: cargo build -p kizunasync-ffi --features http
-        run: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
 
       - name: assert native artifacts exist
         run: |
@@ -483,8 +494,17 @@ jobs:
       - name: swift --version
         run: swift --version
 
+      - name: Run Swift scenarios with the scripted remote
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: |
+          test -f crates/kizunasync-ffi/bindings/swift/Generated/kizunasync_ffi.swift
+          test ! -d crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
+          cargo build --locked -p kizunasync-ffi --no-default-features
+          swift test --package-path crates/kizunasync-ffi/bindings/swift
+
       - name: cargo build -p kizunasync-ffi --features http
-        run: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
 
       - name: assert native artifacts exist
         run: |

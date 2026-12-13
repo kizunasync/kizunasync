@@ -152,8 +152,8 @@ This table summarizes the purpose of each job, but keep in mind that it doesn't 
 
 | Job                 | Intended check or artifact |
 |---------------------|---------------------------|
-| `bindings-kotlin`   | Runs shared scenarios on the generated UniFFI binding with Gradle and JUnit on JDK 17 |
-| `bindings-swift`    | Runs shared scenarios on the generated UniFFI binding using `swift test` |
+| `bindings-kotlin`   | Runs the generated Kotlin binding against the scripted remote and then the HTTP build with Gradle and JUnit on JDK 17 |
+| `bindings-swift`    | Runs `swift test` on the generated binding against the scripted remote and then the HTTP build |
 | `examples-rust`     | Runs engine probe, tests, and type-check for all three JavaScript example workspaces |
 | `simulator-smoke`   | Builds the current Turso XCFramework and typed Swift product, then builds and launches the SDK 58 Expo Modules API 2.0 host in an iOS simulator and verifies the engine opens |
 | `expo-android`      | Builds current Turso AARs, publishes them to an exclusive local Maven repository, assembles the SDK 58 Expo application with the Modules API 2.0 host, and verifies the APK engine code/data and 16 KB alignment for supported 64-bit ABIs |

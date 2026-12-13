@@ -44,7 +44,7 @@ class KizunaSyncInspectorTest {
             client.sync()
         } catch (error: KizunaSyncError.Engine) {
             assumeFalse(
-                error.code == "AUTH_SESSION_MISSING" || error.code.startsWith("REMOTE"),
+                KSYNC_TEST_REMOTE != null && (error.code == "AUTH_SESSION_MISSING" || error.code.startsWith("REMOTE")),
                 "queue snapshot across a push needs the offline scripted remote; the packaged build has none",
             )
             throw error

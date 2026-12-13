@@ -22,4 +22,6 @@ const val KSYNC_TEST_ROW_ID = "00000000-0000-4000-8000-0000000000b1"
  * build without `http` refuses any. Nothing listens at the address, so a test
  * that needs a push to land skips on this build.
  */
-val KSYNC_TEST_REMOTE = KizunaSyncRemoteConfig(url = "https://127.0.0.1:1", publishableKey = "pub-xxx")
+val KSYNC_TEST_REMOTE: KizunaSyncRemoteConfig? =
+    if (System.getenv("KSYNC_TEST_SCRIPTED_REMOTE") == "1") null
+    else KizunaSyncRemoteConfig(url = "https://127.0.0.1:1", publishableKey = "pub-xxx")

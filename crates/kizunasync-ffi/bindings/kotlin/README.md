@@ -52,6 +52,16 @@ env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test
 
 Clearing the SDK variables keeps this command on the JVM-only modules.
 
+For offline queue and attachment scenarios, run these commands from the repository root with the generated Kotlin binding present. The test flag omits the HTTP configuration so the library can use its scripted remote.
+
+```bash
+cargo build --locked -p kizunasync-ffi --no-default-features
+env -u ANDROID_HOME -u ANDROID_SDK_ROOT KSYNC_TEST_SCRIPTED_REMOTE=1 \
+  crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin test
+```
+
+Rebuild with `--features http` before testing a networked client.
+
 | Source set | Backend | Coverage |
 | --- | --- | --- |
 | `src/testGenerated/kotlin` | Generated API through JNA | Shared scenarios, builders, inspector, typed error mapping |

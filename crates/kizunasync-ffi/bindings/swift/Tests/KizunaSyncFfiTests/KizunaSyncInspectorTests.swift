@@ -21,7 +21,8 @@ final class KizunaSyncInspectorTests: XCTestCase {
     XCTAssertNil(queued.lastMutationId)
     do {
       try await client.sync()
-    } catch let error as KizunaSyncError where error.code == "AUTH_SESSION_MISSING" || error.code.hasPrefix("REMOTE") {
+    } catch let error as KizunaSyncError
+      where kizunasyncTestRemote != nil && (error.code == "AUTH_SESSION_MISSING" || error.code.hasPrefix("REMOTE")) {
       throw XCTSkip("queue snapshot across a push needs the offline scripted remote; the packaging build has none")
     }
     let pushed = try await inspector.snapshot()
