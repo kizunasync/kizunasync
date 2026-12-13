@@ -12,14 +12,13 @@
  */
 
 import { compareUtf8 } from './canonical'
+import { asArray, asObject, isObject, type TJsonObject } from './json-guards'
 import type { TValidationIssue } from './ajv-validate'
 import { CURSOR_TOKEN, parseCursorToken } from '../spec/cursor-token'
 import type { TCursorToken } from '../spec/cursor-token'
 import { DEFAULT_PAGE_LIMIT } from '../spec/limits'
 
 // MARK: - Types
-
-type TJsonObject = Record<string, unknown>
 
 type TCorpusEntry = { raw: string; json: unknown }
 
@@ -67,13 +66,6 @@ export const CITE_TOKEN = /(?:SQL:|CONV:|P:|A:|DR:|DX:|AT:)[a-z][a-z0-9-]*|D-[a-
 const OPEN_DECISION_PATTERN = /^D-[a-z][a-z0-9]*(-[a-z0-9]+)*$/
 
 // MARK: - Guards
-
-const isObject = (value: unknown): value is TJsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
-
-const asObject = (value: unknown): TJsonObject | null => (isObject(value) ? value : null)
 
 const inUnion = (value: unknown, union: readonly string[]): boolean =>
   typeof value === 'string' && union.includes(value)

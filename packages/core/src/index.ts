@@ -20,7 +20,7 @@ export { INTERNAL_TABLES, SCHEMA, SIGNED_URL_TTL_SECONDS, TRACKERS } from './con
 export { alwaysOnline, type IConnectivity } from './ports/connectivity'
 export { contentKey, type IFileStat, type IFileStore, type IFileStoreCapabilities } from './ports/file-store'
 export { ETransferError, type ITransfer, type IUploadHandle, type IUploadTarget, type TTransferErrorCode } from './ports/transfer'
-export { createRequestSignal, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline, type ICreateRequestSignalOptions, type ICreateTransferTimeoutErrorOptions, type IDeadlineOptions, type IRequestSignal } from './util/deadline'
+export { createRequestSignal, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline, type ICreateRequestSignalOptions, type ICreateTransferTimeoutErrorOptions, type IDeadlineOptions, type IRequestSignal, type ITimerPair, type ITransferDeadlineOptions } from './util/deadline'
 export { storageErrorStatus, storageResponseStatus } from './util/storage-status'
 export { createSignedUrlDownload, type ICreateSignedUrlDownloadOptions } from './util/signed-url-download'
 export { mimeForExt } from './util/mime'

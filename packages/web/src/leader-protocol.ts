@@ -38,7 +38,7 @@
  */
 
 /** The lock and the channel are named after the database, in one namespace. */
-export const SCOPE_PREFIX = 'kizunasync:'
+const SCOPE_PREFIX = 'kizunasync:'
 
 export type TDatabaseScope = string | { name: string; backend: 'opfs' | 'indexeddb' }
 

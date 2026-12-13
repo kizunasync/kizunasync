@@ -3,7 +3,7 @@
 import { useState, type FormEvent } from 'react'
 import type { TFeedbackReason } from '@/lib/clickup'
 
-export type TFeedbackPhase = 'idle' | 'sending' | 'sent' | 'error' | 'unconfigured'
+type TFeedbackPhase = 'idle' | 'sending' | 'sent' | 'error' | 'unconfigured'
 
 export interface IUseFeedbackFormResult {
   phase: TFeedbackPhase

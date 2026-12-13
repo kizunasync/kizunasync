@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, isSha256, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
+import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, isSha256, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITimerPair, type ITransfer, type ITransferDeadlineOptions, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 import { sessionTimeoutError } from './session-errors'
 import { versionPage, versionQuery, type ISupabaseTransfer } from './storage-versions'
@@ -75,10 +75,8 @@ const clientInternals = (client: SupabaseClient): TClientInternals =>
  * Injectable timer pair, forwarded from {@link createSupabaseTransfer} into
  * `resolveAccessToken`'s own deadline.
  */
-type TAccessTokenDeadline = {
+type TAccessTokenDeadline = ITimerPair & {
   timeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 }
 
 const resolveAccessToken = async (client: SupabaseClient, deadline: TAccessTokenDeadline): Promise<string> => {
@@ -132,30 +130,7 @@ export function createSupabaseTransfer(options: {
 
   /** Override TUS endpoint (tests). */
   tusEndpoint?: string
-
-  /**
-   * Deadline for short control requests (session lookup, TUS create/offset
-   * probe, createSignedUrl, confirm, vacuum, remove, metadata). `<= 0`
-   * disables the deadline. Defaults to
-   * {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS}.
-   */
-  controlTimeoutMs?: number
-
-  /**
-   * Deadline for requests that carry bytes (single-shot upload, each TUS
-   * chunk, download). `<= 0` disables the deadline. Defaults to
-   * {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}.
-   */
-  bytesTimeoutMs?: number
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout. Threaded into every deadline this adapter arms.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
-}): ISupabaseTransfer {
+} & ITransferDeadlineOptions): ISupabaseTransfer {
   const {
     client,
     fileStore,
@@ -209,7 +184,7 @@ function openKizunaSyncSchema(client: SupabaseClient) {
 }
 
 /** The adapter's resolved options, read by every operation below. */
-interface ITransferContext {
+interface ITransferContext extends ITimerPair {
   client: SupabaseClient
   kizunasync: ReturnType<typeof openKizunaSyncSchema>
   fileStore: IFileStore
@@ -217,8 +192,6 @@ interface ITransferContext {
   singleShotMaxBytes: number
   controlTimeoutMs: number
   bytesTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** The endpoint override, read each time a TUS upload starts rather than once at construction. */
   tusEndpoint: () => string | undefined

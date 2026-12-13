@@ -28,25 +28,6 @@ export const EFencing = {
 } as const
 export type TFencing = (typeof EFencing)[keyof typeof EFencing]
 
-// MARK: - Gated-decision typed error
-
-/**
- * A reference-server gate for an open decision whose wire bytes are
- * unspecified: the corpus prescribes none, so fabricating a response would
- * resolve it (@../../../CONVENTIONS.md). No decision is gated (D-schema-version-handshake's push-side
- * stale-schema outcome is a typed RESET_REQUIRED, lifecycle/003); the
- * machinery serves any future gate.
- */
-export type TGatedDecision = `OD-${number}`
-export class OpenDecisionError extends Error {
-  readonly decision: TGatedDecision
-  constructor(decision: TGatedDecision, message: string) {
-    super(message)
-    this.name = 'OpenDecisionError'
-    this.decision = decision
-  }
-}
-
 // MARK: - Seeding
 
 /**
