@@ -29,7 +29,7 @@ import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
 import { parseFilterList } from './filter-clauses'
 import type { ILocalSelectBuilder } from './builder'
-import type { IProtocolRemote } from '../ports/protocol-remote'
+import { createIdleRemote } from '../fakes/remotes'
 import type { TColumnValue, TColumnValues, TContainsValue } from '../wire/types'
 
 const hasAddon = loadNapiAddon() !== null
@@ -43,10 +43,7 @@ const FIXED_NOW = '2020-01-01T00:00:00.000Z'
 const CONFIG = defineConfig({ tables: { [TABLE]: { sync: 'read-write' } } })
 
 /** These vectors never sync; the remote exists only because the client takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the parity vectors never sync')),
-  push: () => Promise.reject(new Error('the parity vectors never sync')),
-}
+const idleRemote = createIdleRemote('the parity vectors never sync')
 
 // MARK: - Vector shape
 

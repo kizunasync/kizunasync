@@ -11,7 +11,8 @@
 import { describe, expect, test } from 'bun:test'
 import vectors from '../../../protocol/vectors/attachment-version-vectors.json'
 import { SIGNED_URL_TTL_SECONDS } from '../constants'
-import type { IFileStore } from '../ports/file-store'
+import { createRecordingFileStore } from '../fakes/attachments'
+import { createManualTimers } from '../fakes/manual-timers'
 import { ETransferError } from '../ports/transfer'
 import { EEngineErrorCode } from '../wire/types'
 import { noopLogger, type ILogger } from './logger'
@@ -56,47 +57,6 @@ const answer = (status: number, bytes: ArrayBuffer = BYTES): TFetchResult => ({
   arrayBuffer: async () => bytes,
 })
 
-const recordingFileStore = (): { fileStore: IFileStore; written: Array<{ path: string; bytes: ArrayBuffer }> } => {
-  const written: Array<{ path: string; bytes: ArrayBuffer }> = []
-  const fileStore = {
-    writeAtomic: async (path: string, bytes: ArrayBuffer) => {
-      written.push({ path, bytes })
-    },
-  } as unknown as IFileStore
-
-  return { fileStore, written }
-}
-
-/** Fires whatever the code under test armed, in order, without a wall clock. */
-const manualTimers = (): {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-  armed: () => number[]
-  fireAll: () => void
-} => {
-  const pending = new Map<number, { callback: () => void; delayMs: number }>()
-  let next = 0
-
-  return {
-    setTimer: (callback, delayMs) => {
-      next += 1
-      pending.set(next, { callback, delayMs })
-
-      return next
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    armed: () => [...pending.values()].map((entry) => entry.delayMs),
-    fireAll: () => {
-      for (const [handle, entry] of [...pending]) {
-        pending.delete(handle)
-        entry.callback()
-      }
-    },
-  }
-}
-
 const neverSettles = <T>(): Promise<T> => new Promise<T>(() => undefined)
 
 const failureOf = async (pending: Promise<void>): Promise<{ code?: string; message?: string }> =>
@@ -108,7 +68,7 @@ const failureOf = async (pending: Promise<void>): Promise<{ code?: string; messa
 describe('createSignedUrlDownload', () => {
   for (const vector of vectors.cases) {
     test(`retained version: ${vector.name}`, async () => {
-      const { fileStore, written } = recordingFileStore()
+      const { fileStore, writes } = createRecordingFileStore()
       const calls: TSignCall[] = []
       const fetches: string[] = []
       const versionId = vector.versionId ?? vectors.versionId
@@ -131,7 +91,7 @@ describe('createSignedUrlDownload', () => {
 
       if (vector.outcome === 'ok') {
         await result
-        expect(written).toEqual([{ path: 'existing', bytes: new TextEncoder().encode(vectors.bytes).buffer }])
+        expect(writes).toEqual([{ path: 'existing', bytes: new TextEncoder().encode(vectors.bytes) }])
       } else {
         const failure: { status?: number; code?: string } | undefined = await result.then(() => undefined, (error) => error)
 
@@ -145,7 +105,7 @@ describe('createSignedUrlDownload', () => {
             ? EEngineErrorCode.ATTACHMENT_HASH_MISMATCH
             : EEngineErrorCode.ATTACHMENT_UNVERIFIED)
         }
-        expect(written).toEqual([])
+        expect(writes).toEqual([])
       }
       expect(calls).toEqual(vector.requests === 0 ? [] : [{ ...target, expiresIn: SIGNED_URL_TTL_SECONDS, versionId }])
       expect(fetches).toEqual(vector.requests === 2 ? [SIGNED_URL] : [])
@@ -153,7 +113,7 @@ describe('createSignedUrlDownload', () => {
   }
 
   test('binds the signature to an exact revision and verifies its bytes', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const calls: TSignCall[] = []
     const download = createSignedUrlDownload({
       client: clientAnswering(signed, calls),
@@ -165,15 +125,15 @@ describe('createSignedUrlDownload', () => {
 
     await download(target, 'local', { versionId: 'older', sha256: sha256Hex(BYTES) })
     expect(calls).toEqual([{ ...target, expiresIn: SIGNED_URL_TTL_SECONDS, versionId: 'older' }])
-    expect(written).toEqual([{ path: 'local', bytes: BYTES }])
+    expect(writes).toEqual([{ path: 'local', bytes: new Uint8Array(BYTES) }])
     const error = await failureOf(download(target, 'local', { versionId: 'newer', sha256: '0'.repeat(64) }))
 
     expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH)
-    expect(written).toHaveLength(1)
+    expect(writes).toHaveLength(1)
   })
 
   test('rejects an empty version or missing digest before requesting a signed URL', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const calls: TSignCall[] = []
     const download = createSignedUrlDownload({
       client: clientAnswering(signed, calls),
@@ -188,11 +148,11 @@ describe('createSignedUrlDownload', () => {
       expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
     }
     expect(calls).toHaveLength(0)
-    expect(written).toHaveLength(0)
+    expect(writes).toHaveLength(0)
   })
 
   test('signs the object, fetches the signed URL, logs the size, and writes the bytes atomically', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const signCalls: TSignCall[] = []
     const fetched: Array<{ url: string; signal: AbortSignal }> = []
     const logged: Array<{ message: string; meta: unknown }> = []
@@ -219,13 +179,13 @@ describe('createSignedUrlDownload', () => {
     expect(fetched.map((call) => call.url)).toEqual([SIGNED_URL])
     expect(fetched[0]?.signal.aborted).toBe(false)
     expect(logged).toEqual([{ message: 'download bytes', meta: { bytes: BYTES.byteLength, path: 'u/1.jpg' } }])
-    expect(written).toHaveLength(1)
-    expect(written[0]?.path).toBe('/local/1.jpg')
-    expect(new Uint8Array(written[0]!.bytes)).toEqual(new Uint8Array(BYTES))
+    expect(writes).toHaveLength(1)
+    expect(writes[0]?.path).toBe('/local/1.jpg')
+    expect(new Uint8Array(writes[0]!.bytes)).toEqual(new Uint8Array(BYTES))
   })
 
   test('verifies the sha256 and rejects a mismatch under its catalog code before writing', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
       fileStore,
@@ -237,15 +197,15 @@ describe('createSignedUrlDownload', () => {
     )
 
     expect(caught).toEqual({ code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, message: 'attachment sha256 mismatch for u/1.jpg' })
-    expect(written).toHaveLength(0)
+    expect(writes).toHaveLength(0)
 
     await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg', { sha256: sha256Hex(BYTES) })
-    expect(written).toHaveLength(1)
+    expect(writes).toHaveLength(1)
   })
 
   test('a signer without version support never requests the latest bytes', async () => {
     const calls: TSignCall[] = []
-    const { fileStore } = recordingFileStore()
+    const { fileStore } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(signed, calls),
       fileStore,
@@ -262,7 +222,7 @@ describe('createSignedUrlDownload', () => {
   test('an inaccessible confirmed version never waits for the latest upload', async () => {
     for (const step of ['sign', 'fetch']) {
       const calls: TSignCall[] = []
-      const { fileStore, written } = recordingFileStore()
+      const { fileStore, writes } = createRecordingFileStore()
       const download = createSignedUrlDownload({
         client: clientAnswering(step === 'sign' ? () => signFailure(404, 'missing') : signed, calls),
         supportsVersionId: true,
@@ -275,12 +235,12 @@ describe('createSignedUrlDownload', () => {
 
       expect(error.code).toBe(EEngineErrorCode.ATTACHMENT_UNVERIFIED)
       expect(calls.map((call) => call.versionId)).toEqual(['expired'])
-      expect(written).toHaveLength(0)
+      expect(writes).toHaveLength(0)
     }
   })
 
   test('a 404 sign error throws the notYetAvailable transfer code (re-queueable)', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(() => signFailure(404, 'object not found')),
       fileStore,
@@ -290,11 +250,11 @@ describe('createSignedUrlDownload', () => {
     const caught = await failureOf(download({ bucket: 'todos', path: 'missing.jpg' }, '/local/x.jpg'))
 
     expect(caught).toEqual({ code: ETransferError.notYetAvailable, message: 'attachment not available: object not found' })
-    expect(written).toEqual([])
+    expect(writes).toEqual([])
   })
 
   test('any other sign error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const { fileStore } = recordingFileStore()
+    const { fileStore } = createRecordingFileStore()
 
     for (const status of [401, 403, 500, '404']) {
       const download = createSignedUrlDownload({
@@ -310,7 +270,7 @@ describe('createSignedUrlDownload', () => {
   })
 
   test('a sign answer with neither data nor error is a real failure too', async () => {
-    const { fileStore } = recordingFileStore()
+    const { fileStore } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(() => Promise.resolve({ data: null, error: null })),
       fileStore,
@@ -323,7 +283,7 @@ describe('createSignedUrlDownload', () => {
   })
 
   test('a 404 fetch response throws the notYetAvailable transfer code (re-queueable)', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
       fileStore,
@@ -333,11 +293,11 @@ describe('createSignedUrlDownload', () => {
     const caught = await failureOf(download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))
 
     expect(caught).toEqual({ code: ETransferError.notYetAvailable, message: 'attachment fetch failed: 404' })
-    expect(written).toEqual([])
+    expect(writes).toEqual([])
   })
 
   test('any other fetch status throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
 
     for (const status of [401, 403, 500]) {
       const download = createSignedUrlDownload({
@@ -350,11 +310,11 @@ describe('createSignedUrlDownload', () => {
 
       expect(caught).toEqual({ code: undefined, message: `attachment fetch failed: ${status}` })
     }
-    expect(written).toEqual([])
+    expect(writes).toEqual([])
   })
 
   test('a refusal carries the HTTP status the host answered, so the queue can classify it', async () => {
-    const { fileStore } = recordingFileStore()
+    const { fileStore } = createRecordingFileStore()
     const statusOf = async (download: ReturnType<typeof createSignedUrlDownload>): Promise<unknown> =>
       download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').then(
         () => 'resolved',
@@ -386,7 +346,7 @@ describe('createSignedUrlDownload', () => {
   })
 
   test('a fetch that fails on its own rethrows the cause, never the timeout code', async () => {
-    const { fileStore } = recordingFileStore()
+    const { fileStore } = createRecordingFileStore()
     const cause = new Error('network down')
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
@@ -409,8 +369,8 @@ describe('createSignedUrlDownload', () => {
  */
 describe('createSignedUrlDownload deadlines', () => {
   test('a stalled body after successful headers still times out and cannot write late bytes', async () => {
-    const timers = manualTimers()
-    const { fileStore, written } = recordingFileStore()
+    const timers = createManualTimers()
+    const { fileStore, writes } = createRecordingFileStore()
     const observed: AbortSignal[] = []
     let finishBody: (bytes: ArrayBuffer) => void = () => undefined
     const download = createSignedUrlDownload({
@@ -437,13 +397,13 @@ describe('createSignedUrlDownload deadlines', () => {
     expect(observed[0]?.aborted).toBe(true)
     finishBody(BYTES)
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(written).toHaveLength(0)
+    expect(writes).toHaveLength(0)
     expect(timers.armed()).toEqual([])
   })
 
   test('a hung sign request rejects with the retryable timeout code and never fetches', async () => {
-    const timers = manualTimers()
-    const { fileStore } = recordingFileStore()
+    const timers = createManualTimers()
+    const { fileStore } = createRecordingFileStore()
     const fetched: string[] = []
     const download = createSignedUrlDownload({
       client: clientAnswering(() => neverSettles<TSignResult>()),
@@ -470,8 +430,8 @@ describe('createSignedUrlDownload deadlines', () => {
   })
 
   test('a hung byte fetch is aborted and rejects with the retryable timeout code', async () => {
-    const timers = manualTimers()
-    const { fileStore, written } = recordingFileStore()
+    const timers = createManualTimers()
+    const { fileStore, writes } = createRecordingFileStore()
     const signals: AbortSignal[] = []
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
@@ -502,12 +462,12 @@ describe('createSignedUrlDownload deadlines', () => {
 
     expect(caught).toEqual({ code: ETransferError.timedOut, message: 'attachment download timed out after 120000ms' })
     expect(signals[0]?.aborted).toBe(true)
-    expect(written).toEqual([])
+    expect(writes).toEqual([])
   })
 
   test('a download that settles disarms both deadlines', async () => {
-    const timers = manualTimers()
-    const { fileStore, written } = recordingFileStore()
+    const timers = createManualTimers()
+    const { fileStore, writes } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
       fileStore,
@@ -518,7 +478,7 @@ describe('createSignedUrlDownload deadlines', () => {
 
     await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
 
-    expect(written).toHaveLength(1)
+    expect(writes).toHaveLength(1)
     expect(timers.armed()).toEqual([])
   })
 
@@ -526,7 +486,7 @@ describe('createSignedUrlDownload deadlines', () => {
     const throwingTimer = (): never => {
       throw new Error('setTimer/clearTimer must not be called when timeouts are disabled')
     }
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes } = createRecordingFileStore()
     const download = createSignedUrlDownload({
       client: clientAnswering(signed),
       fileStore,
@@ -539,6 +499,6 @@ describe('createSignedUrlDownload deadlines', () => {
 
     await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
 
-    expect(written).toHaveLength(1)
+    expect(writes).toHaveLength(1)
   })
 })

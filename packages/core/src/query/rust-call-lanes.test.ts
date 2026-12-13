@@ -24,6 +24,7 @@ import { createRustEngine } from './rust-engine'
 import type { IAppClientEngine } from './select-engine'
 import { createTempDatabase } from '../testing/temp-database'
 import { noopLogger } from '../util/logger'
+import { createIdleRemote } from '../fakes/remotes'
 import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
@@ -37,10 +38,7 @@ const EMPTY_QUERY_PLAN: TQueryPlan = { filters: [], orders: [], cardinality: 'ma
 /** How long a test waits for an answer before it fails instead of hanging. */
 const STUCK_AFTER_MS = 500
 
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake addon never calls the remote')),
-  push: () => Promise.reject(new Error('the fake addon never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake addon never calls the remote')
 
 const ownerConfig = (): TEngineConfig => ({
   tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },

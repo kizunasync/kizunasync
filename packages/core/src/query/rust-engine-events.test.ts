@@ -14,29 +14,16 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
+import { createRecordingLogger, type ILogLine } from '../fakes/logger'
+import { createIdleRemote } from '../fakes/remotes'
+import { openScriptedEngine } from '../fakes/scripted-engine'
 import type { IAppClientEngine } from './select-engine'
-import type { INapiAddon, INapiEngine } from './napi-loader'
-import type { ILogger } from '../util/logger'
-import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ISyncHealth } from '../host/sync-health'
-import { EEngineErrorCode, EEngineEventType, ESoftBlockReason, TEngineError, type TEngineConfig, type TEngineEvent } from '../wire/types'
+import { EEngineErrorCode, EEngineEventType, ESoftBlockReason, TEngineError, type TEngineEvent } from '../wire/types'
 
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
-
-const NOW = '2024-01-01T00:00:00.000Z'
-
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake addon never calls the remote')),
-  push: () => Promise.reject(new Error('the fake addon never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake addon never calls the remote')
 
 // MARK: - Harness
-
-type TLogLine = { level: 'debug' | 'info' | 'warn' | 'error'; message: string; meta: unknown }
 
 type TEventHarness = {
   engine: IAppClientEngine
@@ -44,27 +31,10 @@ type TEventHarness = {
   /** Hands one raw event to the callback the adapter opened the engine with, as the addon does. */
   emit: (eventJson: string) => void
 
-  lines: TLogLine[]
+  lines: ILogLine[]
 
   /** The engine methods the adapter called, in order. */
   methods: string[]
-}
-
-const recordingLogger = (lines: TLogLine[]): ILogger => {
-  const at =
-    (level: TLogLine['level']) =>
-    (message: string, meta?: unknown): void => {
-      lines.push({ level, message, meta })
-    }
-  const logger: ILogger = {
-    debug: at('debug'),
-    info: at('info'),
-    warn: at('warn'),
-    error: at('error'),
-    child: () => logger,
-  }
-
-  return logger
 }
 
 const opened: IAppClientEngine[] = []
@@ -79,40 +49,18 @@ const UNBLOCKED_CHECKPOINT = { cursor: '0', soft_blocked: false, soft_block_reas
 
 /** `checkpoint` is the value the fake answers a `checkpoint` call with. */
 const harness = (checkpoint: unknown = UNBLOCKED_CHECKPOINT): TEventHarness => {
-  const lines: TLogLine[] = []
+  const { logger, lines } = createRecordingLogger()
   const methods: string[] = []
-  let onEvent: (eventJson: string) => void = () => undefined
-  const KizunaSyncEngine = function KizunaSyncEngine(
-    this: INapiEngine,
-    _configJson: string,
-    _databasePath: string | null,
-    _pull: (requestJson: string) => Promise<string>,
-    _push: (requestJson: string) => Promise<string>,
-    handler: (eventJson: string) => void,
-  ): void {
-    onEvent = handler
-    this.call = (method: string) => {
-      methods.push(method)
+  const answer = (method: string): string => {
+    methods.push(method)
 
-      return JSON.stringify({ ok: true, value: method === 'checkpoint' ? checkpoint : null })
-    }
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
-  const engine = createRustEngine({
-    addon: { ping: () => 'pong', KizunaSyncEngine },
-    databasePath: null,
-    remote: idleRemote,
-    config: CONFIG,
-    clientId: '00000000-0000-4000-8000-000000000001',
-    now: () => NOW,
-    uuid: () => '00000000-0000-4000-8000-000000000002',
-    logger: recordingLogger(lines),
-    deps: { pollIntervalMs: 0 },
-  })
+    return JSON.stringify({ ok: true, value: method === 'checkpoint' ? checkpoint : null })
+  }
+  const openedEngine = openScriptedEngine({ answer, logger, remote: idleRemote })
 
-  opened.push(engine)
+  opened.push(openedEngine.engine)
 
-  return { engine, emit: (eventJson) => onEvent(eventJson), lines, methods }
+  return { engine: openedEngine.engine, emit: openedEngine.emit, lines, methods }
 }
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
@@ -120,7 +68,7 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 /** Event payloads that are not a JSON object naming a `type`. */
 const UNREADABLE_EVENTS = ['42', 'null', '{"kind":"LOCAL_CHANGED"}', 'not json']
 
-const levelsAndMessages = (lines: TLogLine[]): Array<Pick<TLogLine, 'level' | 'message'>> =>
+const levelsAndMessages = (lines: ILogLine[]): Array<Pick<ILogLine, 'level' | 'message'>> =>
   lines.map(({ level, message }) => ({ level, message }))
 
 // MARK: - Events
@@ -168,7 +116,7 @@ describe('the event callback never throws back into the addon', () => {
   test('a throwing health listener is logged and the sync still settles', async () => {
     const run = harness()
     const fault = new Error('the app health listener broke')
-    const listenerFailure: TLogLine = { level: 'error', message: 'sync health listener failed', meta: fault }
+    const listenerFailure: ILogLine = { level: 'error', message: 'sync health listener failed', meta: fault }
 
     run.engine.onSyncHealth(() => {
       throw fault

@@ -26,9 +26,10 @@
     "./config": "./src/config/index.ts",
     "./constants": "./src/constants.ts",
     "./testing": "./src/testing/index.ts",
-    "./conformance": "./src/conformance/index.ts"
+    "./conformance": "./src/conformance/index.ts",
+    "./fakes": "./src/fakes/index.ts"
   },
-  "files": ["dist", "!dist/conformance", "README.md"],
+  "files": ["dist", "!dist/conformance", "!dist/fakes", "README.md"],
   "sideEffects": false,
   "scripts": {
     "build": "bun ../../scripts/build-package.ts",
