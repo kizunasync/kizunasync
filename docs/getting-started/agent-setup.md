@@ -139,7 +139,8 @@ Use [`kizunasync sync`](../cli/cli.md#kizunasync-sync) for later table additions
 |---|---|---|
 | Browser | Browser worker and the `kizunasync-wasm` build | Rust [wasm](https://grokipedia.com/page/WebAssembly) engine exercised |
 | [Node](https://grokipedia.com/page/Node.js) / Bun Rust | Built N-API addon plus a driver with `databasePath` | Rust N-API engine exercised |
-| React Native Rust | Linked React Native [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) plus a `kizunasync/expo` driver, which reports `databasePath` and loads the module | Rust UniFFI engine exercised |
+| Expo on iOS and Android | A development build with `KizunaSyncExpo` and a `kizunasync/expo` driver that resolves `databasePath` | Rust through the Expo Modules API 2.0 host and UniFFI |
+| Other React Native hosts | A host-supplied UniFFI handle or a locator that loads the [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) | Rust through the supplied handle |
 | No engine | No transport, no linked UniFFI handle, and no loadable addon | The app client's first engine call fails with `ENGINE_UNAVAILABLE` |
 | Direct Swift / Kotlin | Generated UniFFI host package and native library | Rust UniFFI host exercised |
 

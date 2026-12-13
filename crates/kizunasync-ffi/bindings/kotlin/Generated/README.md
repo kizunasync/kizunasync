@@ -16,7 +16,7 @@ bun run cargo:bindgen
 
 `bun run cargo:bindgen:check` verifies presence and shape only. CI regenerates and diffs the binding tree to catch stale generated code.
 
-This source is the Kotlin half of `com.kizunasync:kizunasync` that `release-kotlin.yml` publishes, beside the Swift package from `release-swift.yml`.
+This code ships in the Kotlin client. See the [Kotlin bindings](../README.md) for the Turso and regular Maven coordinates.
 
 ## Related
 

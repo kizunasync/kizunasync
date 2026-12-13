@@ -30,7 +30,7 @@ The client declares no client-side bucket. It requests the complete set [Row Lev
 - Docker (or another daemon for the local Supabase setup)
 - Expo-compatible browser, iOS simulator, Android emulator, or native toolchain for a development build
 - This source checkout (`kizunasync` via `workspace:*`)
-- Expo Go cannot run this example's native engine: the Turbo Module's glue compiles into the app binary during the native build, and the engine arrives prebuilt, through Swift Package Manager on iOS and Maven Central on Android, or from the `ubrn:ios` / `ubrn:android` build in `packages/rn-uniffi` when that build exists in this repository. Use a development build (`bun run ios` / `bun run android`) on iOS and Android; the web target needs no native build.
+- Run `bun run ios` or `bun run android` to compile `KizunaSyncExpo` into a development build. Expo SDK 58 links the typed UniFFI bindings through Swift Package Manager on iOS and Maven Central on Android. Expo Go lacks this native module. The web target runs the bundled WASM worker.
 
 ## Get started
 
@@ -119,7 +119,7 @@ Changing this example's URL and key alone does not create its todo table, polici
 
 ## Troubleshooting
 
-Expo Go shows "Kizuna could not start". It carries no compiled Turbo Module, so `createKizunaSync` throws `ENGINE_UNAVAILABLE`. Use a development build (`bun run ios` / `bun run android`).
+If Expo Go shows “Kizuna could not start”, the first engine call failed with `ENGINE_UNAVAILABLE`. Open the example in a development build that includes `KizunaSyncExpo`. Rebuild the app after changing the engine version.
 
 Android cannot reach local Supabase. Use `10.0.2.2` for the standard emulator, or the machine's LAN address on a physical device.
 
