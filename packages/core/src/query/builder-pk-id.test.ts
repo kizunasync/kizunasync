@@ -17,9 +17,9 @@ import { describe, expect, test } from 'bun:test'
 import { createFromBuilder } from './builder'
 import { loadNapiAddon } from './napi-loader'
 import { createRustEngine } from './rust-engine'
+import { createIdleRemote } from '../fakes/remotes'
 import { noopLogger } from '../util/logger'
 import { EEngineErrorCode } from '../wire/types'
-import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { TColumnValues, TEngineConfig } from '../wire/types'
 
 const addon = loadNapiAddon()
@@ -35,10 +35,7 @@ const PK = '00000000-0000-4000-8000-e10000000001'
 const OTHER_PK = '00000000-0000-4000-8000-e10000000002'
 
 /** These tests never sync; the remote exists only because the engine takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('no remote in this suite')),
-  push: () => Promise.reject(new Error('no remote in this suite')),
-}
+const idleRemote = createIdleRemote('no remote in this suite')
 
 const openEngine = (): ReturnType<typeof createRustEngine> => {
   if (addon === null) {

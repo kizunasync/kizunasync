@@ -12,72 +12,36 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
-import { noopLogger } from '../util/logger'
-import type { INapiAddon, INapiEngine } from './napi-loader'
-import type { IProtocolRemote } from '../ports/protocol-remote'
-import type { TEngineConfig } from '../wire/types'
+import { createIdleRemote } from '../fakes/remotes'
+import { openScriptedEngine } from '../fakes/scripted-engine'
+import type { IAppClientEngine } from './select-engine'
 
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
+const idleRemote = createIdleRemote('the dispose suite never syncs')
 
-const NOW = '2024-01-01T00:00:00.000Z'
-
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the dispose suite never syncs')),
-  push: () => Promise.reject(new Error('the dispose suite never syncs')),
-}
-
-/** Answers every call with an empty success envelope and closes through the injected `close`. */
-const fakeAddon = (close: () => void | Promise<void>): INapiAddon => {
-  const KizunaSyncEngine = function KizunaSyncEngine(this: INapiEngine): void {
-    this.call = () => JSON.stringify({ ok: true, value: null })
-    this.close = close
-  } as unknown as INapiAddon['KizunaSyncEngine']
-
-  return { ping: () => 'pong', KizunaSyncEngine }
-}
+const EMPTY_OK = JSON.stringify({ ok: true, value: null })
 
 /** Holds every `sync` and `apply` until the test answers it; every other call answers at once. */
-const holdingAddon = (close: () => void): { addon: INapiAddon; answer: (method: string) => void } => {
+const holdingAnswer = (): { respond: (method: string) => string | Promise<string>; answer: (method: string) => void } => {
   const answers = new Map<string, () => void>()
-  const KizunaSyncEngine = function KizunaSyncEngine(this: INapiEngine): void {
-    this.call = (method: string): Promise<string> | string => {
-      if (method !== 'sync' && method !== 'apply') {
-        return JSON.stringify({ ok: true, value: null })
-      }
-      return new Promise<string>((resolve) => {
-        answers.set(method, () => resolve(JSON.stringify({ ok: true, value: null })))
-      })
-    }
-    this.close = close
-  } as unknown as INapiAddon['KizunaSyncEngine']
 
   return {
-    addon: { ping: () => 'pong', KizunaSyncEngine },
+    respond: (method) => {
+      if (method !== 'sync' && method !== 'apply') {
+        return EMPTY_OK
+      }
+
+      return new Promise<string>((resolve) => {
+        answers.set(method, () => resolve(EMPTY_OK))
+      })
+    },
     answer: (method) => {
       answers.get(method)?.()
     },
   }
 }
 
-const engineOver = (
-  close: () => void | Promise<void>,
-  addon: INapiAddon = fakeAddon(close),
-): ReturnType<typeof createRustEngine> =>
-  createRustEngine({
-    addon,
-    databasePath: null,
-    remote: idleRemote,
-    config: CONFIG,
-    clientId: 'dispose-test',
-    now: () => NOW,
-    uuid: () => 'mutation-1',
-    logger: noopLogger,
-    deps: { pollIntervalMs: 0 },
-  })
+const engineOver = (close: () => void | Promise<void>, answer: (method: string, paramsJson: string) => string | Promise<string> = () => EMPTY_OK): IAppClientEngine =>
+  openScriptedEngine({ answer, close, remote: idleRemote }).engine
 
 describe('dispose over both close shapes', () => {
   test('a promise-returning close leaves dispose synchronous and the release pending', () => {
@@ -115,8 +79,8 @@ describe('dispose over both close shapes', () => {
     const close = (): void => {
       closes += 1
     }
-    const fake = holdingAddon(close)
-    const engine = engineOver(close, fake.addon)
+    const fake = holdingAnswer()
+    const engine = engineOver(close, fake.respond)
     const syncing = engine.sync()
     const applying = engine.apply({ table: 'todos', pk: 'p1', op: 'insert', columns: { id: 'p1', owner_id: 'user-a' } })
 
