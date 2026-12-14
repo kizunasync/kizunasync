@@ -21,7 +21,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { createKizunaSync } from './kizunasync'
 import { attachment, byColumn, byOwner, defineConfig } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { EEngineErrorCode, EVerdictKind, TEngineError } from '../wire/types'
 import { increment } from './transforms'
 import type { IProtocolRemote } from '../ports/protocol-remote'
@@ -72,7 +72,7 @@ const acceptAllRemote = (): IProtocolRemote => ({
 })
 
 const makeKizunaSync = () =>
-  createKizunaSync(createTempDatabase().driver, acceptAllRemote(), testConfig(), {
+  createKizunaSync(MEMORY_STORE, acceptAllRemote(), testConfig(), {
     uuid: makeUuid(),
     now: () => new Date(1_900_000_000_000).toISOString(),
   })
@@ -585,7 +585,7 @@ describe('reads (single / contains)', () => {
     const jsonConfig = defineConfig<TDbJson>({
       tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
     })
-    const jsync = createKizunaSync(createTempDatabase().driver, acceptAllRemote(), jsonConfig, {
+    const jsync = createKizunaSync(MEMORY_STORE, acceptAllRemote(), jsonConfig, {
       uuid: makeUuid(),
       now: () => new Date(1_900_000_000_000).toISOString(),
     })
@@ -714,7 +714,7 @@ describe('soft delete', () => {
       },
     })
     const now = new Date(1_900_000_000_000).toISOString()
-    const sdKizunaSync = createKizunaSync(createTempDatabase().driver, acceptAllRemote(), sdConfig, {
+    const sdKizunaSync = createKizunaSync(MEMORY_STORE, acceptAllRemote(), sdConfig, {
       uuid: makeUuid(),
       now: () => now,
     })
@@ -748,7 +748,7 @@ describe('soft delete', () => {
         items: { sync: 'read-write', bucket: byOwner('user_id'), softDelete: 'deleted_at' },
       },
     })
-    const sdKizunaSync = createKizunaSync(createTempDatabase().driver, acceptAllRemote(), sdConfig, {
+    const sdKizunaSync = createKizunaSync(MEMORY_STORE, acceptAllRemote(), sdConfig, {
       uuid: makeUuid(),
       now: () => new Date(1_900_000_000_000).toISOString(),
     })
@@ -782,7 +782,7 @@ const softDeleteKizunaSync = (): ReturnType<typeof makeKizunaSync> => {
       items: { sync: 'read-write', bucket: byOwner('user_id'), softDelete: 'deleted_at' },
     },
   })
-  const client = createKizunaSync(createTempDatabase().driver, acceptAllRemote(), config, {
+  const client = createKizunaSync(MEMORY_STORE, acceptAllRemote(), config, {
     uuid: makeUuid(),
     now: () => new Date(1_900_000_000_000).toISOString(),
   })
@@ -823,7 +823,7 @@ describe('kernel rules through the builder', () => {
     const config = defineConfig<TDbPullOnly>({
       tables: { items: { sync: 'pull-only', bucket: byOwner('user_id') } },
     })
-    const client = createKizunaSync(createTempDatabase().driver, acceptAllRemote(), config, {
+    const client = createKizunaSync(MEMORY_STORE, acceptAllRemote(), config, {
       uuid: makeUuid(),
       now: () => new Date(1_900_000_000_000).toISOString(),
     })
@@ -914,7 +914,7 @@ describe('attachment ports', () => {
     let caught: unknown
 
     try {
-      createKizunaSync(createTempDatabase().driver, acceptAllRemote(), attachConfig)
+      createKizunaSync(MEMORY_STORE, acceptAllRemote(), attachConfig)
     } catch (error) {
       caught = error
     }

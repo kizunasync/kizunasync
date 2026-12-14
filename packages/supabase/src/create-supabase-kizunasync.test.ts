@@ -9,8 +9,8 @@
 
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { attachment, defineConfig, EEngineErrorCode, EVerdictKind, type IFileStore, type IForeground, type IKizunaSync, type ILogger, type IStoreLocator, type ISyncHealth, type ITransfer, type IWakeup, type TPullResponse, type TPushRequest, type TUniffiHandle } from '@kizunasync/core'
-import { createTempDatabase } from '@kizunasync/core/testing'
+import { attachment, defineConfig, EEngineErrorCode, EVerdictKind, type IFileStore, type IForeground, type IKizunaSync, type ILogger, type ISyncHealth, type ITransfer, type IWakeup, type TPullResponse, type TPushRequest, type TUniffiHandle } from '@kizunasync/core'
+import { MEMORY_STORE } from '@kizunasync/core/fakes'
 import { createDocumentForeground, createSupabaseKizunaSync } from './create-supabase-kizunasync'
 
 const EMPTY_PULL: TPullResponse = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
@@ -65,7 +65,6 @@ const WAKEUP_CONFIG = defineConfig<TTodoDatabase>({
 const FAKE_FILE_STORE = {} as unknown as IFileStore
 const FAKE_TRANSFER = {} as unknown as ITransfer
 
-const makeDriver = (): IStoreLocator => createTempDatabase().driver
 
 /**
  * Inert host so bun's `document` cannot attach `visibilitychange` and wake
@@ -533,7 +532,7 @@ describe('createSupabaseKizunaSync', () => {
     const tokens: Array<string | null> = []
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: CONFIG,
     })
     const original = kizunasync.setRemoteAccessToken
@@ -557,7 +556,7 @@ describe('createSupabaseKizunaSync', () => {
     const { handle, creates, calls, isShutdown } = recordingUniffiHandle()
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: CONFIG,
       pollIntervalMs: 0,
       inspector: false,
@@ -596,7 +595,7 @@ describe('createSupabaseKizunaSync', () => {
 
   test('the remote is always the fenced kizunasync RPC remote', async () => {
     const supabase = makeFakeSupabase()
-    const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG })
+    const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
 
     await kizunasync.pullOnce()
     expect(supabase.rpcCalls).toEqual(['pull'])
@@ -607,7 +606,7 @@ describe('createSupabaseKizunaSync', () => {
     const supabase = makeFakeSupabase()
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: ATTACHMENT_CONFIG,
       fileStore: FAKE_FILE_STORE,
     })
@@ -622,7 +621,7 @@ describe('createSupabaseKizunaSync', () => {
     const supabase = makeFakeSupabase()
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: ATTACHMENT_CONFIG,
       fileStore: FAKE_FILE_STORE,
       transfer: FAKE_TRANSFER,
@@ -636,7 +635,7 @@ describe('createSupabaseKizunaSync', () => {
 
   test('realtimeWakeups derives a doorbell on the configured tables, joined when the engine opens', async () => {
     const supabase = makeFakeSupabase()
-    const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: WAKEUP_CONFIG })
+    const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: WAKEUP_CONFIG })
 
     expect(supabase.channelNames).toEqual([])
     openEngine(kizunasync)
@@ -654,7 +653,7 @@ describe('createSupabaseKizunaSync', () => {
         return () => undefined
       },
     }
-    const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: WAKEUP_CONFIG, wakeup })
+    const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: WAKEUP_CONFIG, wakeup })
 
     openEngine(kizunasync)
     expect(subscribed).toBe(true)
@@ -666,7 +665,7 @@ describe('createSupabaseKizunaSync', () => {
     const supabase = makeFakeSupabase()
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: WAKEUP_CONFIG,
       wakeupOptions: { topicPrefix: 'kizunasync-demo' },
     })
@@ -681,7 +680,7 @@ describe('createSupabaseKizunaSync', () => {
     const wakeup: IWakeup = { subscribe: () => () => undefined }
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: WAKEUP_CONFIG,
       wakeup,
       wakeupOptions: { topicPrefix: 'kizunasync-demo' },
@@ -694,7 +693,7 @@ describe('createSupabaseKizunaSync', () => {
 
   test('no fileStore and no attachments composes with neither port', async () => {
     const supabase = makeFakeSupabase()
-    const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG })
+    const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
 
     await expect(kizunasync.attachments.getStatus('u1/p1/a.png')).rejects.toMatchObject({ code: EEngineErrorCode.ATTACHMENT_PORTS_MISSING })
     await dispose(kizunasync)
@@ -704,7 +703,7 @@ describe('createSupabaseKizunaSync', () => {
     const supabase = makeFakeSupabase()
 
     supabase.setSession(null)
-    const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG })
+    const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
 
     try {
       await Promise.resolve()
@@ -730,7 +729,7 @@ describe('createSupabaseKizunaSync', () => {
     let unsubCalls = 0
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: CONFIG,
       foreground: {
         subscribe: (cb) => {
@@ -758,7 +757,7 @@ describe('createSupabaseKizunaSync', () => {
     let onForeground: (() => void) | undefined
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: CONFIG,
       refreshOnForeground: false,
       foreground: {
@@ -783,7 +782,7 @@ describe('createSupabaseKizunaSync', () => {
     const supabase = makeFakeSupabase()
     const kizunasync = compose({
       supabase: supabase.client,
-      driver: makeDriver(),
+      driver: MEMORY_STORE,
       config: CONFIG,
       remoteOptions: { localOnlyColumns: ['local_image_uri'] },
     })
@@ -805,7 +804,7 @@ describe('createSupabaseKizunaSync', () => {
       supabase.hangGetSession()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         sessionTimeoutMs: 25,
       })
@@ -834,7 +833,7 @@ describe('createSupabaseKizunaSync', () => {
       supabase.hangGetSession()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         sessionTimeoutMs: 0,
       })
@@ -866,7 +865,7 @@ describe('createSupabaseKizunaSync', () => {
       const clock = createVirtualClock()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         sessionTimeoutMs: 25,
         setTimer: clock.setTimer,
@@ -924,7 +923,7 @@ describe('createSupabaseKizunaSync', () => {
 
     test('a pull resolves through a getSession that reads `this` (unbound would throw)', async () => {
       const supabase = makeFakeSupabase({ auth: new ThisBoundAuth() })
-      const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG })
+      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
 
       try {
         await kizunasync.pullOnce()
@@ -940,7 +939,7 @@ describe('createSupabaseKizunaSync', () => {
       let onForegroundCb: (() => void) | undefined
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         foreground: {
           subscribe: (cb) => {
@@ -1086,7 +1085,7 @@ describe('createSupabaseKizunaSync', () => {
       const supabase = makeFakeSupabase({ realtime })
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         foreground: {
           subscribe: (cb) => {
@@ -1175,7 +1174,7 @@ describe('createSupabaseKizunaSync', () => {
       state.refreshAnswer = refreshAnswer
       const kizunasync = compose({
         supabase: makeFakeSupabase({ auth }).client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         logging: { logger },
         foreground: {
@@ -1264,7 +1263,7 @@ describe('createSupabaseKizunaSync', () => {
             getSession: () => Promise.reject(storageError),
           },
         }).client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         logging: { logger },
       })
@@ -1286,7 +1285,7 @@ describe('createSupabaseKizunaSync', () => {
       const { logger, entries } = recordingLogger()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         logging: { logger },
       })
@@ -1337,7 +1336,7 @@ describe('createSupabaseKizunaSync', () => {
       const fromDriver = recordingForeground()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: { ...makeDriver(), platformPorts: { foreground: fromDriver } },
+        driver: { ...MEMORY_STORE, platformPorts: { foreground: fromDriver } },
         config: CONFIG,
         foreground: undefined,
       })
@@ -1360,7 +1359,7 @@ describe('createSupabaseKizunaSync', () => {
       const explicit = recordingForeground()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: { ...makeDriver(), platformPorts: { foreground: fromDriver } },
+        driver: { ...MEMORY_STORE, platformPorts: { foreground: fromDriver } },
         config: CONFIG,
         foreground: explicit,
       })
@@ -1418,7 +1417,7 @@ describe('createSupabaseKizunaSync', () => {
     test('without the option a missing session is never recovered', async () => {
       const { state, auth } = anonymousAuth()
       const supabase = makeFakeSupabase({ auth })
-      const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG })
+      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
 
       try {
         await expect(kizunasync.pullOnce()).rejects.toMatchObject({ code: 'AUTH_SESSION_MISSING' })
@@ -1433,7 +1432,7 @@ describe('createSupabaseKizunaSync', () => {
       const { state, auth } = anonymousAuth()
       const supabase = makeFakeSupabase({ auth })
       const tokens: Array<string | null> = []
-      const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG, anonymousSignIn: true })
+      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG, anonymousSignIn: true })
       const original = kizunasync.setRemoteAccessToken
 
       kizunasync.setRemoteAccessToken = async (token) => {
@@ -1455,7 +1454,7 @@ describe('createSupabaseKizunaSync', () => {
       const uniffi = recordingUniffiHandle()
       const kizunasync = compose({
         supabase: makeFakeSupabase({ auth }).client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         uniffiHandle: uniffi.handle,
         anonymousSignIn: true,
@@ -1478,7 +1477,7 @@ describe('createSupabaseKizunaSync', () => {
       const supabase = makeFakeSupabase({ auth })
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         anonymousSignIn: { captchaToken: async () => 'captcha-1' },
       })
@@ -1497,7 +1496,7 @@ describe('createSupabaseKizunaSync', () => {
       const clock = createVirtualClock()
       const kizunasync = compose({
         supabase: supabase.client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         anonymousSignIn: true,
         sessionTimeoutMs: 25,
@@ -1533,7 +1532,7 @@ describe('createSupabaseKizunaSync', () => {
     test('a failed recovery fails that attempt, and the next attempt recovers', async () => {
       const { state, auth } = anonymousAuth()
       const supabase = makeFakeSupabase({ auth })
-      const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG, anonymousSignIn: true })
+      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG, anonymousSignIn: true })
 
       try {
         state.failSignIn = true
@@ -1555,7 +1554,7 @@ describe('createSupabaseKizunaSync', () => {
     test('construction with a session seeds nothing into an engine and opens nothing; the first use hands the latest token first', async () => {
       const supabase = makeFakeSupabase()
       const uniffi = recordingUniffiHandle()
-      const kizunasync = compose({ supabase: supabase.client, driver: makeDriver(), config: CONFIG, uniffiHandle: uniffi.handle })
+      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG, uniffiHandle: uniffi.handle })
 
       try {
         await settle()
@@ -1588,7 +1587,7 @@ describe('createSupabaseKizunaSync', () => {
       const uniffi = recordingUniffiHandle()
       const kizunasync = compose({
         supabase: makeFakeSupabase({ auth }).client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         uniffiHandle: uniffi.handle,
       })
@@ -1642,7 +1641,7 @@ describe('createSupabaseKizunaSync', () => {
       let gateRuns = 0
       const kizunasync = compose({
         supabase: makeFakeSupabase({ auth }).client,
-        driver: makeDriver(),
+        driver: MEMORY_STORE,
         config: CONFIG,
         uniffiHandle: uniffi.handle,
         beforeNetwork: async () => {

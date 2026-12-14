@@ -7,6 +7,9 @@ import type { IStoreLocator } from '../ports/store-locator'
 
 // MARK: - createTempDatabase
 
+/** The endings of the files the engine can leave for one store: the database, its journals, and the marker and lock of the store format. */
+const STORE_FILE_ENDINGS = ['', '-journal', '-wal', '-shm', '.kizunasync-turso-v1', '.kizunasync-turso-v1.tmp', '.kizunasync-turso.lock']
+
 /**
  * A locator over a database file nothing else holds, for headless tests against
  * the real engine. The kernel opens that file and owns it; the test opens
@@ -18,7 +21,7 @@ export interface ITempDatabase {
   /** The file the kernel opens. It does not exist until the engine creates it. */
   path: string
 
-  /** Delete the file and the journal SQLite leaves beside it. Idempotent. */
+  /** Delete the file and everything the engine leaves beside it. Idempotent. */
   remove(): void
 }
 
@@ -34,8 +37,8 @@ export function createTempDatabase(name = 'kizunasync-test'): ITempDatabase {
     driver: { databasePath: path },
     path,
     remove() {
-      for (const suffix of ['', '-journal', '-wal', '-shm']) {
-        rmSync(`${path}${suffix}`, { force: true })
+      for (const ending of STORE_FILE_ENDINGS) {
+        rmSync(`${path}${ending}`, { force: true })
       }
     },
   }

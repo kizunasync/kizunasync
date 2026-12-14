@@ -18,7 +18,7 @@ import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon, type INapiEngine } from './napi-loader'
 import { bridgeRemote, isPullRequest, isPushRequest } from './remote-bridge'
 import { toRustConfig } from './rust-engine'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import { EVerdictKind, type TEngineConfig, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '../wire/types'
 
@@ -257,7 +257,7 @@ describe.skipIf(addon === null)('createKizunaSync keeps issue order on the addon
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, appConfig, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, appConfig, { pollIntervalMs: 0 })
 
     open.push(kizunasync)
     kizunasync.setBucket({ user_id: 'u1' })
