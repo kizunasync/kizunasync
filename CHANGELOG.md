@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Removed the lock and marker files that `createTempDatabase().remove()` left behind.
 - Refused a quoted column name and a spaced nested group in a filter clause, which matched the wrong rows.
 - Decoded numbers written with an exponent in filter clauses.
+- Ran a write once when the leading browser tab changed while it was on its way.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
