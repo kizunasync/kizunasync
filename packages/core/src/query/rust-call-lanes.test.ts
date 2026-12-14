@@ -24,11 +24,11 @@ import { createRustEngine } from './rust-engine'
 import type { IAppClientEngine } from './select-engine'
 import { createTempDatabase } from '../testing/temp-database'
 import { noopLogger } from '../util/logger'
-import { createIdleRemote } from '../fakes/remotes'
+import { createIdleRemote, EMPTY_PULL } from '../fakes/remotes'
 import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
-import { EEngineErrorCode, EVerdictKind, TEngineError, type TEngineConfig, type TEngineDeps, type TPullResponse, type TQueryPlan } from '../wire/types'
+import { EEngineErrorCode, EVerdictKind, TEngineError, type TEngineConfig, type TEngineDeps, type TQueryPlan } from '../wire/types'
 
 const NOW = '2024-01-01T00:00:00.000Z'
 
@@ -447,8 +447,6 @@ const addon = loadNapiAddon()
 
 /** What a local call may take while a sync awaits the remote. */
 const LOCAL_CALL_BUDGET_MS = 50
-
-const EMPTY_PULL: TPullResponse = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
 const appConfig = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
