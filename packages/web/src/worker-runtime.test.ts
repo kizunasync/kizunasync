@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { flush } from './test-helpers'
 import { createWorkerRuntime, type IWasmEngine } from './worker-runtime'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
 
@@ -133,12 +134,6 @@ const createFakeEngine = (
     pullThrough: (requestJson) => pull?.(requestJson) ?? Promise.reject(new Error('not created')),
   }
 }
-
-/**
- * A macrotask turn drains every microtask the runtime's promise chain queues,
- * including the ones queued while draining.
- */
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 const resultIds = (posted: TWorkerResponse[]): number[] =>
   posted.filter((message) => message.type === 'result').map((message) => message.id)

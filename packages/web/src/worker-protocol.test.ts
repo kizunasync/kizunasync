@@ -11,6 +11,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { FakeWorker, flush, grantAtOnce, noRemote, withBrowserGlobals } from './test-helpers'
 import { createWebWorkerDriver } from './worker-driver'
 import { createWorkerRuntime, type IWasmEngine, type TWasmEngineFactory } from './worker-runtime'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
@@ -57,64 +58,31 @@ const createScriptedEngine = (): IScriptedEngine => {
   }
 }
 
-class PipedWorker {
+class PipedWorker extends FakeWorker {
   static factory: TWasmEngineFactory
   static last: PipedWorker | undefined
-  readonly posted: TWorkerRequest[] = []
-  readonly listeners: Record<string, Array<(event: { data: unknown }) => void>> = {
-    message: [],
-    error: [],
-  }
-  terminated = false
   private readonly handle: (request: TWorkerRequest) => void
-  constructor(_url: unknown, _options: unknown) {
+
+  constructor() {
+    super()
     PipedWorker.last = this
     this.handle = createWorkerRuntime(PipedWorker.factory, (message: TWorkerResponse) => {
       this.emit('message', message)
     })
   }
-  addEventListener(type: string, callback: (event: { data: unknown }) => void): void {
-    ;(this.listeners[type] ??= []).push(callback)
-  }
-  postMessage(message: TWorkerRequest): void {
-    this.posted.push(message)
+
+  override postMessage(message: TWorkerRequest): void {
+    super.postMessage(message)
     this.handle(message)
   }
-  terminate(): void {
-    this.terminated = true
-  }
-  emit(type: string, data: unknown): void {
-    for (const callback of this.listeners[type] ?? []) {
-      callback({ data })
-    }
-  }
-}
-
-/** Web Locks for a lone tab: every request is granted in the caller's own tick. */
-const grantAtOnce = {
-  request: (_name: string, _options: unknown, callback: () => unknown): Promise<unknown> =>
-    Promise.resolve(callback()),
 }
 
 /** The tab has Web Locks, so the driver opens the named database rather than a private memory store. */
-const withPipedWorker = async <T>(factory: TWasmEngineFactory, body: () => Promise<T>): Promise<T> => {
-  const previous = (globalThis as { Worker?: unknown }).Worker
-
+const withPipedWorker = <T>(factory: TWasmEngineFactory, body: () => Promise<T>): Promise<T> => {
   PipedWorker.factory = factory
-  ;(globalThis as { Worker?: unknown }).Worker = PipedWorker as unknown
-  Object.defineProperty(navigator, 'locks', { value: grantAtOnce, configurable: true })
 
-  try {
-    return await body()
-  } finally {
-    ;(globalThis as { Worker?: unknown }).Worker = previous
-    delete (navigator as { locks?: unknown }).locks
-  }
+  return withBrowserGlobals({ Worker: PipedWorker, locks: grantAtOnce }, body)
 }
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
-const noRemote = async (): Promise<string> => '{"ok":true,"data":{}}'
 
 describe('web worker protocol', () => {
   test('a call resolves with the envelope the engine returned, on its own id', async () => {
