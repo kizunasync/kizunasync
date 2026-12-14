@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
 - Made the Swift stall test wait for the stalled state instead of a fixed delay.
 - Removed the lock and marker files that `createTempDatabase().remove()` left behind.
+- Refused a quoted column name and a spaced nested group in a filter clause, which matched the wrong rows.
+- Decoded numbers written with an exponent in filter clauses.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
