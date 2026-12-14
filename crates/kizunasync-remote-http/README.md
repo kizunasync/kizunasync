@@ -13,7 +13,7 @@ Live PostgREST remote and Storage/TUS transfer. `HttpProtocolRemote` posts `kizu
 cargo test -p kizunasync-remote-http --offline
 ```
 
-Live tests in `tests/live_e2e.rs` need a reachable project and stay ignored without one.
+Live tests in `tests/suite/live_e2e.rs` need a reachable project and stay ignored without one.
 
 ## Recover a retained attachment
 

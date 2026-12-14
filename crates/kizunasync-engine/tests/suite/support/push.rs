@@ -9,7 +9,7 @@ use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(super) fn config_with(attachments: BTreeMap<String, AttachmentSpec>) -> EngineConfig {
+pub fn config_with(attachments: BTreeMap<String, AttachmentSpec>) -> EngineConfig {
     let mut tables = BTreeMap::new();
     let mut params = Map::new();
     params.insert("owner_id".into(), json!("user-a"));
@@ -35,7 +35,7 @@ pub(super) fn config_with(attachments: BTreeMap<String, AttachmentSpec>) -> Engi
     }
 }
 
-pub(super) fn deps() -> EngineDeps {
+pub fn deps() -> EngineDeps {
     EngineDeps {
         now: Box::new(|| "2024-01-01T00:00:00.000Z".into()),
         now_millis: Box::new(|| 1_704_067_200_000),
@@ -43,7 +43,7 @@ pub(super) fn deps() -> EngineDeps {
     }
 }
 
-pub(super) fn engine_with(remote: Arc<dyn ProtocolRemote>) -> SyncEngine {
+pub fn engine_with(remote: Arc<dyn ProtocolRemote>) -> SyncEngine {
     let store = LocalStore::open_in_memory().expect("store");
     SyncEngine::new(store, config_with(BTreeMap::new()), remote, deps())
 }

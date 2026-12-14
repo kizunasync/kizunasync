@@ -14,7 +14,7 @@
 //! Run:
 //! ```text
 //! KSYNC_HTTP_E2E=1 SUPABASE_URL=… SUPABASE_PUBLISHABLE_KEY=… \
-//!   cargo test -p kizunasync-remote-http --test live_e2e
+//!   cargo test -p kizunasync-remote-http --test suite live_e2e
 //! ```
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,

@@ -162,7 +162,7 @@ fn preserves_and_refuses_an_unfinished_sqlite_rollback_journal() {
     let path = dir.path().join("pending.db");
     fs::write(
         &path,
-        include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture"),
+        include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture"),
     )
     .unwrap();
     let journal = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -350,7 +350,7 @@ fn committed_zero_byte_main_with_an_empty_wal_is_not_grown() {
 #[test]
 fn marked_closed_image_and_uncheckpointed_wal_reopen_twice() {
     let marker = readiness_marker();
-    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let closed = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let (_closed_dir, closed_path) = plant_marked(closed, None, &marker);
     assert_eq!(outbox_count(&closed_path), 10);
     assert_eq!(outbox_count(&closed_path), 10);
@@ -359,8 +359,8 @@ fn marked_closed_image_and_uncheckpointed_wal_reopen_twice() {
         marker
     );
 
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
-    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let main = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
     let (_wal_dir, wal_path) = plant_marked(main, Some(wal), &marker);
     assert_eq!(outbox_count(&wal_path), 10);
     assert_eq!(outbox_count(&wal_path), 10);
@@ -370,7 +370,8 @@ fn marked_closed_image_and_uncheckpointed_wal_reopen_twice() {
 #[test]
 fn stale_page_count_keeps_nine_pending_edits_and_a_matched_count_is_truncated() {
     let marker = readiness_marker();
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
+    let image =
+        include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
     let pending: Vec<String> = (1..10).map(|id| format!("mutation-{id}")).collect();
     let stale = declare_pages(image, 1_234, false);
     assert_ne!(&stale[24..28], &stale[92..96]);
@@ -388,8 +389,9 @@ fn stale_page_count_keeps_nine_pending_edits_and_a_matched_count_is_truncated() 
 #[test]
 fn committed_image_damage_does_not_create_or_grow_the_main_file() {
     let marker = readiness_marker();
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let image =
+        include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
 
     let (_missing_dir, missing) = plant_marked(image, None, &marker);
     fs::remove_file(&missing).unwrap();
@@ -413,7 +415,7 @@ fn committed_image_damage_does_not_create_or_grow_the_main_file() {
 
 #[test]
 fn zero_length_main_beside_a_prior_image_is_not_grown() {
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let migrated = tempfile::tempdir().unwrap();
     let migrated_path = migrated.path().join("pending.db");
     fs::write(&migrated_path, image).unwrap();
@@ -449,7 +451,7 @@ fn zero_length_main_beside_a_prior_image_is_not_grown() {
 fn malformed_marker_leaves_the_committed_image_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     fs::write(&path, image).unwrap();
     fs::write(sidecar(&path, ".kizunasync-turso-v1"), b"partial").unwrap();
     let error = Connection::open(&path).err().unwrap().to_string();
@@ -464,7 +466,7 @@ fn malformed_marker_leaves_the_committed_image_unchanged() {
 #[test]
 fn hot_journal_on_a_marked_image_preserves_bytes_and_refuses() {
     let marker = readiness_marker();
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let (_dir, path) = plant_marked(image, None, &marker);
     let journal = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
     fs::write(sidecar(&path, "-journal"), journal).unwrap();
@@ -488,7 +490,7 @@ fn hot_journal_on_a_marked_image_preserves_bytes_and_refuses() {
 #[test]
 fn stale_temporary_marker_does_not_replace_a_committed_image() {
     let marker = readiness_marker();
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let (_dir, path) = plant_marked(image, None, &marker);
     let stale = b"stale temporary marker\n";
     fs::write(sidecar(&path, ".kizunasync-turso-v1.tmp"), stale).unwrap();
@@ -507,7 +509,7 @@ fn stale_temporary_marker_does_not_replace_a_committed_image() {
 #[test]
 fn temporary_marker_without_rename_still_opens_the_image() {
     let marker = readiness_marker();
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
     fs::write(&path, image).unwrap();
@@ -567,7 +569,7 @@ fn concurrent_first_open_releases_after_the_lock_holder_exits() {
 fn crash_around_lock_keeps_fixture_bytes_and_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     fs::write(&path, image).unwrap();
     let held = Connection::open(&path).unwrap();
     let live = fs::read(&path).unwrap();
@@ -602,7 +604,7 @@ fn crash_around_lock_keeps_fixture_bytes_and_rows() {
 fn crash_after_snapshot_rename_retries_without_rewriting_the_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     fs::write(&path, image).unwrap();
     // Residue from a crash during snapshot rename. The real stage uses a new name.
     let stage = sidecar(&path, ".kizunasync-pre-turso.1.1.tmp");
@@ -682,7 +684,7 @@ fn assert_prior_image_survives(path: &Path, detail: &str) {
 #[test]
 fn missing_or_empty_main_with_dirty_wal_is_not_replaced() {
     let wal =
-        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
     let missing_dir = tempfile::tempdir().unwrap();
     let missing = missing_dir.path().join("pending.db");
     fs::write(sidecar(&missing, "-wal"), wal).unwrap();
@@ -701,7 +703,7 @@ fn missing_or_empty_main_with_dirty_wal_is_not_replaced() {
 fn missing_main_keeps_a_completed_recovery_snapshot() {
     let source = tempfile::tempdir().unwrap();
     let source_path = source.path().join("pending.db");
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     fs::write(&source_path, image).unwrap();
     let conn = Connection::open(&source_path).unwrap();
     conn.finish_migration().unwrap();
@@ -725,7 +727,7 @@ fn missing_main_keeps_a_completed_recovery_snapshot() {
 fn missing_main_keeps_a_temporary_snapshot_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
-    let image = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let image = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let stage = sidecar(&path, ".kizunasync-pre-turso.42.4242.tmp");
     fs::create_dir(&stage).unwrap();
     fs::write(stage.join("database"), image).unwrap();
@@ -841,8 +843,8 @@ fn publishing_a_marker_does_not_truncate_a_linked_file() {
 }
 
 fn reopen_dirty_wal(live_wal: Option<&[u8]>) -> (tempfile::TempDir, PathBuf) {
-    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let main = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pending.db");
     fs::write(&path, main).unwrap();
@@ -871,9 +873,10 @@ fn reopen_dirty_wal(live_wal: Option<&[u8]>) -> (tempfile::TempDir, PathBuf) {
 
 #[test]
 fn pre_marker_retry_refuses_a_dirty_wal_restored_without_its_frames() {
-    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+    let main =
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
     let wal =
-        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
     assert_eq!(main.len(), 4096);
     assert!(wal.len() > 1);
     let shorter = &wal[..wal.len() - 1];
@@ -904,9 +907,10 @@ fn pre_marker_retry_refuses_a_dirty_wal_restored_without_its_frames() {
 
 #[test]
 fn intact_dirty_wal_retry_replays_ten_pending_rows() {
-    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+    let main =
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
     let wal =
-        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
     let (_dir, path) = reopen_dirty_wal(Some(wal));
     let backup = sidecar(&path, ".kizunasync-pre-turso");
     let saved = tree_bytes(&backup);
@@ -924,10 +928,11 @@ fn intact_dirty_wal_retry_replays_ten_pending_rows() {
 #[test]
 fn checkpointed_main_retries_without_the_dirty_wal() {
     let original =
-        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
     let wal =
-        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
-    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
+        include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+    let closed =
+        include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
     assert_ne!(closed, original);
     let (_dir, path) = reopen_dirty_wal(None);
     fs::write(&path, closed).unwrap();
@@ -956,8 +961,8 @@ fn changed_user_version_cannot_substitute_for_a_checkpoint() {
 
 #[test]
 fn rewritten_uncommitted_wal_tail_does_not_hide_the_last_good_commit() {
-    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let main = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tail.db");
     let mut saved = wal.to_vec();
@@ -974,8 +979,8 @@ fn rewritten_uncommitted_wal_tail_does_not_hide_the_last_good_commit() {
 
 #[test]
 fn checkpointed_pages_do_not_hide_an_older_committed_wal() {
-    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let closed = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
     // The first valid transaction creates the schema without the ten queued mutations.
     let stale = &wal[..140_112];
     let (_dir, path) = reopen_dirty_wal(Some(stale));
@@ -989,7 +994,7 @@ fn checkpointed_pages_do_not_hide_an_older_committed_wal() {
 
 #[test]
 fn checkpoint_after_index_creation_preserves_verified_mutations() {
-    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let wal = include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
     for erase in [false, true] {
         let (_dir, path) = reopen_dirty_wal(Some(wal));
         let backup = sidecar(&path, ".kizunasync-pre-turso");
@@ -1022,9 +1027,9 @@ fn checkpoint_after_index_creation_preserves_verified_mutations() {
 fn a_shorter_wal_that_repeats_checkpointed_pages_is_harmless() {
     use turso::core::storage::sqlite3_ondisk::{WalHeader, checksum_wal, read_u32};
 
-    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let closed = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let header =
-        &include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal")[..32];
+        &include_bytes!("../../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal")[..32];
     let wal_header = WalHeader {
         magic: read_u32(header, 0),
         page_size: 4096,
@@ -1058,7 +1063,7 @@ fn a_shorter_wal_that_repeats_checkpointed_pages_is_harmless() {
 
 #[test]
 fn checkpoint_recovery_obeys_the_authoritative_page_count_over_padding() {
-    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let closed = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     for stale in [false, true] {
         let (_dir, path) = reopen_dirty_wal(None);
         let mut padded = closed.to_vec();

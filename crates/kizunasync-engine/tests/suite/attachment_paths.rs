@@ -8,10 +8,10 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
+use crate::attachment_fixtures::{
+    self, Setup, engine, page, pull, server_row, sign_in, state_of, tombstone,
+};
 use async_trait::async_trait;
-use attachment_fixtures::{Setup, engine, page, pull, server_row, sign_in, state_of, tombstone};
 use kizunasync_engine::{
     AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
     EngineError, FsAttachmentBytes, ScriptedRemote, SyncEngine, SyncMode, TableConfig,

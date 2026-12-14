@@ -12,9 +12,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod attachment_fixtures;
-
-use attachment_fixtures::{Setup, page, sign_in};
+use crate::attachment_fixtures::{self, Setup, page, sign_in};
 use kizunasync_engine::{
     DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EnqueueUpload, MapAttachmentBytes,
     ScriptedRemote, SyncEngine, rpc,

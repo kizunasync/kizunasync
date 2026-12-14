@@ -3,14 +3,14 @@
 use kizunasync_protocol::{PullResponse, RowChange};
 use serde_json::{Map, Value, json};
 
-pub(super) fn params(pairs: &[(&str, &str)]) -> Map<String, Value> {
+pub fn params(pairs: &[(&str, &str)]) -> Map<String, Value> {
     pairs
         .iter()
         .map(|(key, value)| ((*key).to_string(), json!(value)))
         .collect()
 }
 
-pub(super) fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse {
+pub fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse {
     PullResponse {
         cursor: cursor.into(),
         has_more,

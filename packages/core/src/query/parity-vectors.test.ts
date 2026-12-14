@@ -7,7 +7,7 @@
  * rows are inserted through `from(table).insert`, its plan is replayed as
  * builder calls, and the rows the kernel answers with are compared against
  * the vector's own. The two sibling runners,
- * `crates/kizunasync-query/tests/parity_vectors.rs` and
+ * `crates/kizunasync-query/tests/suite/parity_vectors.rs` and
  * `conformance/transport-parity.test.ts`, read the same file and assert the
  * same rows and the same refusal codes.
  *

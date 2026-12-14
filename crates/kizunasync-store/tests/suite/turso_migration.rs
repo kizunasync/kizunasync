@@ -281,9 +281,9 @@ fn copied_main(source: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
 #[test]
 fn all_offline_state_survives_closed_sqlite_upgrade() {
     migrate(
-        include_bytes!("fixtures/closed.fixture"),
+        include_bytes!("../fixtures/closed.fixture"),
         None,
-        include_str!("fixtures/closed.json"),
+        include_str!("../fixtures/closed.json"),
         false,
     );
 }
@@ -291,9 +291,9 @@ fn all_offline_state_survives_closed_sqlite_upgrade() {
 #[test]
 fn committed_sqlite_wal_is_replayed_without_checkpointing_it_with_sqlite() {
     migrate(
-        include_bytes!("fixtures/dirty-wal.fixture"),
-        Some(include_bytes!("fixtures/dirty-wal.fixture-wal")),
-        include_str!("fixtures/dirty-wal.json"),
+        include_bytes!("../fixtures/dirty-wal.fixture"),
+        Some(include_bytes!("../fixtures/dirty-wal.fixture-wal")),
+        include_str!("../fixtures/dirty-wal.json"),
         false,
     );
 }
@@ -301,9 +301,9 @@ fn committed_sqlite_wal_is_replayed_without_checkpointing_it_with_sqlite() {
 #[test]
 fn older_attachment_schema_is_upgraded_without_losing_upload_progress() {
     migrate(
-        include_bytes!("fixtures/old-schema.fixture"),
+        include_bytes!("../fixtures/old-schema.fixture"),
         None,
-        include_str!("fixtures/old-schema.json"),
+        include_str!("../fixtures/old-schema.json"),
         true,
     );
 }
@@ -316,7 +316,7 @@ fn wal_path(path: &Path) -> std::path::PathBuf {
 
 #[test]
 fn committed_replica_rejects_a_damaged_main_without_replacing_it() {
-    let source = migrated_tree(include_bytes!("fixtures/closed.fixture"), None);
+    let source = migrated_tree(include_bytes!("../fixtures/closed.fixture"), None);
     let main = fs::read(source.path().join("offline.db")).unwrap();
     let preserved = fs::read(
         source
@@ -393,13 +393,13 @@ fn committed_replica_rejects_a_damaged_main_without_replacing_it() {
 #[test]
 fn wal_without_a_main_image_is_left_unchanged() {
     let source = migrated_tree(
-        include_bytes!("fixtures/dirty-wal.fixture"),
-        Some(include_bytes!("fixtures/dirty-wal.fixture-wal")),
+        include_bytes!("../fixtures/dirty-wal.fixture"),
+        Some(include_bytes!("../fixtures/dirty-wal.fixture-wal")),
     );
     let (_dir, path) = copied_main(source.path());
     let wal = wal_path(&path);
     if !wal.exists() {
-        fs::write(&wal, include_bytes!("fixtures/dirty-wal.fixture-wal")).unwrap();
+        fs::write(&wal, include_bytes!("../fixtures/dirty-wal.fixture-wal")).unwrap();
     }
     let wal_bytes = fs::read(&wal).unwrap();
     fs::remove_file(&path).unwrap();
@@ -414,7 +414,7 @@ fn wal_without_a_main_image_is_left_unchanged() {
 
 #[test]
 fn unmarked_dirty_wal_does_not_open_an_empty_store() {
-    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal");
+    let wal = include_bytes!("../fixtures/dirty-wal.fixture-wal");
     let missing_dir = tempfile::tempdir().unwrap();
     let missing = missing_dir.path().join("offline.db");
     fs::write(wal_path(&missing), wal).unwrap();
@@ -451,8 +451,8 @@ fn suffixed(path: &Path, suffix: &str) -> std::path::PathBuf {
 }
 
 fn reopen_dirty_wal(live_wal: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
-    let main = include_bytes!("fixtures/dirty-wal.fixture");
-    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal");
+    let main = include_bytes!("../fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../fixtures/dirty-wal.fixture-wal");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("offline.db");
     fs::write(&path, main).unwrap();
@@ -489,8 +489,8 @@ fn outbox_rows(path: &Path) -> i64 {
 
 #[test]
 fn restored_dirty_wal_without_its_frames_does_not_initialize() {
-    let main = include_bytes!("fixtures/dirty-wal.fixture").as_slice();
-    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal").as_slice();
+    let main = include_bytes!("../fixtures/dirty-wal.fixture").as_slice();
+    let wal = include_bytes!("../fixtures/dirty-wal.fixture-wal").as_slice();
     let (_dir, path) = reopen_dirty_wal(None);
     let backup = suffixed(&path, ".kizunasync-pre-turso");
     let saved_main = fs::read(backup.join("database")).unwrap();
@@ -516,8 +516,8 @@ fn restored_dirty_wal_without_its_frames_does_not_initialize() {
 
 #[test]
 fn intact_dirty_wal_retry_keeps_ten_mutations() {
-    let main = include_bytes!("fixtures/dirty-wal.fixture").as_slice();
-    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal").as_slice();
+    let main = include_bytes!("../fixtures/dirty-wal.fixture").as_slice();
+    let wal = include_bytes!("../fixtures/dirty-wal.fixture-wal").as_slice();
     let (_dir, path) = reopen_dirty_wal(Some(wal));
     let backup = suffixed(&path, ".kizunasync-pre-turso");
     let saved_main = fs::read(backup.join("database")).unwrap();
