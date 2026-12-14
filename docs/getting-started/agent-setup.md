@@ -163,12 +163,12 @@ Do not claim live SQL coverage from a test run that skipped because Postgres was
 A green Rust conformance run reports:
 
 ```text
-corpus: passed=49 failed=0 skipped_steps=1
+corpus: passed=50 failed=0 skipped_steps=1
 ```
 
-Those counts come from the 50-entry corpus manifest that [Protocol evidence](./status.md#protocol-evidence) breaks down. 49 cases execute. 1 case is skipped, because the wakeup-payload decision is open. `skipped_steps` counts pull steps rather than cases. 1 of those steps sits inside one executed case, where the recorded request is not this client's own identity pull.
+Those counts come from the 51-entry corpus manifest that [Protocol evidence](./status.md#protocol-evidence) breaks down. 50 cases execute. 1 case is skipped, because the wakeup-payload decision is open. `skipped_steps` counts pull steps rather than cases. 1 of those steps sits inside one executed case, where the recorded request is not this client's own identity pull.
 
-The live SQL replay counts a different unit, the transcript family. It pins 46 families. 45 of them replay as `PASS-SEMANTIC`, zero diverge, and 1 is `UNSUPPORTED`. That one is the held-transaction fencing race, which [Fencing and horizons](../sync/fencing-and-horizons.md) explains.
+The live SQL replay counts a different unit, the transcript family. It pins 47 families. 46 of them replay as `PASS-SEMANTIC`, zero diverge, and 1 is `UNSUPPORTED`. That one is the held-transaction fencing race, which [Fencing and horizons](../sync/fencing-and-horizons.md) explains.
 
 ## 8. Validate an example
 

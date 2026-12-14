@@ -186,6 +186,17 @@ const clampHlc = (hlc: string, serverNowIso: string, maxSkewMs: number): string 
   return compareUtf8(iso, ceilingIso) > 0 ? `${ceilingIso}|${logical}|${node}` : hlc
 }
 
+/** A clamped stamp from the node that already holds the ceiling is the later write, because a device pushes in issue order. */
+const isLaterClampedWrite = (hlc: string, prior: string, original: string): boolean => {
+  const [iso, , node] = hlc.split('|')
+  const [priorIso, , priorNode] = prior.split('|')
+
+  return hlc !== original && iso === priorIso && node === priorNode
+}
+
+const columnWins = (hlc: string, prior: string | undefined, original: string): boolean =>
+  prior === undefined || isLaterClampedWrite(hlc, prior, original) || compareHlc(hlc, prior) > 0
+
 // (seq, table, pk) page order with byte-wise table/pk compare (I-10 [P:keyset-pagination-and-delivery-bound])
 const byPageOrder = (a: { seq: bigint; table: string; pk: string }, b: { seq: bigint; table: string; pk: string }): number => {
   if (a.seq !== b.seq) {
@@ -650,7 +661,7 @@ export class ReferenceServer implements IProtocolServer {
   // MARK: - Mutation processing
 
   private processMutation(mutation: TMutation): TVerdict {
-    // 1. Replay: the recorded kind and reason return with no effect (P:verdict-completeness-transforms-and-conflict-rejection; push/003, the retry stamps nothing), and a server_row is rendered again as the row stands now (D-verdict-ownership; push/007).
+    // 1. Replay: the recorded kind and reason return with no effect (P:verdict-completeness-transforms-and-conflict-rejection; push/003, the retry stamps nothing), and a replayed applied answer carries the row as it stands now (D-verdict-ownership; push/007, push/009).
     const recorded = this.verdicts.get(mutation.mutation_id)
 
     if (recorded !== undefined) {
@@ -670,11 +681,11 @@ export class ReferenceServer implements IProtocolServer {
   }
 
   /**
-   * The ledger keeps no row copy (D-verdict-ownership): a verdict that carried a server_row carries the recorded row as the subject's RLS analog renders it now.
-   * A rejection carries a row the subject cannot read at the replay as null; an applied verdict, whose server_row is column values only, leaves it out.
+   * The ledger keeps no row copy (D-verdict-ownership): a replayed applied answer always carries the row as the subject can read it now, whatever the first answer carried, because the row may have changed between the first answer and the retry.
+   * A rejection carries a row the subject cannot read at the replay as null; an applied verdict leaves server_row out only when the subject cannot read the row or the row is gone.
    */
   private replayVerdict({ verdict, table, pk }: TRecordedVerdict): TVerdict {
-    if (!('server_row' in verdict)) {
+    if (verdict.verdict === EVerdictKind.rejected && !('server_row' in verdict)) {
       return verdict
     }
     const serverRow = this.renderSubjectRow(table, pk)
@@ -927,15 +938,14 @@ export class ReferenceServer implements IProtocolServer {
     if (mutation.hlc === undefined) {
       throw new Error(`push: hlc-mode table "${mutation.table}" mutation carries no hlc (fail loud)`)
     }
+    const original = mutation.hlc
     // Clamp the incoming HLC's physical part to serverNow + maxSkew, so a far-future HLC cannot poison the column (SQL:hlc-skew-clamp). serverNow is the injected logical clock: stepTimestamp of the current step, the deterministic analog of SQL clock_timestamp(). The CLAMPED value drives both the compare and the stamp (otherwise the raw far-future value would be re-stored and the lockout would persist).
-    const hlc = clampHlc(mutation.hlc, stepTimestamp(this.step), MAX_CLOCK_SKEW_MS)
+    const hlc = clampHlc(original, stepTimestamp(this.step), MAX_CLOCK_SKEW_MS)
     const stamps = this.columnHlc.get(key) ?? {}
     const winning: TColumnValues = {}
 
     for (const [column, value] of Object.entries(mutation.columns)) {
-      const prior = stamps[column]
-
-      if (prior === undefined || compareHlc(hlc, prior) > 0) {
+      if (columnWins(hlc, stamps[column], original)) {
         winning[column] = value
       }
     }

@@ -15,6 +15,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { join } from 'node:path'
 import { canonicalize } from '../harness/canonical'
 import { loadCorpus } from '../harness/load'
@@ -312,7 +313,11 @@ describe('push verdicts', () => {
 
     expect(pushOne(server, mutation)).toEqual({ mutation_id: MUT_1, verdict: 'applied' })
     server.setStep(2)
-    expect(pushOne(server, mutation)).toEqual({ mutation_id: MUT_1, verdict: 'applied' })
+    expect(pushOne(server, mutation)).toEqual({
+      mutation_id: MUT_1,
+      server_row: { done: false, owner_id: USER_A, title: 'once' },
+      verdict: 'applied',
+    })
     server.setStep(3)
     const page = server.pull(pullRequest('0'))
 
@@ -1173,5 +1178,97 @@ describe('row keys (D-row-key)', () => {
       ['2', '10'],
       ['3', '9'],
     ])
+  })
+})
+
+// MARK: - Same-device hlc writes in one push
+
+const HLC_NODE = '00000000-0000-4000-8000-c10000000001'
+const HLC_OFFSETS = [-60000, 0, 4999, 5000, 5001, 102894, 3600000] as const
+const STEP_ONE_MS = Date.parse('2026-01-01T00:00:01.000Z')
+
+interface IStampRun {
+  offsetMs: number
+  stamps: string[]
+}
+
+const mintStampRun = (offsetMs: number, gaps: number[]): IStampRun => {
+  const stamps: string[] = []
+  let physical = STEP_ONE_MS + offsetMs
+  let counter = 0
+
+  for (let index = 0; index < gaps.length + 1; index += 1) {
+    stamps.push(`${new Date(physical).toISOString()}|${counter}|${HLC_NODE}`)
+    const gap = gaps[index]
+
+    if (gap === undefined) {
+      break
+    }
+    if (gap === 0) {
+      counter += 1
+    } else {
+      physical += gap
+      counter = 0
+    }
+  }
+  return { offsetMs, stamps }
+}
+
+const stampRun = fc.integer({ min: 2, max: 6 }).chain((count) =>
+  fc.record({
+    gaps: fc.array(fc.oneof(fc.constant(0), fc.constant(1), fc.integer({ min: 2, max: 2000 })), { minLength: count - 1, maxLength: count - 1 }),
+    offsetMs: fc.oneof(fc.constantFrom(...HLC_OFFSETS), fc.integer({ min: -120000, max: 120000 })),
+  }).map(({ gaps, offsetMs }) => mintStampRun(offsetMs, gaps)),
+)
+
+const STAMP_RUN_EXAMPLES: [IStampRun][] = [
+  ...HLC_OFFSETS.map((offsetMs) => [mintStampRun(offsetMs, [1])] as [IStampRun]),
+  [mintStampRun(102894, [0])],
+]
+
+describe('hlc writes of one device in one push', () => {
+  test('the last write of a device wins its column under any clock offset', () => {
+    fc.assert(
+      fc.property(stampRun, ({ stamps }) => {
+        const server = seededServer({ tables: { todos: { bucket_column: 'owner_id', conflict_mode: 'hlc' } } })
+
+        server.setStep(1)
+        server.applyServerChange({
+          actor: ACTOR,
+          columns: { done: false, owner_id: USER_A, title: 'start' },
+          hlc: '2020-01-01T00:00:00.000Z|0|seed',
+          op: 'upsert',
+          pk: ROW_E1,
+          table: 'todos',
+        })
+        const mutations = stamps.map((hlc, index) => ({
+          columns: { title: String(index) },
+          hlc,
+          mutation_id: `00000000-0000-4000-8000-f10000000${String(index + 10).padStart(3, '0')}`,
+          op: 'update' as const,
+          pk: ROW_E1,
+          table: 'todos',
+        }))
+        const verdicts = verdictsOf(server.push({ batch: { atomic: false, mutations }, last_mutation_id: null, schema_version: 1 }))
+        const page = server.pull(pullRequest('0'))
+        const older = {
+          columns: { title: 'older-node' },
+          hlc: '2019-01-01T00:00:00.000Z|0|other-node',
+          mutation_id: MUT_2,
+          op: 'update' as const,
+          pk: ROW_E1,
+          table: 'todos',
+        }
+
+        expect(verdicts.map((verdict) => verdict.verdict)).toEqual(stamps.map(() => 'applied'))
+        expect(page.rows[0]?.row.title).toBe(String(stamps.length - 1))
+        expect(pushOne(server, older)).toMatchObject({ reason: 'SUPERSEDED', verdict: 'rejected' })
+      }),
+      {
+        examples: STAMP_RUN_EXAMPLES,
+        numRuns: 300,
+        seed: 409,
+      },
+    )
   })
 })

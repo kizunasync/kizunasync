@@ -99,18 +99,18 @@ Steps 12 to 14 are the demo browser lane, and this job runs it. `apps/demo` sign
 
 `packages/supabase-pack/tests/conformance/corpus-vs-live-sql.test.ts` replays the corpus families its synchronous Postgres harness can model. A family is one recorded transcript that the test replays end to end. The test compares live [`kizunasync.pull`](../reference/sql-pack.md#kizunasyncpull) and [`kizunasync.push`](../reference/sql-pack.md#kizunasyncpush) results with the TypeScript oracle, the in-memory reference server the corpus was recorded against. Before it compares, it normalizes the values that cannot match byte for byte across runs. Those are the owner and table identifiers, and the non-reproducible sequence, [cursor](../resources/glossary.md#cursor), and deletion-time values. The pack defines both functions. The harness reaches them through the [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) call Supabase documents, not through [PostgREST](https://postgrest.org/) table access.
 
-The current allowlist contains 46 replay families:
+The current allowlist contains 47 replay families:
 
-- 45 pinned `PASS-SEMANTIC`;
+- 46 pinned `PASS-SEMANTIC`;
 - 0 pinned `DIVERGED`;
 - 1 pinned `UNSUPPORTED`;
 - 0 errors.
 
 The one unsupported case is the held-transaction fencing race that [Fencing and horizons](../sync/fencing-and-horizons.md) explains. A synchronous single-connection replay cannot orchestrate concurrent connections deterministically. It therefore cannot stage that race at all. Four [checkpoint](../resources/glossary.md#checkpoint)-reaping transcripts replay against the real [`kizunasync.reap_tombstones()`](../reference/sql-pack.md#kizunasyncreap_tombstones): `lifecycle/001`, `rebase/004`, and `lifecycle/005` reap through their seeded history, and `lifecycle/006` reaps in the middle of the transcript. The harness ages only the transcript's own tombstones past `_settings.tombstone_ttl_days`, then calls that function. The `CHECKPOINT_EXPIRED` horizon a pull sees is therefore the one the SQL derived. Separate database tests cover the SQL behavior that needs concurrent connections.
 
-Every family is pinned to one outcome rather than checked as pass or fail. A `PASS-SEMANTIC` pin also accepts a byte-identical replay, because byte equality is the stronger result. A regression to divergence fails the gate, and an unsupported case that starts passing also fails it until the allowlist and its rationale are updated on purpose. The aggregate assertion of `45 / 0 / 1 / 0` catches net reshuffling that leaves the total unchanged.
+Every family is pinned to one outcome rather than checked as pass or fail. A `PASS-SEMANTIC` pin also accepts a byte-identical replay, because byte equality is the stronger result. A regression to divergence fails the gate, and an unsupported case that starts passing also fails it until the allowlist and its rationale are updated on purpose. The aggregate assertion of `46 / 0 / 1 / 0` catches net reshuffling that leaves the total unchanged.
 
-This 46-family live replay is not the full corpus count. `packages/protocol/cases/manifest.json` holds 50 entries: the JavaScript and Rust runners execute 49 and skip 1, blocked on an open entry in [Protocol decisions](../resources/protocol-decisions.md). [Protocol overview](../sync/protocol-overview.md#conformance-boundary) describes what the corpus constrains, and [Test offline behavior](./test-offline-behavior.md#4-replay-the-protocol-corpus) runs the client half of it.
+This 47-family live replay is not the full corpus count. `packages/protocol/cases/manifest.json` holds 51 entries: the JavaScript and Rust runners execute 50 and skip 1, blocked on an open entry in [Protocol decisions](../resources/protocol-decisions.md). [Protocol overview](../sync/protocol-overview.md#conformance-boundary) describes what the corpus constrains, and [Test offline behavior](./test-offline-behavior.md#4-replay-the-protocol-corpus) runs the client half of it.
 
 ## Rust workflow
 
@@ -130,7 +130,7 @@ The unconditional `rust` job runs:
 - `cargo build -p kizunasync-napi -p kizunasync-ffi -p kizunasync-cli`;
 - [UniFFI](https://mozilla.github.io/uniffi-rs/) Swift and Kotlin generation for the clients [Swift and Kotlin](../getting-started/native-clients.md) documents, a binding shape check, and `git diff --exit-code` over `crates/kizunasync-ffi/bindings`.
 
-The conformance binary prints `corpus: passed=<n> failed=<n> skipped_steps=<n>` and exits non-zero on any failure. It reports `passed=49 failed=0 skipped_steps=1` for the current manifest, where the skipped step is the pull step whose recorded request is not this client's identity pull.
+The conformance binary prints `corpus: passed=<n> failed=<n> skipped_steps=<n>` and exits non-zero on any failure. It reports `passed=50 failed=0 skipped_steps=1` for the current manifest, where the skipped step is the pull step whose recorded request is not this client's identity pull.
 
 `msrv` needs `rust` and runs on every event. It installs the exact toolchain named in the root `Cargo.toml`'s `rust-version` and runs `cargo check --workspace --locked --features kizunasync-ffi/http`. A dependency bump that raises the workspace's real minimum supported Rust version therefore fails here, instead of surfacing only on `stable`.
 

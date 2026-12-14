@@ -3,9 +3,11 @@
  * who pushed its mutation, and the verdict ledger keeps no row copy. Another user
  * who replays the id, including one who read it from a pulled conflict entry, gets
  * `RLS_DENIED` with no row, and the replay neither applies nor records anything.
- * The owner gets the recorded kind and reason, with `server_row` rendered again
- * for the recorded row under the current RLS; with no row to render, a rejection
- * carries a null row and an applied verdict leaves `server_row` out.
+ * The owner gets the recorded kind and reason. A replayed applied answer always
+ * carries the row as the owner can read it now; it leaves `server_row` out only
+ * when the owner cannot read the row or the row is gone. A replayed rejection
+ * renders its `server_row` again from the row as it stands, or `null` when the
+ * user cannot read it, because the ledger keeps no row copy.
  * `prune_clients()` also deletes verdicts older than `_settings.client_ttl_days`,
  * and its count stays the clients it pruned.
  *
@@ -19,6 +21,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { DB_URL, connectOrSkip } from './support/pg'
 import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
 
@@ -337,16 +340,22 @@ describe.skipIf(!reachable)('kizunasync.push renders the row again when the owne
     expect('server_row' in result.replay).toBe(false)
   })
 
-  test('an applied verdict without a server row comes back without one', async () => {
+  test('an applied insert replay carries the row as it stands now', async () => {
     const result = await inCommittedFixture(async (session, { owner }) => {
       const insert = mutation({ pk: crypto.randomUUID(), op: 'insert', columns: { title: 'mine', user_id: owner } })
       const first = await pushAs(session, owner, insert)
 
-      return { first, replay: await pushAs(session, owner, insert), ledger: await ledgerEntries(session, insert.mutation_id) }
+      await session.unsafe(`update public.${FIXTURE_TABLE} set title = 'changed since' where id = $1`, [insert.pk])
+
+      return { first, replay: await pushAs(session, owner, insert), ledger: await ledgerEntries(session, insert.mutation_id), owner, pk: insert.pk }
     })
 
     expect(result.first).toEqual({ mutation_id: result.first.mutation_id, verdict: 'applied' })
-    expect(result.replay).toEqual(result.first)
+    expect(result.replay).toEqual({
+      mutation_id: result.first.mutation_id,
+      server_row: { id: result.pk, user_id: result.owner, title: 'changed since', likes: 0 },
+      verdict: 'applied',
+    })
     expect(result.ledger.map((entry) => entry.verdict)).toEqual([result.first])
   })
 
@@ -380,6 +389,76 @@ describe.skipIf(!reachable)('kizunasync.push renders the row again when the owne
     expect(result.first).toMatchObject({ reason: 'PRECONDITION', server_row: { title: 'first' } })
     expect(result.row).toMatchObject({ title: 'first' })
     expect(result.replay).toEqual({ ...result.first, server_row: null })
+  })
+})
+
+// MARK: - Random replays
+
+const POOL = [0, 1, 2, 3] as const
+
+describe.skipIf(!reachable)('random replays by two users answer the first verdict to its owner and nothing to the other', () => {
+  test('random replays by two users answer the first verdict to its owner and nothing to the other', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.record({
+          id: fc.constantFrom(...POOL),
+          ownerTurn: fc.boolean(),
+          rewrite: fc.boolean(),
+          title: fc.constantFrom('one', 'two', 'three'),
+        }), { minLength: 1, maxLength: 12 }),
+        async (steps) => {
+          await inCommittedFixture(async (session, { owner, reader }) => {
+            const pk = await seedRow(session, owner, 'start')
+            const ids = POOL.map(() => crypto.randomUUID())
+            const first = new Map<string, { owner: string; reason?: string; verdict: string }>()
+
+            for (const step of steps) {
+              const mutationId = ids[step.id] as string
+              const actor = step.ownerTurn ? owner : reader
+              const pushed: IMutation = {
+                mutation_id: mutationId,
+                table: FIXTURE_TABLE,
+                pk,
+                op: 'update',
+                columns: { title: step.rewrite ? `${step.title}-again` : step.title },
+              }
+              const before = await readRow(session, pk)
+              const ledgerBefore = await ledgerEntries(session, mutationId)
+              const verdict = await pushAs(session, actor, pushed)
+              const recorded = first.get(mutationId)
+
+              if (recorded === undefined) {
+                first.set(mutationId, { owner: actor, reason: verdict.reason, verdict: verdict.verdict })
+
+                if (verdict.verdict === 'applied') {
+                  const replay = await pushAs(session, actor, pushed)
+
+                  expect(replay.verdict).toBe('applied')
+                  expect(replay.server_row).toMatchObject({ title: (await readRow(session, pk))?.title })
+                }
+              } else if (recorded.owner === actor) {
+                expect(verdict.verdict).toBe(recorded.verdict)
+                expect(verdict.reason).toBe(recorded.reason)
+
+                if (recorded.verdict === 'applied') {
+                  expect(verdict.server_row).toMatchObject({ title: (await readRow(session, pk))?.title })
+                }
+                expect(await readRow(session, pk)).toEqual(before)
+                expect(await ledgerEntries(session, mutationId)).toEqual(ledgerBefore)
+              } else {
+                expect(verdict).toEqual(foreignReplay(mutationId))
+                expect(await readRow(session, pk)).toEqual(before)
+                expect(await ledgerEntries(session, mutationId)).toEqual(ledgerBefore)
+              }
+              if (step.rewrite) {
+                await session.unsafe(`update public.${FIXTURE_TABLE} set title = $1 where id = $2`, [`direct-${step.title}`, pk])
+              }
+            }
+          })
+        },
+      ),
+      { numRuns: 60, seed: 453 },
+    )
   })
 })
 

@@ -57,10 +57,10 @@ Physical-device release evidence remains future work.
 
 ### Protocol evidence
 
-- The corpus manifest holds 50 entries, of which 49 execute and 1 is skipped, blocked on an open [protocol decision](./protocol-decisions.md#blocked-decisions).
+- The corpus manifest holds 51 entries, of which 50 execute and 1 is skipped, blocked on an open [protocol decision](./protocol-decisions.md#blocked-decisions).
 - Six [TLA+](https://grokipedia.com/page/TLA%2B) property models check the protocol itself. They cover cursor monotonicity, no lost committed change, exactly-once effect, session guarantees, atomic checkpoint, and no resurrection.
 - The protocol oracle executor, the Rust conformance runner, the N-API transport lane, and the browser lane all replay the corpus. The browser lane also records the open-to-first-query time.
-- The [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) is pinned at 46 replayable transcript families: 45 pass, 1 is unsupported by a single-connection replay, and none diverge or error.
+- The [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) is pinned at 47 replayable transcript families: 46 pass, 1 is unsupported by a single-connection replay, and none diverge or error.
 
 ### Examples and tooling
 
