@@ -119,10 +119,6 @@ Render the tree locally with `bun run cargo:swift-package <dir> --version <X.Y.Z
 
 ### Kotlin release
 
-The earlier `0.2.7-turso.N` pilot uses `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso`. When upgrading to `0.3.0-alpha.1`, switch both dependencies to the regular coordinates above. Kotlin imports stay the same. Keep a single client and engine pair on the classpath. The [Turso release workflow](../operations/ci-cd.md#turso-prereleases) verifies these coordinates in a local Maven repository before publishing.
-
-The regular channel uses the following names.
-
 `release-kotlin.yml` builds two AARs. `com.kizunasync:kizunasync-engine:<X.Y.Z>` carries only the native library for the same three ABIs, and `com.kizunasync:kizunasync:<X.Y.Z>` carries the Kotlin client and depends on it. The workflow publishes both to Maven Central and attaches `kizunasync-engine-<X.Y.Z>.aar` and `kizunasync-<X.Y.Z>.aar` to the GitHub Release. Check them locally with `crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin :engine:publishToMavenLocal :android:publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>`.
 
 ### npm release

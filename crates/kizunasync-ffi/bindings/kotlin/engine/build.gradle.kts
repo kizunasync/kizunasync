@@ -18,8 +18,7 @@ android {
 
 mavenPublishing {
     val releaseVersion = project.version.toString()
-    val artifact = if ("-turso." in releaseVersion) "kizunasync-engine-turso" else "kizunasync-engine"
-    coordinates("com.kizunasync", artifact, releaseVersion)
+    coordinates("com.kizunasync", "kizunasync-engine", releaseVersion)
     configure(
         AndroidSingleVariantLibrary(
             variant = "release",

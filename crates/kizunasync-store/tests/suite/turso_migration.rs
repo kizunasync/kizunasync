@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Original SQLite fixtures verify every persisted table, including dirty WAL.
+//! Stores written by SQLite, opened by Turso: every persisted table reads back
+//! as it was, a WAL that was never checkpointed included. The fixtures stand for
+//! the databases already on devices, so they are never generated again.
 
 use kizunasync_db::Connection;
 use kizunasync_store::LocalStore;

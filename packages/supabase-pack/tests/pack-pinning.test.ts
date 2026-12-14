@@ -17,7 +17,7 @@ const MANIFEST = JSON.parse(readFileSync(join(PACK, 'pack.manifest.json'), 'utf8
   pack: string[]
   demo: string[]
 }
-const PACKAGE_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string }
+const PACKAGE_VERSION = JSON.parse(readFileSync(join(PACK, 'package.json'), 'utf8')) as { version: string }
 const DB_URL = process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
 
 let db: Sql | null = null
@@ -43,20 +43,11 @@ afterAll(async () => {
 })
 
 describe('pack pinning', () => {
-  test('every pack_version literal equals the workspace version', () => {
-    const versions = [...SQL.matchAll(/'([^']+)'\s*,\s*'p_|'([^']+)'\s*,\s*'0\.|'([^']+)',\s*'/g)]
-    const literals = [...SQL.matchAll(/'0\.[^']+'/g)].map((match) => match[0].slice(1, -1))
-    const packVersions = [...SQL.matchAll(/'([^']+)',\s*'[^']*',\s*$/gm)]
-
-    void versions
-    void packVersions
-    const seeded = [...SQL.matchAll(/'([0-9][^']*)'/g)]
-      .map((match) => match[1])
-      .filter((value) => value === PACKAGE_VERSION.version || /^\d+\.\d+\.\d+/.test(value ?? ''))
-    const distinct = [...new Set(literals.filter((value) => /^\d+\.\d+/.test(value)))]
+  test('every quoted pack version equals the package manifest version', () => {
+    const quoted = [...SQL.matchAll(/'(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)'/g)].map((match) => match[1])
+    const distinct = [...new Set(quoted)]
 
     expect(distinct).toEqual([PACKAGE_VERSION.version])
-    expect(seeded.some((value) => value === PACKAGE_VERSION.version)).toBe(true)
   })
 
   test('no add column if not exists conflict_journal in the pack', () => {
