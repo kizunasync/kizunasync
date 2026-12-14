@@ -70,7 +70,7 @@ Physical-device release evidence remains future work.
 
 ### Distribution
 
-A `v*` tag on `main` publishes the regular packages below. The [Turso prerelease channel](../operations/ci-cd.md#turso-prereleases) uses the npm tag `turso`, the Swift `turso` branch and [separate Maven coordinates](./native-packaging.md#kotlin-release).
+A `v*` tag on `main` publishes the packages below.
 
 - npm publishes `kizunasync` and the five per-platform `@kizunasync/<platform>` packages through the lane described in [npm release](./native-packaging.md#npm-release).
 - The Swift package `kizunasync/kizunasync-swift` ships with the `KizunaSyncFfi` [XCFramework](./native-packaging.md#xcframework) attached to a GitHub Release and pinned by checksum, and exports the `KizunaSync`, `KizunaSyncFfi` and `KizunaSyncEngine` products.

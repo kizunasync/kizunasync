@@ -1,5 +1,5 @@
 # cargo-deny: supply-chain gate for the Cargo workspace.
-# Run with `bun run cargo:deny` for the version-scoped checks.
+# Run with `bun run cargo:deny`.
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -13,7 +13,11 @@ feature-depth = 1
 version = 2
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+# An ignore entry may be removed when the crate that brings it in drops it.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and enters the graph through turso_core" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml enters the graph through UniFFI" },
+]
 
 [licenses]
 version = 2
