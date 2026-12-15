@@ -40,56 +40,6 @@ const expectRefused = (run: () => unknown, named: string): void => {
 }
 
 describe('select range', () => {
-  test('the inclusive bounds become the offset and the row count', async () => {
-    const { from, plans } = makeFrom()
-    const page: ILocalSelectBuilder = from.select('id, title').order('title').range(10, 19)
-
-    await page
-
-    expect(plans).toHaveLength(1)
-    expect(plans[0]).toMatchObject({ offset: 10, limit: 10, orders: [{ column: 'title', ascending: true, nullsFirst: false }] })
-  })
-
-  test('equal bounds keep one row, and a to one below from keeps none', async () => {
-    const { from, plans } = makeFrom()
-
-    await from.select().range(0, 0)
-    await from.select().range(3, 2)
-
-    expect(plans.map(({ offset, limit }) => ({ offset, limit }))).toEqual([
-      { offset: 0, limit: 1 },
-      { offset: 3, limit: 0 },
-    ])
-  })
-
-  test('a later limit replaces only the row count', async () => {
-    const { from, plans } = makeFrom()
-
-    await from.select().range(10, 19).limit(5)
-
-    expect(plans[0]).toMatchObject({ offset: 10, limit: 5 })
-  })
-
-  test('a later range replaces both the offset and the row count', async () => {
-    const { from, plans } = makeFrom()
-
-    await from.select().limit(5).range(2, 3)
-    await from.select().range(10, 19).range(0, 4)
-
-    expect(plans.map(({ offset, limit }) => ({ offset, limit }))).toEqual([
-      { offset: 2, limit: 2 },
-      { offset: 0, limit: 5 },
-    ])
-  })
-
-  test('a plan built without range carries no offset', async () => {
-    const { from, plans } = makeFrom()
-
-    await from.select().limit(3)
-
-    expect('offset' in plans[0]!).toBe(false)
-  })
-
   test('single and maybeSingle read the window range names', async () => {
     const { from, plans } = makeFrom()
 

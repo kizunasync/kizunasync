@@ -55,7 +55,7 @@ export interface IJournalSession {
    */
   dismiss(run: () => Promise<void>): Promise<void>
 
-  /** Unsubscribe and invalidate any in-flight read. */
+  /** Unsubscribe and invalidate any in-flight read. A disposed session reads nothing more. */
   dispose(): void
 }
 
@@ -67,8 +67,12 @@ export const createJournalSession = <TRow>(options: IJournalSessionOptions<TRow>
   const { client, read, isRelevant, onRows, onError } = options
 
   let seq = 0
+  let isDisposed = false
 
   const refresh = (): Promise<void> => {
+    if (isDisposed) {
+      return Promise.resolve()
+    }
     const token = (seq += 1)
 
     return read()
@@ -100,6 +104,7 @@ export const createJournalSession = <TRow>(options: IJournalSessionOptions<TRow>
 
   const dispose = (): void => {
     unsubscribe()
+    isDisposed = true
     seq += 1
   }
 

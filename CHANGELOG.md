@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Started a sync within a quarter of a second of a wake that arrived while an attempt was failing.
 - Sent a bucket set right after a refused one.
 - Refused a poll interval no timer can hold, and honoured request deadlines above 24 days.
+- Stopped `useRejections` and `useOverwrites` from reading the journal again after they were released.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
