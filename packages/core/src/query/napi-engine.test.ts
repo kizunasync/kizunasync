@@ -17,6 +17,7 @@ import { attachment, byOwner, defineConfig } from '../config/config'
 import { EInspectorVerdictKind } from './inspector'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createTempDatabase } from '../testing/temp-database'
 import type { IStoreLocator } from '../ports/store-locator'
 import { sha256Hex } from '../util/sha256'
@@ -100,7 +101,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
 
   const start = (
     remote: IProtocolRemote,
-    db: IStoreLocator = createTempDatabase().driver,
+    db: IStoreLocator = MEMORY_STORE,
   ): IKizunaSync => {
     const kizunasync = createKizunaSync(db, remote, config, { pollIntervalMs: 0, shouldSyncAutomatically: () => false })
 
@@ -144,7 +145,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     // A global/shared table carries an EMPTY bucket-param map, which is not the same as a bucket nobody filled. Conflating the two would refuse to pull a whole class of configs, invisible to the core suites because they all declare `byOwner`.
     const globalConfig = defineConfig({ tables: { items: { sync: 'read-write' } } })
     const remote = recordingRemote()
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, globalConfig, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, globalConfig, {
       pollIntervalMs: 0,
       shouldSyncAutomatically: () => false,
     })
@@ -382,7 +383,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
       return applyAll(request)
     })
     const timers: Array<() => void> = []
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 1_000,
       setTimer: (callback) => {
         timers.push(callback)
@@ -604,7 +605,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   ): Promise<{ kizunasync: IKizunaSync; files: Map<string, Uint8Array>; transfer: TFakeTransfer }> => {
     const { fileStore, files } = makeFileStore()
     const transfer = makeTransfer(files)
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, attachmentConfig, {
       pollIntervalMs: 0,
       shouldSyncAutomatically: () => false,
       fileStore,
@@ -633,7 +634,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     let caught: unknown
 
     try {
-      createKizunaSync(createTempDatabase().driver, recordingRemote(), attachmentConfig)
+      createKizunaSync(MEMORY_STORE, recordingRemote(), attachmentConfig)
     } catch (error) {
       caught = error
     }
@@ -739,7 +740,10 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     seed.dispose()
     const client = createKizunaSync(database.driver, remote, attachmentConfig, deps)
 
-    open.push(() => client.dispose())
+    open.push(() => {
+      client.dispose()
+      database.remove()
+    })
     transfer.objects.set(objectKey('media', ref), PEER_BYTES)
     transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
     await client.setRemoteAccessToken(tokenOf(OWNER))
@@ -754,7 +758,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     const remote = recordingRemote(async (request) => applyAll(request), pullPages({ ...page, cursor: '2', rows }))
     const { fileStore, files } = makeFileStore()
     const transfer = makeTransfer(files)
-    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+    const client: IKizunaSync = createKizunaSync(MEMORY_STORE, remote, attachmentConfig, {
       fileStore,
       transfer,
       pollIntervalMs: 0,
@@ -790,7 +794,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
       return metadata(target)
     }
-    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+    const client: IKizunaSync = createKizunaSync(MEMORY_STORE, remote, attachmentConfig, {
       fileStore,
       transfer,
       pollIntervalMs: 0,
@@ -1114,7 +1118,7 @@ describe.skipIf(!hasAddon)('the overwrite journal on the Rust engine', () => {
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1187,7 +1191,7 @@ describe.skipIf(!hasAddon)('attachment controls on the Rust engine', () => {
   const start = (): { kizunasync: IKizunaSync; files: Map<string, Uint8Array> } => {
     const { fileStore, files } = makeFileStore()
     const kizunasync = createKizunaSync(
-      createTempDatabase().driver,
+      MEMORY_STORE,
       recordingRemote(),
       attachmentConfig,
       { pollIntervalMs: 0, fileStore, transfer: makeTransfer(files) },
@@ -1294,7 +1298,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1398,7 +1402,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
 
   test('an app that passes no clientId gets a minted uuid on the wire', async () => {
     const remote = recordingRemote()
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1414,7 +1418,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   test('a caller-supplied uuid is the identity on the wire', async () => {
     const remote = recordingRemote()
     const clientId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       clientId,
     })
@@ -1430,7 +1434,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   test('a v7 uuid clientId is accepted (the pattern constrains no version nibble)', async () => {
     const remote = recordingRemote()
     const clientId = '01890a5d-ac96-774b-bcce-b302099a8057'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       clientId,
     })
@@ -1446,7 +1450,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   test('the nil uuid clientId is accepted (the pattern constrains no variant nibble)', async () => {
     const remote = recordingRemote()
     const clientId = '00000000-0000-0000-0000-000000000000'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       clientId,
     })
@@ -1463,7 +1467,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
     let caught: unknown
 
     try {
-      createKizunaSync(createTempDatabase().driver, recordingRemote(), config, {
+      createKizunaSync(MEMORY_STORE, recordingRemote(), config, {
         pollIntervalMs: 0,
         clientId: 'device-a',
       })
@@ -1478,7 +1482,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   test('an injected uuid generator does not become the client identity', async () => {
     const remote = recordingRemote()
     let minted = 0
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       uuid: () => `mutation-${(minted += 1)}`,
     })

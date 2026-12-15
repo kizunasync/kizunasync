@@ -24,7 +24,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { defineConfig } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
 import { parseFilterList } from './filter-clauses'
@@ -357,7 +357,7 @@ const buildSelect = (kizunasync: IKizunaSync, vector: TVector): ILocalSelectBuil
 // MARK: - One client per vector
 
 const openClient = (): IKizunaSync =>
-  createKizunaSync(createTempDatabase().driver, idleRemote, CONFIG, {
+  createKizunaSync(MEMORY_STORE, idleRemote, CONFIG, {
     pollIntervalMs: 0,
     now: () => FIXED_NOW,
   })

@@ -15,7 +15,7 @@ import { arch, platform, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createKizunaSync } from './kizunasync'
 import { loadNapiAddon, napiCandidatePaths, napiPlatformArtifact, resetNapiAddonCache, type INapiHost } from './napi-loader'
 import type { IProtocolRemote } from '../ports/protocol-remote'
@@ -158,7 +158,7 @@ describe('napi prebuild layout', () => {
     process.env.KSYNC_NAPI_PATH = dest
     expect(loadNapiAddon()).not.toBeNull()
     const kizunasync = createKizunaSync(
-      createTempDatabase().driver,
+      MEMORY_STORE,
       remote,
       defineConfig({ tables: { items: { sync: 'read-write' } } }),
     )

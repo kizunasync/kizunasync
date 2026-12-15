@@ -14,7 +14,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { alwaysOnline, createKizunaSync, defineConfig, EEngineEventType, ERejectReason, type IProtocolRemote, type TEngineEvent } from '@kizunasync/core'
-import { createTempDatabase } from '@kizunasync/core/testing'
+import { MEMORY_STORE } from '@kizunasync/core/fakes'
 import * as bindings from './index'
 import { KizunaSyncProvider, useAttachment, useKizunaSync, useMutation, useQuery, useSyncStatus } from './index'
 
@@ -31,7 +31,7 @@ const makeClient = () => {
     tables: { notes: { sync: 'read-write' } },
   })
 
-  return createKizunaSync(createTempDatabase().driver, idleRemote, config)
+  return createKizunaSync(MEMORY_STORE, idleRemote, config)
 }
 
 describe('kizunasync/react public surface', () => {

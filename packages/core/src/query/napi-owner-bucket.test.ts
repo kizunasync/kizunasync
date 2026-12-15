@@ -12,6 +12,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { byOwner, defineConfig } from '../config/config'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createTempDatabase } from '../testing/temp-database'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { IStoreLocator } from '../ports/store-locator'
@@ -60,7 +61,7 @@ describe.skipIf(!hasAddon)('the owner bucket on the Rust engine', () => {
     }
   })
 
-  const start = (remote: IProtocolRemote, driver: IStoreLocator = createTempDatabase().driver): IKizunaSync => {
+  const start = (remote: IProtocolRemote, driver: IStoreLocator = MEMORY_STORE): IKizunaSync => {
     const kizunasync = createKizunaSync(driver, remote, config, { pollIntervalMs: 0, inspector: false })
 
     open.push(() => kizunasync.dispose())
