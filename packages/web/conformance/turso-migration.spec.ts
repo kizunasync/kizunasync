@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './browser-test'
 import { callEngineOn, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readPoolDirectories, readRowIds, readStoreKindOn } from './harness'
 
 const fixture = (name: string): number[] =>

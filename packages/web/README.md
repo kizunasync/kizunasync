@@ -65,7 +65,7 @@ When the leading tab closes or its worker dies, the lock is released and a waiti
 
 Without `navigator.locks`, the default driver keeps a private memory store. Passing `existingReplica` requires Web Locks and a matching persistent store.
 
-Bun tests cover the transport protocol, election, follower handover, and worker runtime against a scripted worker. The real browser round trip lives in the Playwright suite under `conformance/`.
+Bun tests cover the transport protocol, election, follower handover, and worker runtime against a scripted worker. The real browser round trip lives in the Playwright suite under `conformance/`, which runs in Chromium, Firefox and WebKit and also kills each browser while it writes.
 
 ## Related
 

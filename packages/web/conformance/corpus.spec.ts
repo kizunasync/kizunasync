@@ -5,7 +5,7 @@
  * on wasm, never a case to skip.
  */
 
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { closeEngines, openEngine, PAGE_PATH, readRowIds, waitForCorpus } from './harness'
 
 // MARK: - The golden corpus, in a browser

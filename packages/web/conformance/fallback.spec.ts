@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './browser-test'
 import { callEngine, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readPoolDirectories, readRowIds, readStoreKind } from './harness'
 import { PLACEMENT, placementValues } from './placement'
 

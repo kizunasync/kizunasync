@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { callEngine, openEngine, openEngineExpectingFailure, PAGE_PATH } from './harness'
 import { placementValues } from './placement'
 
