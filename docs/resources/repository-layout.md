@@ -84,12 +84,13 @@ examples/               five reference apps (React, Vue, Expo, iOS, Android)
 
 ## Crates
 
-The workspace builds twelve crates.
+The workspace builds thirteen crates.
 
 | Crate | Role |
 |---|---|
 | [`kizunasync-protocol`](../../crates/kizunasync-protocol/README.md) | Wire types and cursor codec |
 | [`kizunasync-query`](../../crates/kizunasync-query/README.md) | Local query filter evaluation |
+| [`kizunasync-db`](../../crates/kizunasync-db) | Shared Turso database connection and persistence for every engine host |
 | [`kizunasync-store`](../../crates/kizunasync-store/README.md) | SQLite local store (`_kizunasync_*`) |
 | [`kizunasync-transfer`](../../crates/kizunasync-transfer/README.md) | Attachment transfer (single-shot and [TUS](https://tus.io/protocols/resumable-upload)) |
 | [`kizunasync-engine`](../../crates/kizunasync-engine/README.md) | Kernel |

@@ -7,7 +7,7 @@
 //! the I/O shell around it.
 //!
 //! Destructive guard: the plan is printed first, and applying needs `--yes` or
-//! `KSYNC_ALLOW_DEPROVISION=1`. This binary never prompts, so a session with
+//! `KSYNC_ALLOW_DEPROVISION=1`. `deprovision` never prompts, so a session with
 //! neither is refused (exit 2). `--dry-run` alone is always safe.
 //!
 //! Ledger-honest teardown: the generated down-migration ends with one cleanup

@@ -76,7 +76,7 @@ val todo = kizunasync.from("todos").select("id, title").eq("id", todoId).single(
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `columns` | `Map<String, Any?>` | No | Column values for the row. On a table keyed by `id` alone, a row without `"id"` gets a minted lowercase [UUID](https://grokipedia.com/page/Universally_unique_identifier). Every other row names each column of the table's [row key](../../sync/sync-rules-and-buckets.md#row-keys) with a non-empty string or an integer, and the engine derives the primary key from them. A uuid-shaped key value is stored and pushed in lowercase, whatever case you pass. Default: empty. |
+| `columns` | `Map<String, Any?>` | Yes | Column values for the row. On a table keyed by `id` alone, a row without `"id"` gets a minted lowercase [UUID](https://grokipedia.com/page/Universally_unique_identifier). Every other row names each column of the table's [row key](../../sync/sync-rules-and-buckets.md#row-keys) with a non-empty string or an integer, and the engine derives the primary key from them. A uuid-shaped key value is stored and pushed in lowercase, whatever case you pass. |
 
 ### `apply(table, pk, op, columns, mutationId, transforms, precondition)`
 

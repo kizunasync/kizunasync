@@ -77,6 +77,12 @@ A `v*` tag on `main` publishes the packages below.
 - Kotlin `com.kizunasync:kizunasync` goes to Maven Central as an [AAR](./native-packaging.md#android-aar) that depends on `com.kizunasync:kizunasync-engine`, the AAR bundling the native library for each ABI.
 - The Expo host links the typed `KizunaSyncFfi` Swift product and the Kotlin client. The separate React Native Turbo Module links `KizunaSyncEngine` and the matching Android engine AAR. Both depend on native artifacts at the version npm publishes, so the npm release waits for both registries.
 
+### Expo Module over the UniFFI bindings
+
+Status: implemented in source; native release verification pending.
+
+The Expo SDK 58 integration uses annotated Swift and Kotlin classes over the UniFFI engine through Expo Modules API 2.0. The JavaScript `kizunasync/expo` API is unchanged. The typed Swift `KizunaSyncFfi` product and Android client AAR host the shared Turso engine. The bare React Native integration remains available separately. See [Turso migration and recovery](../operations/turso-migration.md) for the verification and matching-artifact release requirements.
+
 ## Remaining Alpha release work
 
 ### Release contract
@@ -168,12 +174,6 @@ The existing inspector is read-only. Hosted configuration, fleet visibility, ric
 Status: planned.
 
 The `kizunasync init` wizard will ask one consent question in the spirit of "help Kizuna grow": whether to send a single anonymous registration event when a project is provisioned. [Governance](../../GOVERNANCE.md#3-the-local-database-is-the-users) binds its constraints ahead of any implementation. Those constraints are an explicit prompt with a visible default, and a closed, published field list. That list holds the tool and pack versions, the operating system and architecture, and a random locally minted identifier. The receiving side retains no request address, and a non-interactive session sends nothing. A `kizunasync telemetry status|enable|disable` command and `KSYNC_TELEMETRY_DISABLED=1` give explicit control. The synced clients send no telemetry at all, and that guarantee stays unconditional. Download counts for published packages remain the only other adoption signal.
-
-### Expo Module over the UniFFI bindings
-
-Status: implemented in source; native release verification pending.
-
-The Expo SDK 58 integration uses annotated Swift and Kotlin classes over the UniFFI engine through Expo Modules API 2.0. The JavaScript `kizunasync/expo` API is unchanged. The typed Swift `KizunaSyncFfi` product and Android client AAR host the shared Turso engine. The bare React Native integration remains available separately. See [Turso migration and recovery](../operations/turso-migration.md) for the verification and matching-artifact release requirements.
 
 ### Local projects started with `supabase stack`
 

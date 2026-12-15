@@ -99,7 +99,7 @@ export async function uploadResumably(options: TTusUploadOptions): Promise<TTusU
 
 | Code | Condition |
 |---|---|
-| `ATTACHMENT_UPLOAD_EXPIRED` | The offset probe on a `resumeUrl` answered `404` or `410`. `tusUpload` catches this one internally and starts a fresh session; it only reaches the caller from a probe made outside this function. |
+| `ATTACHMENT_UPLOAD_EXPIRED` | The offset probe on a `resumeUrl` answered a `4xx` status. On a resumed upload, `tusUpload` catches `404` and `410` and starts a fresh session. Every other `4xx` reaches the caller, and so does a `4xx` from a probe made outside this function. |
 | `ATTACHMENT_TRANSFER_TIMEOUT` | `requestTimeoutMs` or `bytesTimeoutMs` elapsed before a session create, an offset probe, or a chunk PATCH settled. |
 | (untagged) | A session create, an offset probe, or a chunk PATCH failed for any other status. |
 

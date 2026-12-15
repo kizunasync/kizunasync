@@ -2,10 +2,8 @@
   "extends": ["//"],
   "tasks": {
     "test": {
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "../../**/*.md"
-      ]
+      // These tests read the documents, the workflows and the sources of the whole repository.
+      "cache": false
     },
     "build": {
       "dependsOn": [

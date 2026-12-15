@@ -99,7 +99,7 @@ Before marking any PR ready, run the full verification gauntlet in order:
 
 ```bash
 bun run test         # turbo: JavaScript tests, cargo test --workspace, then the conformance binary
-bun run type-check   # turbo: TypeScript across all workspaces
+bun run type-check   # turbo: TypeScript across all workspaces, then the root scripts
 bun run build        # turbo: JavaScript workspaces and Cargo entrypoints
 ```
 

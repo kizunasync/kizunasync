@@ -295,6 +295,41 @@ describe('install coverage checks', () => {
   })
 })
 
+// MARK: - Minimum OS versions
+
+const ANDROID_FLOORS = {
+  expoPackage: { file: 'packages/expo/android/build.gradle', pattern: /^\s*minSdkVersion\s+(\d+)/gm },
+  kotlinClient: { file: 'crates/kizunasync-ffi/bindings/kotlin/android/build.gradle.kts', pattern: /^\s*minSdk\s*=\s*(\d+)/gm },
+  kotlinEngine: { file: 'crates/kizunasync-ffi/bindings/kotlin/engine/build.gradle.kts', pattern: /^\s*minSdk\s*=\s*(\d+)/gm },
+  todoExpo: { file: 'examples/todo-expo/app.config.js', pattern: /android:\s*\{\s*minSdkVersion:\s*(\d+)/g },
+  expoInstallPage: { file: 'docs/reference/expo/installing.md', pattern: /"android":\s*\{\s*"minSdkVersion":\s*(\d+)/g },
+  todoAndroid: { file: 'examples/todo-android/app/build.gradle.kts', pattern: /^\s*minSdk\s*=\s*(\d+)/gm },
+}
+
+const IOS_FLOORS = {
+  swiftPackage: { file: 'scripts/swift-package/Package.swift.tmpl', pattern: /\.iOS\(\.v(\d+)\)/g },
+  todoIosPackage: { file: 'examples/todo-ios/Package.swift', pattern: /\.iOS\(\.v(\d+)\)/g },
+  todoIosProject: { file: 'examples/todo-ios/project.yml', pattern: /^\s*iOS:\s*"(\d+)(?:\.\d+)?"/gm },
+  bindingPackage: { file: 'crates/kizunasync-ffi/bindings/swift/Package.swift', pattern: /\.iOS\(\.v(\d+)\)/g },
+}
+
+/** Every app, and the documented setup, with the libraries it links. */
+const LINKS = [
+  { consumer: ANDROID_FLOORS.todoExpo, libraries: [ANDROID_FLOORS.expoPackage, ANDROID_FLOORS.kotlinClient] },
+  { consumer: ANDROID_FLOORS.expoInstallPage, libraries: [ANDROID_FLOORS.expoPackage, ANDROID_FLOORS.kotlinClient] },
+  { consumer: ANDROID_FLOORS.todoAndroid, libraries: [ANDROID_FLOORS.kotlinClient, ANDROID_FLOORS.kotlinEngine] },
+  { consumer: IOS_FLOORS.todoIosPackage, libraries: [IOS_FLOORS.swiftPackage] },
+  { consumer: IOS_FLOORS.todoIosProject, libraries: [IOS_FLOORS.swiftPackage] },
+  { consumer: IOS_FLOORS.bindingPackage, libraries: [IOS_FLOORS.swiftPackage] },
+]
+
+/** Read from the text, since evaluating the Expo config would load the root environment file; NaN unless it matches once. */
+function readFloor({ file, pattern }: { file: string; pattern: RegExp }): number {
+  const matches = [...readFileSync(join(REPO_ROOT, file), 'utf8').matchAll(pattern)]
+
+  return matches.length === 1 ? Number(matches[0]?.[1]) : Number.NaN
+}
+
 // MARK: - The check
 
 describe('install coverage', () => {
@@ -314,6 +349,15 @@ describe('install coverage', () => {
     expect(JSON.parse(config?.lines.join('\n') ?? '{}')).toMatchObject({
       expo: { plugins: [[plugin, { android: { minSdkVersion } }]] },
     })
+  })
+
+  test('every example and the Expo setup meet the minimum OS version of the libraries they link', () => {
+    for (const { consumer, libraries } of LINKS) {
+      const floor = readFloor(consumer)
+      const required = Math.max(...libraries.map(readFloor))
+
+      expect({ file: consumer.file, floor, meets: floor >= required }).toEqual({ file: consumer.file, floor, meets: true })
+    }
   })
 
   test('every Installing page lists each package its library docs import', () => {

@@ -24,7 +24,7 @@
 //! that names files this build does not ship, is refused (exit 2): this build
 //! would otherwise put its own pack over one it does not know.
 //!
-//! Applying is gated on `--yes`: this binary never prompts, so a session
+//! Applying is gated on `--yes`: `upgrade` never prompts, so a session
 //! without it is refused (exit 2) rather than silently applying.
 //!
 //! The batch is one transaction. Every pending file and the ledger row that

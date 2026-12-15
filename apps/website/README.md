@@ -11,7 +11,7 @@ Alpha. The site states the project honestly, and its API and CLI examples descri
 
 - Landing page (`app/page.tsx`): hero, sync scene, framework tabs
 - Docs viewer (`app/docs/`): seven registry groups: Getting started, Sync, Attachments, CLI & provisioning, Testing & operations, Reference, and Resources. Reader pages come from `docs/`; root `GOVERNANCE.md` is the one explicit exception. The site never keeps a second prose copy
-- Comparison page (`app/compare/`): feature matrix and head-to-heads against PowerSync, WatermelonDB, RxDB, Electric, TinyBase, and DIY sync
+- Comparison page (`app/compare/`): feature matrix and head-to-heads against PowerSync, Electric, Zero, Legend-State, RxDB, WatermelonDB, TinyBase, Triplit, InstantDB, Firestore, and DIY sync
 - `app/llms.txt/route.ts`: machine-readable summary at `/llms.txt`, plus `sitemap.ts` and `robots.ts`
 
 ## Where the content lives
