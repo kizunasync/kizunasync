@@ -1,5 +1,8 @@
 /// <reference types="bun" />
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import * as fc from 'fast-check'
 import { createRustUniffiEngine, EUniffiEngineEventTag, toCreateJson, type TUniffiEngineEvent, type TUniffiEventObserver, type TUniffiHandle } from './rust-uniffi-engine'
 import { alwaysOnline } from '../ports/connectivity'
 import { defineConfig } from '../config/config'
@@ -236,19 +239,6 @@ const thrownBy = (run: () => unknown): unknown => {
 }
 
 describe('the UniFFI engine errors', () => {
-  test('a create that throws KizunaSyncFfiError.Engine becomes a TEngineError with its code and detail', () => {
-    const handle: TUniffiHandle = {
-      ...succeedingHandle(),
-      create: () => {
-        throw new FakeFfiEngineError(EEngineErrorCode.STORE_BUSY, 'database is locked')
-      },
-    }
-    const error = thrownBy(() => engineOver(handle))
-
-    expect(error).toBeInstanceOf(TEngineError)
-    expect(error).toMatchObject({ code: EEngineErrorCode.STORE_BUSY, message: 'database is locked' })
-  })
-
   test('the app client keeps that code for its first use instead of ENGINE_UNAVAILABLE', async () => {
     const handle: TUniffiHandle = {
       ...succeedingHandle(),
@@ -265,66 +255,6 @@ describe('the UniFFI engine errors', () => {
 
     await expect(kizunasync.sync()).rejects.toMatchObject({ code: EEngineErrorCode.STORE_BUSY, message: 'database is locked' })
     kizunasync.dispose()
-  })
-
-  test('a callAsync that rejects with KizunaSyncFfiError.Engine rejects the engine call with its code and detail', async () => {
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw new FakeFfiEngineError(EEngineErrorCode.CONFIG_INVALID, 'unknown table "todos"')
-      },
-    })
-    const error = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
-    )
-
-    expect(error).toBeInstanceOf(TEngineError)
-    expect(error).toMatchObject({ code: EEngineErrorCode.CONFIG_INVALID, message: 'unknown table "todos"' })
-    engine.dispose?.()
-  })
-
-  test('an FFI engine error that carries no detail is named by its code', () => {
-    const error = thrownBy(() =>
-      engineOver({
-        ...succeedingHandle(),
-        create: () => {
-          throw new FakeFfiEngineError(EEngineErrorCode.STORE_BUSY)
-        },
-      }),
-    )
-
-    expect(error).toMatchObject({ code: EEngineErrorCode.STORE_BUSY, message: EEngineErrorCode.STORE_BUSY })
-  })
-
-  test('a failure that is not an FFI engine error passes through unchanged', async () => {
-    const createFailure = new Error('the bridge is gone')
-    const callFailure = new Error('the bridge dropped the call')
-
-    expect(
-      thrownBy(() =>
-        engineOver({
-          ...succeedingHandle(),
-          create: () => {
-            throw createFailure
-          },
-        }),
-      ),
-    ).toBe(createFailure)
-
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw callFailure
-      },
-    })
-    const rejection = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
-    )
-
-    expect(rejection).toBe(callFailure)
-    engine.dispose?.()
   })
 
   test('a create that throws an Expo coded rejection becomes a TEngineError with its code and detail', () => {
@@ -363,80 +293,117 @@ describe('the UniFFI engine errors', () => {
     kizunasync.dispose()
   })
 
-  test('an Expo host wrapper keeps the cause code and detail instead of its own text', async () => {
-    const cause = expoCodedRejection(EEngineErrorCode.STORE, MIGRATION_MARKER)
-    const wrapped = Object.assign(new Error(`Calling the 'createEngine' function has failed\n→ Caused by: ${MIGRATION_MARKER}`), {
-      code: 'ERR_UNEXPECTED',
-      cause,
-    })
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw wrapped
-      },
-    })
-    const error = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
+  test('a native rejection is typed only when the catalog names its code', async () => {
+    const catalog = JSON.parse(readFileSync(join(import.meta.dir, '../../../protocol/spec/engine-errors.json'), 'utf8')) as Array<{ code: string }>
+    const codes = catalog.map((entry) => entry.code)
+    const codeArb = fc.oneof(fc.constantFrom(...codes), fc.constantFrom('ERR_UNEXPECTED', ''), fc.string({ maxLength: 12 }))
+    const msgArb = fc.oneof(fc.string({ maxLength: 16 }), fc.constant(''), fc.constant(undefined), fc.constant(MIGRATION_MARKER))
+    const createError = thrownBy(() =>
+      engineOver({
+        ...succeedingHandle(),
+        create: () => {
+          throw new FakeFfiEngineError(EEngineErrorCode.STORE_BUSY, 'database is locked')
+        },
+      }),
     )
 
-    expect(error).toBeInstanceOf(TEngineError)
-    expect(error).toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
-    engine.dispose?.()
-  })
+    expect(createError).toMatchObject({ code: EEngineErrorCode.STORE_BUSY, message: 'database is locked' })
+    expect(
+      thrownBy(() =>
+        engineOver({
+          ...succeedingHandle(),
+          create: () => {
+            throw new FakeFfiEngineError(EEngineErrorCode.STORE_BUSY)
+          },
+        }),
+      ),
+    ).toMatchObject({ code: EEngineErrorCode.STORE_BUSY, message: EEngineErrorCode.STORE_BUSY })
+    const createFailure = new Error('the bridge is gone')
 
-  test('a callAsync that rejects with the engine failure envelope becomes that catalog error', async () => {
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw new Error(JSON.stringify({
-          ok: false,
-          error: { kind: 'internal', message: MIGRATION_MARKER, code: EEngineErrorCode.STORE },
-        }))
-      },
-    })
-    const error = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
+    expect(thrownBy(() => engineOver({ ...succeedingHandle(), create: () => { throw createFailure } }))).toBe(createFailure)
+
+    const CREATE_DID_NOT_THROW = { createDidNotThrow: true }
+    const thrownByCreate = (run: () => unknown): unknown => {
+      try {
+        run()
+      } catch (error) {
+        return error
+      }
+      return CREATE_DID_NOT_THROW
+    }
+    const expectNative = (shape: string, code: string, msg: string | undefined, catalogHit: boolean, thrown: unknown, observed: unknown): void => {
+      if (shape === 'uniffi' && catalogHit) {
+        expect(observed).toBeInstanceOf(TEngineError)
+        expect(observed).toMatchObject({ code, message: typeof msg === 'string' ? msg : code })
+
+        return
+      }
+      if (shape === 'expo' && catalogHit) {
+        expect(observed).toBeInstanceOf(TEngineError)
+        expect(observed).toMatchObject({ code, message: typeof msg === 'string' && msg.length > 0 ? msg : code })
+
+        return
+      }
+      if (shape === 'expo-cause' && catalogHit) {
+        expect(observed).toBeInstanceOf(TEngineError)
+        expect(observed).toMatchObject({ code, message: typeof msg === 'string' && msg.length > 0 ? msg : code })
+
+        return
+      }
+      if (shape === 'envelope' && catalogHit) {
+        expect(observed).toBeInstanceOf(TEngineError)
+        expect(observed).toMatchObject({ code, message: msg ?? code })
+
+        return
+      }
+      expect(observed).toBe(thrown)
+    }
+
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom('uniffi', 'expo', 'expo-cause', 'envelope', 'string', 'error', 'null'), codeArb, msgArb, async (shape, code, msg) => {
+        let thrown: unknown
+
+        if (shape === 'uniffi') {
+          thrown = new FakeFfiEngineError(code, msg)
+        } else if (shape === 'expo') {
+          thrown = expoCodedRejection(code, msg ?? '')
+        } else if (shape === 'expo-cause') {
+          thrown = Object.assign(new Error('wrapper'), { code: 'ERR_UNEXPECTED', cause: expoCodedRejection(code, msg ?? '') })
+        } else if (shape === 'envelope') {
+          thrown = new Error(JSON.stringify({ ok: false, error: { kind: 'internal', code, message: msg ?? code } }))
+        } else if (shape === 'string') {
+          thrown = msg ?? code
+        } else if (shape === 'error') {
+          thrown = new Error(msg ?? code)
+        } else {
+          thrown = null
+        }
+        const catalogHit = codes.includes(code)
+        const created = thrownByCreate(() =>
+          engineOver({
+            ...succeedingHandle(),
+            create: () => {
+              throw thrown
+            },
+          }),
+        )
+        const engine = engineOver({
+          ...succeedingHandle(),
+          callAsync: async () => {
+            throw thrown
+          },
+        })
+        const rejection = await engine.getOutboxDepth().then(
+          () => null,
+          (reason: unknown) => reason,
+        )
+
+        expectNative(shape, code, msg, catalogHit, thrown, created)
+        expectNative(shape, code, msg, catalogHit, thrown, rejection)
+        engine.dispose?.()
+      }),
+      { seed: 31515, numRuns: 500 },
     )
-
-    expect(error).toBeInstanceOf(TEngineError)
-    expect(error).toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
-    engine.dispose?.()
-  })
-
-  test('a migration sentence with no structured code passes through unchanged', async () => {
-    const failure = new Error(MIGRATION_MARKER)
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw failure
-      },
-    })
-    const rejection = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
-    )
-
-    expect(rejection).toBe(failure)
-    engine.dispose?.()
-  })
-
-  test('an Expo rejection whose code is outside the catalog passes through unchanged', async () => {
-    const failure = expoCodedRejection('ERR_UNEXPECTED', 'Calling the createEngine function has failed')
-    const engine = engineOver({
-      ...succeedingHandle(),
-      callAsync: async () => {
-        throw failure
-      },
-    })
-    const rejection = await engine.getOutboxDepth().then(
-      () => null,
-      (reason: unknown) => reason,
-    )
-
-    expect(rejection).toBe(failure)
-    engine.dispose?.()
   })
 })
 

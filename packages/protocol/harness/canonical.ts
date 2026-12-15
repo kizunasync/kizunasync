@@ -76,6 +76,9 @@ function escapeChar(char: string): string {
 }
 
 const renderString = (value: string): string => {
+  if (/\p{Surrogate}/u.test(value)) {
+    throw new Error(`canonicalize: string holds a lone surrogate, which UTF-8 cannot carry (C-1): ${JSON.stringify(value)}`)
+  }
   if (value !== value.normalize('NFC')) {
     throw new Error(`canonicalize: string is not NFC-normalized (C-5): ${JSON.stringify(value)}`)
   }
