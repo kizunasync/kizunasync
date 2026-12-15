@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createSyncHealthTracker, ESyncPhase, type ISyncHealth } from './sync-health'
 
 type TFixture = {
@@ -30,64 +31,7 @@ const fixture = (): TFixture => {
   }
 }
 
-const codedError = (code: string, message: string): Error => {
-  const error = new Error(message)
-
-  ;(error as { code?: string }).code = code
-
-  return error
-}
-
 describe('sync health: phase derivation', () => {
-  test('a fresh tracker is idle with nothing recorded', () => {
-    const { tracker } = fixture()
-
-    expect(tracker.snapshot()).toEqual({
-      phase: ESyncPhase.idle,
-      consecutiveFailures: 0,
-      nextAttemptAt: null,
-      attemptStartedAt: null,
-      lastSuccessAt: null,
-      lastError: null,
-      softBlockReason: null,
-    })
-  })
-
-  test('an attempt in flight is syncing, and a success returns it to idle', () => {
-    const { tracker, setNow } = fixture()
-
-    setNow(5_000)
-    const attempt = tracker.attemptStarted()
-
-    expect(tracker.snapshot().phase).toBe(ESyncPhase.syncing)
-    expect(tracker.snapshot().attemptStartedAt).toBe(5_000)
-
-    setNow(6_000)
-    tracker.attemptSettled(attempt, null)
-    const health = tracker.snapshot()
-
-    expect(health.phase).toBe(ESyncPhase.idle)
-    expect(health.attemptStartedAt).toBeNull()
-    expect(health.lastSuccessAt).toBe(6_000)
-    expect(health.consecutiveFailures).toBe(0)
-  })
-
-  test('a failed attempt is backoff, and records the code and message', () => {
-    const { tracker, setNow } = fixture()
-
-    setNow(9_000)
-    tracker.attemptSettled(tracker.attemptStarted(), codedError('AUTH_SESSION_TIMEOUT', 'auth.getSession() timed out'))
-    const health = tracker.snapshot()
-
-    expect(health.phase).toBe(ESyncPhase.backoff)
-    expect(health.consecutiveFailures).toBe(1)
-    expect(health.lastError).toEqual({
-      code: 'AUTH_SESSION_TIMEOUT',
-      message: 'auth.getSession() timed out',
-      at: 9_000,
-    })
-  })
-
   test('a failure with no code records null rather than inventing one', () => {
     const { tracker } = fixture()
 
@@ -100,51 +44,6 @@ describe('sync health: phase derivation', () => {
 
     tracker.attemptSettled(tracker.attemptStarted(), 'socket hung up')
     expect(tracker.snapshot().lastError?.message).toBe('socket hung up')
-  })
-
-  test('a stalled attempt outranks syncing and counts one failure per attempt', () => {
-    const { tracker } = fixture()
-
-    const wedged = tracker.attemptStarted()
-
-    tracker.stalled()
-    tracker.stalled()
-    tracker.stalled()
-    const health = tracker.snapshot()
-
-    expect(health.phase).toBe(ESyncPhase.stalled)
-    expect(health.consecutiveFailures).toBe(1)
-
-    // The next attempt starts clean: the stall belonged to the wedged one.
-    tracker.attemptSettled(wedged, new Error('connection reset'))
-    tracker.attemptStarted()
-    expect(tracker.snapshot().phase).toBe(ESyncPhase.syncing)
-  })
-
-  test('offline outranks every other phase, in flight or not', () => {
-    const { tracker, setOnline } = fixture()
-
-    tracker.attemptStarted()
-    tracker.stalled()
-    setOnline(false)
-    expect(tracker.snapshot().phase).toBe(ESyncPhase.offline)
-
-    setOnline(true)
-    expect(tracker.snapshot().phase).toBe(ESyncPhase.stalled)
-  })
-
-  test('a wake clears the streak the way the scheduler does', () => {
-    const { tracker } = fixture()
-
-    tracker.attemptSettled(tracker.attemptStarted(), new Error('network unreachable'))
-    tracker.attemptSettled(tracker.attemptStarted(), new Error('network unreachable'))
-    expect(tracker.snapshot().consecutiveFailures).toBe(2)
-
-    tracker.woken()
-    expect(tracker.snapshot().consecutiveFailures).toBe(0)
-    expect(tracker.snapshot().phase).toBe(ESyncPhase.idle)
-    // The wake says the failures are stale, not that they never happened.
-    expect(tracker.snapshot().lastError).not.toBeNull()
   })
 
   test('armed carries the next attempt time and dispose clears it', () => {
@@ -214,203 +113,207 @@ describe('sync health: subscription', () => {
 
     expect(Object.isFrozen(health)).toBe(true)
   })
-
-  // MARK: - Server signals
-
-  test('a signal survives the successful attempt it arrived on', () => {
-    const { tracker, setNow } = fixture()
-
-    const attempt = tracker.attemptStarted()
-
-    setNow(2_000)
-    tracker.signalled({ code: 'RESET_REQUIRED', message: 'sync is blocked until reset() runs' })
-    tracker.attemptSettled(attempt, null)
-
-    const health = tracker.snapshot()
-
-    expect(health.lastError).toEqual({
-      code: 'RESET_REQUIRED',
-      message: 'sync is blocked until reset() runs',
-      at: 2_000,
-    })
-    // The attempt completed, so the streak and the success stamp are untouched: the backoff has nothing to back off from.
-    expect(health.consecutiveFailures).toBe(0)
-    expect(health.lastSuccessAt).toBe(2_000)
-  })
-
-  test('a signal that lands after the settle is recorded all the same', () => {
-    const { tracker } = fixture()
-
-    tracker.attemptSettled(tracker.attemptStarted(), null)
-    tracker.signalled({ code: 'CHECKPOINT_EXPIRED', message: 'the cursor fell behind' })
-
-    expect(tracker.snapshot().lastError?.code).toBe('CHECKPOINT_EXPIRED')
-  })
-
-  test('the next clean attempt clears a signal nothing repeated', () => {
-    const { tracker } = fixture()
-
-    const signalledAttempt = tracker.attemptStarted()
-
-    tracker.signalled({ code: 'CHECKPOINT_EXPIRED', message: 'the cursor fell behind' })
-    tracker.attemptSettled(signalledAttempt, null)
-    expect(tracker.snapshot().lastError).not.toBeNull()
-
-    tracker.attemptSettled(tracker.attemptStarted(), null)
-
-    expect(tracker.snapshot().lastError).toBeNull()
-  })
-
-  test('a signal notifies subscribers', () => {
-    const { tracker } = fixture()
-    const seen: Array<ISyncHealth['lastError']> = []
-
-    tracker.subscribe((health) => seen.push(health.lastError))
-
-    tracker.signalled({ code: 'RESET_REQUIRED', message: 'sync is blocked' })
-
-    expect(seen).toHaveLength(1)
-    expect(seen[0]?.code).toBe('RESET_REQUIRED')
-  })
 })
 
-// MARK: - Overlapping attempts
+// MARK: - Generated sequences
 
-/**
- * A manual `sync()` can run while the scheduler's own attempt is still in
- * flight. Each settle belongs to the attempt that started it, the snapshot
- * reports the oldest attempt still in flight, and a stall or a signal is
- * judged against that oldest attempt.
- */
-describe('sync health: overlapping attempts', () => {
-  test('the snapshot reports the oldest attempt still in flight', () => {
-    const { tracker, setNow } = fixture()
+type THealthAttempt = { id: number; at: number; stalled: boolean; signalled: boolean }
 
-    setNow(1_000)
-    const scheduled = tracker.attemptStarted()
+type THealthModel = {
+  now: number
+  online: boolean
+  nextId: number
+  attempts: THealthAttempt[]
+  streak: number
+  lastSuccessAt: number | null
+  lastError: ISyncHealth['lastError']
+  softBlockReason: ISyncHealth['softBlockReason']
+  notices: number
+}
 
-    setNow(2_000)
-    const manual = tracker.attemptStarted()
+type THealthInput =
+  | { kind: 'start' }
+  | { kind: 'settle'; id: number; ok: boolean; code: string | null }
+  | { kind: 'stall' }
+  | { kind: 'wake' }
+  | { kind: 'signal' }
+  | { kind: 'block'; reason: 'reset_required' | 'identity_changed' | null }
+  | { kind: 'online'; online: boolean }
 
-    expect(tracker.snapshot().attemptStartedAt).toBe(1_000)
+const phaseOf = (model: THealthModel): ISyncHealth['phase'] => {
+  if (!model.online) {
+    return ESyncPhase.offline
+  }
+  const oldest = model.attempts[0]
 
-    tracker.attemptSettled(scheduled, null)
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.syncing, attemptStartedAt: 2_000 })
+  if (oldest !== undefined) {
+    return oldest.stalled ? ESyncPhase.stalled : ESyncPhase.syncing
+  }
+  return model.streak > 0 ? ESyncPhase.backoff : ESyncPhase.idle
+}
 
-    tracker.attemptSettled(manual, null)
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.idle, attemptStartedAt: null })
-  })
-
-  test('a settle pairs with its own attempt, whichever settles first', () => {
-    const { tracker, setNow } = fixture()
-
-    setNow(1_000)
-    const scheduled = tracker.attemptStarted()
-
-    setNow(2_000)
-    const manual = tracker.attemptStarted()
-
-    tracker.attemptSettled(manual, new Error('network unreachable'))
-    expect(tracker.snapshot()).toMatchObject({
-      phase: ESyncPhase.syncing,
-      attemptStartedAt: 1_000,
-      consecutiveFailures: 1,
-    })
-
-    tracker.attemptSettled(scheduled, null)
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.idle, consecutiveFailures: 0 })
-  })
-
-  test('a stall is judged against the oldest attempt in flight', () => {
-    const { tracker } = fixture()
-    const scheduled = tracker.attemptStarted()
-
-    tracker.attemptStarted()
-    tracker.stalled()
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.stalled, consecutiveFailures: 1 })
-
-    // The stall belonged to the settled attempt: the one still running has not stalled yet.
-    tracker.attemptSettled(scheduled, new Error('connection reset'))
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.syncing, consecutiveFailures: 2 })
-
-    tracker.stalled()
-    expect(tracker.snapshot()).toMatchObject({ phase: ESyncPhase.stalled, consecutiveFailures: 3 })
-  })
-
-  test('a signal belongs to the oldest attempt in flight and survives a clean settle of another one', () => {
-    const { tracker } = fixture()
-    const scheduled = tracker.attemptStarted()
-    const manual = tracker.attemptStarted()
-
-    tracker.signalled({ code: 'RESET_REQUIRED', message: 'sync is blocked' })
-    tracker.attemptSettled(manual, null)
-    expect(tracker.snapshot().lastError?.code).toBe('RESET_REQUIRED')
-
-    tracker.attemptSettled(scheduled, null)
-    expect(tracker.snapshot().lastError?.code).toBe('RESET_REQUIRED')
-
-    tracker.attemptSettled(tracker.attemptStarted(), null)
-    expect(tracker.snapshot().lastError).toBeNull()
-  })
-
-  test('a settle for an attempt that already settled changes nothing', () => {
-    const { tracker } = fixture()
-    const attempt = tracker.attemptStarted()
-
-    tracker.attemptSettled(attempt, null)
-    tracker.attemptSettled(attempt, new Error('late'))
-
-    expect(tracker.snapshot()).toMatchObject({ consecutiveFailures: 0, lastError: null })
-  })
+const snapshotOf = (model: THealthModel): ISyncHealth => ({
+  phase: phaseOf(model),
+  consecutiveFailures: model.streak,
+  nextAttemptAt: null,
+  attemptStartedAt: model.attempts[0]?.at ?? null,
+  lastSuccessAt: model.lastSuccessAt,
+  lastError: model.lastError,
+  softBlockReason: model.softBlockReason,
 })
 
-// MARK: - Soft-block reason
+const applyHealth = (model: THealthModel, input: THealthInput): void => {
+  model.now += 1
 
-/**
- * Why sync is soft-blocked until `reset()`. The engine names it on the
- * `RESET_REQUIRED` that latches the block and in the checkpoint a store opens
- * with, so the tracker holds it beside the loop state: a banner reading health
- * alone can tell a schema reset from a change of signed-in account.
- */
-describe('sync health: soft-block reason', () => {
-  test.each(['reset_required', 'identity_changed'] as const)('the snapshot carries %s once it is recorded', (reason) => {
-    const { tracker } = fixture()
+  if (input.kind === 'start') {
+    model.attempts.push({ id: model.nextId, at: model.now, stalled: false, signalled: false })
+    model.nextId += 1
+    model.notices += 1
 
-    tracker.softBlockChanged(reason)
+    return
+  }
+  if (input.kind === 'settle') {
+    const index = model.attempts.findIndex((attempt) => attempt.id === input.id)
 
-    expect(tracker.snapshot().softBlockReason).toBe(reason)
-  })
+    if (index < 0) {
+      return
+    }
+    const [settled] = model.attempts.splice(index, 1)
 
-  test('clearing the reason returns the snapshot to null', () => {
-    const { tracker } = fixture()
+    if (settled === undefined) {
+      return
+    }
+    if (input.ok) {
+      model.lastSuccessAt = model.now
+      model.streak = 0
 
-    tracker.softBlockChanged('identity_changed')
-    tracker.softBlockChanged(null)
+      if (!settled.signalled && !model.attempts.some((attempt) => attempt.signalled)) {
+        model.lastError = null
+      }
+    } else {
+      model.streak += 1
+      model.lastError = { code: input.code, message: input.code ?? 'failed', at: model.now }
+    }
+    model.notices += 1
 
-    expect(tracker.snapshot().softBlockReason).toBeNull()
-  })
+    return
+  }
+  if (input.kind === 'stall') {
+    const oldest = model.attempts[0]
 
-  test('a change notifies subscribers, and an unchanged reason does not', () => {
-    const { tracker } = fixture()
-    const seen: Array<ISyncHealth['softBlockReason']> = []
+    if (oldest === undefined || oldest.stalled) {
+      return
+    }
+    oldest.stalled = true
+    model.streak += 1
+    model.notices += 1
 
-    tracker.subscribe((health) => seen.push(health.softBlockReason))
+    return
+  }
+  if (input.kind === 'wake') {
+    model.streak = 0
+    model.notices += 1
 
-    tracker.softBlockChanged('reset_required')
-    tracker.softBlockChanged('reset_required')
-    tracker.softBlockChanged(null)
-    tracker.softBlockChanged(null)
+    return
+  }
+  if (input.kind === 'signal') {
+    const oldest = model.attempts[0]
 
-    expect(seen).toEqual(['reset_required', null])
-  })
+    if (oldest !== undefined) {
+      oldest.signalled = true
+    }
+    model.lastError = { code: 'RESET_REQUIRED', message: 'blocked', at: model.now }
+    model.notices += 1
 
-  test('a clean attempt leaves the reason in place: only a reset clears it', () => {
-    const { tracker } = fixture()
+    return
+  }
+  if (input.kind === 'block') {
+    if (model.softBlockReason === input.reason) {
+      return
+    }
+    model.softBlockReason = input.reason
+    model.notices += 1
 
-    tracker.softBlockChanged('reset_required')
-    tracker.attemptSettled(tracker.attemptStarted(), null)
-    tracker.attemptSettled(tracker.attemptStarted(), null)
+    return
+  }
+  model.online = input.online
+  model.notices += 1
+}
 
-    expect(tracker.snapshot().softBlockReason).toBe('reset_required')
+describe('sync health: generated sequences', () => {
+  test('any sequence of tracker inputs yields the snapshot and the notifications of a small model', () => {
+    const input = fc.oneof(
+      fc.constant<THealthInput>({ kind: 'start' }),
+      fc.record({
+        kind: fc.constant<'settle'>('settle'),
+        id: fc.integer({ min: 1, max: 10 }),
+        ok: fc.boolean(),
+        code: fc.constantFrom<string | null>('AUTH_SESSION_TIMEOUT', null),
+      }),
+      fc.constant<THealthInput>({ kind: 'stall' }),
+      fc.constant<THealthInput>({ kind: 'wake' }),
+      fc.constant<THealthInput>({ kind: 'signal' }),
+      fc.constantFrom<THealthInput>(
+        { kind: 'block', reason: 'reset_required' },
+        { kind: 'block', reason: 'identity_changed' },
+        { kind: 'block', reason: null },
+      ),
+      fc.constantFrom<THealthInput>({ kind: 'online', online: false }, { kind: 'online', online: true }),
+    )
+
+    fc.assert(
+      fc.property(fc.array(input, { minLength: 1, maxLength: 40 }), (inputs) => {
+        let nowMs = 1_000
+        let online = true
+        const tracker = createSyncHealthTracker({ now: () => nowMs, isOnline: () => online })
+        const seen: ISyncHealth[] = []
+        const issued: number[] = []
+        const model: THealthModel = {
+          now: 1_000,
+          online: true,
+          nextId: 1,
+          attempts: [],
+          streak: 0,
+          lastSuccessAt: null,
+          lastError: null,
+          softBlockReason: null,
+          notices: 0,
+        }
+
+        tracker.subscribe((health) => seen.push(health))
+
+        for (const step of inputs) {
+          nowMs += 1
+          online = step.kind === 'online' ? step.online : online
+
+          if (step.kind === 'start') {
+            issued.push(tracker.attemptStarted())
+          } else if (step.kind === 'settle') {
+            const error = step.ok ? null : Object.assign(new Error(step.code ?? 'failed'), step.code === null ? {} : { code: step.code })
+
+            tracker.attemptSettled(step.id, error)
+          } else if (step.kind === 'stall') {
+            tracker.stalled()
+          } else if (step.kind === 'wake') {
+            tracker.woken()
+          } else if (step.kind === 'signal') {
+            tracker.signalled({ code: 'RESET_REQUIRED', message: 'blocked' })
+          } else if (step.kind === 'block') {
+            tracker.softBlockChanged(step.reason)
+          } else {
+            tracker.connectivityChanged()
+          }
+          applyHealth(model, step)
+          const health = tracker.snapshot()
+
+          expect(health).toEqual(snapshotOf(model))
+          expect(seen).toHaveLength(model.notices)
+          expect(issued).toEqual(issued.map((_, index) => index + 1))
+          expect(health.phase === ESyncPhase.backoff).toBe(model.online && model.attempts.length === 0 && model.streak > 0)
+          expect(seen.at(-1)?.phase ?? health.phase).toBe(health.phase)
+        }
+      }),
+      { seed: 14, numRuns: 2_000 },
+    )
   })
 })

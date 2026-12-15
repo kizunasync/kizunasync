@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { IProtocolRemote, TColumnValues, TPullRequest, TPullResponse, TPushRequest, TPushResponse } from '@kizunasync/core'
+import { createRequestSignal, type IProtocolRemote, type TColumnValues, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 
 // MARK: - Kizuna RPC remote
@@ -130,23 +130,20 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
 
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
 
-  // Runs one RPC under a hard deadline. supabase-js has no timeout of its own, so without the AbortController a half-open socket keeps the scheduler's in-flight slot until the OS gives up. AbortController + setTimeout rather than AbortSignal.timeout: React Native/Hermes lacks the latter.
+  // Runs one RPC under a hard deadline. supabase-js has no timeout of its own, so without an abort a half-open socket keeps the scheduler's in-flight slot until the OS gives up.
   const callRpc = async (prefix: string, build: () => TRpcBuilder): Promise<unknown> => {
     if (timeoutMs <= 0) {
       return unwrap(prefix, await build())
     }
-    const controller = new AbortController()
-    const timer = setTimeout(() => {
-      controller.abort()
-    }, timeoutMs)
+    const request = createRequestSignal({ timeoutMs })
 
     try {
-      return unwrap(prefix, await build().abortSignal(controller.signal))
+      return unwrap(prefix, await build().abortSignal(request.signal))
     } catch (cause) {
       // An abort surfaces either as a rejection or as a PostgREST error object, depending on the fetch implementation; the signal settles both.
-      throw controller.signal.aborted ? deadlineError(prefix, timeoutMs) : cause
+      throw request.timedOut() ? deadlineError(prefix, timeoutMs) : cause
     } finally {
-      clearTimeout(timer)
+      request.release()
     }
   }
 

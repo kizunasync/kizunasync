@@ -37,6 +37,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed `arrayUnion` dropping repeated members an array already held.
 - Refused a push whose `hlc` stamp could never be compared.
 - Told the other tabs that the leading tab closed in Firefox, so one takes over at once.
+- Started a sync within a quarter of a second of a wake that arrived while an attempt was failing.
+- Sent a bucket set right after a refused one.
+- Refused a poll interval no timer can hold, and honoured request deadlines above 24 days.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
