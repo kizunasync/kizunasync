@@ -242,7 +242,7 @@ House rules below **narrow** those sources for Kizuna (never a rival style guide
 - Unit tests live in the same file (`#[cfg(test)] mod tests`) or next to the module as `foo/tests.rs` when large.
 - Integration tests for a crate live in that crate’s `tests/suite/`, one program with one module per subject, so the crate links once. A suite that CI runs on its own (`postgres` in the CLI) or that respawns its own program (`crash_recovery` in `kizunasync-db`) keeps its own target.
 - Prefer deterministic tests: inject clocks/IDs (the same rule the conformance harness follows). No wall-clock flakiness.
-- Property / proptest tests are welcome for codecs and pure evaluators; golden corpus tests remain the wire oracle (see the protocol oracle).
+- State a rule that holds for every input as a property (`proptest` in Rust, `fast-check` in TypeScript), and cover each fixed defect with one when its inputs can be generated. `.cargo/config.toml` gives every Rust property the same seed; a TypeScript property names its own `seed`. Golden corpus tests remain the wire oracle (see the protocol oracle).
 
 ### What we deliberately do not follow
 
