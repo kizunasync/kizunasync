@@ -14,7 +14,8 @@
 
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { createAttachmentQueue, DEFAULT_ATTACHMENT_ATTEMPTS, type IAttachmentQueue } from './attachment-queue'
+import { createAttachmentQueue, DEFAULT_ATTACHMENT_ATTEMPTS, type IAttachmentClient, type IAttachmentQueue } from './attachment-queue'
+import { createMemoryFileStore, createMemoryTransfer, type IMemoryTransfer } from '../fakes/attachments'
 import { sha256Hex } from '../util/sha256'
 import { createSignedUrlDownload } from '../util/signed-url-download'
 import { ETransferError, type ITransfer } from '../ports/transfer'
@@ -261,110 +262,96 @@ const writeRowsOf = (store: ITestAttachmentStore): ((mutation: TLocalMutation) =
   store.putRow(mutation.table, mutation.pk, { ...row, ...mutation.columns })
 }
 
-const toArrayBuffer = (u8: Uint8Array): ArrayBuffer => {
-  const buffer = new ArrayBuffer(u8.byteLength)
+type TSources = Record<string, { bytes: Uint8Array; contentType: string | null }>
 
-  new Uint8Array(buffer).set(u8)
-
-  return buffer
-}
-
-const makeFileStore = (
-  sources: Record<string, { bytes: Uint8Array; contentType: string | null }>,
-): { fs: IFileStore; files: Map<string, Uint8Array> } => {
-  const files = new Map<string, Uint8Array>()
-  const fs: IFileStore = {
-    capabilities: { atomicRename: true, streams: true, quota: false, contentUris: true },
-    writeAtomic: async (path, data) => {
-      files.set(path, new Uint8Array(data))
-    },
-    read: async (path) => toArrayBuffer(files.get(path)!),
-    readRange: async (path, offset, length) =>
-      toArrayBuffer(files.get(path)!.subarray(offset, offset + length)),
-    exists: async (path) => files.has(path),
-    stat: async (path) => {
-      const bytes = files.get(path)
-
-      return bytes === undefined ? null : { size: bytes.length, modifiedAt: 0 }
-    },
-    delete: async (path) => {
-      files.delete(path)
-    },
-    list: async (prefix) => [...files.keys()].filter((key) => key.startsWith(prefix)),
-    sha256: async (path) => sha256Hex(files.get(path)!),
-    importFromUri: async (uri) => {
+const makeFileStore = (sources: TSources): { fs: IFileStore; files: Map<string, Uint8Array> } => {
+  const { fileStore, files } = createMemoryFileStore({
+    imports: (uri) => {
       const source = sources[uri]
 
       if (source === undefined) {
         throw new Error(`no source registered for ${uri}`)
       }
-      const sha = sha256Hex(source.bytes)
-      const path = `sandbox/${sha}`
-
-      files.set(path, source.bytes)
-
-      return { path, sha256: sha, size: source.bytes.length, contentType: source.contentType }
+      return source
     },
-    toUri: async (path) => `mem://${path}`,
-  }
+  })
 
-  return { fs, files }
+  return { fs: fileStore, files }
 }
 
-type TFakeTransfer = ITransfer & {
-  objects: Map<string, Uint8Array>
-  meta: Map<string, { sha256: string }>
-}
+type TFakeTransfer = IMemoryTransfer
 
-const makeTransfer = (files: Map<string, Uint8Array>): TFakeTransfer => {
-  const objects = new Map<string, Uint8Array>()
-  const meta = new Map<string, { sha256: string }>()
-  const key = (bucket: string, path: string): string => `${bucket}/${path}`
+const makeTransfer = (files: Map<string, Uint8Array>): TFakeTransfer =>
+  createMemoryTransfer(files, {
+    missing: () => Object.assign(new Error('not yet available'), { code: ETransferError.notYetAvailable }),
+    verifiesDigest: true,
+  })
 
-  return {
-    objects,
-    meta,
-    createUpload: async (localPath, target) => {
-      objects.set(key(target.bucket, target.path), files.get(localPath)!)
-
-      return {
-        resumable: false,
-        fingerprint: '',
-        progress: (async function* () {
-          yield 100
-        })(),
-        done: Promise.resolve(),
-        abort: async () => undefined,
-      }
-    },
-    download: async (target, toLocalPath, options) => {
-      const bytes = objects.get(key(target.bucket, target.path))
-
-      if (bytes === undefined) {
-        throw Object.assign(new Error('not yet available'), { code: ETransferError.notYetAvailable })
-      }
-      if (options?.sha256 !== undefined && sha256Hex(bytes) !== options.sha256) {
-        throw new Error('sha256 mismatch')
-      }
-      files.set(toLocalPath, bytes)
-    },
-    confirm: async (target, m) => {
-      meta.set(target.path, { sha256: m.sha256 })
-    },
-    metadata: async (target) => meta.get(target.path) ?? null,
-    remove: async (target) => {
-      objects.delete(key(target.bucket, target.path))
-    },
-  }
-}
-
-const setup = (
-  sources: Record<string, { bytes: Uint8Array; contentType: string | null }>,
-  makeApply: (store: ITestAttachmentStore) => (mutation: TLocalMutation) => Promise<void> = writeRowsOf,
-) => {
+/** One store, sandbox and transfer; the queue is still built by the test. */
+const freshPorts = (sources: TSources = {}): { store: ITestAttachmentStore; fs: IFileStore; files: Map<string, Uint8Array>; transfer: TFakeTransfer } => {
   const store = freshStore()
   const { fs, files } = makeFileStore(sources)
   const transfer = makeTransfer(files)
+
+  return { store, fs, files, transfer }
+}
+
+/** Queues one peer download and returns its reference; `overrides` replaces any field of the entry. */
+const enqueuePeerDownload = async (store: ITestAttachmentStore, overrides?: Partial<Parameters<ITestAttachmentStore['enqueueAttachment']>[0]>): Promise<string> => {
+  const entry = {
+    ref: 'owner-2/p9/up-9.png',
+    uploadId: 'up-9',
+    table: 'todos',
+    pk: 'p9',
+    column: 'image_path',
+    bucket: 'todos',
+    owner: 'owner-2',
+    direction: 'download' as const,
+    state: EAttachmentState.queued,
+    createdAt: 'T',
+    ...overrides,
+  }
+
+  await store.enqueueAttachment(entry)
+
+  return entry.ref
+}
+
+const importPicked = (queue: IAttachmentClient, pk = 'p1'): ReturnType<IAttachmentClient['fromFile']> =>
+  queue.fromFile({ table: 'todos', column: 'image_path', pk, uri: 'pick://a' })
+
+const deferred = (): { promise: Promise<void>; resolve: () => void } => {
+  let resolve: () => void = () => undefined
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+
+  return { promise, resolve }
+}
+
+/** Holds every download until released, then runs the original. */
+const holdDownloads = (transfer: TFakeTransfer): { downloads: () => number; entered: Promise<void>; release: () => void } => {
+  let count = 0
+  const entered = deferred()
+  const release = deferred()
+  const original = transfer.download.bind(transfer)
+
+  transfer.download = async (target, path, options) => {
+    count += 1
+    entered.resolve()
+    await release.promise
+
+    return original(target, path, options)
+  }
+
+  return { downloads: () => count, entered: entered.promise, release: release.resolve }
+}
+
+const setup = (
+  sources: TSources,
+  makeApply: (store: ITestAttachmentStore) => (mutation: TLocalMutation) => Promise<void> = writeRowsOf,
+) => {
+  const { store, fs, files, transfer } = freshPorts(sources)
   let counter = 0
   const queue = createAttachmentQueue({
     store,
@@ -392,7 +379,7 @@ describe('attachment queue', () => {
 
     store.putRow('todos', PK, { user_id: OWNER, title: 'x' })
 
-    const result = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const result = await importPicked(queue, PK)
 
     expect(result.ref).toBe(`${OWNER}/${PK}/up-1.png`)
     expect(result.sha256).toBe(sha256Hex(PNG.bytes))
@@ -414,7 +401,7 @@ describe('attachment queue', () => {
     const { store, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     // A later local write cleared the column before the drive ran.
     store.putRow('todos', PK, { user_id: OWNER })
@@ -436,7 +423,7 @@ describe('attachment queue', () => {
     const { store, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     // The delete may still be this device's own queued write: only the kernel's pull or verdict decides the object is garbage.
     store.deleteRow('todos', PK)
@@ -452,7 +439,7 @@ describe('attachment queue', () => {
     const { store, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     store.putRow('todos', PK, { user_id: OWNER, image_path: `${OWNER}/${PK}/older.png` })
 
@@ -469,7 +456,7 @@ describe('attachment queue', () => {
     store.putRow('todos', 'p1', { user_id: OWNER })
 
     for (const pk of [PK, 'p1']) {
-      const refused = await queue.fromFile({ table: 'todos', column: 'image_path', pk, uri: 'pick://a' }).then(
+      const refused = await importPicked(queue, pk).then(
         () => null,
         (error: unknown) => error,
       )
@@ -489,7 +476,7 @@ describe('attachment queue', () => {
     })
 
     store.putRow('todos', PK, { user_id: OWNER, title: 'x' })
-    const result = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const result = await importPicked(queue, PK)
 
     expect(result).toEqual({
       ref: `${OWNER}/${PK}/up-1.png`,
@@ -514,7 +501,7 @@ describe('attachment queue', () => {
       removed.push(target.path)
     }
     store.putRow('todos', PK, { user_id: OWNER })
-    const failure = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' }).then(
+    const failure = await importPicked(queue, PK).then(
       () => null,
       (error: unknown) => error,
     )
@@ -536,7 +523,7 @@ describe('attachment queue', () => {
     const { store, files, queue } = setup({ 'pick://a': PNG }, () => async (mutation) => {
       applied.push(mutation)
     })
-    const refused = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' }).then(
+    const refused = await importPicked(queue, PK).then(
       () => null,
       (error: unknown) => error,
     )
@@ -552,7 +539,7 @@ describe('attachment queue', () => {
     const { store, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER, image_path: '' })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     await queue.drive()
     expect(transfer.objects.has(`todos/${ref}`)).toBe(true)
@@ -568,7 +555,7 @@ describe('attachment queue', () => {
     const { store, fs, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     // Simulate a crash mid-upload: claimed (in_flight=1) but the process died before finishing, never released back to a retryable state.
     await store.claimAttachment(ref, 'uploading', 'T')
@@ -591,7 +578,7 @@ describe('attachment queue', () => {
     const { store, transfer, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
     await queue.drive()
     expect(transfer.objects.has(`todos/${ref}`)).toBe(true)
@@ -624,7 +611,7 @@ describe('attachment queue', () => {
 
     store.putRow('todos', PK, { user_id: OWNER })
     store.putRow('todos', PK_2, { user_id: OWNER })
-    const a = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const a = await importPicked(queue, PK)
     const b = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK_2, uri: 'pick://b' })
 
     expect(a.localUri).toBe(b.localUri) // identical bytes ⇒ same content-addressed sandbox path
@@ -651,18 +638,7 @@ describe('attachment queue', () => {
     transfer.objects.set(`todos/${ref}`, PNG.bytes)
     transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
     // The pull-apply scheduled a download entry for it.
-    await store.enqueueAttachment({
-      ref,
-      uploadId: 'up-9',
-      table: 'todos',
-      pk: 'p9',
-      column: 'image_path',
-      bucket: 'todos',
-      owner: 'owner-2',
-      direction: 'download',
-      state: EAttachmentState.queued,
-      createdAt: 'T',
-    })
+    await enqueuePeerDownload(store)
 
     const uri = await queue.resolveDownload(ref)
     const expectedSha = sha256Hex(PNG.bytes)
@@ -683,18 +659,7 @@ describe('attachment queue', () => {
 
     // The confirm row names the hash, but the object is not on Storage yet.
     transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
-    await store.enqueueAttachment({
-      ref,
-      uploadId: 'up-9',
-      table: 'todos',
-      pk: 'p9',
-      column: 'image_path',
-      bucket: 'todos',
-      owner: 'owner-2',
-      direction: 'download',
-      state: EAttachmentState.queued,
-      createdAt: 'T',
-    })
+    await enqueuePeerDownload(store)
     expect(await queue.resolveDownload(ref)).toBeNull()
     expect((await store.getAttachment(ref))?.state).toBe('queued') // still pending, not failed
     expect(await queue.getStatus(ref)).toMatchObject({ errorCode: EEngineErrorCode.ATTACHMENT_NOT_YET_AVAILABLE })
@@ -718,10 +683,7 @@ describe('attachment queue', () => {
 
         return download(target, toLocalPath, options)
       }
-      await store.enqueueAttachment({
-        ref, uploadId: 'up-9', table: 'todos', pk: 'p9', column: 'image_path',
-        bucket: 'todos', owner: 'owner-2', direction: 'download', state: EAttachmentState.queued, createdAt: 'T',
-      })
+      await enqueuePeerDownload(store)
 
       expect(await queue.resolveDownload(ref)).toBeNull()
       expect(downloads).toBe(0)
@@ -743,10 +705,7 @@ describe('attachment queue', () => {
 
     transfer.objects.set(`todos/${ref}`, PNG.bytes)
     transfer.meta.set(ref, { sha256: sha })
-    await store.enqueueAttachment({
-      ref, uploadId: 'evil', table: 'todos', pk: 'p9', column: 'image_path',
-      bucket: 'todos', owner: 'owner-2', direction: 'download', state: EAttachmentState.queued, createdAt: 'T',
-    })
+    await enqueuePeerDownload(store, { ref, uploadId: 'evil' })
 
     expect(await queue.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
     expect([...files.keys()]).toEqual([`downloads/${sha}`])
@@ -758,10 +717,7 @@ describe('attachment queue', () => {
 
     transfer.objects.set(`todos/${ref}`, PNG.bytes)
     transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
-    await store.enqueueAttachment({
-      ref, uploadId: 'up-9', table: 'todos', pk: 'p9', column: 'image_path',
-      bucket: 'todos', owner: 'owner-2', direction: 'download', state: EAttachmentState.queued, createdAt: 'T',
-    })
+    await enqueuePeerDownload(store)
     await queue.drive()
     expect((await store.getAttachment(ref))?.state).toBe('queued') // sync didn't fetch it
   })
@@ -770,7 +726,7 @@ describe('attachment queue', () => {
     const { store, queue } = setup({ 'pick://a': PNG })
 
     store.putRow('todos', PK, { user_id: OWNER })
-    const { ref } = await queue.fromFile({ table: 'todos', column: 'image_path', pk: PK, uri: 'pick://a' })
+    const { ref } = await importPicked(queue, PK)
 
 
     const states: string[] = []
@@ -889,12 +845,7 @@ const setupResumable = (
 /** A row, then fromFile, which writes the ref into the row column. */
 const enqueueApplied = async (store: ITestAttachmentStore, queue: IAttachmentQueue): Promise<string> => {
   store.putRow('todos', PK, { user_id: OWNER })
-  const { ref } = await queue.fromFile({
-    table: 'todos',
-    column: 'image_path',
-    pk: PK,
-    uri: 'pick://a',
-  })
+  const { ref } = await importPicked(queue, PK)
 
   return ref
 }
@@ -1118,10 +1069,7 @@ describe('attachment budget and controls', () => {
     const download = 'owner-2/p9/up-9.png'
 
     transfer.meta.set(download, { sha256: sha256Hex(PNG.bytes) })
-    await store.enqueueAttachment({
-      ref: download, uploadId: 'up-9', table: 'todos', pk: 'p9', column: 'image_path',
-      bucket: 'todos', owner: 'owner-2', direction: 'download', state: EAttachmentState.queued, createdAt: 'T',
-    })
+    await enqueuePeerDownload(store, { ref: download })
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await queue.drive()
@@ -1152,18 +1100,7 @@ describe('attachment budget and controls', () => {
     const ref = 'owner-2/p9/up-9.png'
 
     transfer.meta.set(ref, { sha256: sha256Hex(PNG.bytes) })
-    await store.enqueueAttachment({
-      ref,
-      uploadId: 'up-9',
-      table: 'todos',
-      pk: 'p9',
-      column: 'image_path',
-      bucket: 'todos',
-      owner: 'owner-2',
-      direction: 'download',
-      state: EAttachmentState.queued,
-      createdAt: 'T',
-    })
+    await enqueuePeerDownload(store)
 
     expect(await queue.resolveDownload(ref)).toBeNull()
     expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.queued, attempts: 1 })
@@ -1230,12 +1167,7 @@ describe('attachment budget and controls', () => {
     const sandboxPath = (await store.getAttachment(ref))!.localPath!
 
     store.putRow('todos', PK_2, { user_id: OWNER })
-    const twin = await queue.fromFile({
-      table: 'todos',
-      column: 'image_path',
-      pk: PK_2,
-      uri: 'pick://a',
-    })
+    const twin = await importPicked(queue, PK_2)
 
     expect(twin.ref).not.toBe(ref)
 
@@ -1281,17 +1213,6 @@ const makeRefusingTransfer = (status: number) => (files: Map<string, Uint8Array>
       throw refusal()
     },
   }
-}
-
-const enqueuePeerDownload = async (store: ITestAttachmentStore): Promise<string> => {
-  const ref = 'owner-2/p9/up-9.png'
-
-  await store.enqueueAttachment({
-    ref, uploadId: 'up-9', table: 'todos', pk: 'p9', column: 'image_path',
-    bucket: 'todos', owner: 'owner-2', direction: 'download', state: EAttachmentState.queued, createdAt: 'T',
-  })
-
-  return ref
 }
 
 describe('versioned attachment downloads', () => {
@@ -1629,10 +1550,7 @@ describe('attachment failures and the vacuum rule', () => {
     const { store, queue } = setupWith(makeTransfer)
     const ref = `${OWNER}/${PK}/gone.png`
 
-    await store.enqueueAttachment({
-      ref, uploadId: 'gone', table: 'todos', pk: PK, column: 'image_path',
-      bucket: 'todos', owner: OWNER, direction: 'upload', state: EAttachmentState.queued, createdAt: 'T',
-    })
+    await enqueuePeerDownload(store, { ref, uploadId: 'gone', pk: PK, owner: OWNER, direction: 'upload' })
     store.putRow('todos', PK, { user_id: OWNER, image_path: ref })
 
     await queue.drive()
@@ -1724,15 +1642,6 @@ describe('attachment failures and the vacuum rule', () => {
 
 // MARK: - Session scope and atomic repair
 
-const deferred = (): { promise: Promise<void>; resolve: () => void } => {
-  let resolve: () => void = () => undefined
-  const promise = new Promise<void>((done) => {
-    resolve = done
-  })
-
-  return { promise, resolve }
-}
-
 type TSessionGate = {
   generation: symbol | null
   online: boolean
@@ -1787,20 +1696,7 @@ const seedQueuedDownload = async (
 
   transfer.objects.set(`todos/${ref}`, PNG.bytes)
   transfer.meta.set(ref, { sha256: sha })
-  await store.enqueueAttachment({
-    ref,
-    uploadId: 'up-9',
-    table: 'todos',
-    pk: 'p9',
-    column: 'image_path',
-    bucket: 'todos',
-    owner: 'owner-2',
-    sha256: sha,
-    localPath: 'sandbox/missing',
-    direction: 'download',
-    state: EAttachmentState.queued,
-    createdAt: 'T',
-  })
+  await enqueuePeerDownload(store, { ref, sha256: sha, localPath: 'sandbox/missing' })
 
   return sha
 }
@@ -1814,19 +1710,15 @@ const seedSyncedMissing = async (
 
   transfer.objects.set(`todos/${ref}`, PNG.bytes)
   transfer.meta.set(ref, { sha256: sha })
-  await store.enqueueAttachment({
+  await enqueuePeerDownload(store, {
     ref,
     uploadId: 'up-synced',
-    table: 'todos',
     pk: PK,
-    column: 'image_path',
-    bucket: 'todos',
     owner: OWNER,
     sha256: sha,
     localPath: `sandbox/${sha}`,
     direction: 'upload',
     state: EAttachmentState.synced,
-    createdAt: 'T',
   })
   await store.updateAttachment(
     ref,
@@ -1845,34 +1737,21 @@ const seedSyncedMissing = async (
 
 describe('attachment downloads stay inside the storage session', () => {
   test('one session shares a pending download, and the next session does not receive its URI', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { session, queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
     const uri = `mem://downloads/${sha}`
-    let downloads = 0
-    const original = transfer.download.bind(transfer)
-    const entered = deferred()
-    const release = deferred()
-
-    transfer.download = async (target, path, options) => {
-      downloads += 1
-      entered.resolve()
-      await release.promise
-
-      return original(target, path, options)
-    }
+    const held = holdDownloads(transfer)
     const first = queue.resolveDownload(ref)
     const shared = queue.resolveDownload(ref)
 
-    await entered.promise
-    expect(downloads).toBe(1)
+    await held.entered
+    expect(held.downloads()).toBe(1)
     session.generation = Symbol()
     const during = queue.resolveDownload(ref)
 
-    release.resolve()
+    held.release()
     expect(await first).toBeNull()
     expect(await shared).toBeNull()
     expect(await during).toBeNull()
@@ -1884,7 +1763,7 @@ describe('attachment downloads stay inside the storage session', () => {
       localPath: 'sandbox/missing',
     })
     expect(await queue.resolveDownload(ref)).toBe(uri)
-    expect(downloads).toBe(2)
+    expect(held.downloads()).toBe(2)
     expect(await store.getAttachment(ref)).toMatchObject({
       state: EAttachmentState.synced,
       localPath: `downloads/${sha}`,
@@ -1894,31 +1773,18 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('signing out drops the open download without charging, and the next sign-in can fetch', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { session, queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
-    const original = transfer.download.bind(transfer)
-    const entered = deferred()
-    const release = deferred()
-    let downloads = 0
-
-    transfer.download = async (target, path, options) => {
-      downloads += 1
-      entered.resolve()
-      await release.promise
-
-      return original(target, path, options)
-    }
+    const held = holdDownloads(transfer)
     const first = queue.resolveDownload(ref)
 
-    await entered.promise
+    await held.entered
     session.generation = null
     const during = queue.resolveDownload(ref)
 
-    release.resolve()
+    held.release()
     expect(await first).toBeNull()
     expect(await during).toBeNull()
     expect(await store.getAttachment(ref)).toMatchObject({
@@ -1927,17 +1793,15 @@ describe('attachment downloads stay inside the storage session', () => {
       attempts: 0,
     })
     expect(await queue.resolveDownload(ref)).toBeNull()
-    expect(downloads).toBe(1)
+    expect(held.downloads()).toBe(1)
     session.generation = Symbol()
     expect(await queue.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
-    expect(downloads).toBe(2)
+    expect(held.downloads()).toBe(2)
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
   })
 
   test('legacy browser uploads remain available to a different replica during repair', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const queue = queueOver(store, transfer, fs, { replica: 'browser' })
     const ref = 'owner-2/p9/cached.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
@@ -1976,9 +1840,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a reset in another tab waits for the import before it wipes the last reference', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({ 'pick://a': PNG })
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts({ 'pick://a': PNG })
     const first = queueOver(store, transfer, fs, { replica: 'shared' })
     const second = queueOver(store, transfer, fs, { replica: 'shared' })
     const put = store.enqueueAttachment
@@ -2037,9 +1899,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('an acknowledged download releases the old file even when sign-out suppresses its URI', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue, session } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/late.png'
     const update = store.updateAttachment
@@ -2058,9 +1918,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('reset before a delayed publication releases the unclaimed scoped file', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const queue = queueOver(store, transfer, fs, { replica: 'follower' })
     const ref = 'owner-2/p9/reset.png'
     const update = store.updateAttachment
@@ -2076,9 +1934,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('an old-path count failure does not hide a verified replacement and vacuum retries it', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const queue = queueOver(store, transfer, fs)
     const ref = 'owner-2/p9/new.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
@@ -2113,9 +1969,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a queued download retains its old shared path for offline replicas after replacement', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const queue = queueOver(store, transfer, fs, { replica: 'browser' })
     const ref = 'owner-2/p9/cached.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
@@ -2151,9 +2005,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a failed repair releases its detached cache even when signing fails', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/cached.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
@@ -2173,9 +2025,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('reset includes a deletion waiting on a publisher in another queue', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const first = trackSession(store, transfer, fs)
     const second = trackSession(store, transfer, fs)
     const cached = 'owner-2/p9/cached.png'
@@ -2210,9 +2060,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('vacuum preserves a peer reference revived while its file was busy', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue } = trackSession(store, transfer, fs)
     const cached = 'owner-2/p9/cached.png'
     const ref = 'owner-2/p9/downloading.png'
@@ -2266,9 +2114,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('reset waits for the outstanding publisher before acknowledging the last shared file', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue, session } = trackSession(store, transfer, fs)
     const cached = 'owner-2/p9/cached.png'
     const ref = 'owner-2/p9/active.png'
@@ -2301,9 +2147,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('cancelling during metadata in one queue keeps another queue’s verified bytes', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const first = trackSession(store, transfer, fs)
     const second = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/download.png'
@@ -2340,9 +2184,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a failed download cannot erase another publisher of the same digest', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const other = 'owner-2/p9/other.png'
@@ -2379,9 +2221,7 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('discarding a signed-out download preserves bytes shared with another row', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { session, queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
@@ -2401,29 +2241,17 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a settled download does not erase the next session pending resolution', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { session, queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const sha = await seedQueuedDownload(store, transfer, ref)
     const uri = `mem://downloads/${sha}`
-    const originalDownload = transfer.download.bind(transfer)
+    const held = holdDownloads(transfer)
     const read = store.getAttachment
-    const downloadEntered = deferred()
-    const releaseDownload = deferred()
     const readEntered = deferred()
     const releaseRead = deferred()
     let blockRead = false
-    let downloads = 0
 
-    transfer.download = async (target, path, options) => {
-      downloads += 1
-      downloadEntered.resolve()
-      await releaseDownload.promise
-
-      return originalDownload(target, path, options)
-    }
     store.getAttachment = async (path) => {
       if (blockRead) {
         blockRead = false
@@ -2435,13 +2263,13 @@ describe('attachment downloads stay inside the storage session', () => {
     }
     const first = queue.resolveDownload(ref)
 
-    await downloadEntered.promise
+    await held.entered
     session.generation = Symbol()
     blockRead = true
     const second = queue.resolveDownload(ref)
 
     await readEntered.promise
-    releaseDownload.resolve()
+    held.release()
     expect(await first).toBeNull()
     const third = queue.resolveDownload(ref)
 
@@ -2449,14 +2277,12 @@ describe('attachment downloads stay inside the storage session', () => {
     releaseRead.resolve()
     expect(await second).toBe(uri)
     expect(await third).toBe(uri)
-    expect(downloads).toBe(2)
+    expect(held.downloads()).toBe(2)
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
   })
 
   test('the same session reads a cached file while offline, and another session does not', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { session, queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
     const sha = sha256Hex(PNG.bytes)
@@ -2466,20 +2292,7 @@ describe('attachment downloads stay inside the storage session', () => {
     transfer.download = async () => {
       downloads += 1
     }
-    await store.enqueueAttachment({
-      ref,
-      uploadId: 'up-9',
-      table: 'todos',
-      pk: 'p9',
-      column: 'image_path',
-      bucket: 'todos',
-      owner: 'owner-2',
-      sha256: sha,
-      localPath: `sandbox/${sha}`,
-      direction: 'download',
-      state: EAttachmentState.synced,
-      createdAt: 'T',
-    })
+    await enqueuePeerDownload(store, { sha256: sha, localPath: `sandbox/${sha}`, state: EAttachmentState.synced })
     session.online = false
     expect(await queue.resolveDownload(ref)).toBe(`mem://sandbox/${sha}`)
     expect(downloads).toBe(0)
@@ -2498,38 +2311,17 @@ describe('attachment downloads stay inside the storage session', () => {
   })
 
   test('a download that finishes after the row is replaced does not charge the replacement', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const { queue } = trackSession(store, transfer, fs)
     const ref = 'owner-2/p9/up-9.png'
-    const original = transfer.download.bind(transfer)
-    const entered = deferred()
-    const release = deferred()
+    const held = holdDownloads(transfer)
 
     await seedQueuedDownload(store, transfer, ref)
-    transfer.download = async (target, path, options) => {
-      entered.resolve()
-      await release.promise
-
-      return original(target, path, options)
-    }
     const first = queue.resolveDownload(ref)
 
-    await entered.promise
-    await store.enqueueAttachment({
-      ref,
-      uploadId: 'replaced',
-      table: 'todos',
-      pk: 'p9',
-      column: 'image_path',
-      bucket: 'todos',
-      owner: 'owner-2',
-      direction: 'download',
-      state: EAttachmentState.queued,
-      createdAt: 'T2',
-    })
-    release.resolve()
+    await held.entered
+    await enqueuePeerDownload(store, { uploadId: 'replaced', createdAt: 'T2' })
+    held.release()
     expect(await first).toBeNull()
     expect(await store.getAttachment(ref)).toMatchObject({
       uploadId: 'replaced',
@@ -2543,9 +2335,7 @@ describe('attachment downloads stay inside the storage session', () => {
 
 describe('synced attachment repairs are one claim', () => {
   test('two tabs cannot both win a synced repair', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const ref = `${OWNER}/${PK}/up-synced.png`
     const sha = await seedSyncedMissing(store, transfer, ref)
     const left = queueOver(store, transfer, fs)
@@ -2599,28 +2389,15 @@ describe('synced attachment repairs are one claim', () => {
   })
 
   test('a second tab cannot strand a repair the first tab already claimed', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const ref = `${OWNER}/${PK}/up-synced.png`
     const sha = await seedSyncedMissing(store, transfer, ref)
     const left = queueOver(store, transfer, fs)
     const right = queueOver(store, transfer, fs)
-    const original = transfer.download.bind(transfer)
-    const entered = deferred()
-    const release = deferred()
-    let downloads = 0
-
-    transfer.download = async (target, path, options) => {
-      downloads += 1
-      entered.resolve()
-      await release.promise
-
-      return original(target, path, options)
-    }
+    const held = holdDownloads(transfer)
     const first = left.resolveDownload(ref)
 
-    await entered.promise
+    await held.entered
     expect(await store.getAttachment(ref)).toMatchObject({
       state: EAttachmentState.downloading,
       direction: 'download',
@@ -2638,11 +2415,11 @@ describe('synced attachment repairs are one claim', () => {
       inFlight: true,
       attempts: 0,
     })
-    release.resolve()
+    held.release()
     expect(await first).toBe(`mem://downloads/${sha}`)
-    expect(downloads).toBe(1)
+    expect(held.downloads()).toBe(1)
     expect(await right.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
-    expect(downloads).toBe(1)
+    expect(held.downloads()).toBe(1)
     expect(await store.getAttachment(ref)).toMatchObject({
       state: EAttachmentState.synced,
       inFlight: false,
@@ -2652,9 +2429,7 @@ describe('synced attachment repairs are one claim', () => {
   })
 
   test('a failed repair stays retryable, and a stale failure does not strand the other tab', async () => {
-    const store = freshStore()
-    const { fs, files } = makeFileStore({})
-    const transfer = makeTransfer(files)
+    const { store, fs, files, transfer } = freshPorts()
     const ref = `${OWNER}/${PK}/up-synced.png`
     const sha = await seedSyncedMissing(store, transfer, ref)
     const left = queueOver(store, transfer, fs)

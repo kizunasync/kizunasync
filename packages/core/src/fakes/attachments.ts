@@ -10,7 +10,7 @@ const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
   return buffer
 }
 
-export function createMemoryFileStore(options?: { files?: Map<string, Uint8Array>; imports?: (uri: string) => { bytes: Uint8Array; contentType: string } }): { fileStore: IFileStore; files: Map<string, Uint8Array> } {
+export function createMemoryFileStore(options?: { files?: Map<string, Uint8Array>; imports?: (uri: string) => { bytes: Uint8Array; contentType: string | null } }): { fileStore: IFileStore; files: Map<string, Uint8Array> } {
   const files = options?.files ?? new Map<string, Uint8Array>()
   const fileStore: IFileStore = {
     capabilities: { atomicRename: true, streams: true, quota: false, contentUris: true },

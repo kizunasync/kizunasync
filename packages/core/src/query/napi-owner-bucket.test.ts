@@ -13,40 +13,16 @@ import { byOwner, defineConfig } from '../config/config'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
 import { MEMORY_STORE } from '../fakes/memory-store'
+import { createRecordingRemote } from '../fakes/remotes'
 import { createTempDatabase } from '../testing/temp-database'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { IStoreLocator } from '../ports/store-locator'
-import { EVerdictKind, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '../wire/types'
 
 const hasAddon = loadNapiAddon() !== null
 
 const config = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
 })
-
-const EMPTY_PULL: TPullResponse = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
-
-const applyAll = (request: TPushRequest): TPushResponse => ({
-  verdicts: request.batch.mutations.map((mutation) => ({
-    mutation_id: mutation.mutation_id,
-    verdict: EVerdictKind.applied,
-  })),
-})
-
-/** A remote that answers every pull empty, applies every push, and records the pull requests. */
-const recordingRemote = (): IProtocolRemote & { pulls: TPullRequest[] } => {
-  const pulls: TPullRequest[] = []
-
-  return {
-    pulls,
-    pull: async (request) => {
-      pulls.push(request)
-
-      return EMPTY_PULL
-    },
-    push: async (request) => applyAll(request),
-  }
-}
 
 /** An unsigned compact JWS whose payload carries `sub`: the engine decodes the subject and never verifies it. */
 const tokenFor = (subject: string): string =>
@@ -70,7 +46,7 @@ describe.skipIf(!hasAddon)('the owner bucket on the Rust engine', () => {
   }
 
   test('the first token fills the owner bucket, so a pull needs no setBucket', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const kizunasync = start(remote)
 
     await kizunasync.setRemoteAccessToken(tokenFor('user-a'))
@@ -81,13 +57,13 @@ describe.skipIf(!hasAddon)('the owner bucket on the Rust engine', () => {
 
   test('a reopened store pulls under its owner before any token arrives', async () => {
     const database = createTempDatabase()
-    const first = start(recordingRemote(), database.driver)
+    const first = start(createRecordingRemote(), database.driver)
 
     await first.setRemoteAccessToken(tokenFor('user-a'))
     await first.pullOnce()
     first.dispose()
 
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const reopened = start(remote, database.driver)
 
     open.push(() => {
@@ -99,7 +75,7 @@ describe.skipIf(!hasAddon)('the owner bucket on the Rust engine', () => {
   })
 
   test('an insert that omits the owner column reads back with the owner filled in', async () => {
-    const kizunasync = start(recordingRemote())
+    const kizunasync = start(createRecordingRemote())
 
     await kizunasync.setRemoteAccessToken(tokenFor('user-a'))
     await kizunasync.from('items').insert({ id: '00000000-0000-4000-8000-00000000000a', title: 'works on a plane' })
