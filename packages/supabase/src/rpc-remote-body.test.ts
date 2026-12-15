@@ -11,12 +11,11 @@
 import { describe, expect, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { TPullRequest, TPushRequest } from '@kizunasync/core'
+import { EMPTY_PULL } from '@kizunasync/core/fakes'
 import { createRpcRemote } from './rpc-remote'
 
 /** UUID placeholder grammar, kind code c1. */
 const CLIENT_ID = '00000000-0000-4000-8000-c10000000001'
-
-const EMPTY_PULL = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
 const PULL: TPullRequest = { buckets: [], cursor: '0', schema_version: 1 }
 const PUSH: TPushRequest = {

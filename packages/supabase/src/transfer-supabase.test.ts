@@ -15,16 +15,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { EEngineErrorCode, ETransferError, sha256Hex, type IFileStore, type IUploadHandle } from '@kizunasync/core'
+import { EEngineErrorCode, ETransferError, sha256Hex, type IUploadHandle } from '@kizunasync/core'
+import { createMemoryFileStore } from '@kizunasync/core/fakes'
 import { AUTH_SESSION_TIMEOUT } from './session-errors'
+import { createTusServer, failureOf, HANG_GUARD_MS, withFetch } from './test-helpers'
 import { createSupabaseTransfer } from './transfer-supabase'
 import { TUS_CHUNK_SIZE } from './tus-client'
-
-/**
- * Every async TUS test runs under an explicit cap so a termination regression
- * fails loudly instead of hanging the suite.
- */
-const HANG_GUARD_MS = 5_000
 
 type TUploadCall = {
   bucket: string
@@ -32,22 +28,6 @@ type TUploadCall = {
   body: ArrayBuffer
   options: { contentType?: string; upsert?: boolean }
 }
-
-const memoryFileStore = (files: Map<string, Uint8Array>): IFileStore =>
-  ({
-    capabilities: { atomicRename: true, streams: true, quota: false, contentUris: false },
-    read: async (path: string) => {
-      const bytes = files.get(path)
-
-      if (bytes === undefined) {
-        throw new Error(`missing file ${path}`)
-      }
-      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-    },
-    writeAtomic: async (path: string, data: ArrayBuffer) => {
-      files.set(path, new Uint8Array(data))
-    },
-  }) as unknown as IFileStore
 
 /**
  * createRpcRemote's own pattern (rpc-remote.ts): a fake `.rpc()` must answer
@@ -176,7 +156,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
       const uploadCalls: TUploadCall[] = []
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls }),
-        fileStore: memoryFileStore(new Map([['local.bin', bytes]])),
+        fileStore: createMemoryFileStore({ files: new Map([['local.bin', bytes]]) }).fileStore,
         singleShotMaxBytes,
         tusEndpoint: 'http://127.0.0.1:0/storage/v1/upload/resumable',
       })
@@ -196,7 +176,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const uploadCalls: TUploadCall[] = []
     const transfer = createSupabaseTransfer({
       client: makeClient({ uploadCalls }),
-      fileStore: memoryFileStore(files),
+      fileStore: createMemoryFileStore({ files }).fileStore,
       // default threshold is 6 MiB: 4 bytes is single-shot
     })
 
@@ -229,64 +209,12 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const payload = new Uint8Array([9, 8, 7, 6, 5])
     const files = new Map<string, Uint8Array>([['big.bin', payload]])
     const uploadCalls: TUploadCall[] = []
-    const fetchCalls: Array<{ method: string; url: string }> = []
-    let offset = 0
-    const originalFetch = globalThis.fetch
+    const server = createTusServer({ location: 'https://abc.storage.supabase.co/files/upload-live-1' })
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-
-      fetchCalls.push({ method, url })
-
-      if (method === 'POST' && url.includes('/upload/resumable')) {
-        return new Response(null, {
-          status: 201,
-          headers: { Location: 'https://abc.storage.supabase.co/files/upload-live-1' },
-        })
-      }
-      if (method === 'HEAD' && url.includes('upload-live-1')) {
-        return new Response(null, {
-          status: 200,
-          headers: { 'Upload-Offset': String(offset) },
-        })
-      }
-      if (method === 'PATCH' && url.includes('upload-live-1')) {
-        const body = init?.body
-        let len = 0
-
-        if (body instanceof Uint8Array) {
-          len = body.byteLength
-        } else if (body instanceof ArrayBuffer) {
-          len = body.byteLength
-        } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
-          len = body.size
-        } else if (typeof body === 'string') {
-          len = body.length
-        }
-        // Fallback: Content-Length header (Blob/stream mocks)
-        if (len === 0) {
-          const cl = (init?.headers as Record<string, string> | undefined)?.['Content-Length']
-
-          len = cl !== undefined ? Number(cl) : 0
-        }
-        if (len === 0) {
-          throw new Error('mock PATCH missing body length')
-        }
-        offset += len
-
-        return new Response(null, {
-          status: 204,
-          headers: { 'Upload-Offset': String(offset) },
-        })
-      }
-      return new Response('unexpected', { status: 500 })
-    }) as typeof fetch
-
-    try {
+    await withFetch(server.fetch, async () => {
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls }),
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
         // Force TUS for a 5-byte payload
         singleShotMaxBytes: 2,
         tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
@@ -305,7 +233,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
       handle.onSessionCreated?.((url) => {
         announced.push({
           url,
-          patchesBefore: fetchCalls.filter((call) => call.method === 'PATCH').length,
+          patchesBefore: server.calls.filter((call) => call.method === 'PATCH').length,
         })
       })
       expect(handle.fingerprint).toBe('')
@@ -318,11 +246,9 @@ describe('createSupabaseTransfer dual-path upload', () => {
       expect(handle.fingerprint).toBe('https://abc.storage.supabase.co/files/upload-live-1')
       // Must not have used storage-js single-shot
       expect(uploadCalls).toHaveLength(0)
-      expect(fetchCalls.some((c) => c.method === 'POST')).toBe(true)
-      expect(fetchCalls.some((c) => c.method === 'PATCH')).toBe(true)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+      expect(server.calls.some((c) => c.method === 'POST')).toBe(true)
+      expect(server.calls.some((c) => c.method === 'PATCH')).toBe(true)
+    })
   })
 
   test('resumeFingerprint is passed through as TUS resumeUrl (HEAD + PATCH, no POST)', async () => {
@@ -332,9 +258,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const resumeUrl = 'https://abc.storage.supabase.co/files/existing-upload'
     let offset = 3
     const methods: string[] = []
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
 
@@ -374,12 +298,12 @@ describe('createSupabaseTransfer dual-path upload', () => {
       }
       // POST would mean create was called: fail loudly
       return new Response(`unexpected ${method} ${url}`, { status: 500 })
-    }) as typeof fetch
+    }
 
-    try {
+    await withFetch(respond, async () => {
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls }),
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
         singleShotMaxBytes: 1,
         tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
       })
@@ -399,9 +323,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
       expect(methods).not.toContain('POST')
       expect(uploadCalls).toHaveLength(0)
       expect(offset).toBe(payload.byteLength)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    })
   })
 
   test('bytes exactly at threshold still take the single-shot path', async () => {
@@ -410,7 +332,7 @@ describe('createSupabaseTransfer dual-path upload', () => {
     const uploadCalls: TUploadCall[] = []
     const transfer = createSupabaseTransfer({
       client: makeClient({ uploadCalls }),
-      fileStore: memoryFileStore(files),
+      fileStore: createMemoryFileStore({ files }).fileStore,
       singleShotMaxBytes: 3,
     })
 
@@ -447,10 +369,9 @@ describe('createSupabaseTransfer TUS termination', () => {
       const recordRejection = (reason: unknown): void => {
         rejections.push(reason)
       }
-      const originalFetch = globalThis.fetch
       let uploaded = 0
 
-      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
         const method = (init?.method ?? 'GET').toUpperCase()
 
         if (method === 'POST') {
@@ -465,44 +386,45 @@ describe('createSupabaseTransfer TUS termination', () => {
           return new Response(null, { status: 204, headers: { 'Upload-Offset': String(uploaded) } })
         }
         return new Response('storage exploded', { status: 500 })
-      }) as typeof fetch
+      }
       // bun-types@1.4.0 declares `off(event: "memoryPressure", ...)` directly on the Process interface, which hides the generic `off` inherited from EventEmitter, so this goes through a typed view of the base interface instead of a version pin.
       const emitter: NodeJS.EventEmitter = process
 
       process.on('unhandledRejection', recordRejection)
 
       try {
-        const transfer = createSupabaseTransfer({
-          client: makeClient({ uploadCalls }),
-          fileStore: memoryFileStore(files),
-          tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
+        await withFetch(respond, async () => {
+          const transfer = createSupabaseTransfer({
+            client: makeClient({ uploadCalls }),
+            fileStore: createMemoryFileStore({ files }).fileStore,
+            tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
+          })
+          const handle = await transfer.createUpload(
+            'huge.bin',
+            { bucket: 'media', path: 'u1/huge.bin', contentType: 'application/octet-stream' },
+            { sha256: sha256Hex(files.get('huge.bin')!) },
+          )
+
+          const seen: number[] = []
+
+          for await (const value of handle.progress) {
+            seen.push(value)
+          }
+          expect(seen).toEqual([50]) // one chunk landed, then the transfer died
+
+          const failure = await handle.done.then(
+            () => null,
+            (error: unknown) => error,
+          )
+
+          expect(failure).toBeInstanceOf(Error)
+          expect((failure as Error).message).toContain('tus PATCH failed')
+          // The rejection travels on done alone: draining progress first must not orphan it.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          expect(rejections).toEqual([])
         })
-        const handle = await transfer.createUpload(
-          'huge.bin',
-          { bucket: 'media', path: 'u1/huge.bin', contentType: 'application/octet-stream' },
-          { sha256: sha256Hex(files.get('huge.bin')!) },
-        )
-
-        const seen: number[] = []
-
-        for await (const value of handle.progress) {
-          seen.push(value)
-        }
-        expect(seen).toEqual([50]) // one chunk landed, then the transfer died
-
-        const failure = await handle.done.then(
-          () => null,
-          (error: unknown) => error,
-        )
-
-        expect(failure).toBeInstanceOf(Error)
-        expect((failure as Error).message).toContain('tus PATCH failed')
-        // The rejection travels on done alone: draining progress first must not orphan it.
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
-        expect(rejections).toEqual([])
       } finally {
         emitter.off('unhandledRejection', recordRejection)
-        globalThis.fetch = originalFetch
       }
     },
     HANG_GUARD_MS,
@@ -514,11 +436,10 @@ describe('createSupabaseTransfer TUS termination', () => {
       const payload = new Uint8Array(TUS_CHUNK_SIZE + 1)
       const files = new Map<string, Uint8Array>([['aborted.bin', payload]])
       const uploadCalls: TUploadCall[] = []
-      const originalFetch = globalThis.fetch
       let abortReachedFetch = false
       let inFlight: IUploadHandle | null = null
 
-      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
         const method = (init?.method ?? 'GET').toUpperCase()
 
         if (method === 'POST') {
@@ -532,12 +453,12 @@ describe('createSupabaseTransfer TUS termination', () => {
         abortReachedFetch = init?.signal?.aborted === true
 
         throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
-      }) as typeof fetch
+      }
 
-      try {
+      await withFetch(respond, async () => {
         const transfer = createSupabaseTransfer({
           client: makeClient({ uploadCalls }),
-          fileStore: memoryFileStore(files),
+          fileStore: createMemoryFileStore({ files }).fileStore,
           tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
         })
         const handle = await transfer.createUpload(
@@ -564,9 +485,7 @@ describe('createSupabaseTransfer TUS termination', () => {
         // A caller abort must never be mistaken for a blown deadline.
         expect((failure as { code?: string }).code).not.toBe(ETransferError.timedOut)
         expect(abortReachedFetch).toBe(true)
-      } finally {
-        globalThis.fetch = originalFetch
-      }
+      })
     },
     HANG_GUARD_MS,
   )
@@ -597,129 +516,22 @@ const clientWithSignedUrl = (signed: TSignedUrlResult): SupabaseClient =>
   }) as unknown as SupabaseClient
 
 describe('createSupabaseTransfer download', () => {
-  test('a 404 signed-url error throws the notYetAvailable transfer code (re-queueable)', async () => {
+  test.each([
+    ['a 404 signed-url error throws the notYetAvailable transfer code (re-queueable)', 'sign', 404, ETransferError.notYetAvailable, 'attachment not available'],
+    ['a 403 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'sign', 403, undefined, '403'],
+    ['a 500 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'sign', 500, undefined, '500'],
+    ['a 404 fetch response throws the notYetAvailable transfer code (re-queueable)', 'fetch', 404, ETransferError.notYetAvailable, '404'],
+    ['a 403 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'fetch', 403, undefined, '403'],
+    ['a 500 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'fetch', 500, undefined, '500'],
+  ])('%s', async (_name, refusedAt, status, code, mentioned) => {
     const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: null, error: { message: 'object not found', status: 404 } }),
-      fileStore: memoryFileStore(new Map()),
+      client: clientWithSignedUrl(refusedAt === 'sign' ? { data: null, error: { message: 'refused', status } } : { data: { signedUrl: 'https://storage.example/signed' }, error: null }),
+      fileStore: createMemoryFileStore().fileStore,
     })
+    const failure = await withFetch(async () => new Response(null, { status }), () => failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')))
 
-    const caught: { code?: string } = {}
-
-    await transfer
-      .download({ bucket: 'todos', path: 'missing.jpg' }, '/local/x.jpg')
-      .catch((error: { code?: string }) => {
-        caught.code = error.code
-      })
-    expect(caught.code).toBe(ETransferError.notYetAvailable)
-  })
-
-  test('a 403 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: null, error: { message: 'permission denied', status: 403 } }),
-      fileStore: memoryFileStore(new Map()),
-    })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await transfer
-      .download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-      .catch((error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      })
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('403')
-  })
-
-  test('a 500 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: null, error: { message: 'internal error', status: 500 } }),
-      fileStore: memoryFileStore(new Map()),
-    })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await transfer
-      .download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-      .catch((error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      })
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('500')
-  })
-
-  test('a 404 fetch response throws the notYetAvailable transfer code (re-queueable)', async () => {
-    const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-      fileStore: memoryFileStore(new Map()),
-    })
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async () => new Response(null, { status: 404 })) as unknown as typeof fetch
-
-    try {
-      const caught: { code?: string } = {}
-
-      await transfer
-        .download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-        .catch((error: { code?: string }) => {
-          caught.code = error.code
-        })
-      expect(caught.code).toBe(ETransferError.notYetAvailable)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
-  })
-
-  test('a 403 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-      fileStore: memoryFileStore(new Map()),
-    })
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async () => new Response(null, { status: 403 })) as unknown as typeof fetch
-
-    try {
-      const caught: { code?: string; message?: string } = {}
-
-      await transfer
-        .download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-        .catch((error: { code?: string; message?: string }) => {
-          caught.code = error.code
-          caught.message = error.message
-        })
-      expect(caught.code).toBeUndefined()
-      expect(caught.message).toContain('403')
-    } finally {
-      globalThis.fetch = originalFetch
-    }
-  })
-
-  test('a 500 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const transfer = createSupabaseTransfer({
-      client: clientWithSignedUrl({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-      fileStore: memoryFileStore(new Map()),
-    })
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async () => new Response(null, { status: 500 })) as unknown as typeof fetch
-
-    try {
-      const caught: { code?: string; message?: string } = {}
-
-      await transfer
-        .download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-        .catch((error: { code?: string; message?: string }) => {
-          caught.code = error.code
-          caught.message = error.message
-        })
-      expect(caught.code).toBeUndefined()
-      expect(caught.message).toContain('500')
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    expect(failure.code).toBe(code)
+    expect(failure.message).toContain(mentioned)
   })
 })
 
@@ -742,7 +554,7 @@ describe('createSupabaseTransfer deadlines', () => {
       const uploadCalls: TUploadCall[] = []
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls, hangUpload: true }),
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
         bytesTimeoutMs: 25,
       })
 
@@ -775,10 +587,9 @@ describe('createSupabaseTransfer deadlines', () => {
       const payload = new Uint8Array(TUS_CHUNK_SIZE + 1)
       const files = new Map<string, Uint8Array>([['huge.bin', payload]])
       const uploadCalls: TUploadCall[] = []
-      const originalFetch = globalThis.fetch
       let patchSignalAborted = false
 
-      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
         const method = (init?.method ?? 'GET').toUpperCase()
 
         if (method === 'POST') {
@@ -796,12 +607,12 @@ describe('createSupabaseTransfer deadlines', () => {
           })
         }
         return new Response('unexpected', { status: 500 })
-      }) as typeof fetch
+      }
 
-      try {
+      await withFetch(respond, async () => {
         const transfer = createSupabaseTransfer({
           client: makeClient({ uploadCalls }),
-          fileStore: memoryFileStore(files),
+          fileStore: createMemoryFileStore({ files }).fileStore,
           tusEndpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
           bytesTimeoutMs: 25,
         })
@@ -833,9 +644,7 @@ describe('createSupabaseTransfer deadlines', () => {
         expect(sessions).toEqual(['https://abc.storage.supabase.co/files/stall-1'])
         expect(handle.fingerprint).toBe('https://abc.storage.supabase.co/files/stall-1')
         expect(patchSignalAborted).toBe(true)
-      } finally {
-        globalThis.fetch = originalFetch
-      }
+      })
     },
     HANG_GUARD_MS,
   )
@@ -846,7 +655,7 @@ describe('createSupabaseTransfer deadlines', () => {
       const uploadCalls: TUploadCall[] = []
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls, hangConfirm: true }),
-        fileStore: memoryFileStore(new Map()),
+        fileStore: createMemoryFileStore().fileStore,
         controlTimeoutMs: 25,
       })
 
@@ -873,7 +682,7 @@ describe('createSupabaseTransfer deadlines', () => {
       const uploadCalls: TUploadCall[] = []
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls, hangGetSession: true }),
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
         singleShotMaxBytes: 2, // force TUS, the only path that resolves an access token
         controlTimeoutMs: 25,
       })
@@ -899,23 +708,19 @@ describe('createSupabaseTransfer deadlines', () => {
     }
     const transfer = createSupabaseTransfer({
       client: clientWithSignedUrl({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-      fileStore: memoryFileStore(new Map()),
+      fileStore: createMemoryFileStore().fileStore,
       controlTimeoutMs: 0,
       bytesTimeoutMs: 0,
       setTimer: throwingTimer,
       clearTimer: throwingTimer,
     })
-    const originalFetch = globalThis.fetch
+    const respond = async () =>
+      new Response(new Blob([new Uint8Array([1, 2, 3])]), { status: 200 })
 
-    globalThis.fetch = (async () =>
-      new Response(new Blob([new Uint8Array([1, 2, 3])]), { status: 200 })) as unknown as typeof fetch
-
-    try {
+    await withFetch(respond, async () => {
       // Both createSignedUrl (control) and the signed fetch (bytes) run below: a throw from either injected timer would fail this test.
       await expect(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')).resolves.toBeUndefined()
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    })
   })
 })
 
@@ -926,7 +731,7 @@ describe('createSupabaseTransfer confirm and refusals', () => {
     const rpcCalls: Array<{ fn: string; args: unknown }> = []
     const transfer = createSupabaseTransfer({
       client: makeClient({ uploadCalls: [], rpcCalls }),
-      fileStore: memoryFileStore(new Map()),
+      fileStore: createMemoryFileStore().fileStore,
     })
 
     await transfer.confirm(
@@ -956,7 +761,7 @@ describe('createSupabaseTransfer confirm and refusals', () => {
         uploadCalls: [],
         rpcResult: { data: null, error: { message: 'JWT expired' }, status: 401 },
       }),
-      fileStore: memoryFileStore(new Map()),
+      fileStore: createMemoryFileStore().fileStore,
     })
     const statusOf = (pending: Promise<unknown>): Promise<unknown> =>
       pending.then(
@@ -977,7 +782,7 @@ describe('createSupabaseTransfer confirm and refusals', () => {
     const files = new Map<string, Uint8Array>([['small.bin', new Uint8Array([1, 2])]])
     const transfer = createSupabaseTransfer({
       client: makeClient({ uploadCalls: [], uploadError: { message: 'refused', status: 403 } as { message: string } }),
-      fileStore: memoryFileStore(files),
+      fileStore: createMemoryFileStore({ files }).fileStore,
     })
 
     const handle = await transfer.createUpload(
@@ -1004,21 +809,17 @@ describe('createSupabaseTransfer confirm and refusals', () => {
  */
 const storageError = (statusCode: string, code: string) => ({ message: 'refused', status: 400, statusCode, code })
 
-const failureOf = (pending: Promise<unknown>): Promise<{ code?: unknown; status?: unknown }> =>
-  pending.then(
-    () => ({}),
-    (error: { code?: unknown; status?: unknown }) => ({ code: error.code, status: error.status }),
-  )
-
 describe('createSupabaseTransfer: the status Storage means', () => {
   test('a signed-url refusal whose body names 404, or NoSuchKey, is not yet available', async () => {
     for (const error of [storageError('404', 'not_found'), storageError('400', 'NoSuchKey')]) {
       const transfer = createSupabaseTransfer({
         client: clientWithSignedUrl({ data: null, error }),
-        fileStore: memoryFileStore(new Map()),
+        fileStore: createMemoryFileStore().fileStore,
       })
 
-      expect(await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))).toEqual({
+      const { code, status } = await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))
+
+      expect({ code, status }).toEqual({
         code: ETransferError.notYetAvailable,
         status: 404,
       })
@@ -1029,10 +830,12 @@ describe('createSupabaseTransfer: the status Storage means', () => {
     for (const error of [storageError('401', 'Unauthorized'), storageError('400', 'InvalidJWT')]) {
       const transfer = createSupabaseTransfer({
         client: clientWithSignedUrl({ data: null, error }),
-        fileStore: memoryFileStore(new Map()),
+        fileStore: createMemoryFileStore().fileStore,
       })
 
-      expect(await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))).toEqual({
+      const { code, status } = await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))
+
+      expect({ code, status }).toEqual({
         code: undefined,
         status: 401,
       })
@@ -1042,23 +845,21 @@ describe('createSupabaseTransfer: the status Storage means', () => {
   test('a signed fetch answering 400 with a body-carried 404 is not yet available', async () => {
     const transfer = createSupabaseTransfer({
       client: clientWithSignedUrl({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-      fileStore: memoryFileStore(new Map()),
+      fileStore: createMemoryFileStore().fileStore,
     })
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async () =>
+    const respond = async () =>
       new Response(JSON.stringify({ statusCode: '404', error: 'not_found', message: 'Object not found' }), {
         status: 400,
-      })) as unknown as typeof fetch
+      })
 
-    try {
-      expect(await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))).toEqual({
+    await withFetch(respond, async () => {
+      const { code, status } = await failureOf(transfer.download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg'))
+
+      expect({ code, status }).toEqual({
         code: ETransferError.notYetAvailable,
         status: 404,
       })
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    })
   })
 
   test('a refused upload and a refused removal carry the status the body names', async () => {
@@ -1066,7 +867,7 @@ describe('createSupabaseTransfer: the status Storage means', () => {
     const upload = async (uploadError: unknown): Promise<unknown> => {
       const transfer = createSupabaseTransfer({
         client: makeClient({ uploadCalls: [], uploadError: uploadError as { message: string } }),
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
       })
       const handle = await transfer.createUpload(
         'small.bin',
@@ -1078,7 +879,7 @@ describe('createSupabaseTransfer: the status Storage means', () => {
     }
     const removal = createSupabaseTransfer({
       client: makeClient({ uploadCalls: [], removeError: storageError('403', 'AccessDenied') }),
-      fileStore: memoryFileStore(new Map()),
+      fileStore: createMemoryFileStore().fileStore,
     })
 
     expect(await upload(storageError('403', 'AccessDenied'))).toBe(403)
