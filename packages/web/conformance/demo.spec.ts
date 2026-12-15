@@ -12,7 +12,7 @@ import { expect, test } from '@playwright/test'
  * fixture user, and syncs both panes before it renders anything, so it needs the
  * local Supabase stack (`bun run db:start`) and the repo-root demo keys. Locally
  * that is `test:browser:demo`, which sets `KSYNC_DEMO_LANE=1`. In CI it is the
- * `db-tests` job of ci.yml, which starts the stack and writes those keys first.
+ * `db` job of ci.yml, which starts the stack and writes those keys first.
  *
  * The reload proves the row is on the board after the page is torn down and
  * rebuilt. It does not isolate the local store as the source: the rebuilt client

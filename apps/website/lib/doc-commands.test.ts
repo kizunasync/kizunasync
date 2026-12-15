@@ -46,7 +46,7 @@ function readCommands(block: IDocBlock): ICommand[] {
 }
 
 function findFilterFaults(command: ICommand, packages: Set<string>): string[] {
-  return [...command.text.matchAll(/--filter[= ]['"]?([^\s'"]+)/g)]
+  return [...command.text.matchAll(/--filter[= ]['"]?!?([^\s'"]+)/g)]
     .map((match) => match[1] ?? '')
     .filter((filter) => !filter.startsWith('./') && !packages.has(filter))
     .map((filter) => `${command.at} filters on ${filter}, which no package or crate has`)

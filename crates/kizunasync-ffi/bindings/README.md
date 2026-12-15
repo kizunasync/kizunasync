@@ -45,7 +45,7 @@ Each language implements its own thin adapter; all three read the same steps and
 
 ## Native packaging
 
-- `bun run cargo:xcframework` builds `swift/KizunaSyncFfi.xcframework` with the Rust `http` feature (iOS device, iOS Simulator, macOS). Output is gitignored; `release-swift.yml` builds it again for the GitHub Release
+- `bun run cargo:xcframework` builds `swift/KizunaSyncFfi.xcframework` with the Rust `http` feature (iOS device, iOS Simulator, macOS). Output is gitignored; `release.yml` publishes the zip from the `ci.yml` full run
 - `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a and x86_64 with `http`. The `kotlin/engine` AAR contains the library and the `kotlin/android` client depends on it. The main release publishes them as `com.kizunasync:kizunasync-engine` and `com.kizunasync:kizunasync`.
 - Plain `cargo build -p kizunasync-ffi` does not enable `http`. Omitting `remote` selects the offline `ScriptedRemote`; providing `remote` returns an error
 

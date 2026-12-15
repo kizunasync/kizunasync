@@ -28,7 +28,7 @@ const CLAIMS: IClaim[] = [
   },
   {
     fact: 'a release workflow is tracked',
-    holds: () => listTrackedFiles().some((file) => /^\.github\/workflows\/release-[\w-]+\.yml$/.test(file)),
+    holds: () => listTrackedFiles().some((file) => /^\.github\/workflows\/release(?:-[\w-]+)?\.yml$/.test(file)),
     repeats: ({ text }) => /no (?:public )?release automation|until the release tooling lands/i.test(text),
   },
   {

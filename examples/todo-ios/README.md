@@ -59,7 +59,7 @@ xcodegen generate
 xcodebuild -project TodoIos.xcodeproj -scheme TodoIos -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Compiles for a generic simulator destination. It does not boot a simulator or launch the app. CI runs this lane as `todo-ios-sim` in [rust-ci.yml](../../.github/workflows/rust-ci.yml).
+Compiles for a generic simulator destination. It does not boot a simulator or launch the app. CI runs this lane as `apple-xcframework` in [ci.yml](../../.github/workflows/ci.yml).
 
 ## Remote configuration
 

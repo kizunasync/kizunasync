@@ -18,7 +18,7 @@ That command also copies the header into the Swift package's `Sources/kizunasync
 
 `bun run cargo:bindgen:check` verifies expected file shape only. CI proves freshness by regenerating and checking the binding tree for a diff.
 
-These files feed the `KizunaSync` Swift package that `release-swift.yml` renders as `kizunasync/kizunasync-swift`, beside the Kotlin artifact from `release-kotlin.yml`.
+These files feed the `KizunaSync` Swift package that `release.yml` renders as `kizunasync/kizunasync-swift`, beside the Kotlin artifact from the same workflow.
 
 ## Related
 

@@ -20,7 +20,7 @@ The `@kizunasync/*` packages are private monorepo workspaces, so the example tes
 - Read [Offline writes](../sync/offline-writes.md) if the outbox and the order of a sync run are new to you.
 - The CLI is not required for the in-memory tests on this page. Provision a live project with `kizunasync` through [Install](../cli/install.md) when you move past the fakes.
 - For CLI-driven test data instead of hand-written fakes, [`kizunasync mock`](../cli/cli.md#kizunasync-mock-test-tooling) seeds deterministic rows and churn against a synced table.
-- Corpus evidence is a result that proves conformance to the recorded protocol transcripts. It comes from the conformance runner in `crates/kizunasync-conformance` and the `core-on-rust` CI job. The example `sync-flow` files on this page do not produce it. Swift and Kotlin host tests live with the [UniFFI](https://mozilla.github.io/uniffi-rs/) packages. See [Swift and Kotlin](../getting-started/native-clients.md#6-start-the-host-scheduler) and [CI and CD](./ci-cd.md#rust-workflow).
+- Corpus evidence is a result that proves conformance to the recorded protocol transcripts. It comes from the conformance runner in `crates/kizunasync-conformance` and the `js` CI job. The example `sync-flow` files on this page do not produce it. Swift and Kotlin host tests live with the [UniFFI](https://mozilla.github.io/uniffi-rs/) packages. See [Swift and Kotlin](../getting-started/native-clients.md#6-start-the-host-scheduler) and [CI and CD](./ci-cd.md#rust-workflow).
 
 ## 1. Run the shipped example tests
 
