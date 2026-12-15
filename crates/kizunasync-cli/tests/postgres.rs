@@ -22,8 +22,13 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::copy;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use kizunasync_cli::applier::Applier;
 use kizunasync_cli::catalog::PgSchemaSource;
@@ -2846,7 +2851,7 @@ fn bare_kizunasync(
         SmartPorts {
             init: InitPorts {
                 prompter: Some(&mut scripted as &mut dyn Prompter),
-                schemas: &PgSchemaSource,
+                schemas: &PgSchemaSource::default(),
                 supabase: &NoSupabaseCli,
                 now_unix: clock(),
                 tokens: &NoTokenStore,
@@ -3524,4 +3529,187 @@ fn init_after_a_purge_installs_again_and_the_directory_replays_to_the_same_statu
         "{live}"
     );
     assert_eq!(replayed, live);
+}
+
+fn backend_pid(applier: &PgApplier) -> String {
+    scalar(applier, "select pg_backend_pid()::text as pid;", "pid")
+}
+
+#[test]
+fn the_reads_of_a_command_share_one_connection() {
+    let Some(url) = reachable() else { return };
+    let applier = PgApplier::new(&url);
+    let first = backend_pid(&applier);
+    let second = backend_pid(&applier);
+    assert_eq!(first, second, "two reads of one command share a backend");
+
+    let refused = applier.run_query("select no_such_column;");
+    assert!(refused.is_err(), "the server refuses the statement");
+    let after_refuse = backend_pid(&applier);
+    assert_ne!(
+        after_refuse, first,
+        "a refused statement does not keep the connection"
+    );
+
+    let schema = format!("{}_script", throwaway_schema());
+    applier
+        .run_script(&format!(
+            "drop schema if exists \"{schema}\" cascade;\
+             create schema \"{schema}\";\
+             create table \"{schema}\".script_pid as select pg_backend_pid() as pid;\
+             set application_name = 'script';"
+        ))
+        .unwrap();
+    let script_pid = scalar(
+        &applier,
+        &format!("select pid::text as pid from \"{schema}\".script_pid;"),
+        "pid",
+    );
+    assert_ne!(script_pid, first);
+    assert_ne!(script_pid, after_refuse);
+    let after_script = backend_pid(&applier);
+    assert_ne!(after_script, script_pid);
+    let application_name = scalar(
+        &applier,
+        "select current_setting('application_name') as name;",
+        "name",
+    );
+    applier
+        .run_script(&format!("drop schema if exists \"{schema}\" cascade;"))
+        .unwrap();
+
+    assert_ne!(application_name, "script");
+}
+
+#[test]
+fn a_read_over_a_connection_the_server_closed_is_sent_again() {
+    let Some(url) = reachable() else { return };
+    let reader = PgApplier::new(&url);
+    let killer = PgApplier::new(&url);
+    let first = backend_pid(&reader);
+    killer
+        .run_query(&format!("select pg_terminate_backend({first});"))
+        .unwrap();
+    let second = backend_pid(&reader);
+
+    assert_ne!(second, first);
+}
+
+fn host_port(url: &str) -> (String, u16) {
+    let rest = url.split_once('@').unwrap().1;
+    let hostport = rest.split_once('/').unwrap().0;
+    let (host, port) = hostport.rsplit_once(':').unwrap();
+
+    (host.to_owned(), port.parse().unwrap())
+}
+
+fn url_on_forwarder(url: &str, port: u16) -> String {
+    let (head, rest) = url.split_once('@').unwrap();
+    let tail = rest.split_once('/').unwrap().1;
+
+    format!("{head}@127.0.0.1:{port}/{tail}")
+}
+
+fn copy_both(client: TcpStream, dest: &str) {
+    let Ok(server) = TcpStream::connect(dest) else {
+        return;
+    };
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut server_write) = server.try_clone() else {
+        return;
+    };
+    thread::spawn(move || {
+        let _ = copy(&mut client_read, &mut server_write);
+    });
+    let mut server_read = server;
+    let mut client_write = client;
+    let _ = copy(&mut server_read, &mut client_write);
+}
+
+struct Forwarder {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Forwarder {
+    fn start(url: &str) -> Self {
+        let (host, dest_port) = host_port(url);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_loop = Arc::clone(&accepted);
+        let stop_loop = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop_loop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        accepted_loop.fetch_add(1, Ordering::SeqCst);
+                        let dest = format!("{host}:{dest_port}");
+                        thread::spawn(move || copy_both(client, &dest));
+                    }
+                    Err(cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            accepted,
+            stop,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn run_through_forwarder(url: &str, args: &[&str]) -> (Output, usize) {
+    let proxy = Forwarder::start(url);
+    let rewritten = url_on_forwarder(url, proxy.port);
+    let dir = tempfile::tempdir().unwrap();
+    let mut command_args = args.to_vec();
+    command_args.extend(["--db-url", rewritten.as_str()]);
+    let output = kizunasync(dir.path(), &command_args, &[]);
+    let count = proxy.count();
+
+    (output, count)
+}
+
+#[test]
+fn status_opens_one_connection_and_doctor_too() {
+    let _live = live_stack_guard();
+    let Some(url) = reachable() else { return };
+    let (status, status_connections) = run_through_forwarder(&url, &["status", "--json"]);
+    let (doctor, doctor_connections) = run_through_forwarder(&url, &["doctor", "--ci"]);
+
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let body = String::from_utf8_lossy(&status.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(body.trim()).expect("status --json should print one object");
+    assert!(value.get("pack").is_some(), "{body}");
+    assert_eq!(doctor.status.code(), Some(1), "{}", stderr(&doctor));
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_out.contains("\"check\":\"config-tables\""),
+        "{doctor_out}"
+    );
+    assert_eq!(status_connections, 1);
+    assert_eq!(doctor_connections, 1);
 }

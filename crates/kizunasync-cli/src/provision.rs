@@ -395,8 +395,8 @@ pub fn render_pack_file_ledger_upsert_sql(name: &str, content_hash: &str) -> Str
 /// hash, inside one `begin` … `commit` that opens with
 /// [`render_ledger_guard`].
 ///
-/// The transport opens a connection per call, so the batch has to be one
-/// script: a `begin` and a `commit` sent as separate statements would run on
+/// A script gets a connection of its own, so the batch has to be one
+/// script: a `begin` and a `commit` sent as separate scripts would run on
 /// two different connections, and so would a lock taken by its own call.
 #[must_use]
 pub fn render_reconcile(plan: &Plan) -> String {

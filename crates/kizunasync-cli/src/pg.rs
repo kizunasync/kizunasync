@@ -1,4 +1,5 @@
-//! The direct-Postgres [`Applier`], over short-lived connections.
+//! The direct-Postgres [`Applier`]. Reads share a connection while they follow
+//! each other within five seconds.
 //!
 //! Statements run through the **simple query protocol** (`simple_query`), so
 //! fully-composed statements and multi-statement scripts (a `begin; …; commit;`
@@ -13,9 +14,12 @@
 //! whether a hosted URL is allowed and whether the connector is rustls or
 //! `NoTls`.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use postgres::error::{DbError, Severity};
 use postgres::tls::MakeTlsConnect;
 use postgres::{Client, NoTls, SimpleQueryMessage, Socket};
 use rustls::pki_types::CertificateDer;
@@ -44,9 +48,21 @@ const SUPABASE_ROOT_PEM: &str = include_str!("../certs/supabase-root-2021.pem");
 /// What a chain rustls refuses as `UnknownIssuer` means here, and the way out.
 const UNKNOWN_ISSUER_REMEDY: &str = "the server's certificate chain is signed by a CA the client does not trust; hosted Supabase chains end at the embedded Supabase Root 2021 CA, so re-check the host; for another CA pass `sslrootcert=<path to its PEM>` in the URL";
 
-/// An [`Applier`] that opens a connection per statement and always closes it.
+/// An [`Applier`] whose reads share a connection while they follow each other
+/// within five seconds.
 pub struct PgApplier {
     url: String,
+    idle: RefCell<Option<Box<(Instant, Session)>>>,
+}
+
+/// How long an unused connection stays reusable. A wizard can wait minutes on
+/// a question, and a pooler closes an idle session without telling the client.
+const REUSE_WITHIN: Duration = Duration::from_secs(5);
+
+/// One open connection, and what builds the cancel request for a statement.
+struct Session {
+    client: Client,
+    cancel: Box<dyn Fn() -> Cancel + Send>,
 }
 
 impl PgApplier {
@@ -56,12 +72,24 @@ impl PgApplier {
     pub fn new(url: &str) -> Self {
         Self {
             url: url.to_owned(),
+            idle: RefCell::new(None),
+        }
+    }
+
+    /// The connection the last read left, while it is still fresh, or a new one.
+    /// The flag is true when the connection is the reused one.
+    fn session(&self) -> Result<(Session, bool)> {
+        match self.idle.take() {
+            Some(held) if reusable_after(held.0.elapsed()) && !held.1.client.is_closed() => {
+                Ok((held.1, true))
+            }
+            _ => Ok((self.connect()?, false)),
         }
     }
 
     /// The connection, and the cancel request for its statement, sent over
     /// the TLS the connection used.
-    fn connect(&self) -> Result<(Client, Cancel)> {
+    fn connect(&self) -> Result<Session> {
         let mut prepared = tls_url::prepare_connect(&self.url)?;
         fill_password(
             &mut prepared.config,
@@ -85,18 +113,67 @@ impl PgApplier {
     }
 }
 
-impl Applier for PgApplier {
-    fn run_query(&self, sql: &str) -> Result<Vec<Row>> {
-        let (mut client, cancel) = self.connect()?;
-        let messages = interrupt::cancellable(
-            cancel,
-            || client.simple_query(sql),
-            |cause| cause.as_db_error().is_some(),
-        )
-        .map_err(|cause| statement_error(&cause))?;
+/// Whether a connection last used `age` ago is still reusable.
+fn reusable_after(age: Duration) -> bool {
+    age < REUSE_WITHIN
+}
 
-        Ok(map_rows(&messages))
+impl Applier for PgApplier {
+    /// Reads share a connection while they follow each other within five
+    /// seconds. A pooler can close that connection between two reads: when a
+    /// statement over a reused connection fails and the session has ended, the
+    /// statement is sent once more on a new connection. This is safe because
+    /// every statement that goes through this method is a read or one of the
+    /// pack's maintenance functions (`reap_tombstones`, `_schedule_jobs` and
+    /// their like), which change nothing when they run again.
+    fn run_query(&self, sql: &str) -> Result<Vec<Row>> {
+        let (mut session, reused) = self.session()?;
+        match run_on(&mut session, sql) {
+            Ok(rows) => {
+                // Kept only after a success: a failed statement can leave the connection unusable.
+                self.idle.replace(Some(Box::new((Instant::now(), session))));
+
+                Ok(rows)
+            }
+            Err(cause) if reused && ended_session(&session.client, &cause) => {
+                let mut session = self.connect()?;
+                let rows = run_on(&mut session, sql).map_err(|cause| statement_error(&cause))?;
+                self.idle.replace(Some(Box::new((Instant::now(), session))));
+
+                Ok(rows)
+            }
+            Err(cause) => Err(statement_error(&cause)),
+        }
     }
+
+    /// A script gets a connection of its own, closed after it, so no setting,
+    /// temporary table or open transaction reaches the next statement.
+    fn run_script(&self, sql: &str) -> Result<()> {
+        run_on(&mut self.connect()?, sql)
+            .map(|_| ())
+            .map_err(|cause| statement_error(&cause))
+    }
+}
+
+/// Whether `cause` ended `client`'s session. A FATAL error always ends the
+/// session, and the driver can deliver it before it sees the socket close.
+fn ended_session(client: &Client, cause: &postgres::Error) -> bool {
+    client.is_closed()
+        || cause
+            .as_db_error()
+            .and_then(DbError::parsed_severity)
+            .is_some_and(|severity| matches!(severity, Severity::Fatal | Severity::Panic))
+}
+
+fn run_on(session: &mut Session, sql: &str) -> std::result::Result<Vec<Row>, postgres::Error> {
+    let cancel = (session.cancel)();
+    let messages = interrupt::cancellable(
+        cancel,
+        || session.client.simple_query(sql),
+        |cause| cause.as_db_error().is_some(),
+    )?;
+
+    Ok(map_rows(&messages))
 }
 
 /// The password `PGPASSWORD` carries, for a URL that names none. libpq reads
@@ -113,16 +190,20 @@ fn fill_password(config: &mut postgres::Config, pgpassword: Option<&str>) {
 }
 
 /// `client`, with the request that cancels its running statement.
-fn cancel_request<T>(client: Client, tls: T) -> (Client, Cancel)
+fn cancel_request<T>(client: Client, tls: T) -> Session
 where
-    T: MakeTlsConnect<Socket> + Send + 'static,
+    T: MakeTlsConnect<Socket> + Clone + Send + 'static,
 {
     let token = client.cancel_token();
-    let cancel: Cancel = Box::new(move || {
-        let _ = token.cancel_query(tls);
+    let cancel = Box::new(move || {
+        let (token, tls) = (token.clone(), tls.clone());
+
+        Box::new(move || {
+            let _ = token.cancel_query(tls);
+        }) as Cancel
     });
 
-    (client, cancel)
+    Session { client, cancel }
 }
 
 /// Connectivity probe that also reads the [`ServerFacts`] the connection
@@ -530,6 +611,16 @@ mod tests {
         assert_eq!(store.len(), mozilla + 1);
         assert_eq!(&store.roots[..mozilla], webpki_roots::TLS_SERVER_ROOTS);
         assert_eq!(&store.roots[mozilla], anchor);
+    }
+
+    #[test]
+    fn a_session_used_five_seconds_ago_or_more_is_not_reused() {
+        assert!(reusable_after(Duration::from_secs(4)));
+        assert!(reusable_after(
+            REUSE_WITHIN.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(!reusable_after(REUSE_WITHIN));
+        assert!(!reusable_after(Duration::from_secs(6)));
     }
 
     #[test]

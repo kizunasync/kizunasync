@@ -623,12 +623,14 @@ fn ctrl_c_while_a_question_is_drawn_cancels_it_and_exits_zero() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let modes = tcgetattr(pty.slave.as_fd()).unwrap().local_flags;
+    // The last open end: closing it ends the reader's loop, so nothing waits out a timeout.
+    drop(pty.slave);
     let mut after = Vec::new();
-    while let Ok(chunk) = screen.recv_timeout(Duration::from_millis(500)) {
+    while let Ok(chunk) = screen.recv_timeout(Duration::from_secs(5)) {
         after.extend_from_slice(&chunk);
     }
     let after = String::from_utf8_lossy(&after);
-    let modes = tcgetattr(pty.slave.as_fd()).unwrap().local_flags;
 
     assert_eq!(status.code(), Some(0), "{status:?}\n{after}");
     assert!(after.contains("Nothing written."), "{after}");

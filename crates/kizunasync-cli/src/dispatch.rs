@@ -154,7 +154,7 @@ fn run_bare(workdir: Option<&Path>, session: &Session, ui: &mut Ui) -> i32 {
     // guard above; `.ok()` degrades to a headless run rather than assume that
     // invariant can never race a TOCTOU change in the terminal.
     let mut prompter = CliclackPrompter::new().ok();
-    let schemas = PgSchemaSource;
+    let schemas = PgSchemaSource::default();
     let browser_login = || run_login(&context.paths.root);
     let live = doctor::LivePorts::new();
     let ports = smart::SmartPorts {
@@ -235,7 +235,7 @@ fn dispatch(command: Command, context: &Context<'_>, ui: &mut Ui) -> i32 {
 
 fn run_init(args: &InitArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
     let mut prompter = interactive_prompter();
-    let schemas = PgSchemaSource;
+    let schemas = PgSchemaSource::default();
     let browser_login = || run_login(&context.paths.root);
     let mut ports = init_ports(
         prompter
@@ -359,7 +359,7 @@ fn table_options(
 
 fn run_sync(args: &SyncArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
     let mut prompter = interactive_prompter();
-    let schemas = PgSchemaSource;
+    let schemas = PgSchemaSource::default();
     let mut ports = sync_command::SyncPorts {
         prompter: prompter
             .as_mut()
@@ -680,7 +680,7 @@ fn run_deprovision(args: &DeprovisionArgs, context: &Context<'_>, ui: &mut Ui) -
         deprovision::Delivery::Migration(deprovision::MigrationPush {
             direct: &connection,
             paths: &context.paths,
-            schemas: &PgSchemaSource,
+            schemas: &PgSchemaSource::default(),
             supabase: &ProcessCli,
             now_unix: crate::clock::now_unix(),
         })
@@ -1177,7 +1177,8 @@ fn resolve_transport(transport: &TransportArgs, context: &Context<'_>) -> Resolu
         None => resolved.url,
     };
 
-    if let Err(cause) = probe_db(&url) {
+    let applier = PgApplier::new(&url);
+    if let Err(cause) = read_server_facts(&applier) {
         return Resolution::Failed {
             cause: format!("could not connect to the database:\n    {cause}"),
             line: Some(line),
@@ -1185,7 +1186,7 @@ fn resolve_transport(transport: &TransportArgs, context: &Context<'_>) -> Resolu
     }
 
     Resolution::Ready {
-        transport: Transport::Direct(PgApplier::new(&url)),
+        transport: Transport::Direct(applier),
         line,
     }
 }

@@ -90,7 +90,7 @@ fn run_in(
     argv: &InitFlags,
     prompter: Option<ScriptedPrompter>,
 ) -> (i32, crate::ui::Capture) {
-    run_with_schemas(dir, argv, prompter, &PgSchemaSource)
+    run_with_schemas(dir, argv, prompter, &PgSchemaSource::default())
 }
 
 /// Like [`run_in`], but with an injectable [`SchemaSource`]: the wizard
@@ -2980,7 +2980,7 @@ fn provision_remotely_lent(
         prompter.map(|prompter| prompter as &mut dyn Prompter);
     let mut ports = InitPorts {
         prompter: prompter_ref,
-        schemas: &PgSchemaSource,
+        schemas: &PgSchemaSource::default(),
         supabase: &NoopCli,
         now_unix: fixed_now(),
         tokens: &crate::token::NoTokenStore,

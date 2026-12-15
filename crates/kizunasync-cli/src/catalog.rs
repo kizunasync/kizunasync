@@ -2,8 +2,12 @@
 //!
 //! Both commands introspect the developer's Postgres to propose synced tables,
 //! and `sync` reads the synced set the project already carries. The reads go
-//! through [`SchemaSource`] so tests inject fakes and production uses a
-//! short-lived [`crate::pg::PgApplier`] per call.
+//! through [`SchemaSource`] so tests inject fakes and production reads of one
+//! database share its [`crate::pg::PgApplier`], so they share a connection
+//! while they follow each other within five seconds.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::applier::Applier;
 use crate::config::{KizunaSyncConfig, load_config_from_db};
@@ -83,7 +87,8 @@ pub trait SchemaSource {
     fn ledger_rows(&self, url: &str) -> Result<Vec<LedgerRow>>;
 
     /// The applier that writes to this database, for a re-apply of the pack.
-    /// Production opens a connection per call; tests hand back a fake.
+    /// Production returns a [`PgApplier`] whose scripts each get a connection
+    /// of their own; tests hand back a fake.
     fn pack_applier(&self, url: &str) -> Box<dyn Applier + '_>;
 
     /// What the database lacks against `expected` once a run's migrations
@@ -96,29 +101,48 @@ pub trait SchemaSource {
     fn provisioning_gaps(&self, url: &str, expected: &Expectation) -> Result<Vec<String>>;
 }
 
-/// Production reads: one connection per call.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PgSchemaSource;
+/// Production reads: the reads of one database share its applier, so they
+/// share a connection too.
+#[derive(Default)]
+pub struct PgSchemaSource {
+    applier: RefCell<Option<(String, Rc<PgApplier>)>>,
+}
+
+impl PgSchemaSource {
+    fn applier(&self, url: &str) -> Rc<PgApplier> {
+        let mut held = self.applier.borrow_mut();
+        if let Some((bound, applier)) = held.as_ref()
+            && bound == url
+        {
+            return Rc::clone(applier);
+        }
+
+        let applier = Rc::new(PgApplier::new(url));
+        *held = Some((url.to_owned(), Rc::clone(&applier)));
+
+        applier
+    }
+}
 
 impl SchemaSource for PgSchemaSource {
     fn probe(&self, url: &str) -> Result<ServerFacts> {
-        read_server_facts(&PgApplier::new(url))
+        read_server_facts(&*self.applier(url))
     }
 
     fn introspect(&self, url: &str, schema: &str) -> Result<SchemaCatalog> {
-        introspect_catalog(&PgApplier::new(url), schema)
+        introspect_catalog(&*self.applier(url), schema)
     }
 
     fn read_config(&self, url: &str) -> Result<KizunaSyncConfig> {
-        load_config_from_db(&PgApplier::new(url) as &dyn Applier)
+        load_config_from_db(&*self.applier(url) as &dyn Applier)
     }
 
     fn pg_cron_present(&self, url: &str) -> Result<bool> {
-        crate::provision::read_pg_cron_present(&PgApplier::new(url))
+        crate::provision::read_pg_cron_present(&*self.applier(url))
     }
 
     fn applied_migrations(&self, url: &str) -> Result<Vec<AppliedMigration>> {
-        read_applied_migrations(&PgApplier::new(url))
+        read_applied_migrations(&*self.applier(url))
     }
 
     fn applied_migrations_owned(&self, url: &str) -> OwnedRead<Vec<AppliedMigration>> {
@@ -128,7 +152,7 @@ impl SchemaSource for PgSchemaSource {
     }
 
     fn ledger_rows(&self, url: &str) -> Result<Vec<LedgerRow>> {
-        read_ledger_rows(&PgApplier::new(url))
+        read_ledger_rows(&*self.applier(url))
     }
 
     fn pack_applier(&self, url: &str) -> Box<dyn Applier + '_> {
@@ -136,6 +160,6 @@ impl SchemaSource for PgSchemaSource {
     }
 
     fn provisioning_gaps(&self, url: &str, expected: &Expectation) -> Result<Vec<String>> {
-        read_provisioning_gaps(&PgApplier::new(url), expected)
+        read_provisioning_gaps(&*self.applier(url), expected)
     }
 }
