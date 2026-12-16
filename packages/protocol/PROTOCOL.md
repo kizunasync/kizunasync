@@ -70,7 +70,7 @@ The protocol model defines causal+ consistency at checkpoint boundaries and four
 
 These are scoped by RLS and bucket visibility. They do not imply equal datasets for callers authorized to see different rows.
 
-Transport is at-least-once. The server's mutation [UUID](https://grokipedia.com/page/Universally_unique_identifier) verdict ledger gives an exactly-once effect. A replay does not apply the write again, and it answers only the user who pushed the mutation. That user gets the recorded kind and reason, and a `server_row` the verdict carried is rendered again from the row as it stands now, because the ledger keeps no row copy. Any other user gets `RLS_DENIED` with a null `server_row` (`D-verdict-ownership`). `D-dedup-storage-model` remains open on how `_clients.last_mutation_id` relates to that per-mutation storage. The observable replay behavior is fixed.
+Transport is at-least-once. The server's mutation [UUID](https://grokipedia.com/page/Universally_unique_identifier) verdict ledger gives an exactly-once effect. A replay does not apply the write again, and it answers only the user who pushed the mutation. That user gets the recorded kind and reason, and a replayed `applied` answer always carries the row as the user can read it now, whatever the first answer carried, because the row may have changed between the first answer and the retry and the device has no other way to hear of it. It leaves `server_row` out only when the user cannot read the row or the row is gone. A replayed rejection renders its `server_row` again from the row as it stands, or `null` when the user cannot read it, because the ledger keeps no row copy. Any other user gets `RLS_DENIED` with a null `server_row` (`D-verdict-ownership`). `D-dedup-storage-model` remains open on how `_clients.last_mutation_id` relates to that per-mutation storage. The observable replay behavior is fixed.
 
 ## Keyset pagination and delivery bound
 
@@ -159,7 +159,7 @@ Wake-up is a latency hint, never a data channel. The current SQL triggers send p
 
 ## The golden corpus and deterministic placeholders
 
-`cases/manifest.json` registers 50 entries: 46 shared transcript files, 3 fencing files, and 1 blocked entry with no bytes. The executor resolves 49 runs and 1 skipped result. The only blocked case is `wakeup/002-wakeup-payload` on `D-wakeup-channel`.
+`cases/manifest.json` registers 51 entries: 47 shared transcript files, 3 fencing files, and 1 blocked entry with no bytes. The executor resolves 50 runs and 1 skipped result. The only blocked case is `wakeup/002-wakeup-payload` on `D-wakeup-channel`.
 
 The corpus includes schemas, canonical JSON rules, cross-case invariants, scenario controls, a reference server, executor tests, and harness-bite mutations. The Rust conformance runner resolves the same non-blocked manifest set.
 
@@ -206,7 +206,7 @@ Holes are positive, ascending sequences below the high-water mark. `<start>` is 
 
 ### Origin HLC grammar
 
-An origin HLC is the string `<iso>|<logical>|<node>`, where `<iso>` matches the logical timestamp grammar, `<logical>` is a non-negative decimal integer, and `<node>` is a non-empty token. Corpus fixtures that stamp `hlc` on a mutation or an out-of-band setup row use this whole string. The server clamps the physical component before comparing.
+An origin HLC is the string `<iso>|<logical>|<node>`, where `<iso>` matches the logical timestamp grammar, `<logical>` is a non-negative decimal integer of at most 18 digits, and `<node>` is a non-empty token. Corpus fixtures that stamp `hlc` on a mutation or an out-of-band setup row use this whole string. The server clamps the physical component before comparing. A push to an hlc table with any other stamp is refused with 22023 before a mutation runs.
 
 ## Principles
 

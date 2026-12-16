@@ -204,7 +204,7 @@ Each element of `batch.mutations`:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `mutation_id` | `TUuid` | Yes | Idempotency key and the correlation key for the verdict. A repeat applies nothing: the user who pushed it gets the recorded verdict, with any `server_row` rendered again, and any other user gets `RLS_DENIED` with a null `server_row`. |
+| `mutation_id` | `TUuid` | Yes | Idempotency key and the correlation key for the verdict. A repeat applies nothing: the user who pushed it gets the recorded kind and reason with `server_row` rendered from the row as it stands, which an applied answer carries whenever the user can still read the row, and any other user gets `RLS_DENIED` with a null `server_row`. |
 | `table` | `string` | Yes | A synced table name. A table without a [`_config`](./sql-pack.md#kizunasync_config) row raises `feature_not_supported`. |
 | `pk` | `TRowKey` | Yes | The row's key text, derived from the table's primary-key columns. The push guard refuses the whole batch with SQLSTATE `22023` when it is not the canonical key text of its table. |
 | `op` | `TOp` | Yes | `insert`, `update`, or `delete`. |
@@ -268,7 +268,7 @@ The three `TPushResponse` arms are exclusive. Which one arrives depends on `batc
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `verdicts` | `TVerdict[]` | Yes on the success arm | One verdict per request mutation, in request order. The `mutation_id` values form a bijection with the request, which is the correlation D-verdict-correlation ratified. A non-atomic batch and an atomic batch with no rejection both use this arm. |
-| `verdicts[].server_row` | `TColumnValues \| null` | Optional on `applied`, required on `rejected` | The row for a compensating revert, rendered under the caller's SELECT policy and `null` when the row is deleted or invisible. On `applied` it appears only when a transform ran. A rejection can therefore never become a privileged read. |
+| `verdicts[].server_row` | `TColumnValues \| null` | Optional on `applied`, required on `rejected` | The row for a compensating revert, rendered under the caller's SELECT policy and `null` when the row is deleted or invisible. On `applied` it appears when a transform ran, and on every replay of an applied mutation whose row the caller can still read. A rejection can therefore never become a privileged read. |
 | `batch` | `TBatchAbort` | Yes on the abort arm | Returned instead of member verdicts when an atomic batch hits its first rejection. It names the offender, the reason, and the offender's server row; every sibling effect rolls back. |
 | `signal` | `{ type: 'RESET_REQUIRED' }` | Yes on the schema arm | Returned before any mutation runs when `schema_version` is below the highest configured minimum across the mutations' tables. `CHECKPOINT_EXPIRED` is a cursor concept and never appears on a push. |
 
@@ -365,15 +365,15 @@ The current Supabase transfer adapter uses a [standard upload](https://supabase.
 
 ## Conformance inventory
 
-`cases/manifest.json` registers 50 entries.
+`cases/manifest.json` registers 51 entries.
 
 | Group | Entries | What it is |
 |---|---|---|
-| Shared transcripts | 46 | One canonical request and response file per case |
+| Shared transcripts | 47 | One canonical request and response file per case |
 | Fencing transcripts | 3 | Cases exercising the visibility-horizon reference oracle, under `transcripts/fencing/` |
 | Blocked entry | 1 | `wakeup/002-wakeup-payload`, which has no bytes while D-wakeup-channel stays open |
 
-The TypeScript executor and the Rust conformance runner resolve the same 49 executable runs and 1 skip. That skip is the blocked entry `wakeup/002-wakeup-payload`, which carries no bytes to replay.
+The TypeScript executor and the Rust conformance runner resolve the same 50 executable runs and 1 skip. That skip is the blocked entry `wakeup/002-wakeup-payload`, which carries no bytes to replay.
 
 | Corpus area | Cases |
 |---|---|
@@ -384,7 +384,7 @@ The TypeScript executor and the Rust conformance runner resolve the same 49 exec
 | Rebase | Cursor advances with a non-empty outbox, a different column stays visible, a tombstone does not resurrect, rehydration replays |
 | Lifecycle | Expired checkpoint, pull reset, push stale schema, soft-delete refusal, a paged bootstrap that completes after a reap, a continuation that expires once a reap passes its start |
 | Pull | Empty bootstrap, keyset pagination, a tombstone at the head of a continuation page, an exact fit that closes the checkpoint, a page the scan cap ends below the limit |
-| Push | Insert applied, RLS denial without a wedge, replay returns recorded verdicts, precondition rejected, atomic batch revert, absent-row denial, a replayed rejection carries the row as it stands now |
+| Push | Insert applied, RLS denial without a wedge, replay returns recorded verdicts, precondition rejected, atomic batch revert, absent-row denial, a replayed rejection carries the row as it stands now, a composite-key table, a replayed applied mutation carries the newer row |
 | Tombstones | Delete propagates, an offline edit does not resurrect, bucket-scoped delete, a row that moves to another bucket leaves its old bucket a tombstone |
 | Wake-up | Missed hint converges; the payload case is blocked |
 

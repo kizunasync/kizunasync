@@ -12,6 +12,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { connectOrSkip } from './support/pg'
 import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
@@ -154,5 +155,105 @@ describe.skipIf(!reachable)('kizunasync.push hlc-mode clamps far-future HLCs', (
     // Each ceiling sits at now + its own tolerance, within a generous slack for the round trip; the two are a day apart, which a constant could not produce.
     expect(Math.abs(wide - oneDayMs)).toBeLessThan(60_000)
     expect(Math.abs(tight)).toBeLessThan(60_000)
+  })
+})
+
+const HLC_NODE = '00000000-0000-4000-8000-c10000000001'
+const HLC_OFFSETS = [-60000, 0, 4999, 5000, 5001, 102894, 3600000] as const
+const SERVER_INSTANT = '2026-06-01T12:00:00.000Z'
+const SERVER_MS = Date.parse(SERVER_INSTANT)
+
+interface IStampRun {
+  offsetMs: number
+  stamps: string[]
+}
+
+const mintStampRun = (offsetMs: number, gaps: number[]): IStampRun => {
+  const stamps: string[] = []
+  let physical = SERVER_MS + offsetMs
+  let counter = 0
+
+  for (let index = 0; index < gaps.length + 1; index += 1) {
+    stamps.push(`${new Date(physical).toISOString()}|${counter}|${HLC_NODE}`)
+    const gap = gaps[index]
+
+    if (gap === undefined) {
+      break
+    }
+    if (gap === 0) {
+      counter += 1
+    } else {
+      physical += gap
+      counter = 0
+    }
+  }
+  return { offsetMs, stamps }
+}
+
+const stampRun = fc.integer({ min: 2, max: 6 }).chain((count) =>
+  fc.record({
+    gaps: fc.array(fc.oneof(fc.constant(0), fc.constant(1), fc.integer({ min: 2, max: 2000 })), { minLength: count - 1, maxLength: count - 1 }),
+    offsetMs: fc.oneof(fc.constantFrom(...HLC_OFFSETS), fc.integer({ min: -120000, max: 120000 })),
+  }).map(({ gaps, offsetMs }) => mintStampRun(offsetMs, gaps)),
+)
+
+const STAMP_RUN_EXAMPLES: [IStampRun][] = [
+  ...HLC_OFFSETS.map((offsetMs) => [mintStampRun(offsetMs, [1])] as [IStampRun]),
+  [mintStampRun(102894, [0])],
+]
+
+async function pinClampInstant(tx: SQL): Promise<void> {
+  const [row] = await tx`select pg_get_functiondef('kizunasync._clamp_hlc(text,timestamptz,integer)'::regprocedure) as def`
+  const pinned = String(row.def).replace('(p_now +', `(timestamptz '${SERVER_INSTANT}' +`)
+
+  await tx.unsafe(pinned)
+}
+
+describe.skipIf(!reachable)('the last write of a device wins its column under any clock offset', () => {
+  test('the last write of a device wins its column under any clock offset', async () => {
+    await fc.assert(
+      fc.asyncProperty(stampRun, async ({ stamps }) => {
+        const result = await inRolledBackTxn(db!, async (tx) => {
+          await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
+          await pinClampInstant(tx)
+          const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+          const [todo] = await tx`
+            insert into public.todos (id, user_id, title, done)
+            values (gen_random_uuid(), ${actor.id}, 'original', false)
+            returning id`
+          const mutations = stamps.map((hlc, index) => ({
+            mutation_id: crypto.randomUUID(),
+            table: 'todos',
+            pk: todo.id,
+            op: 'update',
+            columns: { title: String(index) },
+            hlc,
+          }))
+
+          await actAs(tx, actor.id as string)
+          const [pushed] = await tx`select kizunasync.push(${{ atomic: false, mutations }}::jsonb, null::uuid, 1) as resp`
+
+          await tx`reset role`
+          const [row] = await tx`select title from public.todos where id = ${todo.id}::uuid`
+          const older = await pushHlc(tx, actor.id as string, todo.id as string, { title: 'older-node' }, '2019-01-01T00:00:00.000Z|0|other-node')
+
+          return {
+            older,
+            title: row?.title ?? null,
+            verdicts: (pushed.resp as { verdicts: IVerdict[] }).verdicts,
+          }
+        })
+
+        expect(result.verdicts.map((verdict) => verdict.verdict)).toEqual(stamps.map(() => 'applied'))
+        expect(result.title).toBe(String(stamps.length - 1))
+        expect(result.older.verdict).toBe('rejected')
+        expect(result.older.reason).toBe('SUPERSEDED')
+      }),
+      {
+        examples: STAMP_RUN_EXAMPLES,
+        numRuns: 40,
+        seed: 409,
+      },
+    )
   })
 })

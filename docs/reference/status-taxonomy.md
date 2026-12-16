@@ -51,7 +51,7 @@ An `open` record still says what is already safe to rely on. A case that cannot 
 | `proposed` | The case pins a shape that is written down but not ratified. | Yes, when it carries bytes |
 | `open-decision` | The case names the decision blocking it and carries no transcript bytes. | No, skipped with the gate named |
 
-No case carries `proposed`. One is `open-decision`, which is why 49 of the 50 manifest entries run. [Conformance inventory](./protocol.md#conformance-inventory) lists the groups and names the one skip.
+No case carries `proposed`. One is `open-decision`, which is why 50 of the 51 manifest entries run. [Conformance inventory](./protocol.md#conformance-inventory) lists the groups and names the one skip.
 
 The JSON Schemas carry a parallel `kizunaStatus` annotation on individual nodes, using `normative`, `decided`, `proposed`, and `open-decision` with the same meanings. It qualifies one field or union, not a whole case.
 

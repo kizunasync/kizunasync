@@ -1897,23 +1897,18 @@ begin
     from jsonb_array_elements_text(p_values) as elem;
   execute format(
     $q$
-    update %I.%I as t set %I = (
-      select coalesce(array_agg(e order by ord), array[]::text[])
+    update %I.%I as t set %I = coalesce(t.%I, array[]::text[]) || (
+      select coalesce(array_agg(added.e order by added.ord), array[]::text[])
       from (
-        select distinct on (e) e, ord
-        from (
-          select e, ordinality as ord
-            from unnest(coalesce(%I, array[]::text[])) with ordinality as t(e, ordinality)
-          union all
-          select e, 1000000000 + ordinality
-            from unnest($1) with ordinality as t(e, ordinality)
-        ) src
-        order by e, ord
-      ) deduped
+        select distinct on (u.e) u.e, u.ord
+          from unnest($1) with ordinality as u(e, ord)
+         order by u.e, u.ord
+      ) added
+      where not exists (select 1 from unnest(t.%I) as held(e) where held.e is not distinct from added.e)
     )
     where %s
     $q$,
-    'public', p_table, p_column, p_column, kizunasync._pk_locator(p_table, 't', 2)
+    'public', p_table, p_column, p_column, p_column, kizunasync._pk_locator(p_table, 't', 2)
   ) using v_elems, p_pk;
   get diagnostics v_affected = row_count;
   return v_affected;
@@ -2087,7 +2082,12 @@ begin
   for v_col, v_val in select key, value from jsonb_each(p_columns)
   loop
     v_prior := v_stored ->> v_col;
-    if v_prior is null or kizunasync._compare_hlc(v_hlc, v_prior) > 0 then
+    -- A clamped stamp from the node that already holds the ceiling is the later write, because a device pushes in issue order.
+    if v_prior is null
+       or kizunasync._compare_hlc(v_hlc, v_prior) > 0
+       or (v_hlc <> p_hlc
+           and split_part(v_hlc, '|', 1) = split_part(v_prior, '|', 1)
+           and split_part(v_hlc, '|', 3) = split_part(v_prior, '|', 3)) then
       v_winners := v_winners || jsonb_build_object(v_col, v_val);
       v_win_hlc := v_win_hlc || jsonb_build_object(v_col, v_hlc);
     end if;
@@ -2430,11 +2430,12 @@ end $_$;
 --
 -- A replay never applies. Another user gets RLS_DENIED with no row and records
 -- nothing, so a mutation id read from a pulled conflict reveals no verdict. The
--- owner gets the recorded kind and reason, and a server_row the verdict carried
--- is rendered again under the owner's current RLS, since the ledger keeps no row
--- copy; a table without a _config row renders no row. A rejection carries the
--- missing row as null, while an applied verdict leaves server_row out, since the
--- wire's applied verdict carries a server_row only as column values.
+-- owner gets the recorded kind and reason, and an applied verdict always carries
+-- the row as the owner's current RLS renders it, because the row may have changed
+-- between the first answer and the retry and the device has no other way to hear
+-- of it. A table without a _config row renders no row. A rejection carries the
+-- missing row as null, and an applied verdict leaves server_row out only when the
+-- owner cannot read the row or the row is gone.
 create or replace function kizunasync._process_mutation(p_mutation jsonb)
 returns jsonb language plpgsql security definer set search_path to '' as $$
 declare
@@ -2450,7 +2451,7 @@ begin
       return kizunasync._rejected(v_mutation_id, 'RLS_DENIED', null);
     end if;
 
-    if not v_recorded.verdict ? 'server_row' then
+    if v_recorded.verdict ->> 'verdict' = 'rejected' and not v_recorded.verdict ? 'server_row' then
       return v_recorded.verdict;
     end if;
 
@@ -3132,6 +3133,9 @@ begin
         then 'transforms ride only an update'
       when (v_mutation ->> 'table') = any(v_hlc_tables) and jsonb_typeof(v_mutation -> 'hlc') is distinct from 'string'
         then format('table "%s" resolves by hlc and the mutation carries no hlc', v_mutation ->> 'table')
+      when (v_mutation ->> 'table') = any(v_hlc_tables)
+           and (v_mutation ->> 'hlc') !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|\d{1,18}\|.+$'
+        then 'hlc is not <rfc3339 milliseconds>|<counter>|<node>'
     end;
 
     if v_problem is null and jsonb_typeof(v_mutation -> 'transforms') = 'object' then

@@ -198,10 +198,11 @@ describe('harness bites: every mutated server draws blood', () => {
         if (call !== 2) {
           return response
         }
-        // Restore the original id so the push response bytes look right: only the step-6 pull (seq '2' ≠ golden '1') can catch the double effect.
+        // Restore the original id and the recorded row so the push bytes match: only the step-6 pull (seq '2' against the recorded '1') can catch the double effect.
         const verdicts = asArray(response.verdicts).map((verdict) => ({
           ...(asObject(verdict) ?? {}),
           mutation_id: originalId,
+          server_row: { done: false, owner_id: '00000000-0000-4000-8000-a10000000001', title: 'applied exactly once' },
         }))
 
         return { ...response, verdicts }

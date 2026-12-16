@@ -7,7 +7,7 @@ The wasm engine, proven in a real browser. `run-corpus.html` builds the `@kizuna
 
 | Spec | What it asserts |
 | --- | --- |
-| `corpus.spec.ts` | Whole executable corpus through the worker transport: 49 passed, 0 failed, 1 skipped, no page error |
+| `corpus.spec.ts` | Whole executable corpus through the worker transport: 50 passed, 0 failed, 1 skipped, no page error |
 | `parity.spec.ts` | Every query parity vector agrees with the TypeScript oracle; oracle carries no duplicate name |
 | `multi-tab.spec.ts` | Follower tab calls answered by the leader; promotion with its own worker when the leader closes |
 | `fallback.spec.ts` | Both no-OPFS shapes (method absent, private-mode `SecurityError`) reach `relaxed-idb` at relaxed durability; an OPFS that exists and fails with any other error fails the open with `STORE_UNAVAILABLE` and creates no IndexedDB store |

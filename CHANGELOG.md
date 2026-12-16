@@ -30,6 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused a quoted column name and a spaced nested group in a filter clause, which matched the wrong rows.
 - Decoded numbers written with an exponent in filter clauses.
 - Ran a write once when the leading browser tab changed while it was on its way.
+- Fixed a device keeping its own value after a retried push when somebody else had changed the row in between.
+- Fixed the later of two quick edits losing on a device whose clock runs ahead.
+- Fixed `arrayUnion` dropping repeated members an array already held.
+- Refused a push whose `hlc` stamp could never be compared.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

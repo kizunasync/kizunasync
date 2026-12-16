@@ -61,20 +61,20 @@ The repository includes TUS unit coverage and Rust interruption/resume coverage.
 
 ## Protocol evidence
 
-The corpus manifest, which the [Protocol reference](../reference/protocol.md) describes, contains 50 cases:
+The corpus manifest, which the [Protocol reference](../reference/protocol.md) describes, contains 51 cases:
 
-- 49 cases execute. The JavaScript reference executor runs them against the oracle server, and three client lanes run them against the engine: the Rust conformance runner, the N-API transport lane in the `core` workspace, and the browser lane in the `web` workspace.
+- 50 cases execute. The JavaScript reference executor runs them against the oracle server, and three client lanes run them against the engine: the Rust conformance runner, the N-API transport lane in the `core` workspace, and the browser lane in the `web` workspace.
 - 1 case is skipped; `wakeup/002-wakeup-payload` has no transcript bytes because the channel payload remains an open protocol decision.
 - Six [TLA+](https://grokipedia.com/page/TLA%2B) models cover cursor monotonicity, no lost committed change, exactly-once effect, session guarantees, atomic checkpoint, and no resurrection.
 
-The live SQL replay used by the database job pins 46 replayable transcript families:
+The live SQL replay used by the database job pins 47 replayable transcript families:
 
-- 45 families replay as `PASS-SEMANTIC`.
+- 46 families replay as `PASS-SEMANTIC`.
 - 0 families replay as `DIVERGED`.
 - 1 family is `UNSUPPORTED`, because a synchronous single-connection replay cannot deterministically reproduce the held-transaction fencing race.
 - 0 families end in `ERROR`.
 
-The live-SQL count and the 50-case corpus count measure different things and must not be combined. One counts recorded protocol cases and the other counts transcript families replayed against a live [Postgres](https://grokipedia.com/page/PostgreSQL), so a sum of the two would describe nothing.
+The live-SQL count and the 51-case corpus count measure different things and must not be combined. One counts recorded protocol cases and the other counts transcript families replayed against a live [Postgres](https://grokipedia.com/page/PostgreSQL), so a sum of the two would describe nothing.
 
 ## SQL pack status
 

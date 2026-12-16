@@ -294,11 +294,11 @@ describe('runCorpus manifest dispatch', () => {
     const { makeServer, seeds } = makeRecordingFactory()
     const results = runCorpus(ROOT, makeServer)
 
-    expect(results).toHaveLength(50)
+    expect(results).toHaveLength(51)
     const executed = results.filter((result) => result.status !== 'skipped-blocked')
 
-    expect(executed).toHaveLength(49)
-    expect(seeds).toHaveLength(49)
+    expect(executed).toHaveLength(50)
+    expect(seeds).toHaveLength(50)
     const byCase = new Map<string, string[]>()
 
     executed.forEach((result, index) => {
@@ -306,7 +306,7 @@ describe('runCorpus manifest dispatch', () => {
       // The seeded fencing always matches the fencing the run was driven as.
       expect(seeds[index]?.fencing).toBe(result.fencing)
     })
-    expect(byCase.size).toBe(49)
+    expect(byCase.size).toBe(50)
 
     for (const [id, fencings] of byCase) {
       const expected = id.startsWith('fencing/') ? 'visibility-horizon' : 'shared'

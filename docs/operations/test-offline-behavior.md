@@ -125,7 +125,7 @@ It asserts that an awaited [`insert`](../reference/javascript/insert-data.md), [
 
 The client conformance harness lives in the `conformance` subpath of the `core` workspace. It reads the current manifest and transcript files that [Protocol overview](../sync/protocol-overview.md#conformance-boundary) describes, rather than copying bytes out of them. It drives a fresh engine for each runnable case. Both of those are why it runs inside a repository checkout and not from an installed `kizunasync`.
 
-Two lanes in this repository already run it against the shipped engine. Both execute the same 49 of the 50 manifest entries and skip the same 1. `packages/core/src/conformance/client-executor.test.ts` is the N-API lane. It opens one engine per case with `makeTransportClient` over the addon's `KizunaSyncEngine` constructor. It replays the golden responses through a `TranscriptRemote` that asserts the request bytes the engine emitted, and it fails a case whose bytes or resulting local state diverge.
+Two lanes in this repository already run it against the shipped engine. Both execute the same 50 of the 51 manifest entries and skip the same 1. `packages/core/src/conformance/client-executor.test.ts` is the N-API lane. It opens one engine per case with `makeTransportClient` over the addon's `KizunaSyncEngine` constructor. It replays the golden responses through a `TranscriptRemote` that asserts the request bytes the engine emitted, and it fails a case whose bytes or resulting local state diverge.
 
 ```bash
 bun run cargo:napi

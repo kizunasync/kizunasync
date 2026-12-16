@@ -300,7 +300,7 @@ fn apply_array_remove(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{TransformError, apply_transforms};
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     #[test]
     fn increment_adds_to_missing_and_existing() {
@@ -364,6 +364,99 @@ mod tests {
             next.get("likes"),
             Some(&json!("1000000000000000000000000000000000000001"))
         );
+    }
+
+    fn alphabet_cells() -> Vec<Option<Vec<String>>> {
+        let alphabet = ["a", "b", ""];
+        let mut cells = vec![None, Some(Vec::new())];
+        for length in 1..=3 {
+            let mut stack = vec![Vec::new()];
+            for _ in 0..length {
+                let mut next = Vec::new();
+                for prefix in stack {
+                    for member in alphabet {
+                        let mut row = prefix.clone();
+                        row.push(member.to_string());
+                        next.push(row);
+                    }
+                }
+                stack = next;
+            }
+            cells.extend(stack.into_iter().map(Some));
+        }
+        cells
+    }
+
+    fn alphabet_lists() -> Vec<Vec<String>> {
+        alphabet_cells()
+            .into_iter()
+            .flatten()
+            .filter(|list| !list.is_empty())
+            .collect()
+    }
+
+    fn union_model(cell: Option<Vec<String>>, values: &[String]) -> Vec<String> {
+        let mut next = cell.unwrap_or_default();
+        for value in values {
+            if !next.iter().any(|held| held == value) {
+                next.push(value.clone());
+            }
+        }
+        next
+    }
+
+    fn remove_model(cell: Option<Vec<String>>, values: &[String]) -> Vec<String> {
+        cell.unwrap_or_default()
+            .into_iter()
+            .filter(|member| !values.iter().any(|value| value == member))
+            .collect()
+    }
+
+    fn labels_row(cell: Option<&Vec<String>>) -> Map<String, Value> {
+        let mut row = Map::new();
+        match cell {
+            None => {
+                row.insert("labels".to_string(), Value::Null);
+            }
+            Some(items) => {
+                row.insert(
+                    "labels".to_string(),
+                    Value::Array(items.iter().cloned().map(Value::String).collect()),
+                );
+            }
+        }
+        row
+    }
+
+    #[test]
+    fn array_union_and_array_remove_leave_the_array_the_documented_rule_names() {
+        for cell in alphabet_cells() {
+            for values in alphabet_lists() {
+                let mut union = Map::new();
+                union.insert(
+                    "labels".to_string(),
+                    json!({ "op": "arrayUnion", "values": values }),
+                );
+                let united = apply_transforms(&labels_row(cell.as_ref()), &Some(union)).unwrap();
+                let expected_union: Vec<Value> = union_model(cell.clone(), &values)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                assert_eq!(united.get("labels"), Some(&Value::Array(expected_union)));
+
+                let mut remove = Map::new();
+                remove.insert(
+                    "labels".to_string(),
+                    json!({ "op": "arrayRemove", "values": values }),
+                );
+                let removed = apply_transforms(&labels_row(cell.as_ref()), &Some(remove)).unwrap();
+                let expected_remove: Vec<Value> = remove_model(cell.clone(), &values)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                assert_eq!(removed.get("labels"), Some(&Value::Array(expected_remove)));
+            }
+        }
     }
 
     #[test]

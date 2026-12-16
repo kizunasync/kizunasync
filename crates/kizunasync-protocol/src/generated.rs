@@ -599,6 +599,12 @@ mod tests {
             ),
         ),
         (
+            "push/009-replay-shows-the-newer-row.json",
+            include_str!(
+                "../../../packages/protocol/transcripts/push/009-replay-shows-the-newer-row.json"
+            ),
+        ),
+        (
             "rebase/001-cursor-advances-with-outbox.json",
             include_str!(
                 "../../../packages/protocol/transcripts/rebase/001-cursor-advances-with-outbox.json"

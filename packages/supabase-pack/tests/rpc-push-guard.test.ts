@@ -10,6 +10,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { connectOrSkip } from './support/pg'
 import { actAs, closeAfterAll, inRolledBackTxn, sqlstateOf, type IVerdict } from './support/transaction'
 
@@ -173,6 +174,81 @@ describe.skipIf(!reachable)('the push guard requires an hlc on every write to an
     const verdicts = expectAnswered(await attempt((fx) => [mutation(fx, { columns: { title: 'arrival' } })]))
 
     expect(verdicts.map((verdict) => verdict.verdict)).toEqual(['applied'])
+  })
+})
+
+const HLC_GRAMMAR = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|\d{1,18}\|.+$/
+const HONEST_LATER = '2026-06-01T00:00:00.000Z|0|honest-node'
+
+const STAMPS = [
+  '2020-01-01T00:00:00.000Z|0|n',
+  '2020-01-01T00:00:00.000Z|1|n',
+  `2020-01-01T00:00:00.000Z|${'9'.repeat(18)}|n`,
+  '2020-01-01T00:00:00.000Z|0|n|pipe',
+  '2020-01-01T00:00:00.000Z||n',
+  '2020-01-01T00:00:00.000Z|abc|n',
+  '2020-01-01T00:00:00.000Z|-1|n',
+  `2020-01-01T00:00:00.000Z|${'9'.repeat(19)}|n`,
+  `2020-01-01T00:00:00.000Z|${'9'.repeat(20)}|n`,
+  '2020-01-01T00:00:00.000Z|0',
+  '2020-01-01T00:00:00.000Z|0|',
+  '2020-01-01T00:00:00Z|0|n',
+  '2020-01-01T00:00:00.000+00:00|0|n',
+  '',
+]
+
+describe.skipIf(!reachable)('an hlc table accepts only stamps a later write can be compared with', () => {
+  test('an hlc table accepts only stamps a later write can be compared with', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...STAMPS), async (stamp) => {
+        const outcome = await inRolledBackTxn(db!, async (tx) => {
+          await toHlcTable(tx)
+          const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+          const [todo] = await tx`
+            insert into public.todos (id, user_id, title, labels) values (gen_random_uuid(), ${actor.id}, 'guarded', '{a,b}') returning id`
+          const fx: IFixture = { actor: actor.id as string, todo: todo.id as string }
+
+          await actAs(tx, fx.actor)
+          const firstBatch = {
+            atomic: false,
+            mutations: [mutation(fx, { columns: { done: true }, hlc: PUSH_HLC }), mutation(fx, { columns: { title: 'generated' }, hlc: stamp })],
+          }
+
+          try {
+            const [row] = await tx`select kizunasync.push(${firstBatch}::jsonb, null::uuid, 1) as resp`
+            const laterBatch = {
+              atomic: false,
+              mutations: [mutation(fx, { columns: { title: 'honest' }, hlc: HONEST_LATER })],
+            }
+            const [later] = await tx`select kizunasync.push(${laterBatch}::jsonb, null::uuid, 1) as resp`
+
+            return {
+              first: { raised: false as const, verdicts: (row.resp as { verdicts: IVerdict[] }).verdicts },
+              later: (later.resp as { verdicts: IVerdict[] }).verdicts,
+            }
+          } catch (error) {
+            return {
+              first: { raised: true as const, sqlstate: sqlstateOf(error), message: error instanceof Error ? error.message : String(error) },
+              later: null,
+            }
+          }
+        })
+        const accepted = HLC_GRAMMAR.test(stamp)
+
+        if (!accepted) {
+          expectRefused(outcome.first, 'hlc is not <rfc3339 milliseconds>|<counter>|<node>')
+
+          return
+        }
+        expect(outcome.first.raised).toBe(false)
+        expect(outcome.later?.map((verdict) => verdict.verdict)).toEqual(['applied'])
+      }),
+      {
+        examples: STAMPS.map((stamp) => [stamp]),
+        numRuns: 40,
+        seed: 433,
+      },
+    )
   })
 })
 

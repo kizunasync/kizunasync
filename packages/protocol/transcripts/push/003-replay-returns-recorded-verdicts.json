@@ -9,7 +9,7 @@
     "client_id": "00000000-0000-4000-8000-c10000000001",
     "notes": [
       "exactly-once effect over at-least-once transport (P:session-guarantees-and-exactly-once-effect): the step-3 drop-ack applied the batch server-side (seq '1' stamped) but the ack was lost; the client retries the identical bytes (P:outbox-and-serial-in-flight serial in-flight)",
-      "the retry returns the recorded verdicts without re-applying (P:verdict-completeness-transforms-and-conflict-rejection, idempotent via mutation UUIDs); how the single _clients.last_mutation_id watermark (SQL:clients-last-mutation-id) stores them is D-dedup-storage-model: this transcript asserts only observables valid under either reading",
+      "the retry returns the recorded verdicts without re-applying (P:verdict-completeness-transforms-and-conflict-rejection, idempotent via mutation UUIDs), and the applied verdict carries server_row with the three columns of the inserted row as it stands; how the single _clients.last_mutation_id watermark (SQL:clients-last-mutation-id) stores them is D-dedup-storage-model: this transcript asserts only observables valid under either reading",
       "the step-6 pull proves single apply: row e1 comes back at seq '1': a double apply would have stamped a second sequence number"
     ],
     "schema_version": 1,
@@ -126,6 +126,11 @@
         "verdicts": [
           {
             "mutation_id": "00000000-0000-4000-8000-f10000000004",
+            "server_row": {
+              "done": false,
+              "owner_id": "00000000-0000-4000-8000-a10000000001",
+              "title": "applied exactly once"
+            },
             "verdict": "applied"
           }
         ]
