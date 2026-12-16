@@ -1,12 +1,34 @@
 use super::LocalStore;
 use crate::error::StoreError;
 use crate::mapping::{ATTACHMENT_SELECT, map_attachment, sql_value};
-use crate::types::{AttachmentEntry, AttachmentFailure, AttachmentState};
+use crate::types::{AttachmentEntry, AttachmentFailure, AttachmentGuard, AttachmentState};
 use kizunasync_db::{OptionalExtension, ToSql, params};
 use kizunasync_protocol::ColumnValues;
 
 const PENDING: &str = "direction = ?1 AND state IN ('queued', 'failed')
                        AND in_flight = 0 AND permanent = 0";
+
+// A pull can restore a row while a host waits for a remote delete or a file lock.
+fn attachment_predicate(
+    reference: &str,
+    expected: Option<&AttachmentGuard>,
+    values: &mut Vec<kizunasync_db::types::Value>,
+) -> Result<String, StoreError> {
+    values.push(reference.to_value()?);
+    let reference_index = values.len();
+    let Some(expected) = expected else {
+        return Ok(format!("ref = ?{reference_index}"));
+    };
+    values.push(expected.upload_id.to_value()?);
+    values.push(expected.state.as_str().to_value()?);
+    values.push(expected.local_path.to_value()?);
+    Ok(format!(
+        "ref = ?{reference_index} AND upload_id = ?{} AND state = ?{} AND local_path IS ?{}",
+        reference_index + 1,
+        reference_index + 2,
+        reference_index + 3
+    ))
+}
 
 impl LocalStore {
     /// Records how far a transfer has moved, so a resumed one restarts from the
@@ -335,9 +357,23 @@ impl LocalStore {
     ///
     /// [`StoreError::Sqlite`] when the delete fails.
     pub fn purge_attachment(&self, reference: &str) -> Result<(), StoreError> {
+        self.purge_attachment_if(reference, None)
+    }
+
+    /// Purge only the job observed before a potentially asynchronous vacuum.
+    ///
+    /// # Errors
+    /// Returns a store error if the conditional delete fails.
+    pub fn purge_attachment_if(
+        &self,
+        reference: &str,
+        expected: Option<&AttachmentGuard>,
+    ) -> Result<(), StoreError> {
+        let mut values = Vec::new();
+        let predicate = attachment_predicate(reference, expected, &mut values)?;
         self.conn.execute(
-            "DELETE FROM _kizunasync_attachments WHERE ref = ?1",
-            params![reference],
+            &format!("DELETE FROM _kizunasync_attachments WHERE {predicate}"),
+            kizunasync_db::params_from_iter(values),
         )?;
         Ok(())
     }
@@ -557,6 +593,20 @@ impl LocalStore {
         patch: &ColumnValues,
         now: &str,
     ) -> Result<(), StoreError> {
+        self.update_attachment_if(reference, patch, now, None)
+    }
+
+    /// Apply a host patch only when the observed queue row still matches.
+    ///
+    /// # Errors
+    /// Returns a validation or database error as for [`update_attachment`](Self::update_attachment).
+    pub fn update_attachment_if(
+        &self,
+        reference: &str,
+        patch: &ColumnValues,
+        now: &str,
+        expected: Option<&AttachmentGuard>,
+    ) -> Result<(), StoreError> {
         const PATCHABLE: [&str; 13] = [
             "state",
             "progress",
@@ -597,11 +647,10 @@ impl LocalStore {
         }
         values.push(kizunasync_db::types::Value::Text(now.to_string()));
         sets.push(format!("updated_at = ?{}", values.len()));
-        values.push(kizunasync_db::types::Value::Text(reference.to_string()));
+        let predicate = attachment_predicate(reference, expected, &mut values)?;
         let sql = format!(
-            "UPDATE _kizunasync_attachments SET {} WHERE ref = ?{}",
-            sets.join(", "),
-            values.len()
+            "UPDATE _kizunasync_attachments SET {} WHERE {predicate}",
+            sets.join(", ")
         );
         self.conn
             .execute(&sql, kizunasync_db::params_from_iter(values))?;

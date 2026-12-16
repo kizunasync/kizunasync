@@ -51,7 +51,7 @@ document.querySelector('#clean-up-storage')?.addEventListener('click', () => {
 | Name | Type | Required | Description |
 |---|---|---|---|
 | The Storage object | — | — | Removed through the transfer port, which on [Supabase](https://supabase.com) also records the removal so the server's own attachment metadata stays in step. |
-| The sandbox bytes | — | — | Deleted unless another live entry points at the same [content-addressed](https://grokipedia.com/page/Content-addressable_storage) path, because identical files share one local copy. |
+| The sandbox bytes | — | — | The queue skips files that another live entry still uses and [legacy browser uploads](../../operations/turso-migration.md#recovering-attachments) that another replica might need. |
 | The queue row | — | — | Purged last, so an entry whose removal failed remains for the next call. |
 
 ### A local eviction

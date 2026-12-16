@@ -61,6 +61,13 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
   const tombstones = new Set<string>()
   const attachments = new Map<string, TAttachmentEntry>()
 
+  const matches = (ref: string, expected?: TAttachmentEntry): boolean => {
+    if (!expected) return true
+    const current = attachments.get(ref)
+
+    return current?.state === expected.state && current.localPath === expected.localPath && current.uploadId === expected.uploadId
+  }
+
   const patchEntry = (ref: string, patch: TAttachmentPatch, now: string): void => {
     const entry = attachments.get(ref)
 
@@ -175,8 +182,8 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
 
       return true
     },
-    updateAttachment: async (ref, patch, now) => {
-      patchEntry(ref, patch, now)
+    updateAttachment: async (ref, patch, now, expected) => {
+      if (matches(ref, expected)) patchEntry(ref, patch, now)
     },
     markAttachmentOrphaned: async (ref, now) => {
       patchEntry(ref, { state: EAttachmentState.orphaned, inFlight: false }, now)
@@ -190,8 +197,8 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
         )
         .sort(byCreatedAtThenRef)
         .map((entry) => ({ ...entry })),
-    purgeAttachment: async (ref) => {
-      attachments.delete(ref)
+    purgeAttachment: async (ref, expected) => {
+      if (matches(ref, expected)) attachments.delete(ref)
     },
     retryAttachment: async (ref) => {
       const entry = attachments.get(ref)
@@ -1891,6 +1898,98 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(await queue.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
     expect(downloads).toBe(2)
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
+  })
+
+  test('legacy browser uploads remain available to a different replica during repair', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const queue = queueOver(store, transfer, fs, { replica: 'browser' })
+    const ref = 'owner-2/p9/cached.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const path = 'content/' + sha
+
+    files.set(path, PNG.bytes)
+    await store.updateAttachment(ref, { state: EAttachmentState.synced, direction: 'upload', localPath: path }, 'T')
+    const exists = fs.exists
+
+    fs.exists = async (file) => file !== path && exists(file)
+    expect(await queue.resolveDownload(ref)).not.toBeNull()
+    expect(files.get(path)).toEqual(PNG.bytes)
+  })
+
+  test('cleanup waits for a picked file to acquire its attachment row', async () => {
+    const { store, queue, files } = setupWith(makeTransfer)
+    const put = store.enqueueAttachment
+    const entered = deferred()
+    const release = deferred()
+    const path = 'sandbox/' + sha256Hex(PNG.bytes)
+
+    store.enqueueAttachment = async (entry) => {
+      entered.resolve()
+      await release.promise
+      await put(entry)
+    }
+    const pending = enqueueApplied(store, queue)
+
+    await entered.promise
+    const cleanup = queue.clearLocal([path])
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    release.resolve()
+    await Promise.all([pending, cleanup])
+    expect(files.has(path)).toBe(true)
+  })
+
+  test('a revived orphan keeps the new job but releases the detached path', async () => {
+    const setupResult = setupWith(makeTransfer)
+    const { store, queue, transfer, files } = setupResult
+    const { ref, sandboxPath } = await orphanedUpload(setupResult)
+
+    transfer.remove = async () => {
+      await store.updateAttachment(ref, { state: EAttachmentState.queued, localPath: null, direction: 'download' }, 'T')
+
+      throw answered(403)
+    }
+    await queue.vacuum()
+    expect((await store.getAttachment(ref))?.state).toBe(EAttachmentState.queued)
+    expect(files.has(sandboxPath)).toBe(false)
+  })
+
+  test('a queued download releases its old unscoped path after replacement', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const queue = queueOver(store, transfer, fs, { replica: 'browser' })
+    const ref = 'owner-2/p9/cached.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const path = 'downloads/' + sha
+    const exists = fs.exists
+
+    files.set(path, PNG.bytes)
+    await store.updateAttachment(ref, { localPath: path }, 'T')
+    fs.exists = async (file) => file !== path && exists(file)
+    expect(await queue.resolveDownload(ref)).not.toBeNull()
+    expect(files.has(path)).toBe(false)
+  })
+
+  test('a failed cleanup still visits later paths and retries the failure on the next reset', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const queue = queueOver(store, makeTransfer(files), fs)
+    const count = store.countLiveAttachmentsAtLocalPath
+
+    files.set('first', PNG.bytes)
+    files.set('second', PNG.bytes)
+    store.countLiveAttachmentsAtLocalPath = async () => {
+      store.countLiveAttachmentsAtLocalPath = count
+
+      throw new Error('count interrupted')
+    }
+    await expect(queue.clearLocal(['first', 'second'])).rejects.toThrow('count interrupted')
+    expect(files.has('second')).toBe(false)
+    await queue.clearLocal([])
+    expect(files.has('first')).toBe(false)
   })
 
   test('a failed repair releases its detached cache even when signing fails', async () => {

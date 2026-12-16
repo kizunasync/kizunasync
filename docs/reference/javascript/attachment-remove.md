@@ -48,7 +48,7 @@ export async function forgetStoppedImage(imagePath: string): Promise<void> {
 
 ## Returns
 
-`Promise<void>` that settles once the row is gone and the sandbox bytes it owned alone have been deleted. A reference the queue has never seen is a no-op.
+The returned `Promise<void>` settles after the row is gone and cleanup has checked whether the file can be deleted. Browsers keep [legacy uploads](../../operations/turso-migration.md#recovering-attachments) when ownership is uncertain. A reference the queue has never seen is a no-op.
 
 ## Errors
 

@@ -47,7 +47,9 @@ The next user who signs in on this device starts from an empty local database, a
 
 ## Returns
 
-The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. The client also waits for pending local deletions. In browsers with Web Locks, downloads to the same path in other tabs participate in the same check. File deletion is best effort if the device refuses access. Keep the client open until the promise settles.
+The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. The client also waits for pending local deletions. In browsers with Web Locks, downloads to the same path in other tabs participate in the same check. File deletion is best effort if the device refuses access. Keep the client open until the promise settles. If a cleanup check fails, the client still visits the other paths and remembers the failed path for another reset on that client.
+
+**Browser upgrades.** A reset leaves [legacy upload files](../../operations/turso-migration.md#recovering-attachments) in place because another database on the same origin may still need them. A reset alone cannot guarantee complete erasure on those devices.
 
 | Name | Type | Required | Description |
 |---|---|---|---|

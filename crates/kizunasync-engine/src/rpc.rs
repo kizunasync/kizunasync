@@ -25,7 +25,9 @@ use crate::error::EngineError;
 use crate::error_catalog as catalog;
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_query::{Filter, QueryPlan};
-use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, StoreError};
+use kizunasync_store::{
+    AttachmentEntry, AttachmentGuard, AttachmentState, LocalMutation, StoreError,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -141,6 +143,7 @@ struct AccessTokenRequest {
 #[derive(Deserialize)]
 struct ReferenceRequest {
     reference: String,
+    expected: Option<AttachmentGuard>,
 }
 
 /// One durable queue row as the embedder's queue enqueues it: the locator plus
@@ -197,6 +200,7 @@ struct AttachmentCountRequest {
 #[derive(Deserialize)]
 struct AttachmentPatchRequest {
     reference: String,
+    expected: Option<AttachmentGuard>,
     #[serde(default)]
     patch: ColumnValues,
 }
@@ -614,7 +618,15 @@ fn attachment_patch(
     engine: &SyncEngine,
     request: AttachmentPatchRequest,
 ) -> Result<Value, RpcError> {
-    engine.patch_attachment(&request.reference, &request.patch)?;
+    engine
+        .store
+        .update_attachment_if(
+            &request.reference,
+            &request.patch,
+            &(engine.deps.now)(),
+            request.expected.as_ref(),
+        )
+        .map_err(EngineError::from)?;
     Ok(Value::Null)
 }
 
@@ -624,7 +636,10 @@ fn attachment_orphan(engine: &SyncEngine, request: ReferenceRequest) -> Result<V
 }
 
 fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    engine.purge_attachment(&request.reference)?;
+    engine
+        .store
+        .purge_attachment_if(&request.reference, request.expected.as_ref())
+        .map_err(EngineError::from)?;
     Ok(Value::Null)
 }
 
@@ -1057,6 +1072,41 @@ mod tests {
         );
         let status = dispatch(engine, "attachment_status", &params).await;
         serde_json::from_str::<Value>(&status).unwrap()["value"]["state"].clone()
+    }
+
+    #[tokio::test]
+    async fn vacuum_writes_match_the_job_state_and_detached_path_in_one_statement() {
+        let engine = memory_engine();
+        let reference = "u1/p1/own.png";
+        put_uploaded(&engine, reference).await;
+        for (id, state, path) in [
+            ("changed", "synced", None),
+            ("photo", "evicted", None),
+            ("photo", "synced", Some("different")),
+            ("photo", "synced", None),
+        ] {
+            let matches = id == "photo" && state == "synced" && path.is_none();
+            let args = json!({
+                "reference": reference,
+                "expected": {"upload_id": id, "state": state, "local_path": path},
+                "patch": {"attempts": 3}
+            })
+            .to_string();
+            for method in ["attachment_patch", "attachment_purge"] {
+                let response = dispatch(&engine, method, &args).await;
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response).unwrap()["ok"],
+                    true,
+                    "{response}"
+                );
+                let row = engine.get_attachment(reference).unwrap();
+                if method == "attachment_patch" {
+                    assert_eq!(row.unwrap().attempts, if matches { 3 } else { 0 });
+                } else {
+                    assert_eq!(row.is_none(), matches);
+                }
+            }
+        }
     }
 
     /// The host's orphan call hands the vacuum only an object of the user

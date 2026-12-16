@@ -224,10 +224,10 @@ export interface IAttachmentStore {
   getAttachment(ref: string): Promise<TAttachmentEntry | null>
   pendingAttachments(direction: 'upload' | 'download'): Promise<TAttachmentEntry[]>
   claimAttachment(ref: string, state: TAttachmentState, now: string, repair?: TAttachmentRepair): Promise<boolean>
-  updateAttachment(ref: string, patch: TAttachmentPatch, now: string): Promise<void>
+  updateAttachment(ref: string, patch: TAttachmentPatch, now: string, expected?: TAttachmentEntry): Promise<void>
   markAttachmentOrphaned(ref: string, now: string): Promise<void>
   orphanedAttachments(): Promise<TAttachmentEntry[]>
-  purgeAttachment(ref: string): Promise<void>
+  purgeAttachment(ref: string, expected?: TAttachmentEntry): Promise<void>
 
   /**
    * Back to `queued` with attempts cleared and `permanent` off, so the next
@@ -390,6 +390,7 @@ type TQueueState = {
   resolutions: Map<string, TPendingResolution>
   downloads: Map<TAttachmentEntry, string>
   deletions: Set<Promise<void>>
+  failedDeletions: Set<string>
   fileScope?: string
 
   /**
@@ -427,6 +428,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     resolutions: new Map(),
     downloads: new Map(),
     deletions: new Set(),
+    failedDeletions: new Set(),
     fileScope: deps.replica === undefined ? undefined : sha256Hex(new TextEncoder().encode(JSON.stringify(deps.replica))),
     inFlightUploads: new Map(),
     cancelling: new Set(),
@@ -439,7 +441,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
   }
 
   return {
-    fromFile: (args) => fromFile(state, args),
+    fromFile: (args) => withPathAccess(importLock(state), 'shared', () => fromFile(state, args)),
     drive: () => drive(state),
     resolveDownload: (ref) => resolveDownload(state, ref),
     vacuum: () => vacuum(state),
@@ -533,6 +535,11 @@ function resolveSpec(
     throw new Error(`attachment column "${args.column}" is not configured on table "${args.table}"`)
   }
   return spec
+}
+
+/** The final digest is unknown until import finishes. Hold this lease until the row owns its bytes. */
+function importLock(state: TQueueState): string {
+  return 'imports:' + (state.fileScope ?? 'local')
 }
 
 async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromFileResult> {
@@ -983,6 +990,10 @@ async function fetchDownload(
   } finally {
     try {
       if (written && !published) await releasePath(state, sandboxPath)
+
+      if (published && entry.localPath !== null && entry.localPath !== sandboxPath) {
+        await releasePath(state, entry.localPath)
+      }
     } finally {
       state.downloads.delete(entry)
     }
@@ -1206,11 +1217,13 @@ async function vacuumOrphan(state: TQueueState, entry: TAttachmentEntry): Promis
       entry.ref,
       { attempts: entry.attempts + 1, error: errorMessage(error), errorCode: failureCode(error) },
       now(),
+      entry,
     )
 
     return
   }
-  if (await releaseOrphanBytes(state, entry)) await store.purgeAttachment(entry.ref)
+  if (entry.localPath !== null) await releasePath(state, entry.localPath)
+  await store.purgeAttachment(entry.ref, entry)
 }
 
 /** Whether a failed removal ends here: Storage refused this session or its access, or the attempt just made spent the budget. */
@@ -1227,25 +1240,13 @@ function givesUpOnRemoval(state: TQueueState, entry: TAttachmentEntry, error: un
  * hash that verifies the object again. Storage is never asked.
  */
 async function evictLocally(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  if (!(await releaseOrphanBytes(state, entry))) return
+  if (entry.localPath !== null) await releasePath(state, entry.localPath)
   await state.store.updateAttachment(
     entry.ref,
     { state: EAttachmentState.evicted, inFlight: false, localPath: null, error: null, errorCode: null },
     state.now(),
+    entry,
   )
-}
-
-/** Deletes the sandbox bytes a row the vacuum owns cached, unless a live row still shares them. */
-async function releaseOrphanBytes(state: TQueueState, entry: TAttachmentEntry): Promise<boolean> {
-  if (entry.localPath !== null) await releasePath(state, entry.localPath, entry)
-
-  return stillOrphaned(state, entry)
-}
-
-async function stillOrphaned(state: TQueueState, entry: TAttachmentEntry): Promise<boolean> {
-  const current = await state.store.getAttachment(entry.ref)
-
-  return current?.state === entry.state && current.uploadId === entry.uploadId && current.localPath === entry.localPath
 }
 
 // MARK: - The app's own controls
@@ -1291,9 +1292,19 @@ async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
 
   await state.pendingWrite
 
-  await Promise.all(state.deletions)
+  const results = await Promise.allSettled(state.deletions)
 
-  for (const path of pending) await releasePath(state, path)
+  for (const path of state.failedDeletions) pending.add(path)
+  const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason as unknown)
+
+  for (const path of pending) {
+    try {
+      await releasePath(state, path)
+    } catch (error) {
+      failures.push(error)
+    }
+  }
+  if (failures.length > 0) throw failures[0]
 }
 
 /** A remove can have detached its row before a reset collects the remaining paths. */
@@ -1303,20 +1314,31 @@ function trackDeletion(state: TQueueState, pending: Promise<void>): Promise<void
   return pending.finally(() => { state.deletions.delete(pending) })
 }
 
-function releasePath(state: TQueueState, path: string, orphan?: TAttachmentEntry): Promise<void> {
-  const pending = withPathAccess(path, 'exclusive', async () => {
-    if (orphan && !(await stillOrphaned(state, orphan))) return
+function releasePath(state: TQueueState, path: string): Promise<void> {
+  // An older browser replica may still have a pending upload at an unscoped content key.
+  if (state.fileScope && /^content\/[a-f0-9]{64}$/.test(path)) return Promise.resolve()
 
+  const removeFile = async (): Promise<void> => {
     if ((await state.store.countLiveAttachmentsAtLocalPath(path)) > 0) return
 
     try {
       await state.fileStore.delete(path)
-    } catch {
-      // An already missing file needs no further cleanup.
+    } catch (error) {
+      if (await state.fileStore.exists(path)) throw error
     }
-  })
+  }
+  const pending = withPathAccess(path, 'exclusive', () => path.startsWith('downloads/')
+    ? removeFile()
+    : withPathAccess(importLock(state), 'exclusive', removeFile))
 
-  return trackDeletion(state, pending)
+  return trackDeletion(state, pending.then(
+    () => { state.failedDeletions.delete(path) },
+    (error: unknown) => {
+      state.failedDeletions.add(path)
+
+      throw error
+    },
+  ))
 }
 
 type TAccess = 'shared' | 'exclusive'
