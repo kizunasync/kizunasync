@@ -1017,3 +1017,41 @@ fn checkpoint_after_index_creation_preserves_verified_mutations() {
         assert_eq!(tree_bytes(&backup), saved);
     }
 }
+
+#[test]
+fn a_shorter_wal_that_repeats_checkpointed_pages_is_harmless() {
+    use turso::core::storage::sqlite3_ondisk::{WalHeader, checksum_wal, read_u32};
+
+    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let header =
+        &include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal")[..32];
+    let wal_header = WalHeader {
+        magic: read_u32(header, 0),
+        page_size: 4096,
+        ..WalHeader::default()
+    };
+    let native = cfg!(target_endian = "big") == (wal_header.magic & 1 != 0);
+    let mut sum = (read_u32(header, 24), read_u32(header, 28));
+    let mut wal = header.to_vec();
+    let pages = u32::try_from(closed.len() / 4096).unwrap();
+    for page in [4_u32, 18] {
+        let start = (page as usize - 1) * 4096;
+        let body = &closed[start..start + 4096];
+        let commit = [page.to_be_bytes(), pages.to_be_bytes()].concat();
+        sum = checksum_wal(&commit, &wal_header, sum, native);
+        sum = checksum_wal(body, &wal_header, sum, native);
+        wal.extend_from_slice(&commit);
+        wal.extend_from_slice(&header[16..24]);
+        wal.extend_from_slice(&sum.0.to_be_bytes());
+        wal.extend_from_slice(&sum.1.to_be_bytes());
+        wal.extend_from_slice(body);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.db");
+    fs::write(&path, closed).unwrap();
+    fs::write(sidecar(&path, "-wal"), &wal).unwrap();
+    drop(Connection::open(&path).unwrap());
+    fs::write(&path, closed).unwrap();
+    fs::write(sidecar(&path, "-wal"), &wal[..32 + 24 + 4096]).unwrap();
+    assert_eq!(outbox_count(&path), 10);
+}

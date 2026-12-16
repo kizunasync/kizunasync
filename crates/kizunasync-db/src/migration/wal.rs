@@ -70,11 +70,8 @@ fn last_commit(file: &mut File) -> Result<Option<Commit>> {
     Ok(commit)
 }
 
-fn checkpointed(wal: &mut File, main: &mut File, commit: &Commit) -> Result<bool> {
+fn frame_offsets(wal: &mut File, commit: &Commit) -> Result<BTreeMap<u32, u64>> {
     let page_size = u64::from(commit.page_size);
-    if main.metadata()?.len() < page_size * u64::from(commit.pages) {
-        return Ok(false);
-    }
     // Only the last committed version of each surviving page reaches the main file.
     let mut offsets = BTreeMap::new();
     let mut offset = HEADER as u64;
@@ -88,14 +85,40 @@ fn checkpointed(wal: &mut File, main: &mut File, commit: &Commit) -> Result<bool
         }
         offset += FRAME as u64 + page_size;
     }
+    Ok(offsets)
+}
+
+struct Image {
+    main: File,
+    wal: Option<File>,
+    offsets: BTreeMap<u32, u64>,
+}
+
+impl Image {
+    fn read_page(&mut self, page: u32, bytes: &mut [u8]) -> Result<bool> {
+        let (file, offset) = match (&mut self.wal, self.offsets.get(&page)) {
+            (Some(wal), Some(&offset)) => (wal, offset),
+            _ => (&mut self.main, u64::from(page - 1) * bytes.len() as u64),
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        match file.read_exact(bytes) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+// Readers resolve a committed WAL frame before the corresponding main page.
+// A shorter log is safe only if the two resulting images still agree.
+fn same_image(snapshot: &mut Image, current: &mut Image, commit: &Commit) -> Result<bool> {
     let mut expected = vec![0; commit.page_size as usize];
     let mut actual = vec![0; expected.len()];
-    for (page, position) in offsets {
-        wal.seek(SeekFrom::Start(position))?;
-        wal.read_exact(&mut expected)?;
-        main.seek(SeekFrom::Start(u64::from(page - 1) * page_size))?;
-        main.read_exact(&mut actual)?;
-        if expected != actual {
+    for page in 1..=commit.pages {
+        if !snapshot.read_page(page, &mut expected)?
+            || !current.read_page(page, &mut actual)?
+            || expected != actual
+        {
             return Ok(false);
         }
     }
@@ -108,7 +131,14 @@ pub(super) fn verify(path: &Path, saved: &Path) -> Result<()> {
         return Ok(());
     };
     let live = appended(path, "-wal");
-    let mut overlay = false;
+    let mut current = Image {
+        main: File::open(path)?,
+        wal: None,
+        offsets: BTreeMap::new(),
+    };
+    let length = u64::from(commit.pages) * u64::from(commit.page_size);
+    let main_size = current.main.metadata()?.len();
+    let mut same_size = main_size == length;
     if live.try_exists()? {
         wal.rewind()?;
         if digest_reader(File::open(&live)?.take(commit.end))?
@@ -116,15 +146,30 @@ pub(super) fn verify(path: &Path, saved: &Path) -> Result<()> {
         {
             return Ok(());
         }
-        // A prior commit in a shortened WAL can shadow newer pages in the main file.
-        overlay = last_commit(&mut File::open(&live)?)?.is_some();
+        let mut overlay = File::open(live)?;
+        if let Some(last) = last_commit(&mut overlay)? {
+            same_size = last.page_size == commit.page_size && last.pages == commit.pages;
+            current.offsets = frame_offsets(&mut overlay, &last)?;
+            current.wal = Some(overlay);
+        }
     }
-    if !overlay && checkpointed(&mut wal, &mut File::open(path)?, &commit)? {
-        return Ok(());
+    if same_size {
+        let mut snapshot = Image {
+            main: File::open(saved.with_file_name("database"))?,
+            offsets: frame_offsets(&mut wal, &commit)?,
+            wal: Some(wal),
+        };
+        if same_image(&mut snapshot, &mut current, &commit)? {
+            return Ok(());
+        }
     }
-    if File::open(path)?.metadata()?.len() >= u64::from(commit.pages) * u64::from(commit.page_size)
-        && schema_upgrade_preserved_rows(path, saved).map_err(|reason| Error::Value(format!("committed WAL is incomplete or changed; could not verify the schema upgrade: {reason}")))? {
-        return Ok(());
+    if main_size >= length {
+        let preserved = schema_upgrade_preserved_rows(path, saved).map_err(|reason| {
+            Error::Value(format!("committed WAL is incomplete or changed; could not verify the schema upgrade: {reason}"))
+        })?;
+        if preserved {
+            return Ok(());
+        }
     }
     Err(Error::Value(
         "committed WAL is incomplete or changed; inspect the preserved database before retrying"

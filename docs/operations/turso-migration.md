@@ -36,7 +36,7 @@ On the first open, the engine migrates the replica in five steps.
 
 Close every previous app version and any external SQLite writer before upgrading. The migration lock coordinates new Kizuna instances only. If the lock is busy, a copy or integrity check fails, or the engine finds a damaged marker or backup, it stops without replacing the database. A retry preserves the completed snapshot.
 
-If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, an older commit can hide newer pages in the main database. The engine checks for that conflict before it accepts checkpointed pages.
+If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, an older commit can hide newer pages in the main database. The engine compares the pages a reader would see in each database, including committed WAL frames. A shorter log can still be safe when the main file already contains the same changes.
 
 A schema change can alter those pages during an upgrade. In that case, the engine can open temporary copies of the snapshot and live files beside the database to compare the original rows and columns. Allow space for both copies. If the engine cannot verify the committed data, it stops before creating a schema. Recover the matching files together on a copy and verify your pending edits before retrying.
 
