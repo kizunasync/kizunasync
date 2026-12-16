@@ -825,10 +825,10 @@ async function opfsCopyPlan(probe, record, expectedMain, expectedWal) {
     )
 
   const prepared = validatedPrepare(record)
-  const intent = probe.location && await readBounded(probe.location, initializingName, prepareLimit, () =>
-    recovery('The Turso initialization record is unreadable'),
-  )
+  const intent = await readInitialization(probe.location)
   const restart = !!intent?.length
+
+  if (restart && probe.placed) throw recordedShell()
 
   if (restart && (!probe.prepare || !samePrepare(parsePrepare(intent), record)))
     throw recovery('The Turso initialization records a different source')
@@ -877,6 +877,24 @@ async function importOpfs({ root, path, name }, probe, held) {
     for (const handle of legacyHeld) handle.close()
   }
 }
+async function readInitialization(location) {
+  if (!location) return null
+
+  return readBounded(location, initializingName, prepareLimit, () =>
+    recovery('The Turso initialization record is unreadable'),
+  )
+}
+
+// Creating ready and flushing its first byte are separate OPFS operations.
+async function interruptedPublication(location) {
+  const intent = await readInitialization(location)
+
+  if (!intent?.length) return false
+  const prepared = await readPreparation(location)
+
+  return prepared !== null && samePrepare(parsePrepare(intent), prepared)
+}
+
 async function committedOpfs(location) {
   if (!location) return false
 
@@ -885,7 +903,7 @@ async function committedOpfs(location) {
 
   if (marker === 'committed') return true
 
-  if (marker !== 'absent') throw markerError(marker)
+  if (marker !== 'absent' && !(marker === 'empty' && await interruptedPublication(location))) throw markerError(marker)
 
   if (await foreignOpfsFile(location))
     throw recovery('The Turso directory contains records this opener cannot use')
@@ -914,6 +932,7 @@ async function resumeOpfs({ location, mainHandle, walHandle }, requireExisting) 
   return {
     location,
     prepare,
+    placed: requireExisting === 'placed',
     main: resumeBytes(prepare, mainHandle, mainSize),
     wal: resumeBytes(prepare, walHandle, walSize),
     mainHandle,
@@ -1116,11 +1135,12 @@ function storageChoice(recorded, history, expected) {
 
   return stored ?? expected
 }
-async function chooseStorage(params, choice, expected) {
+async function chooseStorage(params, choice, expected, confirmed) {
   if (expected && !params.locked) throw locksRequired()
 
   const root = opfsAvailable() ? await opfsRoot() : null
-  const requireExisting = expected ? 'committed' : 'recoverable'
+  // History precedes initialization. Placement is written only after a durable ready marker.
+  const requireExisting = expected ? 'committed' : confirmed ? 'placed' : 'recoverable'
 
   if (choice === 1) return requireOpfsChoice({ ...params, root }, requireExisting)
 
@@ -1163,7 +1183,7 @@ async function storageIdentity(name, legacyName, expected) {
   const fresh = { key, idbName: `kizunasync-turso-v1:${key}` }
   const pilot = `kizunasync-turso-v1:${legacyName}`
 
-  if (!(await existingDatabase(pilot))) return { ...fresh, checkPilot: true }
+  if (!(await idbHasEvidence(pilot))) return { ...fresh, checkPilot: true }
   const db = await database(pilot, 'files')
 
   try {
@@ -1184,6 +1204,19 @@ async function storageIdentity(name, legacyName, expected) {
   }
 }
 
+async function storagePlacement(key, legacyName, checkPilot, expected) {
+  const [recorded, history] = await Promise.all([
+    placement(key),
+    placement(key, undefined, historyName),
+  ])
+  const placementKey = checkPilot && !recorded && !history ? legacyName : key
+  const prior = placementKey === key ? recorded : await placement(placementKey)
+  const previous = placementKey === key ? history : await placement(placementKey, undefined, historyName)
+  const choice = storageChoice(prior, previous, expected)
+
+  return { choice, prior, history, recorded }
+}
+
 export async function openStorage(name, path, legacyName, expected = 0) {
   let state
   const release = await storageLock(name, legacyName)
@@ -1191,16 +1224,9 @@ export async function openStorage(name, path, legacyName, expected = 0) {
   try {
     // Keep an independent record in case OPFS access and placement disappear together.
     const { key, idbName, checkPilot, bindOwner } = await storageIdentity(name, legacyName, expected)
-    const [recorded, history] = await Promise.all([
-      placement(key),
-      placement(key, undefined, historyName),
-    ])
-    const prior = checkPilot && !recorded && !history
-      ? storageChoice(await placement(legacyName), await placement(legacyName, undefined, historyName), expected)
-      : expected
-    const choice = storageChoice(recorded, history, prior)
+    const { choice, prior, history, recorded } = await storagePlacement(key, legacyName, checkPilot, expected)
 
-    state = await chooseStorage({ name, path, legacyName, idbName, bindOwner, locked: !!release }, choice, expected)
+    state = await chooseStorage({ name, path, legacyName, idbName, bindOwner, locked: !!release }, choice, expected, prior)
 
     if (state.kind !== 0 && !history) await placement(key, state.kind, historyName)
     state.release = release
@@ -1404,6 +1430,7 @@ export function markReady(id) {
 }
 async function publishOpfs(state) {
   if (!state.ready) {
+    beginInitialization(state)
     const entry = await state.location.getFileHandle('ready', { create: true })
     const handle = await entry.createSyncAccessHandle()
 
@@ -1418,8 +1445,6 @@ async function publishOpfs(state) {
     } finally {
       handle.close()
     }
-
-    releaseInitialization(state)
 
     try {
       await state.location.removeEntry(initializingName)

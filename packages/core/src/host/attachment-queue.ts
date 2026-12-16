@@ -280,6 +280,9 @@ type TAttachmentQueueDeps = {
    */
   storageGeneration?: () => TStorageGeneration
 
+  /** Only picks made by this client before its first token handover can be previewed without a session. */
+  initialUploads?: () => Set<string> | null
+
   /** The engine's local write, which `fromFile` puts the ref onto the row with. */
   apply: (mutation: TLocalMutation) => Promise<void>
 
@@ -380,6 +383,7 @@ type TQueueState = {
   watchers: Map<string, Set<(status: TAttachmentStatus) => void>>
   canTransfer: TTransferGate
   storageGeneration: (() => TStorageGeneration) | null
+  initialUploads: () => Set<string> | null
   resolutions: Map<string, TPendingResolution>
 
   /**
@@ -413,6 +417,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     watchers: new Map(),
     canTransfer: deps.canTransfer ?? (async () => true),
     storageGeneration: deps.storageGeneration ?? null,
+    initialUploads: deps.initialUploads ?? (() => null),
     resolutions: new Map(),
     inFlightUploads: new Map(),
     cancelling: new Set(),
@@ -470,9 +475,11 @@ async function getStatus(state: TQueueState, ref: string): Promise<TAttachmentSt
   if (entry === null) {
     return null
   }
-  const localUri = entry.direction === 'upload' && generation === null
+  const preview = state.initialUploads()?.has(ref) === true
+  const uri = preview
     ? await verifiedUri(state.fileStore, entry)
     : await cachedUri(state, entry, generation)
+  const localUri = preview && !state.initialUploads()?.has(ref) ? null : uri
 
   return {
     state: entry.state,
@@ -569,6 +576,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
     state: 'queued',
     createdAt: now(),
   })
+  state.initialUploads()?.add(ref)
   await writeReference(state, { args, ref })
   const localUri = await fileStore.toUri(imported.path)
 
@@ -945,14 +953,22 @@ async function fetchDownload(
   const sandboxPath = `downloads/${expectedSha}`
 
   if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
-  await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, {
-    sha256: expectedSha,
-  })
-  const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
+  let published = false
 
-  if (stored instanceof TEngineError) throw stored
+  try {
+    await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
+    const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
 
-  return commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
+    if (stored instanceof TEngineError) throw stored
+    const path = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
+
+    published = path !== null
+
+    return path
+  } finally {
+    // An abandoned download has no local_path for a later reset to discover.
+    if (!published) await clearLocal(state, [sandboxPath])
+  }
 }
 
 async function recordDownloadFailure(
@@ -1058,7 +1074,7 @@ async function freshEntry(
 ): Promise<TAttachmentEntry | null> {
   await state.pendingWrite
 
-  if (!sessionStillOwns(state, generation)) return null
+  // Read through the bridge even without a session so a failed open reaches the caller.
   const entry = await state.store.getAttachment(ref)
 
   if (!sessionStillOwns(state, generation)) return null
@@ -1249,6 +1265,8 @@ async function remove(state: TQueueState, ref: string): Promise<void> {
   await state.pendingWrite
   const localPath = await store.removeAttachment(ref)
 
+  state.initialUploads()?.delete(ref)
+
   if (localPath === null) {
     notify(state, ref)
 
@@ -1273,7 +1291,7 @@ async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
   await state.pendingWrite
 
   for (const path of paths) {
-    // store.reset() has already wiped every attachment row by the time this runs, but a fresh fromFile() racing the reset can re-import the SAME content-addressed path into a brand-new live row before we get here; same shared-bytes rule as vacuum, no ref of our own to exclude.
+    // A different attachment may already own these content-addressed bytes.
     const shared = (await store.countLiveAttachmentsAtLocalPath(path)) > 0
 
     if (shared) {
@@ -1282,7 +1300,7 @@ async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
     try {
       await fileStore.delete(path)
     } catch {
-      // best-effort during reset.
+      // An already missing file needs no further cleanup.
     }
   }
 }

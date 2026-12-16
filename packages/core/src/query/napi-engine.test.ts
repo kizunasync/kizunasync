@@ -668,6 +668,58 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.synced })
   })
 
+  test('the first download after reopening uses the token handed to the deferred engine', async () => {
+    const database = createTempDatabase()
+    const ref = peerRef('reopen')
+    const { fileStore, files } = makeFileStore()
+    const transfer = makeTransfer(files)
+    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
+    const deps = { fileStore, transfer, pollIntervalMs: 0, shouldSyncAutomatically: () => false }
+    const seed = createKizunaSync(database.driver, remote, attachmentConfig, deps)
+
+    await seed.setRemoteAccessToken(tokenOf(OWNER))
+    seed.setBucket({ user_id: OWNER })
+    await seed.sync()
+    seed.dispose()
+    const client = createKizunaSync(database.driver, remote, attachmentConfig, deps)
+
+    open.push(() => client.dispose())
+    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+    transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+    await client.setRemoteAccessToken(tokenOf(OWNER))
+    expect(await client.attachments.resolveDownload(ref)).toBe(`mem://downloads/${sha256Hex(PEER_BYTES)}`)
+  })
+
+  test('parallel metadata lookups can each refresh the same account token', async () => {
+    const refs = [peerRef('first'), `${PEER}/${PK}/second.png`]
+    const page = rowPage('1', refs[0]!)
+    const other = rowPage('2', refs[1]!).rows[0]!
+    const rows = [...page.rows, { ...other, pk: PK, row: { ...other.row, id: PK } }]
+    const remote = recordingRemote(async (request) => applyAll(request), pullPages({ ...page, cursor: '2', rows }))
+    const { fileStore, files } = makeFileStore()
+    const transfer = makeTransfer(files)
+    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+      fileStore,
+      transfer,
+      pollIntervalMs: 0,
+      shouldSyncAutomatically: () => false,
+      beforeNetwork: async () => { await client.setRemoteAccessToken(tokenOf(OWNER)) },
+    })
+
+    open.push(() => client.dispose())
+    await client.setRemoteAccessToken(tokenOf(OWNER))
+    client.setBucket({ user_id: OWNER })
+
+    for (const ref of refs) {
+      transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+      transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+    }
+    await client.sync()
+    const uri = `mem://downloads/${sha256Hex(PEER_BYTES)}`
+
+    expect(await Promise.all(refs.map(ref => client.attachments.resolveDownload(ref)))).toEqual([uri, uri])
+  })
+
   test('a missing cache entry stays offline or signed out and refetches only once after reconnect', async () => {
     const ref = peerRef('lost-cache')
     const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
@@ -1131,6 +1183,17 @@ describe.skipIf(!hasAddon)('attachment controls on the Rust engine', () => {
       permanent: false,
       attempts: 0,
     })
+  })
+
+  test('a local preview ends at sign-out even for an upload picked before sign-in', async () => {
+    const { kizunasync } = start()
+    const ref = await pick(kizunasync)
+
+    expect((await kizunasync.attachments.getStatus(ref))?.localUri).toStartWith('mem://')
+    await kizunasync.setRemoteAccessToken(tokenOf(OWNER))
+    expect((await kizunasync.attachments.getStatus(ref))?.localUri).toStartWith('mem://')
+    await kizunasync.setRemoteAccessToken(null)
+    expect((await kizunasync.attachments.getStatus(ref))?.localUri).toBeNull()
   })
 
   test('remove forgets the row and deletes its sandbox bytes', async () => {

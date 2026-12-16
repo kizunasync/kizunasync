@@ -33,6 +33,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Verified committed WAL frames or their checkpointed pages before resuming a native Turso migration.
+- Protected offline edits from stale OPFS import records and recovered interrupted imports on both browser backends.
+- Hid attachment previews after sign-out and removed abandoned downloads unless another attachment still used the file.
+- Indexed overwrite history to avoid scanning the full journal on each conflict.
+- Aligned the bare React Native export with the packaged driver and made Expo tests independent of module load order.
+- Kept downloads available on first open and during simultaneous token refreshes for the same account.
+- Corrected the npm README link to the Turso migration guide and checked its links against the website routes.
 - Protected pending edits when a native migration resumed without its WAL and when browser imports used SQLite URI filenames.
 - Isolated IndexedDB replicas by full name, limited persistence errors to the affected engine and recovered interrupted OPFS schema upgrades.
 - Kept pending attachment downloads within the session that started them and prevented competing tabs from stranding a cache repair.

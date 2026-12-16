@@ -4,6 +4,8 @@ import { createRustUniffiEngine, EUniffiEngineEventTag, toCreateJson, type TUnif
 import { alwaysOnline } from '../ports/connectivity'
 import { defineConfig } from '../config/config'
 import { createKizunaSync } from './kizunasync'
+import type { IFileStore } from '../ports/file-store'
+import type { ITransfer } from '../ports/transfer'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectReason, ESoftBlockReason, TEngineError, type TEngineEvent } from '../wire/types'
 import { noopLogger, type ILogger } from '../util/logger'
@@ -342,6 +344,8 @@ describe('the UniFFI engine errors', () => {
   test('a later call keeps the store code when async open rejects with an Expo coded error', async () => {
     const failure = expoCodedRejection(EEngineErrorCode.STORE, MIGRATION_MARKER)
     const kizunasync = createKizunaSync({ databasePath: '/tmp/kizunasync-uniffi-expo-open.sqlite' }, remote, defineConfig({ tables: { todos: { sync: 'read-write' } } }), {
+      fileStore: {} as IFileStore,
+      transfer: {} as ITransfer,
       uniffiHandle: {
         ...succeedingHandle(),
         callAsync: async () => {
@@ -353,6 +357,7 @@ describe('the UniFFI engine errors', () => {
       inspector: false,
     })
 
+    await expect(kizunasync.attachments.resolveDownload('peer/path')).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
     await expect(kizunasync.getOutboxDepth()).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
     await expect(kizunasync.sync()).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
     kizunasync.dispose()

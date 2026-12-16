@@ -394,7 +394,7 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
   const native: INapiEngine = options.native ?? openNative(options, createNativePorts(options, bus.emit))
   const chain = createCallChain(native, now)
   const { call } = chain
-  const session: ISessionState = { storageSession: null, revision: 0 }
+  const session: ISessionState = { storageSession: null, revision: 0, initialUploads: new Set() }
 
   issueOpeningCalls({ options, call, session, syncHealth })
   const writes = createLocalWrites({ options, config, uuid, chain })
@@ -469,10 +469,11 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
 
 // MARK: - The session the attachment queue runs under
 
-/** A new token invalidates any Storage decision still waiting on the old checkpoint. */
+/** A change of subject invalidates pending attachment decisions, including a sign-out and back in. */
 interface ISessionState {
   storageSession: { subject: string; generation: symbol } | null
   revision: number
+  initialUploads: Set<string> | null
 }
 
 /** An opaque token cannot authorize the host queue. The engine checks ownership and Storage enforces RLS. */
@@ -495,18 +496,24 @@ function storageSubject(token: string): string | null {
 }
 
 async function setAccessToken(call: TEngineCall, session: ISessionState, token: string | null): Promise<void> {
-  const previous = session.storageSession
+  const subject = token === null ? null : storageSubject(token)
   const revision = ++session.revision
 
-  session.storageSession = null
-  await call('set_access_token', { token })
+  session.initialUploads = null
 
-  if (revision !== session.revision || token === null) return
-  const subject = storageSubject(token)
+  // The local lane orders the handover before any checkpoint that can authorize this generation. Concurrent Supabase refreshes for one subject share it.
+  if (subject === null) {
+    session.storageSession = null
+  } else if (session.storageSession?.subject !== subject) {
+    session.storageSession = { subject, generation: Symbol() }
+  }
 
-  // Supabase hands over the token again before every metadata request.
-  if (subject !== null) {
-    session.storageSession = previous?.subject === subject ? previous : { subject, generation: Symbol() }
+  try {
+    await call('set_access_token', { token })
+  } catch (error) {
+    if (revision === session.revision) session.storageSession = null
+
+    throw error
   }
 }
 
@@ -1027,6 +1034,7 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         config: options.config,
         fileStore,
         transfer,
+        initialUploads: () => source.session.initialUploads,
         storageGeneration: () => source.session.storageSession?.generation ?? null,
         canTransfer: async (operation) => {
           if (operation === 'read') return storageSessionAllows(call, source.session)

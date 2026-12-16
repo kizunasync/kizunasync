@@ -25,7 +25,7 @@ export function logEngine(): void {
 }
 ```
 
-On iOS and Android, two conditions have to hold for the Rust engine, and both are checked on the client's first use.
+In an Expo app on iOS or Android, the client checks two things on first use.
 
 - The native Expo module loads. It ships inside `kizunasync` and autolinks, and the locator that [`openExpoDriver`](./open-expo-driver.md) or [`openOpSqliteDriver`](./open-op-sqlite-driver.md) returns on device carries a `loadNativeEngine` function that loads it, so the `kizunasync` entry point never imports the module and nothing calls it on web. The Expo module and the prebuilt engine it links, described under [iOS and Android](#ios-and-android), reach the binary only through a native build of the app, never through a plain install. Expo Go carries no such build, so it cannot load the Expo module; only a development build (`npx expo run:ios` / `npx expo run:android`, or EAS Build) links one in.
 - The driver reports a `databasePath`. The Rust core opens its own Turso connection, so it has to be told which file the app writes through. [`openExpoDriver`](./open-expo-driver.md) reports one on native, resolved by the Expo Modules API 2.0 host on first use, and [`openOpSqliteDriver`](./open-op-sqlite-driver.md) reports one from the `location` it requires.

@@ -97,7 +97,7 @@ export const DOCS: IDocEntry[] = [
     title: 'Expo / React Native',
     group: 'Getting started',
     subgroup: 'Frameworks',
-    description: 'Wire the offline-first sync engine into Expo or React Native, from the SQLite driver to session persistence and attachments',
+    description: 'Wire the offline-first sync engine into Expo or React Native, from the Turso driver to session persistence and attachments',
   },
   {
     slug: 'native-clients',

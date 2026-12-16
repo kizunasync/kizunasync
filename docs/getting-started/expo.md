@@ -10,6 +10,8 @@ audience: app-developer
 
 This guide wires Kizuna Sync into an [Expo Router](https://docs.expo.dev/router/introduction/) app, from the Supabase client to a screen that reads and writes todos offline. You create the app client once in `src/kizunasync.ts` with [`openExpoDriver`](../reference/expo/open-expo-driver.md) and [`createSupabaseKizunaSync`](../reference/javascript/initializing.md), wrap the navigator in `src/app/_layout.tsx`, and read and write through the [`kizunasync/react`](../reference/react/introduction.md) hooks.
 
+For a bare React Native app without Expo, use the [UniFFI Turbo Module driver](../reference/expo/rust-engine.md#bare-react-native) instead of the Expo setup below.
+
 Screens read and write the local Turso database. The client syncs those changes with Supabase when it has a connection.
 
 ## Before you begin

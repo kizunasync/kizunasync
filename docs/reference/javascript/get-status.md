@@ -56,7 +56,7 @@ A failed row whose budget is not spent goes back out on the next run, so `sync()
 |---|---|---|---|
 | `state` | `TAttachmentState` | — | Where the entry stands in its lifecycle, from the seven values below. |
 | `progress` | `number` | — | Percent complete for the transfer in flight. A single-shot upload reports `100` once, rather than a rising series. |
-| `localUri` | `string \| null` | — | A renderable URI for the verified sandbox copy, or `null` when the file is absent or fails verification. |
+| `localUri` | `string \| null` | — | A renderable URI for a verified file the current session can read. Before the first token handoff, this client can also preview files it picked locally. After sign-out, or if verification fails, the value is `null`. |
 | `error` | `string \| null` | — | The message from the last failed attempt, or `null`. |
 | `permanent` | `boolean` | — | `true` when `state` is `failed` because the transfer budget is spent: no drive claims this row again until [`retry`](./attachment-retry.md) forgives it. `false` for every other reason a transfer can fail, including one the app itself stopped with [`cancel`](./attachment-cancel.md). |
 | `attempts` | `number` | — | Transfer attempts this row has consumed, out of the [`attachmentAttempts`](./define-config.md#parameters) budget. |

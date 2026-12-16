@@ -1,1 +1,1 @@
-export { openReactNativeDriver } from '@kizunasync/rn-uniffi'
+export * from '@kizunasync/rn-uniffi/store-locator'

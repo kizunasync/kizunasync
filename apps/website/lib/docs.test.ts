@@ -332,6 +332,7 @@ describe('public documentation links', () => {
         })),
       ),
       { file: 'README.md', renderedInSite: false },
+      { file: 'packages/kizunasync/README.md', renderedInSite: false },
     ]
 
     for (const sourceDoc of linkSources) {
@@ -348,8 +349,10 @@ describe('public documentation links', () => {
           )
           continue
         }
-        if (link.href.startsWith('/docs/')) {
-          const route = link.href.split(/[?#]/, 1)[0] ?? ''
+        const publicPath = link.href.replace(/^https:\/\/kizunasync\.com\//, '/')
+
+        if (publicPath.startsWith('/docs/')) {
+          const route = publicPath.split(/[?#]/, 1)[0] ?? ''
           const slugPath = route.slice('/docs/'.length)
           const referenceMatch = /^reference\/([a-z]+)\/([a-z0-9-]+)$/.exec(slugPath)
 

@@ -21,6 +21,7 @@ const FACADE_SPECIFIERS: Record<string, string> = {
   './web': '@kizunasync/web',
   './react': '@kizunasync/react',
   './vue': '@kizunasync/vue',
+  './react-native': '@kizunasync/rn-uniffi/store-locator',
   './expo': '@kizunasync/expo',
   './expo/op-sqlite': '@kizunasync/expo/op-sqlite',
   './expo/file-store': '@kizunasync/expo/file-store',
@@ -31,7 +32,7 @@ const FACADE_SPECIFIERS: Record<string, string> = {
 const PUBLISHED_ONLY_KEYS = ['./web/wasm/kizunasync_wasm_bg.wasm']
 
 /** Entries whose modules load under Bun without a browser or React Native runtime. */
-const BUN_LOADABLE_KEYS = ['.', './config', './constants', './supabase', './react', './vue']
+const BUN_LOADABLE_KEYS = ['.', './config', './constants', './supabase', './react', './vue', './react-native']
 
 const FACADE_ENTRIES = Object.entries(PACKAGE_JSON.exports).filter(([key]) => key !== './package.json')
 

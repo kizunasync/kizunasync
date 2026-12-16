@@ -2403,6 +2403,38 @@ test('two IndexedDB replicas with the same legacy hash retain independent rows a
   })
 })
 
+test('an unrecorded empty pilot shell does not hide legacy IndexedDB blocks', async () => {
+  await withStorage(false, async (env, open) => {
+    const pilot = `kizunasync-turso-v1:${env.legacy}`
+
+    env.idb.seed(pilot, 'files', [])
+    env.idb.seed(env.legacy, 'blocks', [
+      ['main', { path: `/${env.name}`, offset: 0, data: closed.slice() }],
+    ])
+    const id = await open()
+
+    expect(fileSize(id, 'database')).toBe(closed.length)
+    expect(same(env.idb.read(env.modern, 'files', 'database'), closed)).toBe(true)
+    expect(env.idb.read(pilot, 'files', 'owner')).toBeUndefined()
+  })
+})
+
+test('a recorded OPFS publication prevents replay from stale initialization files', async () => {
+  await withStorage(true, async (env, open) => {
+    const id = await open()
+
+    fileWrite(id, 'database', 0, closed)
+    fileSync(id, 'database')
+    await closeSettled(id)
+    expect(env.opfs.read(turso(env, 'initializing-v1'))?.length).toBeGreaterThan(0)
+    place(env, 1)
+    env.opfs.ops.length = 0
+    await expectRefusal(env, 'no committed database', 1)
+    expect(same(env.opfs.read(turso(env, 'database')), closed)).toBe(true)
+    expect(mutations(env)).toEqual([])
+  })
+})
+
 test('a hash-only pilot image needs confirmation and stays bound to the confirmed name', async () => {
   const env = install(false)
 
@@ -2702,6 +2734,25 @@ test('marking IndexedDB ready during a pending write still queues the marker beh
     expect(committedKeys(env)).toEqual([['database'], ['ready'], ['delete:prepare-v1']])
     expect(env.idb.read(placementDb, 'databases', env.key)).toBe(2)
     await closeSettled(id)
+    expect(fileSize(await open(), 'database')).toBe(closed.length)
+  })
+})
+
+test('a crash after creating ready can replay a verified initialization before the first marker byte', async () => {
+  await withStorage(true, async (env, open) => {
+    const id = await open()
+
+    fileWrite(id, 'database', 0, closed)
+    fileSync(id, 'database')
+    await closeSettled(id)
+    env.opfs.seed(turso(env, 'ready'), new Uint8Array())
+    const resumed = await open()
+
+    expect(fileSize(resumed, 'database')).toBe(0)
+    fileWrite(resumed, 'database', 0, closed)
+    markReady(resumed)
+    await flushStorage()
+    await closeSettled(resumed)
     expect(fileSize(await open(), 'database')).toBe(closed.length)
   })
 })

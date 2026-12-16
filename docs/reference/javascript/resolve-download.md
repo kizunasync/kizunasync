@@ -76,6 +76,8 @@ On an app client built with attachment ports, the call opens the engine when it 
 
 ## Notes
 
+If you sign out or switch accounts during a download, the client discards the result. It tries to delete the file unless another attachment still uses it. Refreshing the token for the same account keeps the download active.
+
 A sync never downloads bytes. The pull schedules a download entry for every peer reference it sees, carrying metadata only, and the entry stays queued until something asks for it, which keeps a large shared bucket from being mirrored onto every device.
 
 Every download fails closed rather than caching bytes nobody can verify. The expected hash comes from the server's recorded metadata first, or from this device's own hash when it uploaded the object and later evicted its local bytes. A downloaded body that hashes to something else fails with `ATTACHMENT_HASH_MISMATCH` before anything is written. With no hash on either side the call fails with `ATTACHMENT_UNVERIFIED` instead of accepting unverifiable bytes; [Get attachment status](./get-status.md#returns) reports either code in `errorCode`. On [Supabase](https://supabase.com) the fetch goes through a short-lived signed URL, so [Storage policies](../../attachments/media-and-attachments.md#storage-policies) decide who may read the object regardless.

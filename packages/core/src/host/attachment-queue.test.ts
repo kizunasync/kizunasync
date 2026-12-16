@@ -1833,6 +1833,7 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(await first).toBeNull()
     expect(await shared).toBeNull()
     expect(await during).toBeNull()
+    expect(files.has(`downloads/${sha}`)).toBe(false)
     expect(await store.getAttachment(ref)).toMatchObject({
       state: EAttachmentState.queued,
       inFlight: false,
@@ -1888,6 +1889,28 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(await queue.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
     expect(downloads).toBe(2)
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
+  })
+
+  test('discarding a signed-out download preserves bytes shared with another row', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { session, queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const path = `downloads/${sha}`
+    const other = 'owner-2/p9/shared.png'
+
+    await seedQueuedDownload(store, transfer, other)
+    await store.updateAttachment(other, { localPath: path, state: EAttachmentState.synced }, 'T')
+    const original = transfer.download.bind(transfer)
+
+    transfer.download = async (...args) => {
+      await original(...args)
+      session.generation = null
+    }
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(files.has(path)).toBe(true)
   })
 
   test('a settled download does not erase the next session pending resolution', async () => {

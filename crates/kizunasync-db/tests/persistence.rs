@@ -939,3 +939,35 @@ fn checkpointed_main_retries_without_the_dirty_wal() {
     assert_eq!(fs::read(backup.join("database")).unwrap(), original);
     assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
 }
+
+#[test]
+fn changed_user_version_cannot_substitute_for_a_checkpoint() {
+    let (_dir, path) = reopen_dirty_wal(None);
+    let mut main = fs::read(&path).unwrap();
+    main[63] ^= 1;
+    fs::write(&path, &main).unwrap();
+    let before = tree_bytes(&sidecar(&path, ".kizunasync-pre-turso"));
+    let error = Connection::open(&path).err().unwrap().to_string();
+    assert!(error.contains("committed WAL is incomplete"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), main);
+    assert_eq!(tree_bytes(&sidecar(&path, ".kizunasync-pre-turso")), before);
+    assert!(!sidecar(&path, ".kizunasync-turso-v1").exists());
+}
+
+#[test]
+fn rewritten_uncommitted_wal_tail_does_not_hide_the_last_good_commit() {
+    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tail.db");
+    let mut saved = wal.to_vec();
+    saved.extend_from_slice(&wal[32..32 + 24 + 4096]);
+    fs::write(&path, main).unwrap();
+    fs::write(sidecar(&path, "-wal"), &saved).unwrap();
+    drop(Connection::open(&path).unwrap());
+    fs::write(&path, main).unwrap();
+    fs::write(sidecar(&path, "-wal"), wal).unwrap();
+    assert_eq!(outbox_count(&path), 10);
+    let backup = sidecar(&path, ".kizunasync-pre-turso");
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), saved);
+}
