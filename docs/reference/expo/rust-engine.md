@@ -51,7 +51,7 @@ Pass the result as `driver` to [the app client](../javascript/initializing.md). 
 
 ## iOS and Android
 
-The Expo Modules API 2.0 host links a prebuilt `kizunasync-ffi` library, so the app project needs no Rust toolchain. Both platforms pin that library to the version of `kizunasync` itself. On iOS it is the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift`, which `pod install` adds through React Native's `spm_dependency` helper and Xcode fetches at build time. It requires iOS 16 or later, which every Expo SDK 58 app meets because Expo's own floor is iOS 16.4. On Android it is `com.kizunasync:kizunasync` and its `kizunasync-engine` dependency from Maven Central, built for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. [Installing](./installing.md#native-engine) lists the same sources from the app's side.
+The Expo Modules API 2.0 host links a prebuilt `kizunasync-ffi` library, so the app project needs no Rust toolchain. Both platforms pin that library to the version of `kizunasync` itself. On iOS it is the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift`, which `pod install` adds through React Native's `spm_dependency` helper and Xcode fetches at build time. It requires iOS 16 or later, which every Expo SDK 58 or 59 app meets because Expo's own floor is iOS 16.4. On Android it is `com.kizunasync:kizunasync` and its `kizunasync-engine` dependency from Maven Central, built for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. [Installing](./installing.md#native-engine) lists the same sources from the app's side.
 
 ## Expo web
 

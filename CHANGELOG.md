@@ -24,6 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Kept the live demo out of search results.
 - Sped up `kizunasync lint` 14 times and `kizunasync upgrade --reapply --dry-run` 22 times on a local database.
 - Shared one connection between the reads of a command, which halved `kizunasync status` and `kizunasync doctor` on a distant database.
+- Widened the Expo peer ranges to SDK 59 and React Native 0.89.
+- Raised the minimum Node version for developing the repository to 22.18.0 or 24.11.0.
+- Updated the JavaScript toolchain to Bun 1.5.0, TypeScript 7.1, Next.js 16.5.3 and mermaid 13.
 
 ### Fixed
 

@@ -39,7 +39,7 @@ const openFailure = (failure: unknown): unknown => {
 }
 
 describe('deferred engine open failures', () => {
-  test('an open failure keeps its catalog code and its message', () => {
+  test('an open failure keeps its catalog code and its message', async () => {
     const detailArb = fc.oneof(
       fc.constant(''),
       fc.constant('line\nbreak'),
@@ -49,7 +49,7 @@ describe('deferred engine open failures', () => {
       fc.array(fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)), { maxLength: 16 }).map((units) => units.join('')),
     )
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.constantFrom(...CODES), detailArb, (code, detail) => {
         const error = openFailure(new Error(`${code}: ${detail}`))
 
@@ -58,7 +58,7 @@ describe('deferred engine open failures', () => {
       }),
       { seed: 31201, numRuns: 500 },
     )
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.oneof(
           fc.constantFrom(...CODES).map((code) => `${code}:detail`),

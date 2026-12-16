@@ -47,11 +47,11 @@
     "@op-engineering/op-sqlite": "*",
     "@react-native-community/netinfo": ">=11",
     "@supabase/supabase-js": "^2.0.0",
-    "expo": ">=58.0.13 <59",
-    "expo-asset": "~58.0.16",
-    "expo-file-system": "~58.0.9",
-    "react-native": ">=0.86.0 <0.89.0",
-    "expo-modules-core": ">=58.0.21 <59"
+    "expo": ">=58.0.13 <60",
+    "expo-asset": "~58.0.16 || ~59.0.0",
+    "expo-file-system": "~58.0.9 || ~59.0.0",
+    "react-native": ">=0.86.0 <0.90.0",
+    "expo-modules-core": ">=58.0.21 <60"
   },
   "peerDependenciesMeta": {
     "@op-engineering/op-sqlite": {
@@ -66,12 +66,12 @@
   },
   "devDependencies": {
     "@react-native-community/netinfo": "12.0.1",
-    "@supabase/supabase-js": "^2.120.0",
-    "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.5",
+    "@supabase/supabase-js": "^2.120.1",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
     "expo-asset": "~58.0.21",
     "react-native": "0.88.2",
-    "typescript": "~7.0.2",
-    "expo-modules-core": "~58.2.1"
+    "typescript": "~7.1.2",
+    "expo-modules-core": "~58.2.3"
   }
 }

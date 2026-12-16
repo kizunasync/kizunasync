@@ -1,7 +1,7 @@
 /// <reference types="bun" />
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { isLeaderMessage } from './leader-protocol'
 
 const SEED = 2
@@ -56,8 +56,8 @@ const looksLikeProtocol = (value: unknown): boolean => {
 }
 
 describe('leader protocol guard', () => {
-  test('the channel guard accepts a message exactly when its type and fields are those of the protocol', () => {
-    fc.assert(
+  test('the channel guard accepts a message exactly when its type and fields are those of the protocol', async () => {
+    await fc.assert(
       fc.property(
         fc.oneof(
           fc.anything(),

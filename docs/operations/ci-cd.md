@@ -31,9 +31,9 @@ A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `p
 
 | Tool | Declared version | Source |
 |---|---|---|
-| [Bun](https://bun.sh/docs/installation), workspace | `bun@1.4.5`, with `engines.bun` at `>=1.3.0` | Root `packageManager` and `engines` |
+| [Bun](https://bun.sh/docs/installation), workspace | `bun@1.5.0`, with `engines.bun` at `>=1.3.0` | Root `packageManager` and `engines` |
 | Bun, workflows | The `packageManager` pin | `.github/actions/setup` reads `bun-version-file: package.json`. No workflow names a Bun version |
-| [Node](https://grokipedia.com/page/Node.js) | `^20.19.0 \|\| >=22.12.0` | Root `engines` |
+| [Node](https://grokipedia.com/page/Node.js) | `^22.18.0 \|\| >=24.11.0` | Root `engines` |
 | Turbo | `2.11.14`, with private Cargo task adapters (`kizunasync-cargo` and `kizunasync-napi`) | Root `package.json` workspaces and `turbo.json` |
 | Supabase CLI | `3.7.0` | The `db` job installs this version through `supabase/setup-cli` |
 | Next.js | `^16.5.1` | Website and sync-inspector dependency |

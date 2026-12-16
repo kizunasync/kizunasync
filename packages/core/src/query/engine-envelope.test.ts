@@ -159,7 +159,7 @@ describe('the guarded envelope parse', () => {
     expect(parseFailureEnvelope(raw)).toBeNull()
   })
 
-  test('every envelope maps to one outcome and arbitrary text never escapes as an untyped fault', () => {
+  test('every envelope maps to one outcome and arbitrary text never escapes as an untyped fault', async () => {
     const jsonArb = fc.jsonValue()
     const codeArb = fc.oneof(fc.constantFrom(...CATALOG_CODES), fc.constantFrom('23505', '42501'), fc.constant(undefined))
     const errorArb = fc.record({
@@ -207,10 +207,10 @@ describe('the guarded envelope parse', () => {
       expect(parseFailureEnvelope(raw)).toBeNull()
     }
 
-    fc.assert(fc.property(fc.oneof(jsonArb.map((value) => JSON.stringify(value)), fc.string({ maxLength: 40 })), checkRaw), { seed: 30601, numRuns: 1000 })
-    fc.assert(fc.property(successArb, (envelope) => checkRaw(JSON.stringify(envelope))), { seed: 30602, numRuns: 1000 })
-    fc.assert(fc.property(failureArb, (envelope) => checkRaw(JSON.stringify(envelope))), { seed: 30603, numRuns: 1000 })
-    fc.assert(
+    await fc.assert(fc.property(fc.oneof(jsonArb.map((value) => JSON.stringify(value)), fc.string({ maxLength: 40 })), checkRaw), { seed: 30601, numRuns: 1000 })
+    await fc.assert(fc.property(successArb, (envelope) => checkRaw(JSON.stringify(envelope))), { seed: 30602, numRuns: 1000 })
+    await fc.assert(fc.property(failureArb, (envelope) => checkRaw(JSON.stringify(envelope))), { seed: 30603, numRuns: 1000 })
+    await fc.assert(
       fc.property(fc.oneof(successArb, failureArb), fc.constantFrom('ok', 'value', 'error', 'kind', 'message', 'code', 'retryable'), (envelope, member) => {
         const mutated: Record<string, unknown> = { ...envelope }
 

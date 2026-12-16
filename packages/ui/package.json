@@ -26,15 +26,15 @@
     "react": ">=19"
   },
   "devDependencies": {
-    "@happy-dom/global-registrator": "^20.14.6",
+    "@happy-dom/global-registrator": "^21.0.4",
     "@tailwindcss/postcss": "^4.3.5",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
-    "@types/bun": "^1.4.5",
-    "@types/react": "^19.3.3",
-    "postcss": "^8.5.34",
+    "@types/bun": "^1.5.0",
+    "@types/react": "^19.3.4",
+    "postcss": "^8.5.35",
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   }
 }

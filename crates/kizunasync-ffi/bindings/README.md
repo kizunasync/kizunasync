@@ -49,7 +49,7 @@ Each language implements its own thin adapter; all three read the same steps and
 - `bun run cargo:aar` builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a and x86_64 with `http`. The `kotlin/engine` AAR contains the library and the `kotlin/android` client depends on it. The main release publishes them as `com.kizunasync:kizunasync-engine` and `com.kizunasync:kizunasync`.
 - Plain `cargo build -p kizunasync-ffi` does not enable `http`. Omitting `remote` selects the offline `ScriptedRemote`; providing `remote` returns an error
 
-The `kizunasync` npm package includes the [Expo SDK 58 host](../../../packages/expo) and the separate [React Native Turbo Module](../../../packages/rn-uniffi). Expo uses the typed bindings, and the Turbo Module links the engine library directly.
+The `kizunasync` npm package includes the [Expo SDK 58 and 59 host](../../../packages/expo) and the separate [React Native Turbo Module](../../../packages/rn-uniffi). Expo uses the typed bindings, and the Turbo Module links the engine library directly.
 
 ## Related
 

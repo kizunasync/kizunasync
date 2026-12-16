@@ -7,7 +7,7 @@ import mermaid from 'mermaid'
 
 /**
  * Renders a ```mermaid fenced block as SVG in the browser. mermaid runs only
- * client-side (it touches the DOM), so this is a client component embedded by
+ * client-side (the diagram is drawn after hydration), so this is a client component embedded by
  * the server-rendered DocMarkdown. securityLevel 'strict' disables script/click
  * directives; on a parse error we fall back to the raw source so the page never
  * breaks on a malformed diagram.
@@ -20,7 +20,7 @@ export function MermaidDiagram({ chart }: { chart: string }) {
 
   useEffect(() => {
     if (!initialized) {
-      mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
+      mermaid.initialize({ startOnLoad: false, theme: 'classic-dark', securityLevel: 'strict' })
       initialized = true
     }
     let active = true

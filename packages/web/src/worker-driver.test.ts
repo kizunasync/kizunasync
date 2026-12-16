@@ -16,7 +16,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
 import type { ILogger } from '@kizunasync/core'
 import { FakeWorker, flush, grantAtOnce, noRemote, withBrowserGlobals } from './test-helpers'

@@ -129,7 +129,7 @@ describe('useRejections', () => {
       result = useRejections({ client })
     })
     await flush()
-    expect(result.dismiss('m7')).rejects.toThrow('journal write failed')
+    await expect(result.dismiss('m7')).rejects.toThrow('journal write failed')
     scope.stop()
   })
 

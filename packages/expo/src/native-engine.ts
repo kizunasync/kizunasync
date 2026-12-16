@@ -3,7 +3,7 @@ import { getNativeModule } from './native-module'
 import type { IKizunaExpoModule } from './native-module.types'
 
 const unavailable =
-  'KizunaSyncExpo is not linked. Rebuild the native app with Expo SDK 58; Expo Go does not include the Kizuna engine.'
+  'KizunaSyncExpo is not linked. Rebuild the native app with Expo SDK 58 or later; Expo Go does not include the Kizuna engine.'
 
 /** Resolve the existing SQLite directory without opening another SQL engine. */
 export function expoDatabasePath(name: string): string {

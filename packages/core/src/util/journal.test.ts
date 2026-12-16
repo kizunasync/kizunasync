@@ -118,7 +118,7 @@ describe('createJournalSession', () => {
     })
 
     await flush()
-    expect(
+    await expect(
       session.dismiss(() => Promise.reject(new Error('journal write failed'))),
     ).rejects.toThrow('journal write failed')
     await flush()

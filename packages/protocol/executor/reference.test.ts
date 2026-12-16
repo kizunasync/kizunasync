@@ -1227,8 +1227,8 @@ const STAMP_RUN_EXAMPLES: [IStampRun][] = [
 ]
 
 describe('hlc writes of one device in one push', () => {
-  test('the last write of a device wins its column under any clock offset', () => {
-    fc.assert(
+  test('the last write of a device wins its column under any clock offset', async () => {
+    await fc.assert(
       fc.property(stampRun, ({ stamps }) => {
         const server = seededServer({ tables: { todos: { bucket_column: 'owner_id', conflict_mode: 'hlc' } } })
 
