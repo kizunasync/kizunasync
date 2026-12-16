@@ -134,6 +134,24 @@ describe('Expo engine lifetime and event delivery', () => {
     expect(native.counts().listeners).toBe(0)
   })
 
+  test('a rejected async open keeps its typed code for every later call', async () => {
+    const native = harness()
+    const engine = createExpoEngineHandle(native.module)
+    const failure = Object.assign(
+      new Error('invalid Turso migration marker; inspect the preserved database before retrying'),
+      { code: 'STORE' },
+    )
+
+    engine.create('{}')
+    native.reject(failure)
+    await expect(engine.callAsync('ping', '{}')).rejects.toBe(failure)
+    await expect(engine.callAsync('ping', '{}')).rejects.toBe(failure)
+    expect(native.counts().calls).toBe(0)
+    engine.shutdown()
+    await expect(engine.callAsync('ping', '{}')).rejects.toThrow('not open')
+    expect(native.counts()).toEqual({ closed: 0, calls: 0, listeners: 0 })
+  })
+
   test('preserves native open errors on every call', async () => {
     const native = harness()
     const engine = createExpoEngineHandle(native.module)

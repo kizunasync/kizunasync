@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { closeStorage, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, markReady, openStorage } from '../src/browser-storage.js'
+import { closeStorage, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, flushStorageLease, markReady, openStorage } from '../src/browser-storage.js'
 
 const fixture = (name) =>
   readFileSync(
@@ -589,7 +589,8 @@ function install(opfsEnabled = true) {
     },
   }
 
-  env.modern = `kizunasync-turso-v1:${env.legacy}`
+  env.key = `${env.legacy}:${env.name}`
+  env.modern = `kizunasync-turso-v1:${env.key}`
 
   return env
 }
@@ -640,7 +641,7 @@ async function expectRefusal(env, message, placement = undefined, expected = 0) 
   expect(env.opfs.openCount).toBe(0)
   await new Promise((resolve) => setTimeout(resolve, 0))
   expect(env.locks.held.size).toBe(0)
-  expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(placement)
+  expect(env.idb.read(placementDb, 'databases', env.key)).toBe(placement)
   expect(String(caught).match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
 }
 function expectSameCapture(before, after) {
@@ -938,7 +939,7 @@ test('a fresh OPFS database records an empty preparation before creating files',
     expect(again.ready).toBe(true)
     expect(same(env.opfs.read(turso(env, 'database')), closed)).toBe(true)
     expect(env.opfs.ops.filter((op) => op.type === 'write')).toEqual([])
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     await closeSettled(again.id)
   } finally {
     env.restore()
@@ -1274,7 +1275,7 @@ test('a resumed copy refuses a source that no longer matches and a database that
 
     diverged.opfs.seed(turso(diverged, 'database'), junk)
     diverged.opfs.ops.length = 0
-    const placement = diverged.idb.read(placementDb, 'databases', diverged.legacy)
+    const placement = diverged.idb.read(placementDb, 'databases', diverged.key)
 
     await expectRefusal(diverged, 'diverges from its preparation', placement)
     expect(same(diverged.opfs.read(turso(diverged, 'database')), junk)).toBe(true)
@@ -1355,7 +1356,7 @@ test('IndexedDB is not created when Web Locks are absent and OPFS is unavailable
     }
     expect(String(caught)).toContain('Web Locks')
     expect(String(caught).match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
-    expect(env.idb.names().includes('kizunasync-turso-v1:no-lock')).toBe(false)
+    expect(env.idb.names().includes(`kizunasync-turso-v1:no-lock:${env.name}`)).toBe(false)
     expect(env.idb.has(placementDb)).toBe(false)
     expect(env.opfs.openCount).toBe(0)
   } finally {
@@ -1375,7 +1376,7 @@ test('OPFS still opens when Web Locks are absent and records placement', async (
     markReady(opened.id)
     await flushStorage()
     await closeSettled(opened.id)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     expect(env.idb.has(env.modern)).toBe(false)
   } finally {
     env.restore()
@@ -1542,7 +1543,7 @@ test('a long database name is refused before OPFS or IndexedDB creates anything'
       'prepare-v1': null,
     })
     expect(mutations(opfs)).toEqual([])
-    expect(opfs.idb.read(placementDb, 'databases', opfs.legacy)).toBe(undefined)
+    expect(opfs.idb.read(placementDb, 'databases', opfs.key)).toBe(undefined)
     expect(opfs.idb.has(opfs.modern)).toBe(false)
   } finally {
     opfs.restore()
@@ -1561,7 +1562,7 @@ test('a long database name is refused before OPFS or IndexedDB creates anything'
     expect(String(caught)).toContain('preparation is unreadable')
     expect(String(caught).match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
     expect(idb.idb.has(idb.modern)).toBe(false)
-    expect(idb.idb.read(placementDb, 'databases', idb.legacy)).toBe(undefined)
+    expect(idb.idb.read(placementDb, 'databases', idb.key)).toBe(undefined)
     expect(idb.idb.log.filter((entry) => entry.db === idb.modern)).toEqual([])
   } finally {
     idb.restore()
@@ -1587,7 +1588,7 @@ test('a committed open accepts a long database name', async () => {
   const idb = install(false)
 
   try {
-    idb.idb.seed(idb.modern, 'files', [
+    idb.idb.seed(`kizunasync-turso-v1:${idb.legacy}:${name}`, 'files', [
       ['database', closed.slice()],
       ['ready', true],
     ])
@@ -1630,7 +1631,7 @@ test('a later IndexedDB flush leaves a preparation record that survived the comm
 })
 
 function place(env, kind) {
-  env.idb.seed(placementDb, 'databases', [[env.legacy, kind]])
+  env.idb.seed(placementDb, 'databases', [[env.key, kind]])
 }
 function rootRefused() {
   globalThis.navigator.storage.getDirectory = async () => {
@@ -1673,7 +1674,7 @@ for (const [label, hook, value] of [
       expect(same(output, closed)).toBe(true)
       expect(fileSize(opened.id, 'database-wal')).toBe(dirtyWal.length)
       expect(env.idb.has(env.modern)).toBe(false)
-      expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+      expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
       await closeSettled(opened.id)
     } finally {
       env.restore()
@@ -1714,7 +1715,7 @@ test('the app inventory protects a hidden OPFS database after both placement rec
 
     expect(opened.ready).toBe(true)
     expect(opened.kind).toBe(1)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     await closeSettled(opened.id)
   } finally {
     env.restore()
@@ -1911,7 +1912,7 @@ test('a recorded OPFS placement does not switch to a lone IndexedDB image', asyn
     expect(opened.kind).toBe(2)
     expect(opened.ready).toBe(true)
     expect(same(env.idb.read(env.modern, 'files', 'database'), closed)).toBe(true)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(2)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(2)
     expect(capture(env).lengths.database).toBeNull()
     await closeSettled(opened.id)
   } finally {
@@ -1958,7 +1959,7 @@ test('a recorded IndexedDB placement does not switch to a lone OPFS image', asyn
     expect(opened.ready).toBe(true)
     expect(fileRead(opened.id, 'database', 0, output)).toBe(closed.length)
     expect(same(output, closed)).toBe(true)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     expect(env.idb.has(env.modern)).toBe(false)
     await closeSettled(opened.id)
   } finally {
@@ -1970,7 +1971,7 @@ test('a malformed placement value is not treated as a missing record', async () 
   const env = install()
 
   try {
-    env.idb.seed(placementDb, 'databases', [[env.legacy, 99]])
+    env.idb.seed(placementDb, 'databases', [[env.key, 99]])
     await expectRefusal(env, 'stored placement record cannot be used', 99)
     expect(capture(env).lengths).toEqual({
       database: null,
@@ -1987,7 +1988,7 @@ test('a malformed placement value is not treated as a missing record', async () 
     await expectRefusal(env, 'stored placement record cannot be used', 99)
     expectSameCapture(before, capture(env))
     expect(env.idb.has(env.modern)).toBe(false)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(99)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(99)
   } finally {
     env.restore()
   }
@@ -2067,7 +2068,7 @@ test('a busy sync handle on a recorded OPFS store retries into STORE_BUSY', asyn
     expectSameCapture(before, capture(env))
     expect(mutations(env)).toEqual([])
     expect(env.idb.has(env.modern)).toBe(false)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     expect(env.opfs.openCount).toBe(0)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(env.locks.held.size).toBe(0)
@@ -2087,7 +2088,7 @@ test('a missing placement accepts one image and refuses two', async () => {
 
     expect(opened.kind).toBe(1)
     expect(opened.ready).toBe(true)
-    expect(opfs.idb.read(placementDb, 'databases', opfs.legacy)).toBe(1)
+    expect(opfs.idb.read(placementDb, 'databases', opfs.key)).toBe(1)
     expect(opfs.idb.has(opfs.modern)).toBe(false)
     await closeSettled(opened.id)
   } finally {
@@ -2106,7 +2107,7 @@ test('a missing placement accepts one image and refuses two', async () => {
 
     expect(opened.kind).toBe(2)
     expect(opened.ready).toBe(true)
-    expect(idb.idb.read(placementDb, 'databases', idb.legacy)).toBe(2)
+    expect(idb.idb.read(placementDb, 'databases', idb.key)).toBe(2)
     expect(same(idb.idb.read(idb.modern, 'files', 'database'), closed)).toBe(true)
     await closeSettled(opened.id)
   } finally {
@@ -2171,9 +2172,9 @@ test('a failed placement write after the readiness marker still reopens the same
   try {
     const opened = await openStorage(opfs.name, opfs.path, opfs.legacy)
 
-    expect(opfs.idb.read(placementDb, 'databases', opfs.legacy)).toBe(undefined)
+    expect(opfs.idb.read(placementDb, 'databases', opfs.key)).toBe(undefined)
     fileWrite(opened.id, 'database', 0, closed)
-    opfs.idb.hooks.failKey = opfs.legacy
+    opfs.idb.hooks.failKey = opfs.key
     markReady(opened.id)
     let caught = null
 
@@ -2185,11 +2186,11 @@ test('a failed placement write after the readiness marker still reopens the same
     expect(caught).toBeInstanceOf(Error)
     expect([...opfs.opfs.read(turso(opfs, 'ready'))]).toEqual([1])
     expect(same(opfs.opfs.read(turso(opfs, 'database')), closed)).toBe(true)
-    expect(opfs.idb.read(placementDb, 'databases', opfs.legacy)).toBe(undefined)
+    expect(opfs.idb.read(placementDb, 'databases', opfs.key)).toBe(undefined)
     expect(opfs.idb.has(opfs.modern)).toBe(false)
     opfs.idb.hooks.failKey = null
     await flushStorage()
-    expect(opfs.idb.read(placementDb, 'databases', opfs.legacy)).toBe(1)
+    expect(opfs.idb.read(placementDb, 'databases', opfs.key)).toBe(1)
     await closeSettled(opened.id)
     const again = await openStorage(opfs.name, opfs.path, opfs.legacy)
     const output = new Uint8Array(closed.length)
@@ -2210,7 +2211,7 @@ test('a failed placement write after the readiness marker still reopens the same
     const opened = await openStorage(idb.name, idb.path, idb.legacy)
 
     fileWrite(opened.id, 'database', 0, closed)
-    idb.idb.hooks.failKey = idb.legacy
+    idb.idb.hooks.failKey = idb.key
     markReady(opened.id)
     let caught = null
 
@@ -2222,10 +2223,10 @@ test('a failed placement write after the readiness marker still reopens the same
     expect(caught).toBeInstanceOf(Error)
     expect(idb.idb.read(idb.modern, 'files', 'ready')).toBe(true)
     expect(same(idb.idb.read(idb.modern, 'files', 'database'), closed)).toBe(true)
-    expect(idb.idb.read(placementDb, 'databases', idb.legacy)).toBeUndefined()
+    expect(idb.idb.read(placementDb, 'databases', idb.key)).toBeUndefined()
     idb.idb.hooks.failKey = null
     await flushStorage()
-    expect(idb.idb.read(placementDb, 'databases', idb.legacy)).toBe(2)
+    expect(idb.idb.read(placementDb, 'databases', idb.key)).toBe(2)
     await closeSettled(opened.id)
     const again = await openStorage(idb.name, idb.path, idb.legacy)
 
@@ -2253,8 +2254,8 @@ test('two databases keep separate placement records and bytes', async () => {
     await flushStorage()
     await closeSettled(first.id)
     await closeSettled(second.id)
-    expect(env.idb.read(placementDb, 'databases', 'leg-a')).toBe(1)
-    expect(env.idb.read(placementDb, 'databases', 'leg-b')).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', 'leg-a:one')).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', 'leg-b:two')).toBe(1)
     expect(same(env.opfs.read(`${env.path}-a/turso-v1/database`), closed)).toBe(true)
     expect(same(env.opfs.read(`${env.path}-b/turso-v1/database`), dirty)).toBe(true)
     const againA = await openStorage('one', `${env.path}-a`, 'leg-a')
@@ -2292,7 +2293,7 @@ test('a second opener gets STORE_BUSY and leaves the holder in place', async () 
     expect(String(caught).match(/STORE_BUSY/g)).toHaveLength(1)
     expect(fileSize(opened.id, 'database')).toBe(closed.length)
     expect(env.idb.has(env.modern)).toBe(false)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(undefined)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(undefined)
     await closeSettled(opened.id)
   } finally {
     env.restore()
@@ -2344,6 +2345,121 @@ async function withStorage(opfs, run) {
     await new Promise((resolve) => setTimeout(resolve, 0))
     env.restore()
   }
+}
+
+for (const opfs of [true, false]) {
+  test(`SQLite URI imports keep the decoded filename and WAL in ${opfs ? 'OPFS' : 'IndexedDB'}`, async () => {
+    await withStorage(opfs, async (env, open) => {
+      const filename = 'todos 1.db'
+      const name = 'file://localhost/todos%201.db?mode=rwc#ignored'
+
+      if (opfs) {
+        env.opfs.seed(`${env.path}/.opaque/main`, opaque(filename, '', dirty))
+        env.opfs.seed(`${env.path}/.opaque/wal`, opaque(filename, '-wal', dirtyWal))
+      } else {
+        env.idb.seed(env.legacy, 'blocks', [
+          ['main', { path: filename, offset: 0, data: dirty }],
+          ['wal', { path: filename + '-wal', offset: 0, data: dirtyWal }],
+        ])
+      }
+      const id = await open({ ...env, name })
+
+      for (const [path, bytes] of [['database', dirty], ['database-wal', dirtyWal]]) {
+        const copy = new Uint8Array(bytes.length)
+
+        expect(fileRead(id, path, 0, copy)).toBe(bytes.length)
+        expect(same(copy, bytes)).toBe(true)
+      }
+    })
+  })
+}
+
+test('two IndexedDB replicas with the same legacy hash retain independent rows and placement', async () => {
+  await withStorage(false, async (env, open) => {
+    const legacy = 'relaxed-idb-aaedf8e0'
+    const names = ['todos-cg8jrd', 'todos-10fjqs2']
+    const replicas = names.map(name => ({ name, path: name, legacy }))
+
+    for (const [index, db] of replicas.entries()) {
+      const id = await open(db)
+
+      expect(fileSize(id, 'database')).toBe(0)
+      fileWrite(id, 'database', 0, index === 0 ? closed : dirty)
+      markReady(id)
+      await flushStorage()
+      await closeSettled(id)
+    }
+
+    for (const [index, db] of replicas.entries()) {
+      const id = await open(db)
+      const expected = index === 0 ? closed : dirty
+      const result = new Uint8Array(fileSize(id, 'database'))
+
+      fileRead(id, 'database', 0, result)
+      expect(same(result, expected)).toBe(true)
+      expect(env.idb.read(placementDb, 'databases', `${legacy}:${db.name}`)).toBe(2)
+      await closeSettled(id)
+    }
+  })
+})
+
+test('a hash-only pilot image needs confirmation and stays bound to the confirmed name', async () => {
+  const env = install(false)
+
+  try {
+    const pilot = `kizunasync-turso-v1:${env.legacy}`
+
+    env.idb.seed(pilot, 'files', [['database', closed], ['ready', true]])
+    await expectRefusal(env, 'existingReplica')
+    const first = await openStorage(env.name, env.path, env.legacy, 2)
+
+    expect(first.ready).toBe(true)
+    await closeSettled(first.id)
+    const other = await openStorage('other', 'other', env.legacy)
+
+    expect(fileSize(other.id, 'database')).toBe(0)
+    await closeSettled(other.id)
+    const again = await openStorage(env.name, env.path, env.legacy)
+
+    expect(fileSize(again.id, 'database')).toBe(closed.length)
+    await closeSettled(again.id)
+  } finally {
+    env.restore()
+  }
+})
+
+for (const legacy of [false, true]) {
+  test(`interrupted OPFS schema initialization restarts from the verified ${legacy ? 'legacy WAL' : 'empty image'}`, async () => {
+    await withStorage(true, async (env, open) => {
+      if (legacy) {
+        env.opfs.seed(`${env.path}/.opaque/main`, opaque(env.name, '', dirty))
+        env.opfs.seed(`${env.path}/.opaque/wal`, opaque(env.name, '-wal', dirtyWal))
+      }
+      const first = await open()
+
+      fileWrite(first, 'database', 0, closed)
+      fileTruncate(first, 'database-wal', 0)
+      fileSync(first, 'database')
+      await closeSettled(first)
+      const resumed = await open()
+
+      expect(fileSize(resumed, 'database')).toBe(legacy ? dirty.length : 0)
+      expect(fileSize(resumed, 'database-wal')).toBe(legacy ? dirtyWal.length : 0)
+
+      if (legacy) {
+        const result = new Uint8Array(dirtyWal.length)
+
+        fileRead(resumed, 'database-wal', 0, result)
+        expect(same(result, dirtyWal)).toBe(true)
+      }
+      fileWrite(resumed, 'database', 0, closed)
+      fileTruncate(resumed, 'database-wal', 0)
+      markReady(resumed)
+      await flushStorage()
+      await closeSettled(resumed)
+      expect(fileSize(await open(), 'database')).toBe(closed.length)
+    })
+  })
 }
 
 function seedCommittedIdb(env) {
@@ -2417,7 +2533,7 @@ test('OPFS syncs changed files in order and publishes one marker even across con
     fileWrite(id, 'database', 0, dirty)
     markReady(id)
     await Promise.all([flushStorage(), flushStorage()])
-    expect(flushedFiles(env)).toEqual(['database-wal', 'database', 'ready'])
+    expect(flushedFiles(env)).toEqual(['initializing-v1', 'database-wal', 'database', 'ready'])
     expect(env.opfs.openCount).toBe(2)
 
     env.opfs.ops.length = 0
@@ -2584,7 +2700,7 @@ test('marking IndexedDB ready during a pending write still queues the marker beh
     markReady(id)
     await Promise.all([writing, marking, flushStorage()])
     expect(committedKeys(env)).toEqual([['database'], ['ready'], ['delete:prepare-v1']])
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(2)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(2)
     await closeSettled(id)
     expect(fileSize(await open(), 'database')).toBe(closed.length)
   })
@@ -2599,13 +2715,13 @@ test('failed OPFS marker sync releases the handle and retries without rewriting 
     env.opfs.hooks.failFlush = '/ready'
     await expect(flushStorage()).rejects.toThrow('quota')
     expect(env.opfs.openCount).toBe(2)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBeUndefined()
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBeUndefined()
     expect(env.opfs.read(turso(env, 'prepare-v1'))?.length).toBeGreaterThan(0)
     env.opfs.hooks.failFlush = null
     env.opfs.ops.length = 0
     await flushStorage()
     expect(flushedFiles(env)).toEqual(['ready'])
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
   })
 })
 
@@ -2671,7 +2787,7 @@ test('loss of the placement catalog during an OPFS denial cannot create a fallba
     const recovered = await open()
 
     expect(fileSize(recovered, 'database')).toBe(closed.length)
-    expect(env.idb.read(placementDb, 'databases', env.legacy)).toBe(1)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     expectSameCapture(before, capture(env))
   })
 })
@@ -2735,3 +2851,54 @@ test('losing IndexedDB access cannot fork an existing fallback into OPFS', async
     env.restore()
   }
 })
+
+for (const failure of ['failKey', 'throwKey']) {
+  test(`a lease flush rejects the IndexedDB ${failure} store and still persists the other`, async () => {
+    await withStorage(false, async (env, open) => {
+      seedCommittedIdb(env)
+      const failing = await open()
+      const other = { name: 'other', path: 'other', legacy: 'another' }
+      const healthy = await open(other)
+      const otherDb = `kizunasync-turso-v1:${other.legacy}:${other.name}`
+      const message = failure === 'throwKey' ? 'quota exhausted' : 'interrupted'
+      const broken = (dirtyWal[0] + 3) % 256
+
+      fileWrite(healthy, 'database', 0, closed)
+      markReady(healthy)
+      fileWrite(failing, 'database-wal', 0, Uint8Array.of(broken))
+      env.idb.hooks[failure] = 'database-wal'
+      await Promise.all([
+        expect(flushStorageLease(failing)).rejects.toThrow(message),
+        flushStorageLease(healthy),
+      ])
+      expect(same(env.idb.read(otherDb, 'files', 'database'), closed)).toBe(true)
+      expect(env.idb.read(otherDb, 'files', 'ready')).toBe(true)
+      expect(same(env.idb.read(env.modern, 'files', 'database'), closed)).toBe(true)
+      expect(same(env.idb.read(env.modern, 'files', 'database-wal'), dirtyWal)).toBe(true)
+      env.idb.hooks[failure] = null
+      fileWrite(healthy, 'database-wal', 0, Uint8Array.of(4))
+      await flushStorageLease(healthy)
+      expect(env.idb.read(otherDb, 'files', 'database-wal')[0]).toBe(4)
+      await expect(flushStorage()).rejects.toThrow(message)
+      await expect(flushStorageLease(failing)).rejects.toThrow(message)
+      const read = new Uint8Array(1)
+
+      fileRead(healthy, 'database-wal', 0, read)
+      expect(read[0]).toBe(4)
+      await closeSettled(failing)
+      await flushStorageLease(failing)
+      await flushStorage()
+      expect(env.idb.read(otherDb, 'files', 'database-wal')[0]).toBe(4)
+      const replacement = await open()
+      const marker = (dirtyWal[0] + 1) % 256
+
+      fileWrite(replacement, 'database-wal', 0, Uint8Array.of(marker))
+      await flushStorageLease(replacement)
+      expect(env.idb.read(env.modern, 'files', 'database-wal')[0]).toBe(marker)
+      expect(env.idb.read(env.modern, 'files', 'database-wal').length).toBe(dirtyWal.length)
+      await flushStorageLease(healthy)
+      expect(env.idb.read(otherDb, 'files', 'database-wal')[0]).toBe(4)
+      expect(same(env.idb.read(otherDb, 'files', 'database'), closed)).toBe(true)
+    })
+  })
+}

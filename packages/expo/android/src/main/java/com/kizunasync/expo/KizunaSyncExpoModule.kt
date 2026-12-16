@@ -1,5 +1,6 @@
 package com.kizunasync.expo
 
+import expo.modules.kotlin.exception.CodedException
 import io.github.expo.modules.v2.Event
 import io.github.expo.modules.v2.ExpoModule
 import io.github.expo.modules.v2.JS
@@ -14,6 +15,7 @@ import org.json.JSONObject
 import uniffi.kizunasync_ffi.EventObserver
 import uniffi.kizunasync_ffi.FfiEngineEvent
 import uniffi.kizunasync_ffi.KizunaSyncEngine
+import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
 /** Modules API 2.0 owns engine lifetimes; all storage remains in Rust/Turso. */
 @ExpoModule(name = "KizunaSyncExpo")
@@ -74,18 +76,33 @@ class KizunaSyncExpoModule : Module() {
         if (session != null) session.close()
         else { try { engine.shutdown() } finally { engine.destroy() } }
       }
-      throw error
+      throw ffiRejection(error)
     }
+  }
+
+  /** Expo reads `code` off `JavaScriptThrowable`. A raw UniFFI exception only keeps `code=…, msg=…` text. */
+  private fun ffiRejection(error: Throwable): Throwable {
+    val engine = error as? KizunaSyncFfiException.Engine ?: return error
+    return CodedException(engine.code, engine.msg, error)
   }
 
   private fun engine(id: String): KizunaSyncEngine = checkNotNull(sessions[id]) { "Engine is closed" }.engine
 
   @JS
-  fun call(id: String, method: String, paramsJson: String): String = engine(id).call(method, paramsJson)
+  fun call(id: String, method: String, paramsJson: String): String =
+    try {
+      engine(id).call(method, paramsJson)
+    } catch (error: Throwable) {
+      throw ffiRejection(error)
+    }
 
   @JS
   suspend fun callAsync(id: String, method: String, paramsJson: String): String =
-    engine(id).callFromExpo(method, paramsJson)
+    try {
+      engine(id).callFromExpo(method, paramsJson)
+    } catch (error: Throwable) {
+      throw ffiRejection(error)
+    }
 
   @JS
   suspend fun closeEngine(id: String) = withContext(Dispatchers.IO) {

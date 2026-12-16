@@ -133,6 +133,7 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
+        "$TURBO_ROOT$/packages/protocol/{cases,fixtures,schemas,spec,transcripts,vectors}/**",
         "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",

@@ -1,4 +1,5 @@
 /// <reference types="bun" />
+import { readFileSync } from 'node:fs'
 import { describe, expect, mock, test } from 'bun:test'
 import { describeUniffiLoadFailure, isUniffiHandle, isUniffiNativeAvailable, requireUniffiNativeEngine, tryLoadUniffiNativeEngine } from './index'
 
@@ -195,5 +196,130 @@ describe('the kizunasync React Native module loader against a linked module', ()
       expect(await result.engine.callAsync('outbox_depth', '{}')).toBe('{"ok":true,"value":null}')
     }
     expect(isAvailable()).toBe(true)
+  })
+})
+
+describe('openReactNativeDriver', () => {
+  test('an unlinked binary answers ok false with the native-engine message', async () => {
+    mock.module('react-native', () => ({
+      TurboModuleRegistry: { get: () => null },
+    }))
+    const { openReactNativeDriver } = await import('./index')
+    const loaded = openReactNativeDriver('/data/user/0/app/databases/app.db').loadNativeEngine()
+
+    expect(loaded.ok).toBe(false)
+
+    if (!loaded.ok) {
+      expect(loaded.message).toContain('native engine is not in this binary')
+      expect(loaded).not.toHaveProperty('handle')
+    }
+  })
+
+  test('a linked KizunaSyncEngine answers ok true and the engine handle', async () => {
+    mock.module('react-native', () => ({
+      TurboModuleRegistry: { get: (name: string) => (name === 'RnUniffi' ? {} : null) },
+    }))
+    mock.module('./generated/index', () => ({
+      KizunaSyncEngine: class {
+        create(): void {}
+        call(): string {
+          return '{"ok":true,"value":null}'
+        }
+        async callAsync(): Promise<string> {
+          return '{"ok":true,"value":null}'
+        }
+        subscribe(): bigint {
+          return 7n
+        }
+        unsubscribe(): void {}
+        shutdown(): void {}
+      },
+    }))
+    const { openReactNativeDriver } = await import('./index')
+    const loaded = openReactNativeDriver('/data/app.db').loadNativeEngine()
+
+    expect(loaded.ok).toBe(true)
+
+    if (loaded.ok) {
+      expect(loaded.handle.subscribe({ onEvent: () => undefined })).toBe(7n)
+      expect(await loaded.handle.callAsync('outbox_depth', '{}')).toBe('{"ok":true,"value":null}')
+      expect(loaded).not.toHaveProperty('message')
+    }
+  })
+
+  test('reports the caller path unchanged', async () => {
+    mock.module('react-native', () => ({
+      TurboModuleRegistry: { get: () => null },
+    }))
+    const { openReactNativeDriver } = await import('./index')
+    const databasePath = 'file:///var/mobile/Documents/My App.db/'
+    const driver = openReactNativeDriver(databasePath)
+
+    expect(driver.databasePath).toBe(databasePath)
+    driver.loadNativeEngine()
+    expect(driver.databasePath).toBe(databasePath)
+  })
+
+  test('building the locator does not probe the native module', async () => {
+    let probes = 0
+
+    mock.module('react-native', () => ({
+      TurboModuleRegistry: {
+        get: () => {
+          probes += 1
+
+          return null
+        },
+      },
+    }))
+    const { openReactNativeDriver } = await import('./store-locator')
+    const driver = openReactNativeDriver('/data/app.db')
+
+    expect(driver.databasePath).toBe('/data/app.db')
+    expect(probes).toBe(0)
+
+    const loaded = driver.loadNativeEngine()
+
+    expect(probes).toBe(1)
+    expect(loaded.ok).toBe(false)
+
+    if (!loaded.ok) {
+      expect(loaded.message).toContain('native engine is not in this binary')
+    }
+  })
+
+  test('a blank path is rejected before the native module is probed', async () => {
+    let probes = 0
+
+    mock.module('react-native', () => ({
+      TurboModuleRegistry: {
+        get: () => {
+          probes += 1
+
+          return {}
+        },
+      },
+    }))
+    const { openReactNativeDriver } = await import('./store-locator')
+
+    expect(() => openReactNativeDriver('')).toThrow(
+      'openReactNativeDriver requires a nonblank native database file path',
+    )
+    expect(() => openReactNativeDriver(' \n\t ')).toThrow(
+      'openReactNativeDriver requires a nonblank native database file path',
+    )
+    expect(probes).toBe(0)
+  })
+})
+
+describe('the generated module require', () => {
+  test('is a static relative literal Metro can include', () => {
+    const source = readFileSync(new URL('./spec.ts', import.meta.url), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '')
+    const args = [...source.matchAll(/\brequire\s*\(\s*([^)]*?)\s*\)/g)].map((match) => match[1] ?? "")
+
+    expect(args).toContain("'./generated/index'")
+    expect(args.every((arg) => arg.startsWith("'") && arg.endsWith("'"))).toBe(true)
   })
 })

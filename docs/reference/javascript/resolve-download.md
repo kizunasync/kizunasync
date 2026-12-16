@@ -60,13 +60,15 @@ export async function showTodoImage(image: HTMLImageElement, imagePath: string):
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| Cached bytes | — | — | The client checks the local SHA-256 and returns the URI without a network request. This works offline. |
+| Cached bytes | — | — | The client checks the local SHA-256 and verifies that the active session can read the replica. Cached files work offline. |
 | A missing or damaged file on a pending upload | — | — | The client returns `null` and keeps the upload and its path. Restore the original file before syncing again. |
-| A missing or damaged copy of a confirmed object | — | — | The next authorized call starts a download with a fresh retry budget. Concurrent callers share the transfer. |
+| A missing or damaged copy of a confirmed object | — | — | The next authorized call starts a download with a fresh retry budget. Concurrent callers in the same session share the transfer. A second tab cannot reclaim a repair in progress. |
 | A queued or failed download | — | — | The client checks connectivity and the session before requesting the metadata and bytes. A verified download moves the entry to `synced`. |
 | Bytes still in the sender’s queue | — | — | A Storage 404 leaves the download queued and counts toward its attempt limit. |
 
 ## Errors
+
+If you sign out or switch accounts during a download, the pending call returns `null`. The new session cannot receive the previous session’s URI. Refreshing the token for the same account keeps the download active.
 
 The method returns `null` when the bytes are unavailable or the client cannot reach Storage under its current session. [Get attachment status](./get-status.md#returns) reports transfer failures through `state`, `error`, and `errorCode`. A session refresh that throws before the transfer rejects the call.
 

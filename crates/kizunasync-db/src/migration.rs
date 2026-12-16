@@ -2,6 +2,7 @@ use crate::{Error, Result};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -221,7 +222,10 @@ fn appended(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn digest(path: &Path) -> Result<String> {
-    let mut reader = File::open(path)?;
+    digest_reader(File::open(path)?)
+}
+
+fn digest_reader(mut reader: impl Read) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
     loop {
@@ -307,7 +311,7 @@ impl Migration {
 fn preserve(path: &Path) -> Result<()> {
     let destination = appended(path, ".kizunasync-pre-turso");
     if destination.exists() {
-        return verify_snapshot(&destination);
+        return verify_snapshot(&destination, path);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -366,7 +370,7 @@ fn preserve(path: &Path) -> Result<()> {
             file.sync_all()?;
             // Windows refuses to rename a directory that holds an open file.
             drop(file);
-            verify_snapshot(&stage)?;
+            verify_snapshot(&stage, path)?;
             #[cfg(unix)]
             File::open(&stage)?.sync_all()?;
             fs::rename(&stage, &destination)?;
@@ -380,20 +384,33 @@ fn preserve(path: &Path) -> Result<()> {
     result
 }
 
-fn verify_snapshot(directory: &Path) -> Result<()> {
-    let manifest: std::collections::BTreeMap<String, String> =
+fn verify_snapshot(directory: &Path, path: &Path) -> Result<()> {
+    let manifest: BTreeMap<String, String> =
         serde_json::from_reader(File::open(directory.join("manifest.json"))?)
             .map_err(|error| Error::Value(format!("invalid migration backup: {error}")))?;
     if !manifest.contains_key("database") {
         return Err(Error::Value("migration backup has no database".into()));
     }
-    for (name, expected) in manifest {
+    for (name, expected) in &manifest {
         if !matches!(
             name.as_str(),
             "database" | "database-wal" | "database-shm" | "database-journal"
-        ) || digest(&directory.join(&name))? != expected
+        ) || digest(&directory.join(name))? != *expected
         {
             return Err(Error::Value("migration backup checksum mismatch".into()));
+        }
+    }
+    // A checkpoint changes the main image. Until then the live WAL must still
+    // contain the saved frames, even if initialization appended more frames.
+    if let (Some(main), Some(wal)) = (manifest.get("database"), manifest.get("database-wal")) {
+        let size = directory.join("database-wal").metadata()?.len();
+        if size > 32 && digest(path)? == *main {
+            let live = appended(path, "-wal");
+            if !live.try_exists()? || digest_reader(File::open(live)?.take(size))? != *wal {
+                return Err(Error::Value(
+                    "committed WAL is incomplete or changed; inspect the preserved database before retrying".into(),
+                ));
+            }
         }
     }
     Ok(())

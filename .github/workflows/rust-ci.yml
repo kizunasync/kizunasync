@@ -511,8 +511,9 @@ jobs:
           set -euo pipefail
           test -f target/debug/libkizunasync_ffi.dylib
 
+      # SwiftPM can reuse a test binary linked against the scripted library at the same path.
       - name: swift test
-        run: swift test --package-path crates/kizunasync-ffi/bindings/swift
+        run: swift test --package-path crates/kizunasync-ffi/bindings/swift --scratch-path "$RUNNER_TEMP/swift-http"
 
   # ── @kizunasync/core on the Rust engine ────────────────────────────────────
   # Tests the @kizunasync/core suite using the Rust-native engine.

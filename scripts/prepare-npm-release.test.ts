@@ -1,4 +1,5 @@
 /// <reference types="bun" />
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -6,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { build } from 'esbuild'
 import core from '../packages/core/package.json'
 import { getRuntimeBuildOptions } from './build-package'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -395,5 +396,64 @@ describe('published layout', () => {
     const root = tempRoot('kizunasync-release-layout-')
 
     expect(() => validatePublishedExports(root, { './vue': { types: './dist/vue/index.d.ts', default: './dist/vue/index.js' } })).toThrow('./dist/vue/index.js')
+  })
+})
+
+describe('packed third-party notice', () => {
+  const NOTICE = 'THIRD_PARTY_NOTICES.md'
+
+  const packedPaths = (packageDir: string): string[] => {
+    const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+      cwd: packageDir,
+      encoding: 'utf8',
+    })
+    const [result] = JSON.parse(output) as Array<{ files?: Array<{ path: string }> }>
+
+    if (result?.files === undefined) {
+      throw new Error(`npm pack --dry-run produced no file list for ${packageDir}`)
+    }
+
+    return result.files.map((file) => file.path)
+  }
+
+  const stagePlatform = (): string => {
+    const root = tempRoot('kizunasync-release-notice-')
+    const binariesDir = join(root, 'binaries')
+    const triple = 'darwin-arm64'
+    const napiLibrary = 'libkizunasync_napi.dylib'
+    const cliBinary = 'kizunasync'
+
+    writeFixture(binariesDir, `${triple}/${napiLibrary}`, 'napi')
+    writeFixture(binariesDir, `${triple}/${cliBinary}`, 'cli')
+    stagePlatformPackage({
+      target: { triple, platform: 'darwin', arch: 'arm64', napiLibrary, cliBinary },
+      version: '1.2.3',
+      binariesDir,
+      outDir: root,
+    })
+
+    return join(root, '@kizunasync+darwin-arm64')
+  }
+
+  test('a staged platform tarball includes the third-party notice', () => {
+    const listing = packedPaths(stagePlatform())
+
+    expect(listing).toContain(NOTICE)
+    expect(() => validatePackedNotice(listing)).not.toThrow()
+  })
+
+  test('a packed listing that omits the third-party notice stops the run', () => {
+    const packageDir = stagePlatform()
+    const manifestPath = join(packageDir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { files: string[] }
+
+    manifest.files = manifest.files.filter((file) => file !== NOTICE)
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+
+    const listing = packedPaths(packageDir)
+
+    expect(existsSync(join(packageDir, NOTICE))).toBe(true)
+    expect(listing).not.toContain(NOTICE)
+    expect(() => validatePackedNotice(listing)).toThrow(NOTICE)
   })
 })

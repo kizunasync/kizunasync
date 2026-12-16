@@ -10,7 +10,7 @@ audience: app-developer
 
 # JavaScript: Open the browser driver
 
-`createWebWorkerDriver(name, options?)` from `kizunasync/web` returns the driver a browser client is built on. It runs no SQL on the page. It carries the Rust engine instead, and the client reaches that engine in a dedicated worker, where SQLite is persisted through the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool. Nothing here uses shared memory, so a browser build needs no cross-origin isolation.
+`createWebWorkerDriver(name, options?)` from `kizunasync/web` returns the driver a browser client is built on. A dedicated worker runs the Rust engine and stores the Turso database in the [origin private file system](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) (OPFS) or IndexedDB. The worker uses no shared memory, so a browser build needs no cross-origin isolation.
 
 [Initializing](./initializing.md#create-the-app-client) calls it once, in `src/kizunasync.ts`; nothing else in the app calls it. Read this page to change the database name, to point a bundler that does not rewrite `import.meta.url` at the WebAssembly file, or to understand the errors a store that cannot open raises.
 
@@ -71,6 +71,8 @@ export function reopenReplica(saved: {
 ```
 
 Use the recorded origin, including its scheme and port. Reading the current location during recovery would defeat that check. The driver requires Web Locks and the recorded name. The worker requires an intact readiness marker and database on the recorded backend. No part of this open creates a replacement database.
+
+If you are upgrading from the Turso pilot, a committed IndexedDB database may have only a short hash for its name. The worker then requires this option to associate the database with its original name. Confirm the exact name from your app records before opening it.
 
 Close older tabs before switching. Tabs with the same requirement share a leader. A tab with a different open policy competes for the physical store and can receive `STORE_BUSY`. Keep the option in place on retry. See [Existing browser databases](../../operations/turso-migration.md#existing-browser-databases) for recovery steps.
 

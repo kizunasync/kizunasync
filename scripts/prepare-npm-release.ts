@@ -158,6 +158,8 @@ const PACKED_PACK_DIR = 'pack'
 
 const LICENSE_FILE = 'LICENSE'
 
+const THIRD_PARTY_NOTICES_FILE = 'THIRD_PARTY_NOTICES.md'
+
 const PACKAGE_JSON_FILE = 'package.json'
 
 function unmoved(path: string): IStagedPlacement {
@@ -564,7 +566,7 @@ export function placeWorkspace(layout: IWorkspaceLayout, packedDir: string, stag
 
 function copyRootLicense(packageDir: string): void {
   cpSync(join(REPO_ROOT, LICENSE_FILE), join(packageDir, LICENSE_FILE))
-  cpSync(join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md'), join(packageDir, 'THIRD_PARTY_NOTICES.md'))
+  cpSync(join(REPO_ROOT, THIRD_PARTY_NOTICES_FILE), join(packageDir, THIRD_PARTY_NOTICES_FILE))
 }
 
 function stagedTopLevelFiles(stagedRoot: string): string[] {
@@ -773,7 +775,7 @@ interface IPlatformStagingOptions {
   outDir: string
 }
 
-function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatformStagingOptions): void {
+export function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatformStagingOptions): void {
   const name = platformPackageName(target)
   const destDir = join(outDir, stagedDirName(name))
   const cliPath = `bin/${target.cliBinary}`
@@ -791,7 +793,7 @@ function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatfor
     cpu: [target.arch],
     ...(target.platform === 'linux' ? { libc: ['glibc'] } : {}),
     ...(engines !== undefined ? { engines } : {}),
-    files: [cliPath, target.napiLibrary, LICENSE_FILE],
+    files: [cliPath, target.napiLibrary, LICENSE_FILE, THIRD_PARTY_NOTICES_FILE],
     publishConfig: { access: 'public' },
   }
 
@@ -818,16 +820,33 @@ interface ISummaryRow {
   unpackedSize: number
 }
 
+interface INpmPackDryRun {
+  name: string
+  version: string
+  entryCount: number
+  unpackedSize: number
+  files?: Array<{ path: string }>
+}
+
+/** Fails the run when a packed tarball omits the third-party notice. */
+export function validatePackedNotice(packedFiles: readonly string[]): void {
+  if (!packedFiles.includes(THIRD_PARTY_NOTICES_FILE)) {
+    throw new Error(`packed npm package is missing ${THIRD_PARTY_NOTICES_FILE}`)
+  }
+}
+
 function packDryRun(packageDir: string): ISummaryRow {
   const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
     cwd: packageDir,
     encoding: 'utf8',
   })
-  const [result] = JSON.parse(output) as Array<{ name: string; version: string; entryCount: number; unpackedSize: number }>
+  const [result] = JSON.parse(output) as INpmPackDryRun[]
 
   if (result === undefined) {
     throw new Error(`npm pack --dry-run produced no result for ${packageDir}`)
   }
+  validatePackedNotice((result.files ?? []).map((file) => file.path))
+
   return { name: result.name, version: result.version, fileCount: result.entryCount, unpackedSize: result.unpackedSize }
 }
 

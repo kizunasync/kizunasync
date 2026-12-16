@@ -201,6 +201,11 @@ export interface IAttachmentQueue extends IAttachmentClient {
   clearLocal(paths: string[]): Promise<void>
 }
 
+/** The upload id a synced repair must still match. A lost repair writes nothing. */
+export type TAttachmentRepair = {
+  uploadId: string
+}
+
 /**
  * The durable rows this queue reads and writes, the ONLY thing it needs from a
  * store. The shipped implementer is `createNapiAttachmentStore`
@@ -217,7 +222,7 @@ export interface IAttachmentStore {
   enqueueAttachment(entry: TAttachmentInsert): Promise<void>
   getAttachment(ref: string): Promise<TAttachmentEntry | null>
   pendingAttachments(direction: 'upload' | 'download'): Promise<TAttachmentEntry[]>
-  claimAttachment(ref: string, state: TAttachmentState, now: string): Promise<boolean>
+  claimAttachment(ref: string, state: TAttachmentState, now: string, repair?: TAttachmentRepair): Promise<boolean>
   updateAttachment(ref: string, patch: TAttachmentPatch, now: string): Promise<void>
   markAttachmentOrphaned(ref: string, now: string): Promise<void>
   orphanedAttachments(): Promise<TAttachmentEntry[]>
@@ -257,7 +262,10 @@ export interface IAttachmentStore {
   countLiveAttachmentsAtLocalPath(localPath: string, excludingRef?: string): Promise<number>
 }
 
-type TTransferGate = (operation: 'metadata' | 'bytes' | 'confirm' | 'remove') => Promise<boolean>
+type TStorageGeneration = symbol | null
+
+/** Local `read` stays available offline. Every other operation reaches Storage. */
+type TTransferGate = (operation: 'metadata' | 'bytes' | 'confirm' | 'remove' | 'read') => Promise<boolean>
 
 type TAttachmentQueueDeps = {
   store: IAttachmentStore
@@ -265,6 +273,12 @@ type TAttachmentQueueDeps = {
   fileStore: IFileStore
   transfer: ITransfer
   canTransfer?: TTransferGate
+
+  /**
+   * The storage session a resolution belongs to. Absent means one implicit
+   * session, so pending downloads still join by reference.
+   */
+  storageGeneration?: () => TStorageGeneration
 
   /** The engine's local write, which `fromFile` puts the ref onto the row with. */
   apply: (mutation: TLocalMutation) => Promise<void>
@@ -345,6 +359,11 @@ export const DEFAULT_ATTACHMENT_ATTEMPTS = 5
 
 // MARK: - Factory
 
+type TPendingResolution = {
+  generation: TStorageGeneration
+  promise: Promise<string | null>
+}
+
 /**
  * What every phase below reads: the injected ports, the per-reference
  * bookkeeping, and the chain that orders the queue's store writes.
@@ -360,7 +379,8 @@ type TQueueState = {
   logger: ILogger
   watchers: Map<string, Set<(status: TAttachmentStatus) => void>>
   canTransfer: TTransferGate
-  resolutions: Map<string, Promise<string | null>>
+  storageGeneration: (() => TStorageGeneration) | null
+  resolutions: Map<string, TPendingResolution>
 
   /**
    * The upload handles a drive currently holds, keyed by reference. `cancel`
@@ -392,6 +412,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     logger,
     watchers: new Map(),
     canTransfer: deps.canTransfer ?? (async () => true),
+    storageGeneration: deps.storageGeneration ?? null,
     resolutions: new Map(),
     inFlightUploads: new Map(),
     cancelling: new Set(),
@@ -441,13 +462,17 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
 // MARK: - Status
 
 async function getStatus(state: TQueueState, ref: string): Promise<TAttachmentStatus | null> {
+  const generation = currentStorageGeneration(state)
+
   await state.pendingWrite
   const entry = await state.store.getAttachment(ref)
 
   if (entry === null) {
     return null
   }
-  const localUri = await verifiedUri(state.fileStore, entry)
+  const localUri = entry.direction === 'upload' && generation === null
+    ? await verifiedUri(state.fileStore, entry)
+    : await cachedUri(state, entry, generation)
 
   return {
     state: entry.state,
@@ -737,17 +762,16 @@ async function holdsClaim(state: TQueueState, entry: TAttachmentEntry): Promise<
     live.direction === entry.direction && !state.cancelling.has(entry.ref)
 }
 
-type TTransferStep = { entry: TAttachmentEntry; operation: 'bytes' | 'confirm' }
+type TTransferStep = { entry: TAttachmentEntry; operation: 'bytes' | 'confirm'; generation?: TStorageGeneration }
 
 /** Signing out or going offline between requests leaves the claim retryable without spending an attempt. */
-async function mayContinue(state: TQueueState, { entry, operation }: TTransferStep): Promise<boolean> {
+async function mayContinue(state: TQueueState, { entry, operation, generation }: TTransferStep): Promise<boolean> {
   const allowed = await state.canTransfer(operation)
 
   if (!(await holdsClaim(state, entry))) return false
 
-  if (allowed) return true
-  await state.store.updateAttachment(entry.ref, { state: 'queued', inFlight: false }, state.now())
-  notify(state, entry.ref)
+  if (allowed && (generation === undefined || sessionStillOwns(state, generation))) return true
+  await releaseClaim(state, entry)
 
   return false
 }
@@ -832,50 +856,145 @@ async function notifyBudgetStop(state: TQueueState, ref: string): Promise<void> 
   }
 }
 
-async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promise<string | null> {
-  const { store, transfer, now, logger } = state
+function currentStorageGeneration(state: TQueueState): TStorageGeneration {
+  return state.storageGeneration?.() ?? null
+}
 
-  if (!(await store.claimAttachment(entry.ref, 'downloading', now()))) {
+function sessionStillOwns(state: TQueueState, generation: TStorageGeneration): boolean {
+  if (state.storageGeneration === null) return true
+
+  const current = state.storageGeneration()
+
+  return current !== null && current === generation
+}
+
+async function releaseClaim(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
+  await state.store.updateAttachment(entry.ref, { state: 'queued', inFlight: false }, state.now())
+  notify(state, entry.ref)
+}
+
+function repairedDownload(entry: TAttachmentEntry): TAttachmentEntry {
+  return {
+    ...entry,
+    direction: 'download',
+    state: 'downloading',
+    localPath: null,
+    attempts: 0,
+    progress: 0,
+    fingerprint: null,
+    error: null,
+    errorCode: null,
+  }
+}
+
+async function claimDownload(state: TQueueState, entry: TAttachmentEntry): Promise<TAttachmentEntry | null> {
+  const repair = entry.state === 'synced' ? { uploadId: entry.uploadId } : undefined
+  const claimed = await state.store.claimAttachment(entry.ref, 'downloading', state.now(), repair)
+
+  if (!claimed) return null
+
+  if (repair === undefined) return entry
+
+  return repairedDownload(entry)
+}
+
+type TDownloadedFile = {
+  sandboxPath: string
+  sha256: string
+}
+
+async function commitDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+  file: TDownloadedFile,
+): Promise<string | null> {
+  if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+  await state.store.updateAttachment(
+    entry.ref,
+    {
+      state: 'synced',
+      localPath: file.sandboxPath,
+      sha256: file.sha256,
+      inFlight: false,
+      error: null,
+      errorCode: null,
+    },
+    state.now(),
+  )
+
+  if (!sessionStillOwns(state, generation)) return null
+  state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
+  notify(state, entry.ref)
+
+  return file.sandboxPath
+}
+
+async function fetchDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const meta = await state.transfer.metadata({ bucket: entry.bucket, path: entry.ref })
+  // The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused.
+  const expectedSha = [meta?.sha256, entry.sha256].find(isSha256)
+
+  if (expectedSha === undefined) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
+  }
+  const sandboxPath = `downloads/${expectedSha}`
+
+  if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+  await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, {
+    sha256: expectedSha,
+  })
+  const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
+
+  if (stored instanceof TEngineError) throw stored
+
+  return commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
+}
+
+async function recordDownloadFailure(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+  error: unknown,
+): Promise<null> {
+  state.logger.error('download failed', { ref: entry.ref, error: errorMessage(error) })
+
+  if (!(await holdsClaim(state, entry))) return null
+
+  if (!sessionStillOwns(state, generation)) {
+    await releaseClaim(state, entry)
+
+    return null
+  }
+  await state.store.updateAttachment(entry.ref, downloadFailurePatch(entry, error), state.now())
+  notify(state, entry.ref)
+
+  return null
+}
+
+async function driveDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const claimed = await claimDownload(state, entry)
+
+  if (claimed === null) {
     await notifyBudgetStop(state, entry.ref)
 
     return null
   }
+
   try {
-    const meta = await transfer.metadata({ bucket: entry.bucket, path: entry.ref })
-    // The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused.
-    const expectedSha = [meta?.sha256, entry.sha256].find(isSha256)
+    if (!(await mayContinue(state, { entry: claimed, operation: 'bytes', generation }))) return null
 
-    if (expectedSha === undefined) {
-      throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
-    }
-    const sandboxPath = `downloads/${expectedSha}`
-
-    if (!(await mayContinue(state, { entry, operation: 'bytes' }))) return null
-    await transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, {
-      sha256: expectedSha,
-    })
-    const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
-
-    if (stored instanceof TEngineError) throw stored
-
-    if (!(await holdsClaim(state, entry))) return null
-    await store.updateAttachment(
-      entry.ref,
-      { state: 'synced', localPath: sandboxPath, sha256: expectedSha, inFlight: false, error: null, errorCode: null },
-      now(),
-    )
-    logger.debug('download ok', { ref: entry.ref, path: sandboxPath })
-    notify(state, entry.ref)
-
-    return sandboxPath
+    return await fetchDownload(state, claimed, generation)
   } catch (error) {
-    logger.error('download failed', { ref: entry.ref, error: errorMessage(error) })
-
-    if (!(await holdsClaim(state, entry))) return null
-    await store.updateAttachment(entry.ref, downloadFailurePatch(entry, error), now())
-    notify(state, entry.ref)
-
-    return null
+    return recordDownloadFailure(state, claimed, generation, error)
   }
 }
 
@@ -908,14 +1027,21 @@ async function verifiedUri(fileStore: IFileStore, file: TStoredBytes): Promise<s
 }
 
 function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
+  const generation = currentStorageGeneration(state)
   const pending = state.resolutions.get(ref)
 
-  if (pending !== undefined) return pending
-  const resolution = resolveOnce(state, ref).finally(() => state.resolutions.delete(ref))
+  if (pending !== undefined && pending.generation === generation && sessionStillOwns(state, generation)) {
+    return pending.promise
+  }
+  const promise = resolveOnce(state, ref, generation).finally(() => {
+    const current = state.resolutions.get(ref)
 
-  state.resolutions.set(ref, resolution)
+    if (current?.promise === promise) state.resolutions.delete(ref)
+  })
 
-  return resolution
+  state.resolutions.set(ref, { generation, promise })
+
+  return promise
 }
 
 function canFetch(entry: TAttachmentEntry): boolean {
@@ -925,39 +1051,81 @@ function canFetch(entry: TAttachmentEntry): boolean {
     (entry.direction === 'download' && (entry.state === 'queued' || entry.state === 'failed'))
 }
 
-/** Only a confirmed upload can become a download. Pending edits keep their source path and transfer budget. */
-async function prepareDownload(state: TQueueState, entry: TAttachmentEntry): Promise<TAttachmentEntry> {
-  if (entry.state !== 'synced') return entry
-  const patch = {
-    direction: 'download', state: EAttachmentState.queued, localPath: null, attempts: 0,
-    progress: 0, fingerprint: null, error: null, errorCode: null,
-  } satisfies TAttachmentPatch
+async function freshEntry(
+  state: TQueueState,
+  ref: string,
+  generation: TStorageGeneration,
+): Promise<TAttachmentEntry | null> {
+  await state.pendingWrite
 
-  await state.store.updateAttachment(entry.ref, patch, state.now())
+  if (!sessionStillOwns(state, generation)) return null
+  const entry = await state.store.getAttachment(ref)
 
-  return { ...entry, ...patch }
+  if (!sessionStillOwns(state, generation)) return null
+
+  // No locator on this device: the pull-apply schedules a download for any peer ref it sees, so a missing entry means the ref never arrived.
+  if (entry === null) return null
+
+  return entry
 }
 
-async function resolveOnce(state: TQueueState, ref: string): Promise<string | null> {
-  const { store, fileStore } = state
+async function cachedUri(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const uri = await verifiedUri(state.fileStore, entry)
 
-  await state.pendingWrite
-  const entry = await store.getAttachment(ref)
+  return authorizeUri(state, uri, generation)
+}
 
-  if (entry === null) {
-    // No locator on this device: the pull-apply schedules a download entry for any peer ref it sees, so a missing entry means the ref never arrived.
-    return null
-  }
-  const uri = await verifiedUri(fileStore, entry)
+async function metadataAllowed(state: TQueueState, generation: TStorageGeneration): Promise<boolean> {
+  const allowed = await state.canTransfer('metadata')
 
-  if (uri !== null || !canFetch(entry) || !(await state.canTransfer('metadata'))) return uri
-  // Session refresh and file I/O can outlive a replacement, removal or vacuum.
-  const current = await store.getAttachment(ref)
+  return allowed && sessionStillOwns(state, generation)
+}
 
-  if (current === null || current.uploadId !== entry.uploadId || !canFetch(current)) return null
-  const path = await driveDownload(state, await prepareDownload(state, current))
+function sameFetchableJob(
+  entry: TAttachmentEntry,
+  current: TAttachmentEntry | null,
+): current is TAttachmentEntry {
+  return current !== null && current.uploadId === entry.uploadId && canFetch(current)
+}
 
-  return path === null ? null : fileStore.toUri(path)
+async function downloadUri(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const path = await driveDownload(state, entry, generation)
+
+  if (path === null || !sessionStillOwns(state, generation)) return null
+
+  return authorizeUri(state, await state.fileStore.toUri(path), generation)
+}
+
+async function authorizeUri(state: TQueueState, uri: string | null, generation: TStorageGeneration): Promise<string | null> {
+  if (uri === null || !sessionStillOwns(state, generation)) return null
+
+  if (state.storageGeneration !== null && !(await state.canTransfer('read'))) return null
+
+  return sessionStillOwns(state, generation) ? uri : null
+}
+
+async function resolveOnce(state: TQueueState, ref: string, generation: TStorageGeneration): Promise<string | null> {
+  const entry = await freshEntry(state, ref, generation)
+
+  if (entry === null) return null
+  const uri = await cachedUri(state, entry, generation)
+
+  if (uri !== null || !canFetch(entry)) return uri
+
+  if (!(await metadataAllowed(state, generation))) return null
+  const current = await state.store.getAttachment(ref)
+
+  if (!sameFetchableJob(entry, current) || !sessionStillOwns(state, generation)) return null
+
+  return downloadUri(state, current, generation)
 }
 
 // MARK: - vacuum

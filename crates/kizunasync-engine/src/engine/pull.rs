@@ -378,9 +378,11 @@ impl SyncEngine {
         self.persist_conflicts(staged)
     }
 
-    /// Journal the staged conflicts and answer them. A conflict whose winner
-    /// this device pushed is its own write taking the column, not an overwrite
-    /// by a peer, so it is left out.
+    /// Journal the staged conflicts and answer the ones this pull newly
+    /// recorded. A conflict whose winner this device pushed is its own write
+    /// taking the column, not an overwrite by a peer, so it is left out. A
+    /// conflict already journalled for the same table, key, column, winning
+    /// mutation, and sequence is left out too, dismissed or not.
     fn persist_conflicts(&self, staged: &[PullResponse]) -> Result<Vec<Conflict>, EngineError> {
         let at = (self.deps.now_millis)();
         let mut journalled = Vec::new();
@@ -392,7 +394,7 @@ impl SyncEngine {
                 if self.store.was_pushed(&conflict.winner_mutation_id)? {
                     continue;
                 }
-                self.store.record_overwrite(&NewOverwrite {
+                let inserted = self.store.record_overwrite_if_new(&NewOverwrite {
                     table: &conflict.table,
                     pk: &conflict.pk,
                     column: &conflict.column_name,
@@ -402,6 +404,9 @@ impl SyncEngine {
                     winner_seq: Some(conflict.winner_seq.as_str()),
                     at,
                 })?;
+                if inserted == 0 {
+                    continue;
+                }
                 journalled.push(conflict.clone());
             }
         }

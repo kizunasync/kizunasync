@@ -151,8 +151,12 @@ export const createNapiAttachmentStore = (call: TEngineCall): IAttachmentStore =
 
     return raw.map(toEntry)
   },
-  claimAttachment: async (ref, state) =>
-    (await call('attachment_claim', { reference: ref, state })) as boolean,
+  claimAttachment: async (ref, state, _now, repair) =>
+    (await call('attachment_claim', {
+      reference: ref,
+      state,
+      ...(repair === undefined ? {} : { repair: { upload_id: repair.uploadId } }),
+    })) as boolean,
   updateAttachment: async (ref, patch) => {
     await call('attachment_patch', { reference: ref, patch: toPatchColumns(patch) })
   },

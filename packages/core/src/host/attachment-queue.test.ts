@@ -127,11 +127,38 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
         )
         .sort(byCreatedAtThenRef)
         .map((entry) => ({ ...entry })),
-    claimAttachment: async (ref, state: TAttachmentState, now) => {
+    claimAttachment: async (ref, state: TAttachmentState, now, repair) => {
       const entry = attachments.get(ref)
 
       if (entry === undefined || entry.inFlight || entry.permanent) {
         return false
+      }
+      if (repair !== undefined) {
+        if (entry.state !== EAttachmentState.synced || entry.uploadId !== repair.uploadId) {
+          return false
+        }
+        Object.assign(entry, {
+          direction: 'download',
+          localPath: null,
+          attempts: 0,
+          progress: 0,
+          fingerprint: null,
+          error: null,
+          errorCode: null,
+          inFlight: true,
+          state,
+          updatedAt: now,
+        })
+
+        if (entry.attempts >= budget) {
+          entry.state = EAttachmentState.failed
+          entry.permanent = true
+          entry.inFlight = false
+
+          return false
+        }
+
+        return true
       }
       // `keep_claim_within_budget`: the claim is the moment the budget is charged. A row that already spent it is stopped here, not driven, so the claim the budget discovered is not itself an attempt.
       if (entry.attempts >= budget) {
@@ -1651,5 +1678,517 @@ describe('attachment failures and the vacuum rule', () => {
     expect(removals).toBe(2)
     expect(files.has(sandboxPath)).toBe(false)
     expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.evicted, localPath: null })
+  })
+})
+
+// MARK: - Session scope and atomic repair
+
+const deferred = (): { promise: Promise<void>; resolve: () => void } => {
+  let resolve: () => void = () => undefined
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+
+  return { promise, resolve }
+}
+
+type TSessionGate = {
+  generation: symbol | null
+  online: boolean
+  softBlocked: boolean
+}
+
+const queueOver = (
+  store: ITestAttachmentStore,
+  transfer: TFakeTransfer,
+  fs: IFileStore,
+  gate?: {
+    storageGeneration?: () => symbol | null
+    canTransfer?: (operation: 'metadata' | 'bytes' | 'confirm' | 'remove' | 'read') => Promise<boolean>
+  },
+): IAttachmentQueue =>
+  createAttachmentQueue({
+    store,
+    config: CONFIG,
+    fileStore: fs,
+    transfer,
+    apply: writeRowsOf(store),
+    now: () => 'T',
+    uuid: () => 'up-test',
+    storageGeneration: gate?.storageGeneration,
+    canTransfer: gate?.canTransfer,
+  })
+
+const trackSession = (store: ITestAttachmentStore, transfer: TFakeTransfer, fs: IFileStore) => {
+  const session: TSessionGate = { generation: Symbol(), online: true, softBlocked: false }
+  const queue = queueOver(store, transfer, fs, {
+    storageGeneration: () => session.generation,
+    canTransfer: async (operation) => {
+      if (session.generation === null || session.softBlocked) return false
+
+      if (operation === 'read') return true
+
+      return session.online
+    },
+  })
+
+  return { session, queue }
+}
+
+const seedQueuedDownload = async (
+  store: ITestAttachmentStore,
+  transfer: TFakeTransfer,
+  ref: string,
+): Promise<string> => {
+  const sha = sha256Hex(PNG.bytes)
+
+  transfer.objects.set(`todos/${ref}`, PNG.bytes)
+  transfer.meta.set(ref, { sha256: sha })
+  await store.enqueueAttachment({
+    ref,
+    uploadId: 'up-9',
+    table: 'todos',
+    pk: 'p9',
+    column: 'image_path',
+    bucket: 'todos',
+    owner: 'owner-2',
+    sha256: sha,
+    localPath: 'sandbox/missing',
+    direction: 'download',
+    state: EAttachmentState.queued,
+    createdAt: 'T',
+  })
+
+  return sha
+}
+
+const seedSyncedMissing = async (
+  store: ITestAttachmentStore,
+  transfer: TFakeTransfer,
+  ref: string,
+): Promise<string> => {
+  const sha = sha256Hex(PNG.bytes)
+
+  transfer.objects.set(`todos/${ref}`, PNG.bytes)
+  transfer.meta.set(ref, { sha256: sha })
+  await store.enqueueAttachment({
+    ref,
+    uploadId: 'up-synced',
+    table: 'todos',
+    pk: PK,
+    column: 'image_path',
+    bucket: 'todos',
+    owner: OWNER,
+    sha256: sha,
+    localPath: `sandbox/${sha}`,
+    direction: 'upload',
+    state: EAttachmentState.synced,
+    createdAt: 'T',
+  })
+  await store.updateAttachment(
+    ref,
+    {
+      attempts: 4,
+      progress: 40,
+      fingerprint: 'tus-old',
+      error: 'old',
+      errorCode: EEngineErrorCode.TRANSFER,
+    },
+    'T',
+  )
+
+  return sha
+}
+
+describe('attachment downloads stay inside the storage session', () => {
+  test('one session shares a pending download, and the next session does not receive its URI', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { session, queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const uri = `mem://downloads/${sha}`
+    let downloads = 0
+    const original = transfer.download.bind(transfer)
+    const entered = deferred()
+    const release = deferred()
+
+    transfer.download = async (target, path, options) => {
+      downloads += 1
+      entered.resolve()
+      await release.promise
+
+      return original(target, path, options)
+    }
+    const first = queue.resolveDownload(ref)
+    const shared = queue.resolveDownload(ref)
+
+    await entered.promise
+    expect(downloads).toBe(1)
+    session.generation = Symbol()
+    const during = queue.resolveDownload(ref)
+
+    release.resolve()
+    expect(await first).toBeNull()
+    expect(await shared).toBeNull()
+    expect(await during).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.queued,
+      inFlight: false,
+      attempts: 0,
+      localPath: 'sandbox/missing',
+    })
+    expect(await queue.resolveDownload(ref)).toBe(uri)
+    expect(downloads).toBe(2)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.synced,
+      localPath: `downloads/${sha}`,
+      attempts: 0,
+      inFlight: false,
+    })
+  })
+
+  test('signing out drops the open download without charging, and the next sign-in can fetch', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { session, queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const original = transfer.download.bind(transfer)
+    const entered = deferred()
+    const release = deferred()
+    let downloads = 0
+
+    transfer.download = async (target, path, options) => {
+      downloads += 1
+      entered.resolve()
+      await release.promise
+
+      return original(target, path, options)
+    }
+    const first = queue.resolveDownload(ref)
+
+    await entered.promise
+    session.generation = null
+    const during = queue.resolveDownload(ref)
+
+    release.resolve()
+    expect(await first).toBeNull()
+    expect(await during).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.queued,
+      inFlight: false,
+      attempts: 0,
+    })
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(downloads).toBe(1)
+    session.generation = Symbol()
+    expect(await queue.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
+    expect(downloads).toBe(2)
+    expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
+  })
+
+  test('a settled download does not erase the next session pending resolution', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { session, queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const uri = `mem://downloads/${sha}`
+    const originalDownload = transfer.download.bind(transfer)
+    const read = store.getAttachment
+    const downloadEntered = deferred()
+    const releaseDownload = deferred()
+    const readEntered = deferred()
+    const releaseRead = deferred()
+    let blockRead = false
+    let downloads = 0
+
+    transfer.download = async (target, path, options) => {
+      downloads += 1
+      downloadEntered.resolve()
+      await releaseDownload.promise
+
+      return originalDownload(target, path, options)
+    }
+    store.getAttachment = async (path) => {
+      if (blockRead) {
+        blockRead = false
+        readEntered.resolve()
+        await releaseRead.promise
+      }
+
+      return read(path)
+    }
+    const first = queue.resolveDownload(ref)
+
+    await downloadEntered.promise
+    session.generation = Symbol()
+    blockRead = true
+    const second = queue.resolveDownload(ref)
+
+    await readEntered.promise
+    releaseDownload.resolve()
+    expect(await first).toBeNull()
+    const third = queue.resolveDownload(ref)
+
+    expect(third).toBe(second)
+    releaseRead.resolve()
+    expect(await second).toBe(uri)
+    expect(await third).toBe(uri)
+    expect(downloads).toBe(2)
+    expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
+  })
+
+  test('the same session reads a cached file while offline, and another session does not', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { session, queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const sha = sha256Hex(PNG.bytes)
+    let downloads = 0
+
+    files.set(`sandbox/${sha}`, PNG.bytes)
+    transfer.download = async () => {
+      downloads += 1
+    }
+    await store.enqueueAttachment({
+      ref,
+      uploadId: 'up-9',
+      table: 'todos',
+      pk: 'p9',
+      column: 'image_path',
+      bucket: 'todos',
+      owner: 'owner-2',
+      sha256: sha,
+      localPath: `sandbox/${sha}`,
+      direction: 'download',
+      state: EAttachmentState.synced,
+      createdAt: 'T',
+    })
+    session.online = false
+    expect(await queue.resolveDownload(ref)).toBe(`mem://sandbox/${sha}`)
+    expect(downloads).toBe(0)
+    session.generation = Symbol()
+    session.softBlocked = true
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    session.softBlocked = false
+    session.generation = null
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(downloads).toBe(0)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.synced,
+      localPath: `sandbox/${sha}`,
+      attempts: 0,
+    })
+  })
+
+  test('a download that finishes after the row is replaced does not charge the replacement', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const original = transfer.download.bind(transfer)
+    const entered = deferred()
+    const release = deferred()
+
+    await seedQueuedDownload(store, transfer, ref)
+    transfer.download = async (target, path, options) => {
+      entered.resolve()
+      await release.promise
+
+      return original(target, path, options)
+    }
+    const first = queue.resolveDownload(ref)
+
+    await entered.promise
+    await store.enqueueAttachment({
+      ref,
+      uploadId: 'replaced',
+      table: 'todos',
+      pk: 'p9',
+      column: 'image_path',
+      bucket: 'todos',
+      owner: 'owner-2',
+      direction: 'download',
+      state: EAttachmentState.queued,
+      createdAt: 'T2',
+    })
+    release.resolve()
+    expect(await first).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      uploadId: 'replaced',
+      state: EAttachmentState.queued,
+      inFlight: false,
+      attempts: 0,
+      localPath: null,
+    })
+  })
+})
+
+describe('synced attachment repairs are one claim', () => {
+  test('two tabs cannot both win a synced repair', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const ref = `${OWNER}/${PK}/up-synced.png`
+    const sha = await seedSyncedMissing(store, transfer, ref)
+    const left = queueOver(store, transfer, fs)
+    const right = queueOver(store, transfer, fs)
+    const originalClaim = store.claimAttachment.bind(store)
+    const originalDownload = transfer.download.bind(transfer)
+    const bothStarted = deferred()
+    const bothFinished = deferred()
+    let started = 0
+    let finished = 0
+    let downloads = 0
+
+    store.claimAttachment = async (reference, state, now, repair) => {
+      started += 1
+
+      if (started === 2) bothStarted.resolve()
+
+      if (started === 1) await bothStarted.promise
+
+      try {
+        return await originalClaim(reference, state, now, repair)
+      } finally {
+        finished += 1
+
+        if (finished === 2) bothFinished.resolve()
+      }
+    }
+    transfer.download = async (target, path, options) => {
+      await bothFinished.promise
+      downloads += 1
+
+      return originalDownload(target, path, options)
+    }
+    const [first, second] = await Promise.all([left.resolveDownload(ref), right.resolveDownload(ref)])
+    const uris = [first, second].filter((value) => value !== null)
+
+    expect(uris).toEqual([`mem://downloads/${sha}`])
+    expect(downloads).toBe(1)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.synced,
+      direction: 'download',
+      inFlight: false,
+      attempts: 0,
+      progress: 0,
+      fingerprint: null,
+      error: null,
+      errorCode: null,
+      localPath: `downloads/${sha}`,
+      uploadId: 'up-synced',
+    })
+  })
+
+  test('a second tab cannot strand a repair the first tab already claimed', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const ref = `${OWNER}/${PK}/up-synced.png`
+    const sha = await seedSyncedMissing(store, transfer, ref)
+    const left = queueOver(store, transfer, fs)
+    const right = queueOver(store, transfer, fs)
+    const original = transfer.download.bind(transfer)
+    const entered = deferred()
+    const release = deferred()
+    let downloads = 0
+
+    transfer.download = async (target, path, options) => {
+      downloads += 1
+      entered.resolve()
+      await release.promise
+
+      return original(target, path, options)
+    }
+    const first = left.resolveDownload(ref)
+
+    await entered.promise
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.downloading,
+      direction: 'download',
+      inFlight: true,
+      attempts: 0,
+      progress: 0,
+      fingerprint: null,
+      error: null,
+      localPath: null,
+      uploadId: 'up-synced',
+    })
+    expect(await right.resolveDownload(ref)).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.downloading,
+      inFlight: true,
+      attempts: 0,
+    })
+    release.resolve()
+    expect(await first).toBe(`mem://downloads/${sha}`)
+    expect(downloads).toBe(1)
+    expect(await right.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
+    expect(downloads).toBe(1)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.synced,
+      inFlight: false,
+      attempts: 0,
+      localPath: `downloads/${sha}`,
+    })
+  })
+
+  test('a failed repair stays retryable, and a stale failure does not strand the other tab', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const ref = `${OWNER}/${PK}/up-synced.png`
+    const sha = await seedSyncedMissing(store, transfer, ref)
+    const left = queueOver(store, transfer, fs)
+    const right = queueOver(store, transfer, fs)
+    const original = transfer.download.bind(transfer)
+    const entered = deferred()
+    const release = deferred()
+    let downloads = 0
+
+    transfer.download = async (target, path, options) => {
+      downloads += 1
+      entered.resolve()
+      await release.promise
+
+      if (downloads === 1) throw new Error('interrupted')
+
+      return original(target, path, options)
+    }
+    const first = left.resolveDownload(ref)
+
+    await entered.promise
+    expect(await right.resolveDownload(ref)).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.downloading,
+      inFlight: true,
+      attempts: 0,
+    })
+    release.resolve()
+    expect(await first).toBeNull()
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.failed,
+      direction: 'download',
+      inFlight: false,
+      attempts: 1,
+      permanent: false,
+      localPath: null,
+    })
+    expect(await right.resolveDownload(ref)).toBe(`mem://downloads/${sha}`)
+    expect(downloads).toBe(2)
+    expect(await store.getAttachment(ref)).toMatchObject({
+      state: EAttachmentState.synced,
+      inFlight: false,
+      attempts: 1,
+      localPath: `downloads/${sha}`,
+    })
   })
 })

@@ -397,6 +397,30 @@ impl LocalStore {
         )
     }
 
+    /// One synced-to-download repair. `Some(0)` is the cleared attempt count,
+    /// returned only when this UPDATE won. The budget must see that cleared
+    /// count: the attempts the upload already spent are not this download's.
+    ///
+    /// # Errors
+    /// Returns the store error if the conditional update fails.
+    pub fn claim_synced_repair(
+        &self,
+        reference: &str,
+        now: &str,
+        upload_id: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let won = self.conn.execute(
+            "UPDATE _kizunasync_attachments
+             SET state = ?1, in_flight = 1, updated_at = ?2, direction = ?5,
+                 local_path = NULL, attempts = 0, progress = 0, fingerprint = NULL, chunk_offset = 0, tus_url = NULL,
+                 error = NULL, error_code = NULL
+             WHERE ref = ?3 AND upload_id = ?4 AND state = 'synced'
+               AND in_flight = 0 AND permanent = 0",
+            params![AttachmentState::Downloading.as_str(), now, reference, upload_id, "download"],
+        )?;
+        Ok((won == 1).then_some(0))
+    }
+
     /// The claim both claim calls make: read the attempts `reference` has
     /// consumed, then run the `cas` UPDATE over `bind`. The count answers only
     /// when that UPDATE claimed exactly one row.

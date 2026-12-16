@@ -148,6 +148,16 @@ impl LocalStore {
         self.kind
     }
 
+    /// Browser storage lease opened with this store.
+    ///
+    /// The wasm handle copies this id when the store opens and flushes that
+    /// lease after each call.
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub const fn browser_lease_id(&self) -> u32 {
+        self.conn.browser_lease_id()
+    }
+
     /// The backing connection, so a test can install a fault trigger and read
     /// the connection's transaction state.
     #[cfg(test)]

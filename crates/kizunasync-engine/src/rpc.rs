@@ -175,9 +175,16 @@ struct AttachmentDirectionRequest {
 }
 
 #[derive(Deserialize)]
+struct AttachmentClaimRepair {
+    upload_id: String,
+}
+
+#[derive(Deserialize)]
 struct AttachmentClaimRequest {
     reference: String,
     state: AttachmentState,
+    #[serde(default)]
+    repair: Option<AttachmentClaimRepair>,
 }
 
 #[derive(Deserialize)]
@@ -592,9 +599,15 @@ fn attachment_claim(
     engine: &SyncEngine,
     request: AttachmentClaimRequest,
 ) -> Result<Value, RpcError> {
-    Ok(json!(
-        engine.claim_attachment(&request.reference, request.state)?
-    ))
+    let repair_upload_id = request
+        .repair
+        .as_ref()
+        .map(|repair| repair.upload_id.as_str());
+    Ok(json!(engine.claim_attachment_for_embedder(
+        &request.reference,
+        request.state,
+        repair_upload_id,
+    )?))
 }
 
 fn attachment_patch(

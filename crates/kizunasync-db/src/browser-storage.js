@@ -13,6 +13,7 @@ const stores = new Map()
 let nextId = 1
 const filenames = ['database', 'database-wal']
 const prepareName = 'prepare-v1'
+const initializingName = 'initializing-v1'
 const prepareLimit = 4096
 const placementName = 'kizunasync-turso-placement-v1'
 const historyName = 'kizunasync-turso-history-v1'
@@ -163,6 +164,19 @@ async function maybeDirectory(root, path) {
     throw error
   }
 }
+// SQLite opens the VFS pool by the supplied name but passes a decoded filename to its file methods.
+function legacyFilename(name) {
+  if (!name.startsWith('file:')) return name
+  const path = name.slice(5).split(/[?#]/, 1)[0]
+
+  if (path.startsWith('//') && !/^\/\/(?:localhost)?\//.test(path))
+    throw recovery('Unsupported SQLite URI authority')
+  const decoded = decodeURIComponent(path.replace(/^\/\/localhost\//, '/'))
+
+  if (!decoded || decoded.includes('\0')) throw recovery('Invalid SQLite URI filename')
+
+  return decoded
+}
 function matches(path, name) {
   return path.replace(/^\/+/, '') === name.replace(/^\/+/, '')
 }
@@ -227,7 +241,7 @@ async function legacyPool(root, path, name, held) {
     const handle = await entry.createSyncAccessHandle()
 
     held.push(handle)
-    legacyImage(handle, name, result)
+    legacyImage(handle, legacyFilename(name), result)
   }
   validateLegacy(result.get(''), result.get('-wal'), result.get('-journal'))
 
@@ -257,10 +271,11 @@ async function readLegacyIdb(name, legacyName) {
       throw new Error('Unrecognized legacy IndexedDB schema')
     const tx = legacy.transaction('blocks', 'readonly')
     const blocks = await request(tx.objectStore('blocks').getAll())
-    const main = legacyBlocks(blocks, name)
-    const wal = legacyBlocks(blocks, `${name}-wal`)
+    const filename = legacyFilename(name)
+    const main = legacyBlocks(blocks, filename)
+    const wal = legacyBlocks(blocks, `${filename}-wal`)
 
-    validateLegacy(main, wal, legacyBlocks(blocks, `${name}-journal`))
+    validateLegacy(main, wal, legacyBlocks(blocks, `${filename}-journal`))
 
     // A fragment shorter than the SQLite WAL header cannot contain a frame.
     return { main, wal: wal.length >= 32 ? wal : new Uint8Array() }
@@ -546,7 +561,7 @@ async function probeIdb(db) {
   return { keys: new Set(keys), main, wal, ready, prepare }
 }
 function foreignIdbKey(keys) {
-  const known = new Set(['database', 'database-wal', 'ready', prepareName])
+  const known = new Set(['database', 'database-wal', 'ready', prepareName, 'owner'])
 
   for (const key of keys) if (!known.has(String(key))) return true
 
@@ -648,9 +663,8 @@ async function openNewIdb(name, legacyName, newName) {
     throw error
   }
 }
-async function idbStorage({ name, path, legacyName, root, locked, requireExisting }) {
-  const newName = `kizunasync-turso-v1:${legacyName}`
-  const exists = await existingDatabase(newName)
+async function idbStorage({ name, path, legacyName, idbName, bindOwner, root, locked, requireExisting }) {
+  const exists = await existingDatabase(idbName)
   const checkLegacy = () => root && rejectLegacyOpfs(root, path, name)
 
   if (requireExisting && !exists) {
@@ -672,13 +686,23 @@ async function idbStorage({ name, path, legacyName, root, locked, requireExistin
   if (!exists) {
     await checkLegacy()
 
-    return openNewIdb(name, legacyName, newName)
+    return openNewIdb(name, legacyName, idbName)
   }
 
-  const db = await database(newName, 'files')
+  return reopenIdb(idbName, { name, legacyName, requireExisting, checkLegacy }, bindOwner)
+}
+
+async function reopenIdb(idbName, options, bindOwner) {
+  const db = await database(idbName, 'files')
 
   try {
-    return await openExistingIdb(db, { name, legacyName, requireExisting, checkLegacy })
+    const state = await openExistingIdb(db, options)
+
+    if (bindOwner) {
+      await idbPut(db, 'owner', options.name)
+    }
+
+    return state
   } catch (error) {
     db.close()
 
@@ -772,7 +796,7 @@ async function writeClosedFile(location, name, bytes) {
   }
 }
 async function foreignOpfsFile(location) {
-  const known = new Set(['database', 'database-wal', 'ready', prepareName])
+  const known = new Set(['database', 'database-wal', 'ready', prepareName, initializingName])
 
   for await (const [name, entry] of location.entries()) {
     if (entry.kind !== 'file' || !known.has(name)) return true
@@ -794,6 +818,29 @@ function opfsState({ location, held }, database, wal, ready) {
     location,
   }
 }
+async function opfsCopyPlan(probe, record, expectedMain, expectedWal) {
+  if (probe.prepare && !samePrepare(probe.prepare, record))
+    throw recovery(
+      'The stored Turso preparation records a different source',
+    )
+
+  const prepared = validatedPrepare(record)
+  const intent = probe.location && await readBounded(probe.location, initializingName, prepareLimit, () =>
+    recovery('The Turso initialization record is unreadable'),
+  )
+  const restart = !!intent?.length
+
+  if (restart && (!probe.prepare || !samePrepare(parsePrepare(intent), record)))
+    throw recovery('The Turso initialization records a different source')
+
+  // Before publication only the schema initializer can write, and its work is replayable.
+  const plan = restart
+    ? { writeMain: true, writeWal: true }
+    : planResume(probe.main, probe.wal, expectedMain, expectedWal)
+
+  return { plan, prepared, restart }
+}
+
 async function importOpfs({ root, path, name }, probe, held) {
   const legacyHeld = []
 
@@ -803,18 +850,7 @@ async function importOpfs({ root, path, name }, probe, held) {
     const expectedWal = images.get('-wal') ?? new Uint8Array()
     const record = await sourceRecord({ kind: 'opfs', name, path }, expectedMain, expectedWal)
 
-    if (probe.prepare && !samePrepare(probe.prepare, record))
-      throw recovery(
-        'The stored Turso preparation records a different source',
-      )
-
-    const plan = planResume(
-      probe.main,
-      probe.wal,
-      expectedMain,
-      expectedWal,
-    )
-    const prepared = validatedPrepare(record)
+    const { plan, prepared, restart } = await opfsCopyPlan(probe, record, expectedMain, expectedWal)
     const location =
       probe.location ?? (await directory(root, `${path}/turso-v1`, true))
 
@@ -829,7 +865,14 @@ async function importOpfs({ root, path, name }, probe, held) {
       ? await writeKeptFile(handles, 'database-wal', expectedWal, probe.walHandle)
       : probe.walHandle
 
-    return opfsState(handles, database, wal, false)
+    const state = opfsState(handles, database, wal, false)
+
+    if (!restart) {
+      state.initializing = await ensureHandle(location, initializingName, held)
+      state.preparation = prepared
+    }
+
+    return state
   } finally {
     for (const handle of legacyHeld) handle.close()
   }
@@ -1024,10 +1067,8 @@ async function modernOpfsHasEvidence(root, path) {
 
   return false
 }
-async function requireOpfsChoice({ name, path, legacyName, root }, requireExisting) {
+async function requireOpfsChoice({ name, path, idbName, root }, requireExisting) {
   if (!root) throw opfsDenied()
-
-  const idbName = `kizunasync-turso-v1:${legacyName}`
 
   // The other backend is only a conflict probe. OPFS itself opens once.
   if (await idbHasEvidence(idbName)) {
@@ -1048,12 +1089,10 @@ async function requireOpfsChoice({ name, path, legacyName, root }, requireExisti
 
   return openOpfs(name, path, root, requireExisting)
 }
-async function chooseFresh({ name, path, legacyName, locked, root }) {
-  const idbName = `kizunasync-turso-v1:${legacyName}`
-
+async function chooseFresh({ name, path, idbName, legacyName, bindOwner, locked, root }) {
   // No stored choice. An existing IndexedDB image stays where it is.
   if (await existingFallback(idbName, legacyName)) {
-    return idbStorage({ name, path, legacyName, locked, root })
+    return idbStorage({ name, path, idbName, legacyName, bindOwner, locked, root })
   }
   if (root === false)
     return {
@@ -1064,7 +1103,7 @@ async function chooseFresh({ name, path, legacyName, locked, root }) {
 
   if (root) return openOpfs(name, path, root)
 
-  return idbStorage({ name, path, legacyName, locked, root })
+  return idbStorage({ name, path, idbName, legacyName, bindOwner, locked, root })
 }
 function storageChoice(recorded, history, expected) {
   if (![0, 1, 2].includes(expected)) throw malformedPlacement()
@@ -1110,24 +1149,62 @@ function settleStorage(state, release) {
   if (state?.pending) state.pending.finally(done).catch(() => {})
   else done()
 }
+function confirmPilot(bytes, name, expected) {
+  if (bytes !== undefined) {
+    if (parsePrepare(fileBytes(bytes, true)).source.name !== name) throw placementConflict()
+  } else if (expected !== 2) {
+    throw recovery('Confirm the original database name and IndexedDB backend with existingReplica before upgrading the Turso pilot')
+  }
+}
+
+// Pilot stores used only a short hash. A committed image has no filename after preparation cleanup.
+async function storageIdentity(name, legacyName, expected) {
+  const key = `${legacyName}:${name}`
+  const fresh = { key, idbName: `kizunasync-turso-v1:${key}` }
+  const pilot = `kizunasync-turso-v1:${legacyName}`
+
+  if (!(await existingDatabase(pilot))) return { ...fresh, checkPilot: true }
+  const db = await database(pilot, 'files')
+
+  try {
+    const read = (key) => request(db.transaction('files', 'readonly').objectStore('files').get(key))
+    const owner = await read('owner')
+
+    if (owner !== undefined && typeof owner !== 'string') throw recovery('Invalid Turso pilot database owner')
+
+    if (owner !== undefined && owner !== name) return fresh
+
+    if (await existingDatabase(fresh.idbName)) throw placementConflict()
+
+    if (owner === undefined) confirmPilot(await read(prepareName), name, expected)
+
+    return { key, idbName: pilot, checkPilot: true, bindOwner: owner === undefined }
+  } finally {
+    db.close()
+  }
+}
+
 export async function openStorage(name, path, legacyName, expected = 0) {
   let state
   const release = await storageLock(name, legacyName)
 
   try {
     // Keep an independent record in case OPFS access and placement disappear together.
+    const { key, idbName, checkPilot, bindOwner } = await storageIdentity(name, legacyName, expected)
     const [recorded, history] = await Promise.all([
-      placement(legacyName),
-      placement(legacyName, undefined, historyName),
+      placement(key),
+      placement(key, undefined, historyName),
     ])
+    const prior = checkPilot && !recorded && !history
+      ? storageChoice(await placement(legacyName), await placement(legacyName, undefined, historyName), expected)
+      : expected
+    const choice = storageChoice(recorded, history, prior)
 
-    const choice = storageChoice(recorded, history, expected)
+    state = await chooseStorage({ name, path, legacyName, idbName, bindOwner, locked: !!release }, choice, expected)
 
-    state = await chooseStorage({ name, path, legacyName, locked: !!release }, choice, expected)
-
-    if (state.kind !== 0 && !history) await placement(legacyName, state.kind, historyName)
+    if (state.kind !== 0 && !history) await placement(key, state.kind, historyName)
     state.release = release
-    state.placementKey = legacyName
+    state.placementKey = key
     state.placementRecorded = recorded
 
     if (state.ready) await commitPlacement(state)
@@ -1231,6 +1308,20 @@ function resizeFile(value, length) {
 
   return grown
 }
+function beginInitialization(state) {
+  if (!state.initializing) return
+
+  // A crash before this flush leaves the original copy subject to strict prefix checks.
+  writeImage(state.initializing, state.preparation)
+  releaseInitialization(state)
+}
+function releaseInitialization(state) {
+  if (!state.initializing) return
+  state.initializing.close()
+  state.held = state.held.filter(handle => handle !== state.initializing)
+  state.initializing = null
+  state.preparation = null
+}
 export function fileWrite(id, path, offset, bytes) {
   const [state, value] = file(id, path)
 
@@ -1240,6 +1331,8 @@ export function fileWrite(id, path, offset, bytes) {
 
   if (state.kind === 1) {
     try {
+      beginInitialization(state)
+
       if (value.write(bytes, { at: offset }) !== bytes.length) {
         throw new Error('Short database write')
       }
@@ -1269,6 +1362,7 @@ export function fileTruncate(id, path, length) {
 
   if (state.kind === 1) {
     try {
+      beginInitialization(state)
       value.truncate(length)
     } catch (error) {
       state.error = error
@@ -1325,7 +1419,10 @@ async function publishOpfs(state) {
       handle.close()
     }
 
+    releaseInitialization(state)
+
     try {
+      await state.location.removeEntry(initializingName)
       await state.location.removeEntry(prepareName)
     } catch {
       // The readiness marker is already durable.
@@ -1401,6 +1498,19 @@ export async function flushStorage() {
 
   if (pending.length) {
     await Promise.all(pending)
+  }
+}
+export async function flushStorageLease(id) {
+  const state = stores.get(id)
+
+  // Closing drops the handle from the barrier, so there is nothing left to wait on.
+  if (!state) {
+    return
+  }
+  const operation = flushStore(state)
+
+  if (operation) {
+    await operation
   }
 }
 function saveSnapshot(db, snapshot, commitReady) {

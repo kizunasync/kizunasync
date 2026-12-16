@@ -442,3 +442,93 @@ fn unmarked_dirty_wal_does_not_open_an_empty_store() {
     assert_eq!(fs::read(&empty).unwrap(), b"");
     assert_eq!(fs::read(wal_path(&empty)).unwrap(), wal);
 }
+
+fn suffixed(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+fn reopen_dirty_wal(live_wal: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
+    let main = include_bytes!("fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offline.db");
+    fs::write(&path, main).unwrap();
+    fs::write(wal_path(&path), wal).unwrap();
+    drop(Connection::open(&path).unwrap());
+    let backup = suffixed(&path, ".kizunasync-pre-turso");
+    assert_eq!(fs::read(backup.join("database")).unwrap(), main);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
+    assert!(!suffixed(&path, ".kizunasync-turso-v1").exists());
+    // The snapshot is taken before Turso opens, so put those bytes back for the retry.
+    fs::write(&path, main).unwrap();
+    for suffix in ["-shm", "-journal"] {
+        let extra = suffixed(&path, suffix);
+        if extra.exists() {
+            fs::remove_file(extra).unwrap();
+        }
+    }
+    let live = wal_path(&path);
+    if let Some(bytes) = live_wal {
+        fs::write(live, bytes).unwrap();
+    } else if live.exists() {
+        fs::remove_file(live).unwrap();
+    }
+    (dir, path)
+}
+
+fn outbox_rows(path: &Path) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("SELECT count(*) FROM _kizunasync_outbox", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn restored_dirty_wal_without_its_frames_does_not_initialize() {
+    let main = include_bytes!("fixtures/dirty-wal.fixture").as_slice();
+    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal").as_slice();
+    let (_dir, path) = reopen_dirty_wal(None);
+    let backup = suffixed(&path, ".kizunasync-pre-turso");
+    let saved_main = fs::read(backup.join("database")).unwrap();
+    let saved_wal = fs::read(backup.join("database-wal")).unwrap();
+    let saved_manifest = fs::read(backup.join("manifest.json")).unwrap();
+    let error = LocalStore::open_path(&path).err().unwrap().to_string();
+    assert!(error.contains("committed WAL is incomplete"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), main);
+    assert_eq!(main.len(), 4096);
+    assert!(!wal_path(&path).exists());
+    assert!(!suffixed(&path, ".kizunasync-turso-v1").exists());
+    assert!(!suffixed(&path, ".kizunasync-turso-v1.tmp").exists());
+    assert!(!suffixed(&path, "-shm").exists());
+    assert_eq!(fs::read(backup.join("database")).unwrap(), saved_main);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), saved_wal);
+    assert_eq!(
+        fs::read(backup.join("manifest.json")).unwrap(),
+        saved_manifest
+    );
+    assert_eq!(saved_main, main);
+    assert_eq!(saved_wal, wal);
+}
+
+#[test]
+fn intact_dirty_wal_retry_keeps_ten_mutations() {
+    let main = include_bytes!("fixtures/dirty-wal.fixture").as_slice();
+    let wal = include_bytes!("fixtures/dirty-wal.fixture-wal").as_slice();
+    let (_dir, path) = reopen_dirty_wal(Some(wal));
+    let backup = suffixed(&path, ".kizunasync-pre-turso");
+    let saved_main = fs::read(backup.join("database")).unwrap();
+    let saved_wal = fs::read(backup.join("database-wal")).unwrap();
+    let store = LocalStore::open_path(&path).unwrap();
+    assert_eq!(store.outbox_depth().unwrap(), 9);
+    assert_eq!(store.list_outbox(100).unwrap().len(), 9);
+    drop(store);
+    assert_eq!(outbox_rows(&path), 10);
+    assert!(suffixed(&path, ".kizunasync-turso-v1").is_file());
+    assert_eq!(fs::read(backup.join("database")).unwrap(), saved_main);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), saved_wal);
+    assert_eq!(saved_main, main);
+    assert_eq!(saved_wal, wal);
+}

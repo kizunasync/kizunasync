@@ -10,7 +10,7 @@ audience: app-developer
 
 # Expo: Introduction
 
-`kizunasync/expo` supplies the platform ports a [React Native](https://reactnative.dev) app needs: the SQLite driver, the NetInfo connectivity signal, the `AppState` foreground signal, the file sandbox for attachments, and the native download half of the transfer port. The client itself is built with [`createSupabaseKizunaSync`](../javascript/initializing.md), and the hooks come from [`kizunasync/react`](../react/introduction.md).
+`kizunasync/expo` supplies the platform ports a [React Native](https://reactnative.dev) app needs: the Turso driver, the NetInfo connectivity signal, the `AppState` foreground signal, the file sandbox for attachments, and the native download half of the transfer port. The client itself is built with [`createSupabaseKizunaSync`](../javascript/initializing.md), and the hooks come from [`kizunasync/react`](../react/introduction.md).
 
 ## Version
 

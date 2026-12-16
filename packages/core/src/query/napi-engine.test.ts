@@ -682,11 +682,12 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
       return metadata(target)
     }
-    const client = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
       fileStore,
       transfer,
       pollIntervalMs: 0,
       shouldSyncAutomatically: () => false,
+      beforeNetwork: async () => { await client.setRemoteAccessToken(tokenOf(OWNER)) },
       connectivity: { isOnline: () => online, subscribe: () => () => {} },
     })
 
@@ -840,6 +841,30 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     await kizunasync.setRemoteAccessToken(tokenOf(OWNER))
     expect(await kizunasync.attachments.resolveDownload(ref)).toBe(`mem://downloads/${sha256Hex(PEER_BYTES)}`)
     expect(downloads).toBe(1)
+  })
+
+  test('changing accounts during a download fences both pending resolutions', async () => {
+    const ref = peerRef('switch')
+    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
+    const { kizunasync, transfer } = await start(remote)
+    const download = transfer.download
+    const concurrent: Array<Promise<string | null>> = []
+
+    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+    transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+    transfer.download = async (...args) => {
+      await kizunasync.setRemoteAccessToken(tokenOf(PEER))
+      concurrent.push(kizunasync.attachments.resolveDownload(ref))
+
+      return download(...args)
+    }
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.resolveDownload(ref)).toBeNull()
+    expect(await Promise.all(concurrent)).toEqual([null])
+    expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.queued, attempts: 0, localUri: null })
+    expect((await kizunasync.getCheckpoint()).softBlocked).toBe(true)
+    expect(await kizunasync.attachments.resolveDownload(ref)).toBeNull()
+    expect((await kizunasync.attachments.getStatus(ref))?.localUri).toBeNull()
   })
 
   test('changing accounts during upload prevents confirmation with the next account', async () => {

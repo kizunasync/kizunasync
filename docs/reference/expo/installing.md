@@ -12,6 +12,8 @@ audience: app-developer
 
 The Expo ports ship in the `kizunasync` package as the `kizunasync/expo` subpath, together with the engine, the [Supabase](https://supabase.com) composition, the React bindings, the browser engine that runs on Expo web, and the React Native module that links the native engine. The package wraps native modules it declares as optional peers, so add those with `npx expo install` and the Expo SDK modules match the app's [Expo](https://expo.dev) SDK. These pages assume an [Expo Router](https://docs.expo.dev/router/introduction/) app with its routes under `src/app/`, so `expo`, `expo-router`, React, and React Native come from the app's own template.
 
+If your app links the React Native Turbo Module without Expo, the same package provides [`kizunasync/react-native`](./rust-engine.md#bare-react-native). Rebuild the native app after installation. The Expo peer dependencies below apply only to Expo apps.
+
 ## Install from npm
 
 :::tabs{group=pm}

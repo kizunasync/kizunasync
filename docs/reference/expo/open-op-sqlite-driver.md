@@ -14,6 +14,8 @@ audience: app-developer
 
 It ships behind its own entry point, so Metro does not resolve the optional peer for an app that never imports it. The call is synchronous and never loads the peer, because the Rust kernel holds the only connection to the file. `location` is required, because the locator's whole job is to name the file the Rust kernel opens. It takes either an absolute directory path or the `file://` URI Expo's file-system APIs hand out. The scheme and a trailing slash come off, so the locator reports `<location>/<name>` with a plain directory. The locator carries the same NetInfo and `AppState` ports as `openExpoDriver`. [Verify op-sqlite](./verify-op-sqlite-driver.md) is where a live op-sqlite handle opens, for the five-step gate.
 
+For a bare React Native app that links the UniFFI Turbo Module without Expo, use [`openReactNativeDriver`](./rust-engine.md#bare-react-native) with the full path to the existing file.
+
 ## Examples
 
 ### Basic

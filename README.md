@@ -116,7 +116,7 @@ bun install
 
 | Example | What it verifies |
 |---|---|
-| [`examples/todo-expo`](./examples/todo-expo) | Expo SQLite, React hooks, session persistence, attachments, and the React Native UniFFI path when linked |
+| [`examples/todo-expo`](./examples/todo-expo) | The Expo module for Turso, React hooks, session persistence and attachments |
 | [`examples/todo-react`](./examples/todo-react) | React, the browser worker driver, offline mutations, and Supabase Realtime wakeups |
 | [`examples/todo-vue`](./examples/todo-vue) | Vue composables over the same browser integration |
 | [`examples/todo-ios`](./examples/todo-ios) | Swift app client over the generated UniFFI package, with host tests and a simulator app |

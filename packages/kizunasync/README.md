@@ -31,6 +31,7 @@ Install the framework peers your app uses. For [Expo SDK 58](https://kizunasync.
 | `kizunasync/web` | The browser driver, which runs the Rust engine as WebAssembly in a worker |
 | `kizunasync/react` | `KizunaSyncProvider` and the React hooks |
 | `kizunasync/vue` | `createKizunaSyncPlugin` and the Vue composables |
+| `kizunasync/react-native` | [The bare React Native driver](https://kizunasync.com/docs/reference/expo/rust-engine#bare-react-native) for apps that link the UniFFI Turbo Module |
 | `kizunasync/expo` | The Expo driver for the Turso engine, connectivity and foreground signals |
 | `kizunasync/expo/op-sqlite` | The op-sqlite driver (opt-in) |
 | `kizunasync/expo/file-store` | The attachment file store for Expo |

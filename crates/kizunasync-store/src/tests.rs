@@ -199,6 +199,24 @@ fn download_attachment_fixture(now: &str) -> AttachmentEntry {
     }
 }
 
+fn dirty_synced_upload(store: &LocalStore, now: &str) {
+    let mut entry = download_attachment_fixture(now);
+    entry.direction = "upload".into();
+    entry.state = AttachmentState::Synced;
+    entry.sha256 = Some("abc".into());
+    entry.local_path = Some("sandbox/abc".into());
+    store.put_attachment(&entry).expect("put");
+    let mut patch = Map::new();
+    patch.insert("attempts".into(), json!(4));
+    patch.insert("progress".into(), json!(80));
+    patch.insert("fingerprint".into(), json!("tus-old"));
+    patch.insert("error".into(), json!("old"));
+    patch.insert("error_code".into(), json!("TRANSFER"));
+    store
+        .update_attachment("u1/p1/id.bin", &patch, now)
+        .expect("dirty");
+}
+
 #[test]
 fn put_attachment_makes_the_row_visible_in_the_pending_list() {
     let store = LocalStore::open_in_memory().expect("open");
@@ -244,6 +262,90 @@ fn claim_attachment_without_attempt_does_not_charge_an_attempt_and_blocks_a_seco
             .attempts,
         0
     );
+}
+
+#[test]
+fn a_synced_repair_claim_clears_counters_only_when_it_wins() {
+    let store = LocalStore::open_in_memory().expect("open");
+    let now = "2020-01-01T00:00:00.000Z";
+    dirty_synced_upload(&store, now);
+
+    let wrong = store
+        .claim_synced_repair("u1/p1/id.bin", now, "other")
+        .expect("wrong upload");
+    assert!(wrong.is_none());
+    let untouched = store
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(untouched.state, AttachmentState::Synced);
+    assert_eq!(untouched.direction, "upload");
+    assert_eq!(untouched.attempts, 4);
+    assert_eq!(untouched.progress, 80);
+    assert_eq!(untouched.fingerprint.as_deref(), Some("tus-old"));
+    assert_eq!(untouched.error.as_deref(), Some("old"));
+    assert_eq!(untouched.local_path.as_deref(), Some("sandbox/abc"));
+    assert_eq!(untouched.sha256.as_deref(), Some("abc"));
+    assert!(!untouched.in_flight);
+
+    assert_eq!(
+        store
+            .claim_synced_repair("u1/p1/id.bin", now, "id")
+            .expect("repair"),
+        Some(0)
+    );
+    let won = store
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(won.state, AttachmentState::Downloading);
+    assert!(won.in_flight);
+    assert_eq!(won.direction, "download");
+    assert_eq!(won.attempts, 0);
+    assert_eq!(won.progress, 0);
+    assert_eq!(won.fingerprint, None);
+    assert_eq!(won.error, None);
+    assert_eq!(won.error_code, None);
+    assert_eq!(won.local_path, None);
+    assert_eq!(won.sha256.as_deref(), Some("abc"));
+    assert_eq!(won.upload_id, "id");
+
+    let second = store
+        .claim_synced_repair("u1/p1/id.bin", now, "id")
+        .expect("second");
+    assert!(second.is_none());
+    let still = store
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(still.state, AttachmentState::Downloading);
+    assert!(still.in_flight);
+    assert_eq!(still.attempts, 0);
+}
+
+#[test]
+fn a_plain_claim_of_a_synced_row_keeps_its_counters() {
+    let store = LocalStore::open_in_memory().expect("open");
+    let now = "2020-01-01T00:00:00.000Z";
+    dirty_synced_upload(&store, now);
+
+    assert_eq!(
+        store
+            .claim_attachment_without_attempt("u1/p1/id.bin", AttachmentState::Downloading, now)
+            .expect("plain"),
+        Some(4)
+    );
+    let row = store
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, AttachmentState::Downloading);
+    assert!(row.in_flight);
+    assert_eq!(row.direction, "upload");
+    assert_eq!(row.attempts, 4);
+    assert_eq!(row.progress, 80);
+    assert_eq!(row.fingerprint.as_deref(), Some("tus-old"));
+    assert_eq!(row.local_path.as_deref(), Some("sandbox/abc"));
 }
 
 #[test]
@@ -1359,7 +1461,7 @@ fn every_quoted_literal_in_the_attachment_sql_is_an_attachment_state() {
     const SOURCE: &str = include_str!("store/attachments.rs");
     // The queries the scan has to cover, so a fence that stops being read as a
     // quoted literal cannot pass by going unseen.
-    const FENCED_QUERIES: usize = 9;
+    const FENCED_QUERIES: usize = 10;
 
     // A bare word between two apostrophes on ONE line is a SQL literal; a pair
     // that spans lines or holds a space is prose (`the row's state`), and the

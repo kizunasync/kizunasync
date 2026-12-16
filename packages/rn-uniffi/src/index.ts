@@ -1,1 +1,2 @@
+export { openReactNativeDriver } from './store-locator'
 export { describeUniffiLoadFailure, isUniffiHandle, isUniffiNativeAvailable, loadUniffiNativeEngine, requireUniffiNativeEngine, tryLoadUniffiNativeEngine, type TKizunaSyncEngineEvent, type TKizunaSyncEventObserver, type TKizunaSyncNativeEngine, type TKizunaSyncNativeEngineCtor, type TKizunaSyncNativeEngineModule, type TUniffiLoadFailure, type TUniffiLoadFailureReason, type TUniffiLoadResult } from './spec'

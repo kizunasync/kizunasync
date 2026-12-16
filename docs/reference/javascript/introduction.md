@@ -35,7 +35,7 @@ The shortest path through the tree is [Initializing](./initializing.md), then [F
 | Inspector | [Inspector](./inspector.md). |
 | Types | [Types](./types.md). |
 
-The React and Vue bindings wrap this same client: see [React: Introduction](../react/introduction.md) and [Vue: Introduction](../vue/introduction.md). Expo and [React Native](https://reactnative.dev) replace the browser ports with [Expo: Introduction](../expo/introduction.md).
+The React and Vue bindings wrap this same client: see [React: Introduction](../react/introduction.md) and [Vue: Introduction](../vue/introduction.md). On mobile, use the [Expo driver](../expo/introduction.md) or the [bare React Native driver](../expo/rust-engine.md#bare-react-native).
 
 ## What Supabase covers
 

@@ -427,4 +427,67 @@ describe.skipIf(!hasAddon)('the Rust attachment store over NAPI', () => {
       bridge.close()
     }
   })
+
+  test('a synced repair claim clears counters only for the winner', async () => {
+    const bridge = await openBridge()
+
+    try {
+      await bridge.store.enqueueAttachment(upload('u1/p1/a.png', SHARED_PATH))
+      await bridge.store.updateAttachment(
+        'u1/p1/a.png',
+        {
+          state: EAttachmentState.synced,
+          attempts: 4,
+          progress: 80,
+          fingerprint: 'tus-old',
+          error: 'old',
+          errorCode: 'TRANSFER',
+        },
+        'T',
+      )
+      expect(await bridge.store.claimAttachment('u1/p1/a.png', 'downloading', 'T', { uploadId: 'nope' })).toBe(
+        false,
+      )
+      expect(await bridge.store.getAttachment('u1/p1/a.png')).toMatchObject({
+        state: EAttachmentState.synced,
+        attempts: 4,
+        direction: 'upload',
+        inFlight: false,
+        fingerprint: 'tus-old',
+      })
+      expect(
+        await bridge.store.claimAttachment('u1/p1/a.png', 'downloading', 'T', { uploadId: 'u1/p1/a.png' }),
+      ).toBe(true)
+      expect(await bridge.store.getAttachment('u1/p1/a.png')).toMatchObject({
+        state: EAttachmentState.downloading,
+        direction: 'download',
+        inFlight: true,
+        attempts: 0,
+        progress: 0,
+        fingerprint: null,
+        error: null,
+        errorCode: null,
+        localPath: null,
+        uploadId: 'u1/p1/a.png',
+      })
+      expect(
+        await bridge.store.claimAttachment('u1/p1/a.png', 'downloading', 'T', { uploadId: 'u1/p1/a.png' }),
+      ).toBe(false)
+      expect(await bridge.store.getAttachment('u1/p1/a.png')).toMatchObject({
+        state: EAttachmentState.downloading,
+        inFlight: true,
+        attempts: 0,
+      })
+      await bridge.store.enqueueAttachment(upload('u1/p1/b.png', SHARED_PATH))
+      expect(await bridge.store.claimAttachment('u1/p1/b.png', 'uploading', 'T')).toBe(true)
+      expect(await bridge.store.getAttachment('u1/p1/b.png')).toMatchObject({
+        state: EAttachmentState.uploading,
+        direction: 'upload',
+        inFlight: true,
+        attempts: 0,
+      })
+    } finally {
+      bridge.close()
+    }
+  })
 })

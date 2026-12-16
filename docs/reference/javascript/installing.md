@@ -44,7 +44,7 @@ bun add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
 | `kizunasync/web` | The browser ports: [Open the browser driver](./create-web-worker-driver.md), [Browser connectivity](./create-web-connectivity.md), [Browser file store](./create-web-file-store.md). |
 | `@supabase/supabase-js` | Supabase's JavaScript client, an optional peer of `kizunasync`. `src/supabase-client.ts` creates it with `createClient`, and the app client runs pull, push, the Realtime doorbell, and Storage transfers through it. Supabase documents the package under [Installing](https://supabase.com/docs/reference/javascript/installing). |
 
-`kizunasync/web` is the browser driver. On [Expo](https://expo.dev) and [React Native](https://reactnative.dev) the app imports [`kizunasync/expo`](../expo/installing.md) in its place, while `kizunasync` and `kizunasync/supabase` stay the same. [React](https://react.dev) apps add [`kizunasync/react`](../react/installing.md) and [Vue](https://vuejs.org) apps add [`kizunasync/vue`](../vue/installing.md) on top. All of them come from the one install above, and every peer is optional: install the ones your platform uses.
+Use `kizunasync/web` in the browser, [`kizunasync/expo`](../expo/installing.md) in Expo or [`kizunasync/react-native`](../expo/rust-engine.md#bare-react-native) in a bare React Native app. The client and Supabase imports stay the same. React apps can add [`kizunasync/react`](../react/installing.md) and Vue apps can add [`kizunasync/vue`](../vue/installing.md). Install only the peers your platform uses.
 
 ## What the install resolves per platform
 

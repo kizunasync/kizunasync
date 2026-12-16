@@ -7,6 +7,12 @@ private struct EngineClosed: Error, LocalizedError {
   var errorDescription: String? { message }
 }
 
+/// Expo reads `code` off `JavaScriptThrowable`. A raw UniFFI error only keeps its reflected text.
+private func ffiRejection(_ error: Error) -> Error {
+  guard case let .Engine(code, msg) = error as? KizunaSyncFfiError else { return error }
+  return Exception(name: code, description: msg, code: code)
+}
+
 private final class EngineObserver: EventObserver, @unchecked Sendable {
   private let deliver: @Sendable (FfiEngineEvent) -> Void
   init(_ deliver: @escaping @Sendable (FfiEngineEvent) -> Void) { self.deliver = deliver }
@@ -62,7 +68,7 @@ public final class KizunaSyncExpoModule: Module, @unchecked Sendable {
       try insert(id, created)
     } catch {
       if let session { session.close() } else { try? engine.shutdown() }
-      throw error
+      throw ffiRejection(error)
     }
   }
 
@@ -82,12 +88,20 @@ public final class KizunaSyncExpoModule: Module, @unchecked Sendable {
 
   @JS
   func call(_ id: String, _ method: String, _ paramsJson: String) throws -> String {
-    try engine(id).call(method: method, paramsJson: paramsJson)
+    do {
+      return try engine(id).call(method: method, paramsJson: paramsJson)
+    } catch {
+      throw ffiRejection(error)
+    }
   }
 
   @JS(.concurrent)
   func callAsync(_ id: String, _ method: String, _ paramsJson: String) async throws -> String {
-    try await engine(id).callAsync(method: method, paramsJson: paramsJson)
+    do {
+      return try await engine(id).callAsync(method: method, paramsJson: paramsJson)
+    } catch {
+      throw ffiRejection(error)
+    }
   }
 
   @JS(.concurrent)

@@ -232,9 +232,10 @@ class ForeignClientError extends Error {
 /**
  * openExpoDriver resolves the native database path or returns the
  * web worker driver. The boot builds the client and its attachment file store
- * at module init and opens neither. A boot that throws leaves a booting
- * placeholder carrying the failure as its notice; the app awaits whenReady()
- * and wires its <KizunaSyncProvider> to whichever client it hands back.
+ * at module init and checks that the engine opens. A boot that throws, or whose startup probe
+ * rejects, leaves a booting placeholder carrying the failure as its notice; the
+ * app awaits whenReady() and wires its <KizunaSyncProvider> to whichever client
+ * it hands back.
  */
 // MARK: - Client
 
@@ -254,16 +255,23 @@ let labControls: ILabControls = wireLabControls({ client: kizunasync, queryLog, 
  * scheduler and outbox drain over the same engine. One boot per page session,
  * surviving HMR.
  */
-const bootHost = globalThis as typeof globalThis & { __kizunasyncBoot?: IKizunaSync }
-const booted: IKizunaSync = (bootHost.__kizunasyncBoot ??= boot())
+type TBoot = { client: IKizunaSync; notice: string | null }
+const bootHost = globalThis as typeof globalThis & { __kizunasyncBoot?: Promise<TBoot> }
+const bootReady = (bootHost.__kizunasyncBoot ??= boot()).then(({ client, notice }) => {
+  kizunasync = client
+  bootNotice = notice
+  labControls = wireLabControls({ client, queryLog, remote: supabase, table: TODOS_TABLE })
+
+  return client
+})
 
 /**
- * Resolves with the booted client. The layout awaits it to hand the
- * IKizunaSync to <KizunaSyncProvider>. Never rejects: a failed boot resolves
- * with the placeholder and leaves its notice visible.
+ * Resolves with the booted client once the startup probe has settled. The layout
+ * awaits it to hand the IKizunaSync to <KizunaSyncProvider>. Never rejects: a
+ * failed boot resolves with the placeholder and leaves its notice visible.
  */
 export function whenReady(): Promise<IKizunaSync> {
-  return Promise.resolve(booted)
+  return bootReady
 }
 
 /**
@@ -356,7 +364,7 @@ export async function forceServerConflict(): Promise<string> {
 
 // MARK: - Boot
 
-function boot(): IKizunaSync {
+async function boot(): Promise<TBoot> {
   try {
     // Web opens the kizunasync/web driver: the Rust engine runs in a dedicated worker over OPFS (or the relaxed IndexedDB fallback), one leading tab per database with the others proxied to it, so no cross-origin isolation and no per-tab database name are needed. Native resolves the existing database path through Expo Modules API 2.0.
     const driver = openExpoDriver(DB_NAME)
@@ -370,7 +378,7 @@ function boot(): IKizunaSync {
         ? createSupabaseTransfer(transferPorts)
         : { ...createSupabaseTransfer(transferPorts), download: createExpoSupabaseDownload(transferPorts) }
 
-    kizunasync = createSupabaseKizunaSync({
+    const opened = createSupabaseKizunaSync({
       supabase,
       driver,
       config: todosConfig,
@@ -386,17 +394,21 @@ function boot(): IKizunaSync {
       fileStore,
       transfer,
     })
-    labControls = wireLabControls({ client: kizunasync, queryLog, remote: supabase, table: TODOS_TABLE })
-    bootNotice = null
-    // A successful local RPC also verifies the Expo host's Turso identity check.
-    void kizunasync.getOutboxDepth().then(() => writeEngineProbe(kizunasync.engine))
 
-    return kizunasync
+    try {
+      await opened.getOutboxDepth()
+    } catch (error) {
+      opened.dispose()
+
+      throw error
+    }
+    void writeEngineProbe(opened.engine)
+
+    return { client: opened, notice: null }
   } catch (error) {
-    kizunasync = createBootingKizunaSync(`local database failed to start: ${messageOf(error)}`)
-    labControls = wireLabControls({ client: kizunasync, queryLog, remote: supabase, table: TODOS_TABLE })
+    const notice = `local database failed to start: ${messageOf(error)}`
 
-    return kizunasync
+    return { client: createBootingKizunaSync(notice), notice }
   }
 }
 

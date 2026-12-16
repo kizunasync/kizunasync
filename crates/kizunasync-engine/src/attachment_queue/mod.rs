@@ -546,10 +546,30 @@ impl SyncEngine {
         reference: &str,
         state: AttachmentState,
     ) -> Result<bool, EngineError> {
+        self.claim_attachment_for_embedder(reference, state, None)
+    }
+
+    /// Claim like [`Self::claim_attachment`]. `repair_upload_id` repairs a synced
+    /// row with that upload id into a fresh download; `None` keeps the plain claim.
+    ///
+    /// # Errors
+    /// [`EngineError::Store`] when the claim cannot be written.
+    pub(crate) fn claim_attachment_for_embedder(
+        &self,
+        reference: &str,
+        state: AttachmentState,
+        repair_upload_id: Option<&str>,
+    ) -> Result<bool, EngineError> {
         let now = (self.deps.now)();
-        let claimed = self
-            .store
-            .claim_attachment_without_attempt(reference, state, &now)?;
+        let claimed = match repair_upload_id {
+            Some(id) if state == AttachmentState::Downloading => {
+                self.store.claim_synced_repair(reference, &now, id)?
+            }
+            Some(_) => return Ok(false),
+            None => self
+                .store
+                .claim_attachment_without_attempt(reference, state, &now)?,
+        };
         self.keep_claim_within_budget(reference, claimed, &now)
     }
 

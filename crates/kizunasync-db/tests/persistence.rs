@@ -839,3 +839,103 @@ fn publishing_a_marker_does_not_truncate_a_linked_file() {
     conn.finish_migration().unwrap();
     assert_eq!(fs::read(&other).unwrap(), b"preserve me");
 }
+
+fn reopen_dirty_wal(live_wal: Option<&[u8]>) -> (tempfile::TempDir, PathBuf) {
+    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture");
+    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.db");
+    fs::write(&path, main).unwrap();
+    fs::write(sidecar(&path, "-wal"), wal).unwrap();
+    drop(Connection::open(&path).unwrap());
+    let backup = sidecar(&path, ".kizunasync-pre-turso");
+    assert_eq!(fs::read(backup.join("database")).unwrap(), main);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
+    assert!(!sidecar(&path, ".kizunasync-turso-v1").exists());
+    // The snapshot is taken before Turso opens, so put those bytes back for the retry.
+    fs::write(&path, main).unwrap();
+    for suffix in ["-shm", "-journal"] {
+        let extra = sidecar(&path, suffix);
+        if extra.exists() {
+            fs::remove_file(extra).unwrap();
+        }
+    }
+    let live = sidecar(&path, "-wal");
+    if let Some(bytes) = live_wal {
+        fs::write(live, bytes).unwrap();
+    } else if live.exists() {
+        fs::remove_file(live).unwrap();
+    }
+    (dir, path)
+}
+
+#[test]
+fn pre_marker_retry_refuses_a_dirty_wal_restored_without_its_frames() {
+    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+    let wal =
+        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+    assert_eq!(main.len(), 4096);
+    assert!(wal.len() > 1);
+    let shorter = &wal[..wal.len() - 1];
+    let mut changed = wal.to_vec();
+    changed[32] ^= 1;
+    let cases = [None, Some(&[][..]), Some(shorter), Some(changed.as_slice())];
+    for live_wal in cases {
+        let (_dir, path) = reopen_dirty_wal(live_wal);
+        let backup = sidecar(&path, ".kizunasync-pre-turso");
+        let saved = tree_bytes(&backup);
+        let error = Connection::open(&path).err().unwrap().to_string();
+        assert!(error.contains("committed WAL is incomplete"), "{error}");
+        assert!(!error.contains("rollback journal"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), main);
+        assert!(!sidecar(&path, ".kizunasync-turso-v1").exists());
+        assert!(!sidecar(&path, ".kizunasync-turso-v1.tmp").exists());
+        assert!(!sidecar(&path, "-shm").exists());
+        assert!(!sidecar(&path, "-journal").exists());
+        match live_wal {
+            Some(bytes) => assert_eq!(fs::read(sidecar(&path, "-wal")).unwrap(), bytes),
+            None => assert!(!sidecar(&path, "-wal").exists()),
+        }
+        assert_eq!(tree_bytes(&backup), saved);
+        assert_eq!(fs::read(backup.join("database")).unwrap(), main);
+        assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
+    }
+}
+
+#[test]
+fn intact_dirty_wal_retry_replays_ten_pending_rows() {
+    let main = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+    let wal =
+        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+    let (_dir, path) = reopen_dirty_wal(Some(wal));
+    let backup = sidecar(&path, ".kizunasync-pre-turso");
+    let saved = tree_bytes(&backup);
+    assert_eq!(outbox_count(&path), 10);
+    let conn = Connection::open(&path).unwrap();
+    conn.finish_migration().unwrap();
+    drop(conn);
+    assert!(sidecar(&path, ".kizunasync-turso-v1").is_file());
+    assert_eq!(outbox_count(&path), 10);
+    assert_eq!(tree_bytes(&backup), saved);
+    assert_eq!(fs::read(backup.join("database")).unwrap(), main);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
+}
+
+#[test]
+fn checkpointed_main_retries_without_the_dirty_wal() {
+    let original =
+        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture").as_slice();
+    let wal =
+        include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal").as_slice();
+    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture").as_slice();
+    assert_ne!(closed, original);
+    let (_dir, path) = reopen_dirty_wal(None);
+    fs::write(&path, closed).unwrap();
+    assert!(!sidecar(&path, "-wal").exists());
+    let backup = sidecar(&path, ".kizunasync-pre-turso");
+    let saved = tree_bytes(&backup);
+    assert_eq!(outbox_count(&path), 10);
+    assert_eq!(tree_bytes(&backup), saved);
+    assert_eq!(fs::read(backup.join("database")).unwrap(), original);
+    assert_eq!(fs::read(backup.join("database-wal")).unwrap(), wal);
+}

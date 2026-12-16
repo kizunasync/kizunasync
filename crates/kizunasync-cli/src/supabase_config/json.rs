@@ -225,35 +225,43 @@ pub(crate) fn unpatch(path: &Path, body: &str) -> Unpatch {
         return unchanged(UnpatchOutcome::NotPresent);
     };
     let entries = schemas.get_ref();
-    let Some(index) = entries.iter().position(|e| e.get_ref() == SCHEMA) else {
+    if !entries.iter().any(|entry| entry.get_ref() == SCHEMA) {
         return unchanged(UnpatchOutcome::NotPresent);
-    };
-    if entries.len() == 1 {
+    }
+    let Some(first_kept) = entries.iter().position(|entry| entry.get_ref() != SCHEMA) else {
         return unchanged(UnpatchOutcome::OnlyEntry);
-    }
+    };
 
-    // Commas inside comments and string literals are not separators.
-    let span = entries[index].span();
-    let comma = if index == 0 {
-        doc.commas
-            .iter()
-            .find(|&&at| at >= span.end && at < entries[1].span().start)
-    } else {
-        doc.commas
-            .iter()
-            .find(|&&at| at >= entries[index - 1].span().end && at < span.start)
-    };
-    let Some(&at) = comma else {
-        return unchanged(UnpatchOutcome::Unparseable);
-    };
-    let mut updated = body.to_owned();
-    if at < span.start {
-        updated.replace_range(span, "");
-        updated.remove(at);
-    } else {
-        updated.remove(at);
-        updated.replace_range(span, "");
+    // Leading removals take their following comma. Later ones take the preceding
+    // comma, so adjacent duplicates never remove the same separator twice.
+    let mut updated = String::with_capacity(body.len());
+    let mut cursor = 0;
+    let mut commas = doc.commas.iter().copied();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.get_ref() != SCHEMA {
+            continue;
+        }
+        let span = entry.span();
+        let leading = index < first_kept;
+        let gap = if leading {
+            span.end..entries[index + 1].span().start
+        } else {
+            entries[index - 1].span().end..span.start
+        };
+        let Some(comma) = commas.find(|at| gap.contains(at)) else {
+            return unchanged(UnpatchOutcome::Unparseable);
+        };
+        if leading {
+            updated.push_str(&body[cursor..span.start]);
+            updated.push_str(&body[span.end..comma]);
+            cursor = comma + 1;
+        } else {
+            updated.push_str(&body[cursor..comma]);
+            updated.push_str(&body[comma + 1..span.start]);
+            cursor = span.end;
+        }
     }
+    updated.push_str(&body[cursor..]);
     let expected: Vec<_> = entries
         .iter()
         .filter(|e| e.get_ref() != SCHEMA)
@@ -278,8 +286,30 @@ pub(crate) fn unpatch(path: &Path, body: &str) -> Unpatch {
 mod tests {
     use super::*;
 
+    fn json() -> &'static Path {
+        Path::new("config.json")
+    }
+
     fn jsonc() -> &'static Path {
         Path::new("config.jsonc")
+    }
+
+    fn assert_removed(path: &Path, body: &str, expected: &str, names: &[&str]) {
+        let result = unpatch(path, body);
+        assert_eq!(result.outcome, UnpatchOutcome::Removed, "{body}");
+        assert_eq!(result.body, expected, "{body}");
+        assert_eq!(
+            parse(path, &result.body)
+                .unwrap()
+                .api
+                .schema_names()
+                .unwrap(),
+            names.iter().copied().map(str::to_owned).collect::<Vec<_>>(),
+            "{body}"
+        );
+        let again = unpatch(path, &result.body);
+        assert_eq!(again.outcome, UnpatchOutcome::NotPresent, "{body}");
+        assert_eq!(again.body, result.body, "{body}");
     }
 
     #[test]
@@ -403,19 +433,54 @@ mod tests {
     }
 
     #[test]
-    fn removal_refuses_to_empty_or_partially_edit_an_ambiguous_list() {
+    fn removal_returns_the_same_body_when_the_target_is_absent_or_alone() {
         for (items, expected) in [
             (r#""kizunasync""#, UnpatchOutcome::OnlyEntry),
-            (
-                r#""kizunasync","public","kizunasync""#,
-                UnpatchOutcome::Unparseable,
-            ),
+            (r#""kizunasync","kizunasync""#, UnpatchOutcome::OnlyEntry),
             (r#""public""#, UnpatchOutcome::NotPresent),
         ] {
             let body = format!(r#"{{"api":{{"schemas":[{items}]}}}}"#);
             let result = unpatch(jsonc(), &body);
-            assert_eq!(result.outcome, expected);
-            assert_eq!(result.body, body);
+            assert_eq!(result.outcome, expected, "{body}");
+            assert_eq!(result.body, body, "{body}");
+            let again = unpatch(jsonc(), &result.body);
+            assert_eq!(again.outcome, expected, "{body}");
+            assert_eq!(again.body, body, "{body}");
         }
+    }
+
+    #[test]
+    fn removal_drops_every_copy_of_the_target_schema() {
+        for (body, expected, names) in [
+            (
+                r#"{"api":{"schemas":["public", "kizunasync", "kizunasync"]}}"#,
+                r#"{"api":{"schemas":["public"  ]}}"#,
+                &["public"][..],
+            ),
+            (
+                r#"{"api":{"schemas":["kizunasync","kizunasync","public"]}}"#,
+                r#"{"api":{"schemas":["public"]}}"#,
+                &["public"][..],
+            ),
+            (
+                r#"{"api":{"schemas":["kizunasync","public","kizunasync"]}}"#,
+                r#"{"api":{"schemas":["public"]}}"#,
+                &["public"][..],
+            ),
+            (
+                r#"{"api":{"schemas":["public","other","kizunasync"]}}"#,
+                r#"{"api":{"schemas":["public","other"]}}"#,
+                &["public", "other"][..],
+            ),
+        ] {
+            assert_removed(json(), body, expected, names);
+        }
+    }
+
+    #[test]
+    fn removal_keeps_jsonc_comments_trailing_commas_and_unrelated_values() {
+        let body = r#"{"api":{"port":54321,"schemas":["public", /* keep kizunasync, */ "kizunasync", "kizunasync", /* both */],"extra":["kizunasync"]}}"#;
+        let expected = r#"{"api":{"port":54321,"schemas":["public" /* keep kizunasync, */  , /* both */],"extra":["kizunasync"]}}"#;
+        assert_removed(jsonc(), body, expected, &["public"]);
     }
 }

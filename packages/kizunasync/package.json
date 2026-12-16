@@ -27,6 +27,7 @@
     "./expo/op-sqlite": "./src/entries/expo-op-sqlite.ts",
     "./expo/file-store": "./src/entries/expo-file-store.ts",
     "./expo/transfer": "./src/entries/expo-transfer.ts",
+    "./react-native": "./src/entries/react-native.ts",
     "./package.json": "./package.json"
   },
   "files": [
@@ -74,6 +75,7 @@
       "./expo/op-sqlite": "./dist/expo/op-sqlite-driver.ts",
       "./expo/file-store": "./dist/expo/file-store.ts",
       "./expo/transfer": "./dist/expo/transfer.ts",
+      "./react-native": "./src/index.ts",
       "./package.json": "./package.json"
     },
     "optionalDependencies": {

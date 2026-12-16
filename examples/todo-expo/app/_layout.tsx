@@ -95,7 +95,7 @@ export function useSettings(): ISettings {
 /**
  * The shim builds its client synchronously when the module loads, so
  * getClient() already returns it, or the booting placeholder when that boot
- * failed. whenReady resolves with the booted client on the next microtask.
+ * failed. whenReady resolves once the startup probe settles.
  * Holding the client in state and keying the Provider on its identity
  * re-mounts the tree when that client differs from the first render's (a Fast
  * Refresh re-run), so the hooks re-subscribe to it.

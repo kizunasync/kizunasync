@@ -4,7 +4,7 @@ use crate::{
     EngineError, ScriptedRemote, SyncEngine, SyncMode, TableConfig,
 };
 use kizunasync_protocol::Op;
-use kizunasync_store::{LocalMutation, LocalStore};
+use kizunasync_store::{AttachmentEntry, LocalMutation, LocalStore};
 use kizunasync_transfer::{
     ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget,
 };
@@ -1793,4 +1793,94 @@ async fn confirm_names_the_table_whose_row_carries_the_reference() {
     let confirmed = transfer.confirmed.lock().expect("lock");
     assert_eq!(confirmed.len(), 1);
     assert_eq!(confirmed[0].2, "todos");
+}
+
+fn synced_upload(now: &str) -> AttachmentEntry {
+    AttachmentEntry {
+        reference: "u1/p1/id.bin".into(),
+        upload_id: "id".into(),
+        table: "todos".into(),
+        pk: "p1".into(),
+        column: "photo".into(),
+        bucket: "media".into(),
+        owner: "u1".into(),
+        sha256: Some("abc".into()),
+        content_type: None,
+        size: None,
+        local_path: Some("sandbox/abc".into()),
+        direction: "upload".into(),
+        state: AttachmentState::Synced,
+        in_flight: false,
+        fingerprint: None,
+        progress: 0,
+        attempts: 0,
+        permanent: false,
+        chunk_offset: 0,
+        tus_url: None,
+        error: None,
+        created_at: now.into(),
+        updated_at: now.into(),
+        error_code: None,
+    }
+}
+
+#[test]
+fn repairing_a_synced_row_resets_the_budget_instead_of_stopping_it() {
+    let engine = engine_with_transfer(Arc::new(FakeTransfer::new()));
+    let now = "2020-01-01T00:00:00.000Z";
+    engine.put_attachment(&synced_upload(now)).expect("put");
+    let mut patch = Map::new();
+    patch.insert("attempts".into(), json!(DEFAULT_ATTACHMENT_ATTEMPTS));
+    patch.insert("progress".into(), json!(40));
+    patch.insert("fingerprint".into(), json!("tus-old"));
+    patch.insert("error".into(), json!("old"));
+    patch.insert("error_code".into(), json!("TRANSFER"));
+    engine
+        .patch_attachment("u1/p1/id.bin", &patch)
+        .expect("dirty");
+
+    let wrong = engine
+        .claim_attachment_for_embedder("u1/p1/id.bin", AttachmentState::Downloading, Some("other"))
+        .expect("wrong upload");
+    assert!(!wrong);
+    let untouched = engine
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(untouched.state, AttachmentState::Synced);
+    assert_eq!(untouched.attempts, DEFAULT_ATTACHMENT_ATTEMPTS);
+    assert_eq!(untouched.direction, "upload");
+    assert!(!untouched.permanent);
+
+    let won = engine
+        .claim_attachment_for_embedder("u1/p1/id.bin", AttachmentState::Downloading, Some("id"))
+        .expect("repair");
+    assert!(won);
+    let row = engine
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, AttachmentState::Downloading);
+    assert!(row.in_flight);
+    assert!(!row.permanent);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.direction, "download");
+    assert_eq!(row.progress, 0);
+    assert_eq!(row.fingerprint, None);
+    assert_eq!(row.error, None);
+    assert_eq!(row.local_path, None);
+    assert_eq!(row.sha256.as_deref(), Some("abc"));
+
+    let second = engine
+        .claim_attachment_for_embedder("u1/p1/id.bin", AttachmentState::Downloading, Some("id"))
+        .expect("second");
+    assert!(!second);
+    let still = engine
+        .get_attachment("u1/p1/id.bin")
+        .expect("get")
+        .expect("row");
+    assert_eq!(still.state, AttachmentState::Downloading);
+    assert!(still.in_flight);
+    assert_eq!(still.attempts, 0);
+    assert!(!still.permanent);
 }

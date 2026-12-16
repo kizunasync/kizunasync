@@ -54,6 +54,8 @@ extern "C" {
     fn file_sync(id: u32, path: &str) -> std::result::Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = flushStorage)]
     async fn flush_storage() -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = flushStorageLease)]
+    async fn flush_storage_lease(id: u32) -> std::result::Result<(), JsValue>;
 }
 
 fn message(value: &JsValue) -> String {
@@ -150,7 +152,7 @@ impl Lease {
             .unwrap_or(false);
         Ok((Self { id, ready }, kind))
     }
-    pub(crate) fn id(&self) -> u32 {
+    pub(crate) const fn id(&self) -> u32 {
         self.id
     }
     pub(crate) fn mark_ready(&self) -> Result<()> {
@@ -163,12 +165,27 @@ impl Drop for Lease {
     }
 }
 
-/// Await persistence of worker-local `IndexedDB` writes before acknowledging a call.
+/// Await persistence of every open worker-local store.
+///
+/// An engine acknowledges its own call with [`flush_lease`]. This barrier is
+/// for a caller that is explicitly flushing all open stores.
 ///
 /// # Errors
-/// Returns a quota, transaction or storage error instead of acknowledging a lost write.
+/// Returns a quota, transaction or storage error from any open store instead of
+/// acknowledging a lost write.
 pub async fn flush() -> Result<()> {
     flush_storage()
+        .await
+        .map_err(|error| Error::Browser(message(&error)))
+}
+
+/// Await persistence of one worker-local store before acknowledging its caller.
+///
+/// # Errors
+/// Returns a quota, transaction or storage error for this store instead of
+/// acknowledging a lost write.
+pub async fn flush_lease(id: u32) -> Result<()> {
+    flush_storage_lease(id)
         .await
         .map_err(|error| Error::Browser(message(&error)))
 }

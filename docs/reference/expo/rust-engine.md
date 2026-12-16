@@ -10,7 +10,7 @@ audience: app-developer
 
 # Expo: Rust engine
 
-One app client sits over one engine. Only the artifact that reaches it varies. On iOS and Android that artifact is a [Expo Modules API 2.0](https://docs.expo.dev/modules/overview/) host over [UniFFI](https://mozilla.github.io/uniffi-rs/). On [Expo](https://expo.dev) web it is the same core compiled to [WebAssembly](https://grokipedia.com/page/WebAssembly). There is no third possibility: where neither resolves, the client's first engine call fails. The Expo web target runs on the `kizunasync/web` driver, and Metro bundles that driver's worker as its own JavaScript bundle, separate from the app. The client makes the choice once, on its first use. The query builder, the scheduler, the rejection journal, and the attachment queue are the same code on both.
+On iOS and Android, Expo apps call the Rust engine through the [Expo Modules API](https://docs.expo.dev/modules/overview/) and [UniFFI](https://mozilla.github.io/uniffi-rs/). Bare React Native apps can use the [Turbo Module](#bare-react-native) directly. On Expo web, Metro bundles a dedicated worker that runs the engine as WebAssembly. The client selects its engine on first use. All three paths share the query builder, scheduler, rejection journal and attachment queue.
 
 ## Selection
 
@@ -33,6 +33,21 @@ On iOS and Android, two conditions have to hold for the Rust engine, and both ar
 `kizunasync.engine` reads back `'rust'`, which is its one value. It is a diagnostic, not a switch. Reading it opens the engine, so on a client whose engine cannot open it throws the kept `ENGINE_UNAVAILABLE`.
 
 Once selected, the Expo module carries the whole engine surface: `kizunasync.on()` fires from the device events it forwards the same way it does on every other runtime, so `useQuery`, `useSyncStatus`, `useRejections`, and the inspector ring stay current on React Native. `dispose()` unsubscribes that listener and shuts the engine down.
+
+## Bare React Native
+
+If your app links the `RnUniffi` Turbo Module without Expo, import `openReactNativeDriver` from `kizunasync/react-native`. Pass the absolute path to the database file, including the filename. For an existing app, use the same path you supplied through the directory and name in `openOpSqliteDriver`. The Rust engine needs exclusive access to that file.
+
+```ts
+// src/driver.ts
+import { openReactNativeDriver } from 'kizunasync/react-native'
+
+export function createDriver(databasePath: string) {
+  return openReactNativeDriver(databasePath)
+}
+```
+
+Pass the result as `driver` to [the app client](../javascript/initializing.md). A blank path throws immediately. The client loads the module on first use, so rebuild the native app after installing or upgrading the package. Supply your app's own connectivity and foreground signals if you use them. The bare driver loads no Expo modules.
 
 ## iOS and Android
 

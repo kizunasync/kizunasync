@@ -93,7 +93,7 @@ pub struct Connection {
     #[cfg(not(target_arch = "wasm32"))]
     migration: Option<migration::Migration>,
     #[cfg(target_arch = "wasm32")]
-    lease: Option<browser::Lease>,
+    lease: browser::Lease,
 }
 
 impl Connection {
@@ -120,7 +120,7 @@ impl Connection {
             #[cfg(not(target_arch = "wasm32"))]
             migration: None,
             #[cfg(target_arch = "wasm32")]
-            lease: Some(lease),
+            lease,
         })
     }
 
@@ -185,10 +185,17 @@ impl Connection {
                 conn,
                 _database: database,
                 _single_owner: PhantomData,
-                lease: Some(lease),
+                lease,
             },
             kind,
         ))
+    }
+
+    /// Worker-local storage lease for this connection.
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub const fn browser_lease_id(&self) -> u32 {
+        self.lease.id()
     }
 
     /// Record successful schema initialization after a native migration.
@@ -202,10 +209,7 @@ impl Connection {
             .as_ref()
             .is_some_and(migration::Migration::needs_verification);
         #[cfg(target_arch = "wasm32")]
-        let verify = self
-            .lease
-            .as_ref()
-            .is_some_and(browser::Lease::needs_verification);
+        let verify = self.lease.needs_verification();
         if verify {
             let mut statement = self.prepare("PRAGMA integrity_check")?;
             let mut rows = statement.query([])?;
@@ -230,9 +234,7 @@ impl Connection {
             migration.finish()?;
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some(lease) = &self.lease {
-            lease.mark_ready()?;
-        }
+        self.lease.mark_ready()?;
         Ok(())
     }
 

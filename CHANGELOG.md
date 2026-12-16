@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Added `openReactNativeDriver` in `kizunasync/react-native` for bare apps that link the UniFFI Turbo Module.
+- Required confirmation of the original database name and origin for Turso pilot IndexedDB stores that retained only a short hash.
 - Added an option to reopen a browser replica only on its recorded origin and storage backend.
 - Checked Android package names, native libraries and Gradle checksums before signing a mainline release.
 - Added a dark KizunaSearch banner below the homepage hero and captured its desktop and mobile layouts.
@@ -31,6 +33,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Protected pending edits when a native migration resumed without its WAL and when browser imports used SQLite URI filenames.
+- Isolated IndexedDB replicas by full name, limited persistence errors to the affected engine and recovered interrupted OPFS schema upgrades.
+- Kept pending attachment downloads within the session that started them and prevented competing tabs from stranding a cache repair.
+- Prevented duplicate overwrite entries and notifications when a table registration triggered a refresh.
+- Preserved native error codes during asynchronous Expo startup and surfaced failed opens in the example app.
+- Removed duplicate schema entries from Supabase JSON and JSONC configurations during deprovisioning.
+- Included the Turso notices in native npm packages and invalidated cached Rust tests when protocol fixtures changed.
 - Fixed table lookup for names inherited from JavaScript objects, including `constructor`.
 - Rejected negative high-water marks and duplicate holes when encoding cursor tokens.
 - Excluded the Node loader from Hermes and browser bundles and shipped the missing Android ProGuard rules.
