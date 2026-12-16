@@ -2,8 +2,9 @@ import { SIGNED_URL_TTL_SECONDS } from '../constants'
 import type { IFileStore } from '../ports/file-store'
 import { ETransferError, type ITransfer } from '../ports/transfer'
 import { EEngineErrorCode } from '../wire/types'
-import { createRequestSignal, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline } from './deadline'
+import { createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline } from './deadline'
 import { noopLogger, type ILogger } from './logger'
+import { storageErrorStatus, storageResponseStatus } from './storage-status'
 import { sha256Hex } from './sha256'
 
 // MARK: - createSignedUrlDownload
@@ -49,7 +50,7 @@ export interface ICreateSignedUrlDownloadOptions {
    * way, which is why the caller supplies it: the answer only has to expose the
    * bytes as an `ArrayBuffer`.
    */
-  fetchBytes: (url: string, signal: AbortSignal) => Promise<{ ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> }>
+  fetchBytes: (url: string, signal: AbortSignal) => Promise<{ ok: boolean; status: number; text?: () => Promise<string>; arrayBuffer: () => Promise<ArrayBuffer> }>
 }
 
 /** The options with their defaults resolved, as every phase of one download reads them. */
@@ -118,59 +119,54 @@ async function signObjectUrl(settings: TDownloadSettings, target: { bucket: stri
 /** The sign request's failure as supabase-js reports it. */
 type TSignError = { status?: number | string; message: string } | null
 
-/**
- * The error a failed sign request throws, carrying the numeric HTTP status
- * when Storage answered one. Only a 404 means "the bytes are not there yet"
- * (re-queue, see ETransferError docs). `status` is a structured field on
- * supabase-js's StorageError, and 404 is the code the Storage error contract
- * documents for a missing bucket/object
- * (https://supabase.com/docs/guides/storage/debugging/error-codes); everything
- * else (401/403/5xx/network) is a real failure and must reach the queue's
- * failed-path, so it throws WITHOUT the notYetAvailable code.
- */
 function signRefusal(error: TSignError): Error {
-  const status = typeof error?.status === 'number' ? { status: error.status } : {}
+  const status = storageErrorStatus(error)
+  const message = error?.message ?? 'missing'
 
-  if (error?.status === 404) {
-    return Object.assign(new Error(`attachment not available: ${error.message}`), {
+  if (status === 404) {
+    return Object.assign(new Error(`attachment not available: ${message}`), {
       code: ETransferError.notYetAvailable,
-      ...status,
+      status,
     })
   }
+
   return Object.assign(
-    new Error(`attachment sign failed (${error?.status ?? 'unknown'}): ${error?.message ?? 'missing'}`),
-    status,
+    new Error(`attachment sign failed (${status ?? error?.status ?? 'unknown'}): ${message}`),
+    status === undefined ? {} : { status },
   )
 }
 
-/** The object's bytes, fetched over its signed URL under the bytes deadline. */
-async function fetchSignedBytes(settings: TDownloadSettings, signedUrl: string): Promise<ArrayBuffer> {
-  const { bytesTimeoutMs } = settings
-  const { signal, timedOut, release } = createRequestSignal({
-    timeoutMs: bytesTimeoutMs,
-    setTimer: settings.setTimer,
-    clearTimer: settings.clearTimer,
-  })
-  let response: Awaited<ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']>>
+async function readBytes(response: Awaited<ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']>>): Promise<ArrayBuffer> {
+  if (response.ok) {
+    return response.arrayBuffer()
+  }
+  const body = await response.text?.().catch(() => '')
+  const status = storageResponseStatus(response.status, body ?? '')
+  const error = Object.assign(new Error(`attachment fetch failed: ${status}`), { status })
 
-  try {
-    response = await settings.fetchBytes(signedUrl, signal)
-  } catch (cause) {
-    if (timedOut()) {
-      throw createTransferTimeoutError({ operation: 'download', timeoutMs: bytesTimeoutMs })
-    }
-    throw cause
-  } finally {
-    release()
+  if (status === 404) {
+    throw Object.assign(error, { code: ETransferError.notYetAvailable })
   }
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw Object.assign(new Error(`attachment fetch failed: ${response.status}`), {
-        code: ETransferError.notYetAvailable,
-        status: response.status,
-      })
-    }
-    throw Object.assign(new Error(`attachment fetch failed: ${response.status}`), { status: response.status })
-  }
-  return response.arrayBuffer()
+
+  throw error
+}
+
+/** A successful fetch only guarantees headers. Keep the deadline until the body settles, even when a reader ignores abort. */
+function fetchSignedBytes(settings: TDownloadSettings, signedUrl: string): Promise<ArrayBuffer> {
+  const { bytesTimeoutMs } = settings
+  const controller = new AbortController()
+
+  return withDeadline(
+    async () => readBytes(await settings.fetchBytes(signedUrl, controller.signal)),
+    {
+      timeoutMs: bytesTimeoutMs,
+      onTimeout: () => {
+        controller.abort()
+
+        return createTransferTimeoutError({ operation: 'download', timeoutMs: bytesTimeoutMs })
+      },
+      setTimer: settings.setTimer,
+      clearTimer: settings.clearTimer,
+    },
+  )
 }

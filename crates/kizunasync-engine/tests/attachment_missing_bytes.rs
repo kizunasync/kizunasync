@@ -3,10 +3,8 @@
 //!
 //! Re-reading the same sandbox path cannot produce bytes that are not there, so
 //! the failure must not look like the transport losses the queue retries. The
-//! row lands `failed` with the typed message, the attempt is counted, and every
-//! later pass repeats the same verdict: the Alpha policy is that the drive keeps
-//! re-deriving it, because neither host has a terminal state for a permanent
-//! upload fault.
+//! row lands `failed` with the typed message. The attempt is counted until
+//! the budget stops the row. A host can restore its bytes and request a retry.
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
 // not a runtime fault.
@@ -149,7 +147,7 @@ async fn a_claimed_upload_without_local_bytes_fails_with_the_typed_error() {
     assert!(transfer.confirmed.lock().expect("lock").is_empty());
 
     let again = engine
-        .drive_attachment_queue(bytes, 10)
+        .drive_attachment_queue(bytes.clone(), 10)
         .await
         .expect("second pass");
 
@@ -161,6 +159,35 @@ async fn a_claimed_upload_without_local_bytes_fails_with_the_typed_error() {
     assert_eq!(second.state, AttachmentState::Failed);
     assert_eq!(second.error.as_deref(), Some(EXPECTED_ERROR));
     assert_eq!(second.attempts, 2, "each pass counts its own attempt");
+
+    for _ in 2..=DEFAULT_ATTACHMENT_ATTEMPTS {
+        assert_eq!(
+            engine
+                .drive_attachment_queue(bytes.clone(), 10)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let stopped = engine.get_attachment(REFERENCE).unwrap().unwrap();
+    assert!(stopped.permanent);
+    assert_eq!(stopped.attempts, DEFAULT_ATTACHMENT_ATTEMPTS);
+    assert_eq!(
+        engine.pending_attachments("upload").unwrap(),
+        Vec::<kizunasync_store::AttachmentEntry>::new()
+    );
+    bytes.insert(LOCAL_PATH, b"recovered".to_vec());
+    assert_eq!(
+        engine
+            .drive_attachment_queue(bytes.clone(), 10)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(engine.get_attachment(REFERENCE).unwrap().unwrap(), stopped);
+    assert!(engine.retry_attachment(REFERENCE).unwrap());
+    assert_eq!(engine.drive_attachment_queue(bytes, 10).await.unwrap(), 1);
+    assert_eq!(transfer.uploaded.lock().unwrap().as_slice(), b"recovered");
 }
 
 /// The classification behind the text: a push loop that keeps queued only what

@@ -60,17 +60,23 @@ export async function showTodoImage(image: HTMLImageElement, imagePath: string):
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| Cached bytes | — | — | Returned straight away, with no request. The sandbox copy from an upload counts, so the device that attached the file never re-downloads it. |
-| A queued or failed download | — | — | Fetched now: the recorded hash is read, the object is downloaded to a path derived from that hash, the bytes are verified against it, and the entry moves to `synced`. |
-| Bytes not on the server | — | — | Left as `queued` rather than `failed`, so the next call tries again. This is the normal state while the writing device has the object in its own upload queue. |
+| Cached bytes | — | — | The client checks the local SHA-256 and verifies that the active session can read the replica. Cached files work offline. |
+| A missing or damaged file on a pending upload | — | — | The client returns `null` and keeps the upload and its path. Restore the original file before syncing again. |
+| A missing or damaged copy of a confirmed object | — | — | The next authorized call starts a download with a fresh retry budget. Concurrent callers in the same session share the transfer. A second tab cannot reclaim a repair in progress. |
+| A queued or failed download | — | — | The client checks connectivity and the session before requesting the metadata and bytes. A verified download moves the entry to `synced`. |
+| Bytes still in the sender’s queue | — | — | A Storage 404 leaves the download queued and counts toward its attempt limit. |
 
 ## Errors
 
-This method throws nothing of its own. A failed transfer is recorded on the queue entry instead, where [Get attachment status](./get-status.md#returns) reports it as state `failed` with the message and, for a catalog code such as `ATTACHMENT_HASH_MISMATCH` or `ATTACHMENT_UNVERIFIED`, `errorCode`; the call itself returns `null`.
+If you sign out or switch accounts during a download, the pending call returns `null`. The new session cannot receive the previous session’s URI. Refreshing the token for the same account keeps the download active.
+
+The method returns `null` when the bytes are unavailable or the client cannot reach Storage under its current session. [Get attachment status](./get-status.md#returns) reports transfer failures through `state`, `error`, and `errorCode`. A session refresh that throws before the transfer rejects the call.
 
 On an app client built with attachment ports, the call opens the engine when it is the client's first use. When that open fails, on this call or an earlier one, the call rejects with the open's typed error, such as `ENGINE_UNAVAILABLE` or `STORE_BUSY`, which [Initializing](./initializing.md#errors) lists. Returning cached bytes asks the file store for their URI, so a store that cannot open its sandbox rejects the call with `STORE_UNAVAILABLE`, as [Browser file store](./create-web-file-store.md#errors) describes. On an app client built without both the `fileStore` and `transfer` ports, the call rejects with `ATTACHMENT_PORTS_MISSING`, as every attachment method does; [Troubleshooting](../../operations/troubleshooting.md#attachment_ports_missing) shows the fix.
 
 ## Notes
+
+When two references have the same SHA-256, they share a sandbox file. If a download finishes after sign-out, cleanup waits for any other downloads to that path and checks for live references before trying to delete the file.
 
 A sync never downloads bytes. The pull schedules a download entry for every peer reference it sees, carrying metadata only, and the entry stays queued until something asks for it, which keeps a large shared bucket from being mirrored onto every device.
 

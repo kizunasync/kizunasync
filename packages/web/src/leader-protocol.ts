@@ -40,6 +40,15 @@
 /** The lock and the channel are named after the database, in one namespace. */
 export const SCOPE_PREFIX = 'kizunasync:'
 
+export type TDatabaseScope = string | { name: string; backend: 'opfs' | 'indexeddb' }
+
+/** A follower must never reuse a leader allowed to create a fresh store. Both policies still compete for the same storage lock. */
+export function databaseScope(scope: TDatabaseScope): string {
+  return typeof scope === 'string'
+    ? SCOPE_PREFIX + scope
+    : `kizunasync-existing:${scope.backend}:${scope.name}`
+}
+
 /** A random id: a follower's request-id prefix, or a leader's instance id. */
 export function createTag(): string {
   const scope = globalThis as { crypto?: { randomUUID?: () => string } }

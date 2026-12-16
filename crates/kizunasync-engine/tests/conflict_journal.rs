@@ -7,6 +7,10 @@
 //!
 //! A conflict this device's own pushed write won is not an overwrite by a peer,
 //! so it is neither journalled nor announced.
+//!
+//! A pull that delivers a conflict the journal already holds, dismissed or
+//! not, leaves that row alone and emits nothing for it. A different winner on
+//! that same pull is journalled and announced.
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
 // not a runtime fault.
@@ -17,7 +21,7 @@ use kizunasync_engine::{
     ScriptedRemote, SyncEngine, SyncMode, TableConfig,
 };
 use kizunasync_protocol::{Conflict, Op, PullResponse, PushResponse, RowChange, Verdict};
-use kizunasync_store::{LocalMutation, LocalStore};
+use kizunasync_store::{LocalMutation, LocalStore, NewOverwrite};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,8 +31,13 @@ const PK: &str = "00000000-0000-4000-8000-000000000001";
 const WINNER_SEQ: &str = "7";
 const PEER_WINNER: &str = "00000000-0000-4000-8000-00000000000a";
 const OWN_WINNER: &str = "00000000-0000-4000-8000-00000000000b";
+const LATER_WINNER: &str = "00000000-0000-4000-8000-00000000000c";
 
 fn engine(remote: Arc<ScriptedRemote>) -> SyncEngine {
+    engine_over(LocalStore::open_in_memory().expect("store"), remote)
+}
+
+fn engine_over(store: LocalStore, remote: Arc<ScriptedRemote>) -> SyncEngine {
     let mut params = Map::new();
     params.insert("owner_id".into(), json!("user-a"));
     let mut tables = BTreeMap::new();
@@ -46,7 +55,7 @@ fn engine(remote: Arc<ScriptedRemote>) -> SyncEngine {
         },
     );
     SyncEngine::new(
-        LocalStore::open_in_memory().expect("store"),
+        store,
         EngineConfig {
             tables,
             schema_version: 1,
@@ -279,4 +288,85 @@ async fn a_reset_forgets_the_writes_this_device_pushed() {
     engine.pull_once().await.expect("pull");
 
     assert_eq!(journalled_winners(&engine), vec![OWN_WINNER.to_string()]);
+}
+
+/// A checkpoint with no registration history bootstraps from the start, and
+/// that pull can deliver a conflict the journal already dismissed. The
+/// dismissed row stays the only row for that winner, and nothing is announced
+/// for it. A different winner on the same page is journalled and announced.
+#[tokio::test]
+async fn a_replay_after_bootstrap_keeps_a_dismissed_overwrite_and_journals_a_new_winner() {
+    let remote = Arc::new(ScriptedRemote::new());
+    let store = LocalStore::open_in_memory().expect("store");
+    store.set_cursor("3").expect("checkpoint");
+    store
+        .record_overwrite(&NewOverwrite {
+            table: TABLE,
+            pk: PK,
+            column: "title",
+            loser_value: &json!("mine"),
+            winner_mutation_id: PEER_WINNER,
+            conflict_mode: "arrival",
+            winner_seq: Some(WINNER_SEQ),
+            at: 1_700_000_000_000,
+        })
+        .expect("record");
+    let kept = store.list_overwrites(true).expect("overwrites");
+    assert_eq!(kept.len(), 1);
+    let kept_id = kept[0].id;
+    assert!(store.dismiss_overwrite(kept_id).expect("dismiss"));
+
+    let engine = engine_over(store, Arc::clone(&remote));
+    let announced = Arc::new(Mutex::new(Vec::new()));
+    let _unsubscribe = engine.subscribe(record_winners(&announced));
+    remote.enqueue_pull(page_with_conflicts_won_by(&[PEER_WINNER, LATER_WINNER]));
+
+    engine.pull_once().await.expect("bootstrap");
+
+    let cursor = remote
+        .last_pull
+        .lock()
+        .expect("pull")
+        .as_ref()
+        .expect("request")
+        .cursor
+        .clone();
+    assert_eq!(cursor, "0");
+    assert_eq!(engine.get_checkpoint().expect("checkpoint"), WINNER_SEQ);
+    assert_eq!(
+        engine
+            .read_row(TABLE, PK)
+            .expect("read")
+            .expect("row")
+            .columns["title"],
+        json!("theirs")
+    );
+
+    let journalled = engine.list_overwrites(true).expect("overwrites");
+    assert_eq!(journalled.len(), 2);
+    let replayed = journalled
+        .iter()
+        .find(|overwrite| overwrite.winner_mutation_id == PEER_WINNER)
+        .expect("replayed");
+    assert_eq!(replayed.id, kept_id);
+    assert!(replayed.dismissed);
+    assert_eq!(replayed.winner_seq.as_deref(), Some(WINNER_SEQ));
+    let fresh = journalled
+        .iter()
+        .find(|overwrite| overwrite.winner_mutation_id == LATER_WINNER)
+        .expect("new winner");
+    assert!(!fresh.dismissed);
+    assert_eq!(fresh.table, TABLE);
+    assert_eq!(fresh.pk, PK);
+    assert_eq!(fresh.column, "title");
+    assert_eq!(fresh.loser_value, json!("mine"));
+    assert_eq!(fresh.conflict_mode, "arrival");
+    assert_eq!(fresh.winner_seq.as_deref(), Some(WINNER_SEQ));
+    let visible = engine.list_overwrites(false).expect("visible");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].winner_mutation_id, LATER_WINNER);
+    assert_eq!(
+        *announced.lock().expect("events"),
+        vec![LATER_WINNER.to_string()]
+    );
 }

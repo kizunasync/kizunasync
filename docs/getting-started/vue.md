@@ -187,7 +187,7 @@ Start your app against a provisioned Supabase project, and sign in if your app h
 ## Common errors
 
 - `useKizunaSync: no Kizuna client found` means a composable ran in an app that has no client provided. Install `createKizunaSyncPlugin` on the app that renders your components, as `src/main.ts` does, or call `provideKizunaSync` in an ancestor component.
-- An error message above the list means the local database did not open, for example in a browser that can open neither the OPFS pool nor IndexedDB, which [Vite](./vite.md) explains. The app client keeps that error for the life of the page and does not try to open again.
+- An error message above the list means the local database did not open, for example in a browser that can open neither OPFS nor IndexedDB, which [Vite](./vite.md) explains. The app client keeps that error for the life of the page and does not try to open again.
 - Writes stay pending and `health.lastError.code` is `AUTH_SESSION_MISSING` when no user has signed in. Sign in with supabase-js or pass `anonymousSignIn: true`, as step 5 describes. With `anonymousSignIn: true` on a project that has anonymous sign-ins turned off, every sync fails its sign-in until you turn them on.
 - An app opened offline shows the local list and accepts writes even when the stored access token expired since its last refresh. The writes wait in the outbox, and the next run after the network returns reads the session, which supabase-js refreshes first, and pushes them.
 - `BUCKET_UNSET` on a pull means a table declared with `byColumn` has no value yet, because `setBucket` never filled it. See [`BUCKET_UNSET`](../operations/troubleshooting.md#bucket_unset).

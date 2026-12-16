@@ -21,6 +21,7 @@ export { alwaysOnline, type IConnectivity } from './ports/connectivity'
 export { contentKey, type IFileStat, type IFileStore, type IFileStoreCapabilities } from './ports/file-store'
 export { ETransferError, type ITransfer, type IUploadHandle, type IUploadTarget, type TTransferErrorCode } from './ports/transfer'
 export { createRequestSignal, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, withDeadline, type ICreateRequestSignalOptions, type ICreateTransferTimeoutErrorOptions, type IDeadlineOptions, type IRequestSignal } from './util/deadline'
+export { storageErrorStatus, storageResponseStatus } from './util/storage-status'
 export { createSignedUrlDownload, type ICreateSignedUrlDownloadOptions } from './util/signed-url-download'
 export { mimeForExt } from './util/mime'
 export { type IWakeup } from './ports/wakeup'
@@ -55,7 +56,7 @@ export { type ITypeMismatch } from './query/result-types'
 export { type TContainsValue } from './query/filter-clauses'
 /**
  * The React Native engine contract: what `deps.uniffiHandle` has to implement
- * and what the Turbo Module hands the observer.
+ * and what the native host sends to the observer.
  */
 export { EUniffiEngineEventTag, type TUniffiEngineEvent, type TUniffiEngineEventTag, type TUniffiEventObserver, type TUniffiHandle } from './query/rust-uniffi-engine'
 export { arrayRemove, arrayUnion, increment, isArrayRemove, isArrayUnion, isIncrement, type TArrayRemoveSentinel, type TArrayUnionSentinel, type TFieldTransformSentinel, type TIncrementSentinel, type TUpdateValues } from './query/transforms'

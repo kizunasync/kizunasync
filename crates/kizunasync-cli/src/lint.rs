@@ -217,15 +217,15 @@ fn is_match(pattern: &Regex, statement: &str) -> Result<bool> {
 /// # Errors
 /// Returns [`Error::Internal`] when the per-table pattern cannot be built or run.
 pub fn statement_touches(statement: &str, table: &str) -> Result<bool> {
-    let pattern = Regex::new(&format!(r"(?i)\b(?:public\.)?{}\b", regex::escape(table))).map_err(
-        |cause| {
-            Error::Internal(format!(
-                "could not build a matcher for table {table:?}: {cause}"
-            ))
-        },
-    )?;
+    is_match(&table_pattern(table)?, statement)
+}
 
-    is_match(&pattern, statement)
+fn table_pattern(table: &str) -> Result<Regex> {
+    Regex::new(&format!(r"(?i)\b(?:public\.)?{}\b", regex::escape(table))).map_err(|cause| {
+        Error::Internal(format!(
+            "could not build a matcher for table {table:?}: {cause}"
+        ))
+    })
 }
 
 /// Classify a single normalized statement against one synced table. Returns the
@@ -239,6 +239,10 @@ pub fn classify_statement(statement: &str, table: &str) -> Result<Option<Hit>> {
         return Ok(None);
     }
 
+    classify_hit(statement, table)
+}
+
+fn classify_hit(statement: &str, table: &str) -> Result<Option<Hit>> {
     let patterns = patterns()?;
     let hit = |severity: Severity, rule: &'static str, detail: &'static str| {
         Some(Hit {
@@ -363,21 +367,44 @@ fn has_bare_not_null_add(patterns: &Patterns, statement: &str) -> Result<bool> {
 /// # Errors
 /// Returns [`Error::Internal`] when a pattern cannot be built.
 pub fn classify_sql(sql: &str, synced_tables: &[String]) -> Result<Vec<Hit>> {
-    let normalized = normalize_sql(sql);
-    let mut hits = Vec::new();
-    for statement in normalized
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        for table in synced_tables {
-            if let Some(hit) = classify_statement(statement, table)? {
-                hits.push(hit);
-            }
+    TableMatchers::new(synced_tables).classify(sql)
+}
+
+struct TableMatchers<'a> {
+    tables: &'a [String],
+    patterns: Vec<Regex>,
+}
+
+impl<'a> TableMatchers<'a> {
+    fn new(tables: &'a [String]) -> Self {
+        Self {
+            tables,
+            patterns: Vec::new(),
         }
     }
 
-    Ok(hits)
+    fn classify(&mut self, sql: &str) -> Result<Vec<Hit>> {
+        let normalized = normalize_sql(sql);
+        let mut hits = Vec::new();
+        for statement in normalized
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for (index, table) in self.tables.iter().enumerate() {
+                if self.patterns.len() == index {
+                    self.patterns.push(table_pattern(table)?);
+                }
+                if is_match(&self.patterns[index], statement)?
+                    && let Some(hit) = classify_hit(statement, table)?
+                {
+                    hits.push(hit);
+                }
+            }
+        }
+
+        Ok(hits)
+    }
 }
 
 /// Scan every `.sql` file in `dir`, in lexical order (Supabase applies them
@@ -404,11 +431,12 @@ pub fn scan_migrations(dir: &Path, synced_tables: &[String]) -> Result<LintRepor
     names.sort();
 
     let mut findings = Vec::new();
+    let mut matchers = TableMatchers::new(synced_tables);
     for name in names {
         let path = dir.join(&name);
         let content = std::fs::read_to_string(&path)
             .map_err(|cause| Error::Cli(format!("could not read {}: {cause}", path.display())))?;
-        for hit in classify_sql(&content, synced_tables)? {
+        for hit in matchers.classify(&content)? {
             findings.push(Finding {
                 file: name.clone(),
                 hit,

@@ -14,14 +14,22 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/property.rs"]
+mod property;
+#[path = "support/pull.rs"]
+mod pull_fixture;
+
+use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
     ScriptedRemote, SyncEngine, SyncMode, TableConfig,
 };
-use kizunasync_protocol::{Op, PullResponse, RowChange};
+use kizunasync_protocol::{Op, RowChange};
 use kizunasync_store::{LocalMutation, LocalStore};
-use rusqlite::Connection;
+use property::drive;
+use proptest::prelude::*;
+use pull_fixture::{page, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -118,26 +126,6 @@ fn set_owner(engine: &SyncEngine, owner: &str) {
         .expect("owner_id is configured");
 }
 
-fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse {
-    PullResponse {
-        cursor: cursor.into(),
-        has_more,
-        rows: rows
-            .iter()
-            .map(|(pk, owner)| RowChange {
-                table: "todos".into(),
-                pk: (*pk).into(),
-                seq: cursor.into(),
-                columns: params(&[("owner_id", owner)]),
-                deleted: false,
-            })
-            .collect(),
-        tombstones: vec![],
-        signal: None,
-        conflicts: None,
-    }
-}
-
 fn pulled_owner(remote: &ScriptedRemote) -> Value {
     remote
         .last_pull
@@ -168,14 +156,6 @@ fn local_pks(engine: &SyncEngine) -> Vec<String> {
         .into_iter()
         .map(|row| row.pk)
         .collect()
-}
-
-fn params(pairs: &[(&str, &str)]) -> Map<String, serde_json::Value> {
-    let mut params = Map::new();
-    for (key, value) in pairs {
-        params.insert((*key).to_string(), json!(value));
-    }
-    params
 }
 
 #[test]
@@ -607,4 +587,197 @@ async fn a_configured_scope_the_store_cannot_keep_leaves_the_bucket_unset() {
     assert_eq!(pulled_owner(&remote), json!("team-a"));
     assert_eq!(engine.get_checkpoint().expect("cursor"), "5");
     assert_eq!(local_pks(&engine), vec!["a1"]);
+}
+
+// MARK: - Changes to the registered tables
+
+fn with_catalog(path: &Path, remote: &Arc<ScriptedRemote>) -> SyncEngine {
+    let store = LocalStore::open_path(path).expect("store");
+    let mut tables = todos_tables();
+    let mut catalog = table("", Map::new());
+    catalog.sync_mode = SyncMode::PullOnly;
+    catalog.key = vec!["key".into()];
+    tables.insert("catalog".into(), catalog);
+    let engine = engine_with_store(store, tables, Arc::clone(remote));
+    set_owner(&engine, "u1");
+    engine
+}
+
+fn historical_catalog() -> RowChange {
+    RowChange {
+        table: "catalog".into(),
+        pk: "inks".into(),
+        seq: "2".into(),
+        columns: params(&[("key", "inks"), ("title", "One")]),
+        deleted: false,
+    }
+}
+
+fn queue_edit(engine: &SyncEngine) {
+    engine
+        .apply(LocalMutation {
+            table: "todos".into(),
+            pk: "p1".into(),
+            op: Op::Update,
+            columns: params(&[("title", "offline")]),
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: Some("pending".into()),
+        })
+        .expect("queued update");
+}
+
+fn assert_queued_edit(engine: &SyncEngine) {
+    assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+    let row = engine.read_row("todos", "p1").unwrap().unwrap();
+    assert_eq!(row.columns["title"], "offline");
+}
+
+#[tokio::test]
+async fn adding_a_global_table_fetches_history_once_and_replays_the_pending_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let engine = launch(&path, "u1", &remote);
+        remote.enqueue_pull(page("80", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        queue_edit(&engine);
+        remote.enqueue_pull(page("old-next", true, &[("old-page", "u1")]));
+        engine.pull_once().await.unwrap();
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        assert_queued_edit(&engine);
+        let mut first = page("new-next", true, &[]);
+        first.rows.push(historical_catalog());
+        remote.enqueue_pull(first);
+        engine.pull_once().await.unwrap();
+        assert_eq!(pulled_cursor(&remote), "0");
+        assert_eq!(engine.get_checkpoint().unwrap(), "80");
+        assert!(engine.read_row("catalog", "inks").unwrap().is_none());
+        assert_queued_edit(&engine);
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        remote.enqueue_pull(page("81", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        assert_eq!(pulled_cursor(&remote), "new-next");
+        assert_eq!(local_pks(&engine), ["p1"]);
+        assert_eq!(
+            engine.read_row("catalog", "inks").unwrap().unwrap().columns["title"],
+            "One"
+        );
+        assert_queued_edit(&engine);
+    }
+    let engine = with_catalog(&path, &remote);
+    remote.enqueue_pull(page("82", false, &[]));
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "81");
+    assert_queued_edit(&engine);
+}
+
+#[tokio::test]
+async fn a_registration_change_survives_a_failed_bootstrap_and_an_offline_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let engine = launch(&path, "u1", &remote);
+        remote.enqueue_pull(page("55", false, &[("p1", "u1")]));
+        engine.pull_once().await.unwrap();
+        queue_edit(&engine);
+    }
+    {
+        let engine = with_catalog(&path, &remote);
+        remote.fail_next_pull("offline");
+        engine.pull_once().await.expect_err("offline");
+        assert_eq!(pulled_cursor(&remote), "0");
+        assert_eq!(engine.get_checkpoint().unwrap(), "55");
+        assert_queued_edit(&engine);
+    }
+    let engine = with_catalog(&path, &remote);
+    assert_queued_edit(&engine);
+    let mut answer = page("56", false, &[("p1", "u1")]);
+    answer.rows.push(historical_catalog());
+    remote.enqueue_pull(answer);
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "0");
+    assert!(engine.read_row("catalog", "inks").unwrap().is_some());
+    assert_queued_edit(&engine);
+}
+
+#[tokio::test]
+async fn a_legacy_cursor_without_registration_history_bootstraps_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let remote = Arc::new(ScriptedRemote::new());
+    {
+        let store = LocalStore::open_path(&path).unwrap();
+        store.set_cursor("91").unwrap();
+    }
+    let engine = with_catalog(&path, &remote);
+    assert_eq!(engine.get_checkpoint().unwrap(), "91");
+    let mut answer = page("92", false, &[]);
+    answer.rows.push(historical_catalog());
+    remote.enqueue_pull(answer);
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "0");
+    drop(engine);
+    let engine = with_catalog(&path, &remote);
+    assert!(engine.read_row("catalog", "inks").unwrap().is_some());
+    remote.enqueue_pull(page("93", false, &[]));
+    engine.pull_once().await.unwrap();
+    assert_eq!(pulled_cursor(&remote), "92");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn an_empty_bucket_value_is_refused_but_an_empty_map_is_global(
+        name in "table_[a-z]{1,8}", column in "key_[a-z]{1,8}"
+    ) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let scoped = table(&column, params(&[(&column, "")]));
+            let engine = engine_over(BTreeMap::from([(name.clone(), scoped)]), remote.clone());
+            let error = engine.pull_once().await.expect_err("unset bucket");
+            prop_assert_eq!(error.code(), error_catalog::BUCKET_UNSET);
+            prop_assert!(remote.last_pull.lock().expect("lock").is_none());
+
+            let global = engine_over(BTreeMap::from([(name.clone(), table("", Map::new()))]), remote.clone());
+            global.pull_once().await?;
+            let req = remote.last_pull.lock().expect("lock").take().expect("global pull");
+            prop_assert_eq!(req.buckets.len(), 1);
+            prop_assert_eq!(&req.buckets[0].table, &name);
+            prop_assert!(req.buckets[0].params.is_empty());
+            Ok(())
+        })?;
+    }
+
+    #[test]
+    fn one_sync_pull_commits_every_page_and_checkpoints_the_last(
+        pages in prop::collection::vec((any::<u64>(), 1u32..100), 1..=7)
+    ) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let engine = todos_engine("u1", &remote);
+            let mut expected = Vec::new();
+            let mut seq = 0u32;
+            for (i, (salt, gap)) in pages.iter().enumerate() {
+                seq += gap;
+                let pk = format!("{salt}-{i}");
+                remote.enqueue_pull(page(&seq.to_string(), i + 1 < pages.len(), &[(&pk, "u1")]));
+                expected.push(pk);
+            }
+            engine.sync_pull().await?;
+            expected.sort();
+            prop_assert_eq!(local_pks(&engine), expected);
+            prop_assert_eq!(engine.get_checkpoint()?, seq.to_string());
+            Ok(())
+        })?;
+    }
 }

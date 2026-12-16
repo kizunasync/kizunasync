@@ -145,6 +145,11 @@ pub const METHODS: &[RpcMethod] = &[
         result: "null",
     },
     RpcMethod {
+        name: "attachment_collect",
+        params: "AttachmentCollectRequest",
+        result: "null",
+    },
+    RpcMethod {
         name: "attachment_purge",
         params: "ReferenceRequest",
         result: "null",

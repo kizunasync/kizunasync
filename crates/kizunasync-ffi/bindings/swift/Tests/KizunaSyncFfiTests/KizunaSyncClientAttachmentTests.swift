@@ -51,7 +51,7 @@ final class KizunaSyncClientAttachmentTests: XCTestCase {
         )
       )
     } catch KizunaSyncError.engine(let code, let message)
-      where code == "CONFIG_INVALID" && message.contains("remote is required") {
+      where kizunasyncTestRemote != nil && code == "CONFIG_INVALID" && message.contains("remote is required") {
       throw XCTSkip("packaging build requires a remote")
     }
     try await client.setBucket(["user_id": kizunasyncTestOwner])

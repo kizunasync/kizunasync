@@ -105,7 +105,9 @@ export async function uploadResumably(options: TTusUploadOptions): Promise<TTusU
 
 ## Notes
 
-The offset probe runs before any bytes move when `resumeUrl` is set, so an upload that was interrupted mid-chunk resumes from the confirmed offset rather than restarting. Every chunk after the first is exactly `TUS_CHUNK_SIZE` except the last, which carries the remainder.
+When you supply `resumeUrl`, the client checks the server's offset and upload length before sending bytes. It starts a new session if the metadata identifies a different bucket or path. An overwrite also starts fresh if the server omits the destination. Only reuse a session for the same source bytes. Matching lengths alone cannot prove the contents match.
+
+Set `upsert` to `true` only when you intend to replace the object at that key. Supabase checks the header on the first request and on each chunk, including after a resume. Kizuna's attachment queue opts in so it can retry the same upload after a lost response. A new attachment gets a fresh key. The client rejects offsets beyond the bytes it sent.
 
 This client is pure `fetch`, with no `tus-js-client` dependency, so the same code path runs on the web, on Node, and on [React Native](https://reactnative.dev).
 

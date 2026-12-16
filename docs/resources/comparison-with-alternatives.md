@@ -42,7 +42,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 - Electric's sync service runs next to Postgres, on Electric Cloud or on infrastructure you deploy, and caches shape logs on its host disk. Kizuna's protocol runs as SQL inside your project, so nothing runs next to Supabase ([Architecture](./architecture.md#the-server-data-path)).
 - Electric covers the read path only. Kizuna carries writes too, through a durable outbox on the device, a push RPC in your project, and a typed verdict for each mutation ([Offline writes](../sync/offline-writes.md)).
 - Electric authorizes reads in an HTTP proxy or with a shape-scoped token from a gatekeeper you build. Kizuna forwards the user's Supabase session on every pull and push, and your RLS policies decide what each request may read and write ([Server-side validation](../sync/server-side-validation.md#security-boundary)).
-- Electric's usual client holds shape rows in memory, its documented clients are TypeScript and Elixir, and its Postgres Sync docs describe no file sync. Kizuna keeps synced tables in local SQLite, runs the same Rust engine behind its [Swift and Kotlin](../getting-started/native-clients.md) clients, and queues [attachments](../attachments/media-and-attachments.md) through Supabase Storage.
+- Electric's usual client holds shape rows in memory, its documented clients are TypeScript and Elixir, and its Postgres Sync docs describe no file sync. Kizuna stores synced rows as JSON in a local Turso database, runs the same Rust engine behind its [Swift and Kotlin](../getting-started/native-clients.md) clients, and queues [attachments](../attachments/media-and-attachments.md) through Supabase Storage.
 
 ### Choose Electric when
 
@@ -74,7 +74,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 ### How Kizuna differs
 
-- Legend-State persists observables through a key-value plugin (localStorage, IndexedDB, MMKV, AsyncStorage, or the Expo SQLite key-value store), and its `select` and `eq` calls build the remote supabase-js request. Kizuna keeps synced tables in local SQLite and runs `kizunasync.from('todos').select().eq(...)` against that local copy ([Supported query operators](../reference/query-operators.md)).
+- Legend-State persists observables through a key-value plugin (localStorage, IndexedDB, MMKV, AsyncStorage, or the Expo SQLite key-value store), and its `select` and `eq` calls build the remote supabase-js request. Kizuna stores synced rows as JSON in a local Turso database and runs `kizunasync.from('todos').select().eq(...)` against that local copy ([Supported query operators](../reference/query-operators.md)).
 - The Supabase plugin cannot list rows deleted in Supabase, so Legend-State asks for a soft-delete column, and its docs describe no retention window for deletes. Kizuna records hard deletes as tombstones, keeps them 30 days by default, and rebuilds the local copy of a device whose cursor is older ([Conflict resolution](../sync/conflict-resolution.md#deletes)).
 - Legend-State retries an update whose function throws an error, and its docs describe no per-write applied or rejected result. Each Kizuna mutation gets a typed verdict; a rejected write is reverted locally and kept in the rejection journal ([Offline writes](../sync/offline-writes.md#3-handle-a-rejection)).
 - `updatePartial` sends only the changed fields, and the docs describe no merge of concurrent edits and no server-side increment. Kizuna keeps concurrent edits to different columns and applies `increment`, `arrayUnion`, and `arrayRemove` on the server ([Collaborative fields](../sync/collaborative-fields.md)).
@@ -126,7 +126,7 @@ You want a local database for React Native with observable queries, and you alre
 
 - Kizuna syncs the rows of your existing Postgres tables in place. The TinyBase Supabase persister stores the whole store as one JSON row, so your RLS policies see one row rather than each record ([Architecture](./architecture.md#the-server-data-path)).
 - A MergeableStore merge is decided on the client by clock order, and the docs describe no per-write result from a server. Kizuna applies each write on the server and returns a typed verdict, with a named reason such as `RLS_DENIED`, `PRECONDITION`, `CONSTRAINT`, or `DELETE_WINS` when it refuses one ([Server-side validation](../sync/server-side-validation.md#typed-rejections)).
-- A TinyBase store lives in memory, syncs as a whole, and runs in JavaScript and TypeScript only. Kizuna keeps synced tables in SQLite, pulls each table by its bucket, and has Swift and Kotlin clients ([Sync rules & buckets](../sync/sync-rules-and-buckets.md), [Swift and Kotlin](../getting-started/native-clients.md)).
+- A TinyBase store lives in memory, syncs as a whole, and runs in JavaScript and TypeScript only. Kizuna stores synced rows in Turso, pulls each table by its bucket, and has Swift and Kotlin clients ([Sync rules & buckets](../sync/sync-rules-and-buckets.md), [Swift and Kotlin](../getting-started/native-clients.md)).
 
 ### Choose TinyBase when
 

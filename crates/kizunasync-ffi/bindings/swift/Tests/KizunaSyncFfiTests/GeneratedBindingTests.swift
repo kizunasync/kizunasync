@@ -8,6 +8,14 @@ import XCTest
 /// Exercises the **generated** UniFFI surface (`Generated/kizunasync_ffi.swift`)
 /// linked against the cargo-built `libkizunasync_ffi`.
 final class GeneratedBindingTests: XCTestCase {
+  private var itemConfig: String {
+    GeneratedEngineAdapter.configuration([
+      "client_id": "swift-uniffi",
+      "schema_version": 1,
+      "tables": ["items": ["bucket_column": "user_id", "bucket_params": ["user_id": "u1"]]],
+    ])
+  }
+
   func testSharedScenariosRunOnGeneratedBinding() throws {
     let file = try KizunaSyncScenarios.loadFromRepo()
     try KizunaSyncScenarios.validateStructure(file)
@@ -22,7 +30,7 @@ final class GeneratedBindingTests: XCTestCase {
           clientId: "swift-uniffi-scenario"
         )
       } catch {
-        guard Self.needsOfflineScriptedRemote(error) else { throw error }
+        guard kizunasyncTestRemote != nil, Self.needsOfflineScriptedRemote(error) else { throw error }
         skipped.append(scenario.id)
       }
     }
@@ -50,13 +58,7 @@ final class GeneratedBindingTests: XCTestCase {
 
   func testCreateApplyQueryThroughGeneratedEngine() throws {
     let engine = KizunaSyncFfi.KizunaSyncEngine()
-    try engine.create(
-      configJson: """
-      {"client_id":"swift-uniffi","schema_version":1,\
-      "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},\
-      "remote":{"url":"https://127.0.0.1:1","publishable_key":"pub-xxx"}}
-      """
-    )
+    try engine.create(configJson: itemConfig)
     try engine.apply(
       mutationJson: """
       {"table":"items","pk":"p1","op":"insert","mutation_id":"m1",\
@@ -91,13 +93,7 @@ final class GeneratedBindingTests: XCTestCase {
 
   func testApplyWithInvalidJsonThrowsTypedError() throws {
     let engine = KizunaSyncFfi.KizunaSyncEngine()
-    try engine.create(
-      configJson: """
-      {"client_id":"swift-uniffi","schema_version":1,\
-      "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},\
-      "remote":{"url":"https://127.0.0.1:1","publishable_key":"pub-xxx"}}
-      """
-    )
+    try engine.create(configJson: itemConfig)
     XCTAssertThrowsError(try engine.apply(mutationJson: "[[not-a-mutation")) { error in
       guard case KizunaSyncFfiError.Engine(_, _) = error else {
         XCTFail("expected KizunaSyncFfiError.Engine, got \(error)")
@@ -122,13 +118,7 @@ final class GeneratedBindingTests: XCTestCase {
 
   func testQueryWithoutTableThrowsTypedError() throws {
     let engine = KizunaSyncFfi.KizunaSyncEngine()
-    try engine.create(
-      configJson: """
-      {"client_id":"swift-uniffi","schema_version":1,\
-      "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},\
-      "remote":{"url":"https://127.0.0.1:1","publishable_key":"pub-xxx"}}
-      """
-    )
+    try engine.create(configJson: itemConfig)
     XCTAssertThrowsError(try engine.query(reqJson: #"{"plan":{}}"#)) { error in
       guard case KizunaSyncFfiError.Engine(_, _) = error else {
         XCTFail("expected KizunaSyncFfiError.Engine, got \(error)")

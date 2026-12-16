@@ -1,5 +1,5 @@
 # cargo-deny: supply-chain gate for the Cargo workspace.
-# Run with `bun run cargo:deny` (or `cargo deny check`).
+# Run with `bun run cargo:deny` for the version-scoped checks.
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -9,10 +9,9 @@ all-features = true
 feature-depth = 1
 
 [advisories]
-# RustSec advisories are a hard failure. cargo-deny's default also errors on
-# any unmaintained advisory (no `unmaintained` key below means that default
-# applies): an unmaintained crate stops the gate exactly like a RustSec ID.
+# The default differs between cargo-deny releases. Check transitive crates too.
 version = 2
+unmaintained = "all"
 yanked = "deny"
 ignore = []
 

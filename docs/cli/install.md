@@ -14,7 +14,7 @@ Preview what [`kizunasync init`](./cli.md#kizunasync-init) would write, then pro
 
 ## Before you begin
 
-- A Supabase application project to install into. The local-file path needs a `supabase/config.toml`, so run [`supabase init`](https://supabase.com/docs/reference/cli/supabase-init) and [`supabase link`](https://supabase.com/docs/reference/cli/supabase-link) first. Supabase covers both in [Local development](https://supabase.com/docs/guides/local-development#cli), and Kizuna adds no project of its own on top.
+- Use your existing [Supabase project configuration](https://supabase.com/docs/guides/local-development/cli/config-formats). Kizuna reads `supabase/config.jsonc`, `supabase/config.json` and legacy `supabase/config.toml`. A JSON or JSONC file takes precedence over TOML. If both JSON files exist, resolve the conflict before running Kizuna. For a new project, run [`supabase init`](https://supabase.com/docs/reference/cli/supabase-init). To push migrations to a hosted project, confirm the target with [`supabase link`](https://supabase.com/docs/reference/cli/supabase-link).
 - [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies on the tables you want `init` to propose. Kizuna reads them to guess an owner column, never to write or change a policy. A flag-only or `--local-only` run cannot read them, so you edit those table entries by hand afterwards.
 - Run every command from the application project, or pass `--workdir <path>`, which [Project root](./cli.md#project-root) explains.
 
@@ -82,7 +82,7 @@ bunx kizunasync init --yes --db-url "$KSYNC_DB_URL"
 ```
 :::
 
-This writes timestamped migrations, one of which upserts your synced tables into `kizunasync._config`. It patches [`[api].schemas`](https://supabase.com/docs/guides/local-development/cli/config#api.schemas) in `supabase/config.toml` and runs [`supabase db push`](https://supabase.com/docs/reference/cli/supabase-db-push). To write the files without connecting or applying, run `init --local-only --yes` instead.
+This writes timestamped migrations, one of which upserts your synced tables into `kizunasync._config`. It patches [`api.schemas`](https://supabase.com/docs/guides/local-development/cli/config#api.schemas) in the active Supabase config and runs [`supabase db push`](https://supabase.com/docs/reference/cli/supabase-db-push). To write the files without connecting or applying, run `init --local-only --yes` instead.
 
 You should now see the new migrations in `supabase/migrations/` and `kizunasync` in the `[api].schemas` list. [What Kizuna installs](./whats-installed.md) is the inventory those migrations create.
 

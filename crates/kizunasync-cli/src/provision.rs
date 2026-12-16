@@ -23,6 +23,7 @@ use md5::{Digest, Md5};
 
 use crate::applier::Applier;
 use crate::constants::{INTERNAL_PROVISIONS, SCHEMA};
+use crate::db::escape_literal;
 use crate::error::{Error, Result};
 use crate::pack::PackFile;
 use crate::row::{Row, require_bool, require_number, require_string};
@@ -469,7 +470,7 @@ pub fn render_ledger_guard(plan: &Plan) -> String {
 /// and a `$`, which could close the dollar quoting around it, is spelled
 /// `chr(36)` outside the literal.
 fn sql_text(value: &str) -> String {
-    let quoted = format!("'{}'", escape_literal(value));
+    let quoted = crate::config_sql::sql_string(value);
     if !value.contains('$') {
         return quoted;
     }
@@ -497,10 +498,6 @@ pub fn reconcile_pack(plan: &Plan, applier: &dyn Applier) -> Result<()> {
 
             Error::Sql { sqlstate, text }
         })
-}
-
-fn escape_literal(value: &str) -> String {
-    value.replace('\'', "''")
 }
 
 /// A fresh install as one script: the provisioning lock and a check that the

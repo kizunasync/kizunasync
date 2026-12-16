@@ -63,7 +63,7 @@ class KizunaSyncClientAttachmentTest {
             )
         } catch (error: KizunaSyncError.Engine) {
             assumeFalse(
-                error.code == "CONFIG_INVALID" && error.detail.contains("remote is required"),
+                KSYNC_TEST_REMOTE != null && error.code == "CONFIG_INVALID" && error.detail.contains("remote is required"),
                 "packaged build requires a remote",
             )
             throw error

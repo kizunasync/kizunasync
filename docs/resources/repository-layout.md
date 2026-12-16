@@ -10,7 +10,7 @@ audience: app-developer
 
 The monorepo has three product layers: the Rust kernel, the language bridges, and the app clients. [Architecture](./architecture.md) covers what those layers do while an application runs.
 
-Every workspace is version `0.2.6-alpha.3`. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
+The client packages and examples use `0.3.0-alpha.1`. The two private Cargo task adapters keep `0.0.0` because they only run workspace commands. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
 
 ## Three layers
 
@@ -51,7 +51,7 @@ flowchart TB
   Select -->|"nothing loadable"| Fail["ENGINE_UNAVAILABLE on the first engine call"]
 ```
 
-The kernel owns the local [SQLite](https://grokipedia.com/page/SQLite) store through `rusqlite` on every runtime. Swift and Kotlin are generated UniFFI packages. In those packages `rusqlite` and HTTP run in Rust behind `database_path` and the `http` feature, and the host keeps the [JWT](https://grokipedia.com/page/JSON_Web_Token) and the typed app client. On the JavaScript N-API path the same `rusqlite` store opens inside the compiled addon. HTTP is the exception there, because Rust calls back into the host remote so supabase-js can attach the session. The JavaScript locator reports `databasePath` so the kernel opens the same file the app named. [Drivers and the TCK](../reference/drivers-and-tck.md#port-model) documents what an implementation of each port owes the engine.
+The kernel owns the local [SQLite](https://grokipedia.com/page/SQLite) store through `kizunasync-db` (Turso) on every runtime. Swift and Kotlin are generated UniFFI packages. In those packages `kizunasync-db` (Turso) and HTTP run in Rust behind `database_path` and the `http` feature, and the host keeps the [JWT](https://grokipedia.com/page/JSON_Web_Token) and the typed app client. On the JavaScript N-API path the same `kizunasync-db` (Turso) store opens inside the compiled addon. HTTP is the exception there, because Rust calls back into the host remote so supabase-js can attach the session. The JavaScript locator reports `databasePath` so the kernel opens the same file the app named. [Drivers and the TCK](../reference/drivers-and-tck.md#port-model) documents what an implementation of each port owes the engine.
 
 One kernel answers every app client, and the native clients are peers of the JavaScript one rather than descendants of it. The browser is no exception: `kizunasync-wasm` compiles the kernel to [WebAssembly](https://grokipedia.com/page/WebAssembly) and `kizunasync/web` runs it in a dedicated worker, which is what Vite apps and Expo web both open.
 
@@ -69,7 +69,7 @@ packages/kizunasync     the published npm package: CLI shim, SQL pack copy, one 
 packages/supabase       RPC remote, Storage/TUS transfer, Realtime wakeup
 packages/supabase-pack  installable SQL pack plus local fixtures
 packages/web            worker driver over kizunasync-wasm, OPFS file store, connectivity
-packages/expo           Expo SQLite and op-sqlite drivers, file store, connectivity
+packages/expo           Expo module for Turso, op-sqlite adapter, file store, connectivity
 packages/rn-uniffi      React Native Turbo Module loader for UniFFI
 packages/protocol       wire schemas, decisions, corpus, TypeScript oracle
 packages/react          React provider and hooks

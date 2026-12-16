@@ -13,6 +13,10 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { byOwner, defineConfig } from '../config/config'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon, type INapiAddon, type INapiEngine } from './napi-loader'
@@ -281,6 +285,76 @@ describe('reset and seedCheckpoint wait for both lanes', () => {
     { name: 'seedCheckpoint', method: 'seed_checkpoint', run: (engine) => engine.seedCheckpoint('7') },
   ]
 
+  test('reset reserves both lanes immediately even when the client has attachment ports', async () => {
+    const fake = laneAddon(['reset'])
+    const engine = engineOver(fake.addon, ownerConfig(), {
+      fileStore: {} as unknown as IFileStore,
+      transfer: {} as unknown as ITransfer,
+    })
+    const reset = engine.reset()
+    const write = engine.apply(INSERT)
+    const push = engine.pushOnce()
+
+    await settle()
+    expect(fake.reached()).toEqual(['attachment_recover', 'reset'])
+    fake.release('reset')
+    await within(Promise.all([reset, write, push]))
+    expect(fake.reached()).toEqual(['attachment_recover', 'reset', 'apply', 'push_once'])
+  })
+
+  const importFixture = (held: string) => {
+    const owner = '00000000-0000-4000-8000-000000000004'
+    const config: TEngineConfig = {
+      tables: { todos: { bucketColumn: 'owner_id', attachments: { photo: { storageBucket: 'photos', ownerColumn: 'owner_id' } } } },
+      schemaVersion: 1,
+    }
+    const fake = laneAddon([held], ({ method }) => method === 'read'
+      ? JSON.stringify({ ok: true, value: { columns: { owner_id: owner } } }) : null)
+    const deps = {
+      fileStore: {
+        importFromUri: async () => ({ path: 'sandbox/x', sha256: 'a'.repeat(64), size: 1, contentType: 'image/png' }),
+        toUri: async () => 'local',
+      } as unknown as IFileStore,
+      transfer: {} as unknown as ITransfer,
+    }
+
+    return { fake, owner, open: () => engineOver(fake.addon, config, deps) }
+  }
+
+  test('an import already holding a file completes before reset without queuing its write behind the wipe', async () => {
+    const { fake, owner, open } = importFixture('attachment_put')
+    const engine = open()
+    const pick = engine.attachments?.fromFile({ table: 'todos', column: 'photo', pk: owner, uri: 'source' })
+
+    await settle()
+    expect(fake.reached().at(-1)).toBe('attachment_put')
+    const reset = engine.reset()
+    const after = engine.apply(INSERT)
+
+    fake.release('attachment_put')
+    await within(Promise.all([pick, reset, after]))
+    expect(fake.reached().slice(-4)).toEqual(['attachment_put', 'apply', 'reset', 'apply'])
+  })
+
+  test('a pick queued behind a slow read reserves its turn before another tab can wipe the replica', async () => {
+    const { fake, owner, open } = importFixture('query')
+    const first = open()
+    const second = open()
+    const read = first.query('todos', EMPTY_QUERY_PLAN)
+
+    await settle()
+    const pick = first.attachments?.fromFile({ table: 'todos', column: 'photo', pk: owner, uri: 'source' })
+    const reset = second.reset()
+
+    await settle()
+    const wipedEarly = fake.reached().includes('reset')
+
+    fake.release('query')
+    await within(Promise.all([read, pick, reset]))
+    expect(wipedEarly).toBe(false)
+    expect(fake.reached().slice(-3)).toEqual(['attachment_put', 'apply', 'reset'])
+  })
+
   test.each(barriers)('$name waits for both lanes, and every later call waits for it', async ({ method, run }) => {
     const fake = laneAddon(['sync', 'apply', method])
     const engine = engineOver(fake.addon)
@@ -391,7 +465,8 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
     }
   })
 
-  test('a write and a query each answer in under 50 ms while the pull is held', async () => {
+  const holdPull = (databasePath: string) => {
+    const pushed: string[] = []
     let signalEntered: () => void = () => undefined
     let release: () => void = () => undefined
     const entered = new Promise<void>((resolve) => {
@@ -407,18 +482,30 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
 
         return EMPTY_PULL
       },
-      push: async (request) => ({
-        verdicts: request.batch.mutations.map((mutation) => ({
-          mutation_id: mutation.mutation_id,
-          verdict: EVerdictKind.applied,
-        })),
-      }),
+      push: async (request) => {
+        pushed.push(...request.batch.mutations.map((mutation) => mutation.pk))
+
+        return {
+          verdicts: request.batch.mutations.map((mutation) => ({
+            mutation_id: mutation.mutation_id,
+            verdict: EVerdictKind.applied,
+          })),
+        }
+      },
     }
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, appConfig, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync({ databasePath }, remote, appConfig, { pollIntervalMs: 0 })
 
     open.push(kizunasync)
     kizunasync.setBucket({ user_id: 'u1' })
     const syncing = kizunasync.sync()
+
+    return { kizunasync, entered, release, syncing, pushed }
+  }
+
+  test('a write and a query each answer in under 50 ms while the pull is held', async () => {
+    // A file on tmpfs exercises the WAL without timing a shared runner's physical disk.
+    const directory = process.platform === 'linux' && existsSync('/dev/shm') ? '/dev/shm' : tmpdir()
+    const { kizunasync, entered, release, syncing } = holdPull(join(directory, `kizunasync-latency-${randomUUID()}.sqlite`))
 
     try {
       await within(entered)
@@ -438,5 +525,25 @@ describe.skipIf(addon === null)('createKizunaSync answers local calls while a sy
       release()
     }
     await within(syncing)
+  })
+
+  test('a disk-backed edit stays readable and queued until the held pull finishes', async () => {
+    const { kizunasync, entered, release, syncing, pushed } = holdPull(createTempDatabase().path)
+
+    try {
+      await entered
+      await kizunasync.from('items').insert({ id: 'p1', title: 'works on a plane', user_id: 'u1' })
+      const { data } = await kizunasync.from('items').select()
+
+      expect(data).toMatchObject([{ id: 'p1', title: 'works on a plane' }])
+      expect(await kizunasync.getOutboxDepth()).toBe(1)
+      expect(pushed).toEqual([])
+    } finally {
+      release()
+    }
+    await syncing
+    await kizunasync.pushOnce()
+    expect(pushed).toEqual(['p1'])
+    expect(await kizunasync.getOutboxDepth()).toBe(0)
   })
 })

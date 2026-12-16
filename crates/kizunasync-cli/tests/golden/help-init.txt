@@ -19,7 +19,7 @@ Options:
           Write migrations but do not apply
 
       --workdir <PATH>
-          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
 
       --schema <SCHEMA>
           Schema the synced tables live in (the pack supports public only)

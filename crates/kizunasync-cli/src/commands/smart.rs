@@ -346,7 +346,7 @@ pub fn open_panel(
             })
         }
         (ExposureTarget::ManagementApi(_), None)
-        | (ExposureTarget::ConfigToml | ExposureTarget::ByHand, _) => None,
+        | (ExposureTarget::ConfigFile | ExposureTarget::ByHand, _) => None,
     };
 
     Ok(Opened {

@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::api_schemas::{PatchOutcome, patch_api_schemas, schemas_key_line};
+use crate::api_schemas::{PatchOutcome, patch_file, schemas_key_line};
 use crate::commands::history_gate::push_written;
 use crate::commands::{FAILURE, OK};
 use crate::config::KizunaSyncConfig;
@@ -19,6 +19,7 @@ use crate::pack::{self};
 use crate::provision::{
     LedgerRow, hash_pack_file, render_pack_file_ledger_sql, render_pack_file_ledger_upsert_sql,
 };
+use crate::supabase_config::{filename, is_json, parse_file, schemas_key};
 use crate::ui::Ui;
 use crate::verify::{Expectation, describe_gaps};
 use crate::workdir::ProjectPaths;
@@ -26,22 +27,25 @@ use crate::workdir::ProjectPaths;
 use super::{Decided, DirectConnection, InitPorts};
 
 const API_SCHEMAS_ABSENT: &str = concat!(
-    "  supabase/config.toml not found, nothing to patch. Run `supabase init`, then add\n",
-    "    schemas = [\"public\", \"graphql_public\", \"kizunasync\"]\n",
-    "  under [api] and run `supabase config push` to carry it to your hosted project.\n",
+    "  No Supabase config found. Run `supabase init` and add \"kizunasync\" to api.schemas.\n",
+    "  For JSON or JSONC, the default list becomes \"schemas\": [\"public\", \"graphql_public\", \"kizunasync\"].\n",
+    "  For TOML, use schemas = [\"public\", \"graphql_public\", \"kizunasync\"] under [api].\n",
+    "  Review the change before you run `supabase config push` on a hosted project.\n",
     "  Without it PostgREST answers every kizunasync RPC with PGRST106."
 );
 
 /// The file is left untouched, so the line names the parse error to fix first.
-fn api_schemas_unparseable(body: &str) -> String {
-    let cause = crate::supabase_config::parse(body)
+fn api_schemas_unparseable(path: &Path, body: &str) -> String {
+    let file = filename(path);
+    let key = schemas_key(path);
+    let cause = parse_file(path, body)
         .err()
         .map_or_else(String::new, |cause| format!(" ({cause})"));
 
     format!(
-        "  supabase/config.toml does not parse{cause}: left untouched. Fix it, add\n\
+        "  {file} does not parse{cause}: left untouched. Fix it, add\n\
          \x20   \"{SCHEMA}\"\n\
-         \x20 to [api].schemas, then run `supabase config push`."
+         \x20 to {key}, then run `supabase config push`."
     )
 }
 
@@ -188,7 +192,7 @@ pub(crate) fn prepare_emit(
 }
 
 fn plan_api_schemas(paths: &ProjectPaths) -> ApiSchemasPlan {
-    let path = paths.config_toml.clone();
+    let path = paths.config_file.clone();
     if !path.is_file() {
         return ApiSchemasPlan::Absent;
     }
@@ -197,7 +201,7 @@ fn plan_api_schemas(paths: &ProjectPaths) -> ApiSchemasPlan {
         return ApiSchemasPlan::Absent;
     };
 
-    let schemas_patch = patch_api_schemas(&body);
+    let schemas_patch = patch_file(&path, &body);
 
     ApiSchemasPlan::Present {
         path,
@@ -207,24 +211,35 @@ fn plan_api_schemas(paths: &ProjectPaths) -> ApiSchemasPlan {
 }
 
 fn describe_api_schemas(plan: &ApiSchemasPlan) -> String {
-    match plan {
-        ApiSchemasPlan::Absent => API_SCHEMAS_ABSENT.to_owned(),
-        ApiSchemasPlan::Present { outcome, body, .. } => match outcome {
-            PatchOutcome::AlreadyPresent => {
-                format!("    = supabase/config.toml: [api].schemas already exposes {SCHEMA}")
-            }
-            PatchOutcome::Inserted => {
-                format!("    ~ supabase/config.toml: would add \"{SCHEMA}\" to [api].schemas")
-            }
-            PatchOutcome::AddedKey => format!(
-                "    ~ supabase/config.toml: would add {} under [api]",
-                schemas_key_line()
-            ),
-            PatchOutcome::AddedSection => {
-                format!("    ~ supabase/config.toml: would add an [api] section exposing {SCHEMA}")
-            }
-            PatchOutcome::Unparseable => api_schemas_unparseable(body),
-        },
+    let ApiSchemasPlan::Present {
+        path,
+        outcome,
+        body,
+    } = plan
+    else {
+        return API_SCHEMAS_ABSENT.to_owned();
+    };
+    let file = filename(path);
+    let key = schemas_key(path);
+    match outcome {
+        PatchOutcome::AlreadyPresent => format!("    = {file}: {key} already exposes {SCHEMA}"),
+        PatchOutcome::Inserted => format!("    ~ {file}: would add \"{SCHEMA}\" to {key}"),
+        PatchOutcome::AddedKey if is_json(path) => format!(
+            "    ~ {file}: would set {key} to {}",
+            serde_json::json!(crate::api_schemas::DEFAULT_API_SCHEMAS)
+        ),
+        PatchOutcome::AddedKey => {
+            format!("    ~ {file}: would add {} under [api]", schemas_key_line())
+        }
+        PatchOutcome::AddedSection => {
+            let section = if is_json(path) {
+                "api object"
+            } else {
+                "[api] section"
+            };
+            format!("    ~ {file}: would add an {section} exposing {SCHEMA}")
+        }
+        PatchOutcome::Unparseable => api_schemas_unparseable(path, body),
     }
 }
 
@@ -471,29 +486,29 @@ fn write_config_migration(emit: &EmitContext, ui: &mut Ui) -> Option<i32> {
 }
 
 fn apply_api_schemas(plan: &ApiSchemasPlan, ui: &mut Ui) {
-    match plan {
-        ApiSchemasPlan::Absent => ui.log(API_SCHEMAS_ABSENT),
-        ApiSchemasPlan::Present {
-            path,
-            outcome,
-            body,
-        } => match outcome {
-            PatchOutcome::Unparseable => ui.log(&api_schemas_unparseable(body)),
-            PatchOutcome::AlreadyPresent => {
-                ui.log(&format!(
-                    "  supabase/config.toml already exposes {SCHEMA}: left untouched"
-                ));
+    let ApiSchemasPlan::Present {
+        path,
+        outcome,
+        body,
+    } = plan
+    else {
+        ui.log(API_SCHEMAS_ABSENT);
+        return;
+    };
+    let file = filename(path);
+    let key = schemas_key(path);
+    match outcome {
+        PatchOutcome::Unparseable => ui.log(&api_schemas_unparseable(path, body)),
+        PatchOutcome::AlreadyPresent => {
+            ui.log(&format!(
+                "  {file} already exposes {SCHEMA}: left untouched"
+            ));
+        }
+        PatchOutcome::Inserted | PatchOutcome::AddedKey | PatchOutcome::AddedSection => {
+            match std::fs::write(path, body) {
+                Ok(()) => ui.log(&format!("  patched {file} ({key} += \"{SCHEMA}\")")),
+                Err(cause) => ui.warn(&format!("  could not patch {file}: {cause}")),
             }
-            PatchOutcome::Inserted | PatchOutcome::AddedKey | PatchOutcome::AddedSection => {
-                match std::fs::write(path, body) {
-                    Ok(()) => ui.log(&format!(
-                        "  patched supabase/config.toml ([api].schemas += \"{SCHEMA}\")"
-                    )),
-                    Err(cause) => {
-                        ui.warn(&format!("  could not patch supabase/config.toml: {cause}"));
-                    }
-                }
-            }
-        },
+        }
     }
 }

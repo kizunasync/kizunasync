@@ -21,21 +21,21 @@ The sections below each cover one failure. [The browser store and the leader-tab
 
 ## Local web database will not open
 
-One tab wins an exclusive [Web Lock](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) named after the database. That tab starts a worker and compiles the Rust core to [WebAssembly](https://grokipedia.com/page/WebAssembly). It then installs the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool, or the relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) store where that pool is unavailable. [`createWebWorkerDriver`](../reference/javascript/create-web-worker-driver.md) therefore opens nothing on the page itself. Every other tab becomes a follower and sends its calls to the leading tab over a `BroadcastChannel`. Two tabs therefore never contend for the same access handles.
+One tab wins an exclusive [Web Lock](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) for the database. That tab starts a worker which runs the Rust engine as WebAssembly. Turso uses synchronous OPFS handles or persists the database in IndexedDB. Other tabs send their calls to the leading tab over a `BroadcastChannel`. The [browser driver](../reference/javascript/create-web-worker-driver.md) describes storage selection and recovery.
 
-Three failures reach the page from there, under three different codes. When the engine itself refuses an open, it answers with its own failure envelope, and the driver hands the page the code that envelope carries.
+Four error codes help distinguish access, integrity and transport failures. When the engine itself refuses an open, it answers with its own failure envelope, and the driver hands the page the code that envelope carries.
 
-The one you are most likely to meet is a held store, which a reload race produces. The departing page still holds its access handles when the next one asks for them. The worker retries that pool ten times over about 1.8 seconds. It then reports `STORE_BUSY` with `retryable` set to true, naming the database: `OPFS store for "your-db.db" is held by another browser context`.
+A reload can start a new worker while the previous page still holds the database. The worker makes ten attempts over about 1.8 seconds and then reports `STORE_BUSY`.
 
-Close the other tab, or let the reload settle and try again. The context holding the pool releases it.
+Close the other tab or wait for the previous page to release its handles, then try again.
 
-It does not fall back to IndexedDB there, deliberately, because swapping a durable store for an empty one would look like a healthy client that had lost every local row.
+Kizuna keeps the original backend so that a busy database never appears empty.
 
-A worker that cannot install either store reports `STORE_UNAVAILABLE` with both errors in one message, which is what a browser without `navigator.storage.getDirectory` and without `IndexedDB` produces. That one is not retryable: the same open in the same browser refuses again.
+A worker that cannot reopen the recorded backend or validate an import record reports `STORE_UNAVAILABLE`. A failed `PRAGMA integrity_check` during schema initialization reports `STORE`. Check the database name, origin, permissions and [recovery instructions](./turso-migration.md#existing-browser-databases) before retrying.
 
-Safari Private Browsing refuses the OPFS directory itself, so there the worker opens a private in-memory store with `durability: 'none'` instead of failing, and its writes last only as long as the tab.
+If Safari Private Browsing refuses the OPFS directory with `UnknownError`, a new store can run in memory. Check `driver.durability`. A value of `'none'` means writes disappear when the tab closes. To reopen a committed Turso store, pass `existingReplica` when you create the driver. Omit that option when you first import a legacy SQLite database.
 
-`ENGINE_UNAVAILABLE` is the third code, and it means the transport had no engine to give rather than a store it could not open: a worker that died under the leading tab, or a follower whose leader tab went away before answering. The dead worker fails that tab's calls and the database moves to another tab; the failed tab keeps reporting the real reason rather than quietly reconnecting through its neighbor.
+`ENGINE_UNAVAILABLE` means the transport had no engine to give rather than a store it could not open: a worker that died under the leading tab, or a follower whose leader tab went away before answering. The dead worker fails that tab's calls and the database moves to another tab; the failed tab keeps reporting the real reason rather than quietly reconnecting through its neighbor.
 
 Build one client per app context. [Create the app client](../getting-started/vite.md#3-create-the-app-client) builds it once, at module scope in `src/kizunasync.ts`, and every other file imports that one value, so a page never holds two clients on the same database:
 
@@ -57,7 +57,7 @@ Creating the client opens nothing. The tab joins the election and the worker sta
 
 Call [`kizunasync.dispose()`](../reference/javascript/initializing.md) during an intentional teardown: it stops the scheduler, closes the engine, and terminates the worker. The driver itself has no `close()`.
 
-The driver advertises the `multiTab` capability that [Drivers and the TCK](../reference/drivers-and-tck.md#port-model) defines. The repository's [Bun](https://bun.sh) tests cover the transport protocol against a scripted worker. They also cover the leader election and the handover to a follower tab. The [Playwright](https://playwright.dev) suite in `packages/web/conformance` runs the real browser round trip. Treat crash durability as unverified for the browsers you ship to. The OPFS pool reports `full` durability and the IndexedDB fallback reports `relaxed`. No test here kills a browser process and resumes it, so neither claim carries that evidence. Clearing site storage destroys local state, so keep it as a last recovery step that the person using the app has approved.
+The [browser driver](../reference/javascript/create-web-worker-driver.md) coordinates tabs through Web Locks. The repository's [Bun](https://bun.sh) tests cover the transport protocol against a scripted worker. They also cover the leader election and the handover to a follower tab. The [Playwright](https://playwright.dev) suite in `packages/web/conformance` runs the real browser round trip. Treat crash durability as unverified for the browsers you ship to. OPFS reports `full` durability and the IndexedDB fallback reports `relaxed`. No test here kills a browser process and resumes it, so neither claim carries that evidence. Clearing site storage destroys local state, so keep it as a last recovery step that the person using the app has approved.
 
 You should now see one client per app context, with no open-failure line in the console.
 
@@ -272,7 +272,7 @@ bunx supabase status
 ```
 :::
 
-On a physical device, `127.0.0.1` is the device itself. Set the URL in your app's `.env.local` to the Project URL that `supabase status` prints, with `127.0.0.1` replaced by the development machine's reachable LAN address, and keep the device on a network that allows peer traffic. The port is `54321` unless your `supabase/config.toml` sets another one:
+On a physical device, `127.0.0.1` is the device itself. Set the URL in your app's `.env.local` to the Project URL that `supabase status` prints, with `127.0.0.1` replaced by the development machine's reachable LAN address, and keep the device on a network that allows peer traffic. The port is `54321` unless your Supabase config sets another one:
 
 ```bash
 EXPO_PUBLIC_SUPABASE_URL=http://<development-machine-lan-ip>:54321

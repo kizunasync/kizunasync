@@ -70,7 +70,7 @@ bun run --filter=@kizunasync/example-todo-react dev
 
 It uses React, [`kizunasync/react`](../reference/react/introduction.md), [`createSupabaseKizunaSync`](../reference/javascript/initializing.md), and [`createWebWorkerDriver`](../reference/javascript/create-web-worker-driver.md). Its client declaration is bucketless. The demo RLS shares the board: every visitor reads every row. Writes to an anonymous-owned row come from any visitor; writes to a registered owner's row come only from that owner. The example also shows local queries, locally queued offline mutations, RLS rejection behavior, Realtime [wakeups](../resources/glossary.md#wake-up), attachments, account switching, and lab controls.
 
-The browser driver runs the Rust engine as [WebAssembly](https://grokipedia.com/page/WebAssembly) in a dedicated worker, over the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool or the relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback.
+The [browser driver](../reference/javascript/create-web-worker-driver.md) runs the Rust engine as WebAssembly in a dedicated worker. Turso stores the local copy in OPFS or IndexedDB.
 
 The suite drives `createKizunaSync` on the [N-API](https://nodejs.org/api/n-api.html) addon, so build it first:
 
@@ -106,7 +106,7 @@ bun run --filter=@kizunasync/example-todo-expo dev
 
 Use the Expo prompt to launch iOS, Android, or web. Expo web and the iOS simulator on the development machine can use `127.0.0.1`; the standard Android emulator uses `10.0.2.2` unless port forwarding is configured, and a physical device needs the development machine's reachable LAN address.
 
-The example uses [`openExpoDriver`](../reference/expo/open-expo-driver.md), `createSupabaseKizunaSync`, React hooks, and the [Supabase attachment transfer](../reference/javascript/create-supabase-transfer.md). It also uses Expo file storage, image selection, session persistence, and offline lab controls. Native session persistence uses SecureStore, and web uses AsyncStorage. Expo web runs the Rust engine as WebAssembly in the `kizunasync/web` worker. A native build reaches the same engine through the linked React Native [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction). Two things have to hold for that path. The native binary has to register that module, and the driver has to report a `databasePath`, the SQLite file the app writes through. Until both hold, the app client's first use fails with `ENGINE_UNAVAILABLE`.
+The example uses [`openExpoDriver`](../reference/expo/open-expo-driver.md), `createSupabaseKizunaSync`, React hooks and [Supabase attachment transfer](../reference/javascript/create-supabase-transfer.md). It also includes Expo file storage, image selection and offline controls. SecureStore keeps the session on devices, and AsyncStorage keeps it on the web. Expo web runs the WASM engine in the `kizunasync/web` worker. On iOS and Android, `KizunaSyncExpo` resolves the database path and calls Rust through UniFFI. If the native build lacks that module or the database directory is unavailable, the first engine call fails with `ENGINE_UNAVAILABLE`.
 
 Expo web needs no cross-origin-isolation headers: `metro.config.js` states that `kizunasync/web`'s worker persists through OPFS access handles rather than a `SharedArrayBuffer`.
 

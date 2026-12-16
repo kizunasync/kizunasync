@@ -1,9 +1,13 @@
 /// <reference types="bun" />
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, unionDependencies, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { build } from 'esbuild'
+import core from '../packages/core/package.json'
+import { getRuntimeBuildOptions } from './build-package'
+import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -159,8 +163,76 @@ describe('dependency composition', () => {
   })
 })
 
+test('the staged WASM glue must import the current storage adapter', () => {
+  const root = tempRoot('kizunasync-release-wasm-')
+  const wasm = 'dist/web/wasm/'
+  const snippet = './snippets/kizunasync-db-test/src/browser-storage.js'
+
+  for (const suffix of ['.d.ts', '_bg.wasm', '_bg.wasm.d.ts']) {
+    writeFixture(root, wasm + 'kizunasync_wasm' + suffix)
+  }
+  writeFixture(root, wasm + 'kizunasync_wasm.js', "import { openStorage } from '" + snippet + "'")
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, 'outdated')
+  expect(() => validateStagedWebAssets(root)).toThrow('browser-storage.js')
+  writeFixture(root, wasm + snippet, readFileSync(join(REPO_ROOT, 'crates/kizunasync-db/src/browser-storage.js'), 'utf8'))
+  expect(() => validateStagedWebAssets(root)).not.toThrow()
+})
+
+describe('app client autolinking', () => {
+  const stageModules = (): string => {
+    const root = tempRoot('kizunasync-release-modules-')
+
+    for (const layout of PRIVATE_LAYOUT.filter(({ dir }) => dir === 'packages/expo' || dir === 'packages/rn-uniffi')) {
+      const packed = tempRoot('kizunasync-release-module-')
+
+      packFixture(packed, layout, undefined)
+
+      if (layout.dir === 'packages/expo') {
+        writeFixture(packed, 'expo-module.config.json', readFileSync(join(REPO_ROOT, layout.dir, 'expo-module.config.json'), 'utf8'))
+      }
+      placeWorkspace(layout, packed, root)
+    }
+
+    return root
+  }
+
+  test('Expo resolves its own native module and leaves the root podspec to React Native', () => {
+    const root = stageModules()
+
+    configureStagedExpoModule(root)
+    expect(existsSync(join(root, 'RnUniffi.podspec'))).toBe(true)
+    expect(existsSync(join(root, 'KizunaSyncExpo.podspec'))).toBe(false)
+    expect(existsSync(join(root, 'expo/KizunaSyncExpo.podspec'))).toBe(true)
+    expect(JSON.parse(readFileSync(join(root, 'expo-module.config.json'), 'utf8'))).toMatchObject({
+      apple: { podspecPath: 'expo/KizunaSyncExpo.podspec', modules: ['KizunaSyncExpoModule'] },
+      android: { path: 'expo/android' },
+    })
+  })
+
+  test('a second root podspec would make the React Native CLI pick the wrong module', () => {
+    const root = stageModules()
+
+    writeFixture(root, 'KizunaSyncExpo.podspec')
+    expect(() => configureStagedExpoModule(root)).toThrow('RnUniffi.podspec')
+  })
+
+  test.each(['apple', 'android'])('an unresolved Expo %s module stops the run', (platform) => {
+    const root = stageModules()
+    const config = JSON.parse(readFileSync(join(root, 'expo-module.config.json'), 'utf8'))
+
+    if (platform === 'apple') {
+      config.apple.podspecPath = 'Missing.podspec'
+    } else {
+      config.android.path = 'missing'
+    }
+    writeFixture(root, 'expo-module.config.json', JSON.stringify(config))
+    expect(() => configureStagedExpoModule(root)).toThrow('staged Expo module')
+  })
+})
+
 describe('React Native module validation', () => {
-  const RN_MODULE = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'src/generated/NativeRnUniffi.ts', 'src/generated/cpp/kizunasync_ffi.cpp']
+  const RN_MODULE = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'android/proguard-rules.pro', 'src/generated/NativeRnUniffi.ts', 'src/generated/cpp/kizunasync_ffi.cpp']
 
   test('a staged tree with the podspec, native sources, and generated bindings passes', () => {
     const root = tempRoot('kizunasync-release-rn-')
@@ -234,6 +306,64 @@ describe('SQL pack validation', () => {
 })
 
 describe('published layout', () => {
+  test('two workspaces cannot claim the same conditional import', () => {
+    const conflict = { ...readPackageJson('packages/supabase'), imports: core.imports }
+
+    expect(() => composePublishedPackageJson({
+      version: '1.2.3',
+      publicPackage: PUBLIC_PACKAGE,
+      privatePackages: [...PRIVATE_PACKAGES, conflict],
+      files: ['dist'],
+    })).toThrow('duplicate package import #kizunasync/napi-loader')
+  })
+
+  test('a private import cannot point outside the packed files', () => {
+    const invalid = { ...readPackageJson('packages/core'), imports: { '#missing': { default: './src/missing.js' } } }
+
+    expect(() => composePublishedPackageJson({
+      version: '1.2.3',
+      publicPackage: PUBLIC_PACKAGE,
+      privatePackages: [...PRIVATE_PACKAGES, invalid],
+      files: ['dist'],
+    })).toThrow('no placement for #missing (default) in @kizunasync/core')
+  })
+
+  test('Hermes and browsers skip the Node loader while Node keeps its installed addon lookup', async () => {
+    const root = tempRoot('kizunasync-release-conditions-')
+    const pkg = composePublishedPackageJson({ version: '1.2.3', publicPackage: PUBLIC_PACKAGE, privatePackages: PRIVATE_PACKAGES, files: ['dist'] })
+
+    await build({
+      ...getRuntimeBuildOptions(core),
+      absWorkingDir: join(REPO_ROOT, 'packages/core'),
+      outdir: join(root, 'dist/core'),
+      logLevel: 'silent',
+    })
+    writeFixture(root, 'package.json', JSON.stringify(pkg))
+    validatePublishedExports(root, pkg.imports ?? {})
+    const bundle = async (conditions: string[]): Promise<string> => {
+      const result = await build({
+        absWorkingDir: root,
+        stdin: { contents: "export { createKizunaSync } from 'kizunasync'", resolveDir: root },
+        bundle: true,
+        format: 'esm',
+        platform: 'neutral',
+        conditions,
+        external: ['@noble/hashes/*'],
+        write: false,
+      })
+
+      return result.outputFiles.map((file) => file.text).join('\n')
+    }
+    const [native, web, node] = await Promise.all([bundle(['react-native']), bundle(['browser']), bundle(['node'])])
+
+    for (const client of [native, web]) {
+      expect(client).toContain('createKizunaSync')
+      expect(client).not.toMatch(/import\.meta|\.dlopen\b|KSYNC_NAPI_PATH/)
+    }
+    expect(node).toContain('createRequire(import.meta.url)')
+    expect(node).toContain('KSYNC_NAPI_PATH')
+  })
+
   test('every published exports target sits under a placement of the layout table', () => {
     const placed = PUBLISHED_LAYOUT.flatMap(({ placements }) => placements.map(({ to }) => to))
     const uncovered = exportTargets(PUBLISHED_EXPORTS)
@@ -266,5 +396,64 @@ describe('published layout', () => {
     const root = tempRoot('kizunasync-release-layout-')
 
     expect(() => validatePublishedExports(root, { './vue': { types: './dist/vue/index.d.ts', default: './dist/vue/index.js' } })).toThrow('./dist/vue/index.js')
+  })
+})
+
+describe('packed third-party notice', () => {
+  const NOTICE = 'THIRD_PARTY_NOTICES.md'
+
+  const packedPaths = (packageDir: string): string[] => {
+    const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+      cwd: packageDir,
+      encoding: 'utf8',
+    })
+    const [result] = JSON.parse(output) as Array<{ files?: Array<{ path: string }> }>
+
+    if (result?.files === undefined) {
+      throw new Error(`npm pack --dry-run produced no file list for ${packageDir}`)
+    }
+
+    return result.files.map((file) => file.path)
+  }
+
+  const stagePlatform = (): string => {
+    const root = tempRoot('kizunasync-release-notice-')
+    const binariesDir = join(root, 'binaries')
+    const triple = 'darwin-arm64'
+    const napiLibrary = 'libkizunasync_napi.dylib'
+    const cliBinary = 'kizunasync'
+
+    writeFixture(binariesDir, `${triple}/${napiLibrary}`, 'napi')
+    writeFixture(binariesDir, `${triple}/${cliBinary}`, 'cli')
+    stagePlatformPackage({
+      target: { triple, platform: 'darwin', arch: 'arm64', napiLibrary, cliBinary },
+      version: '1.2.3',
+      binariesDir,
+      outDir: root,
+    })
+
+    return join(root, '@kizunasync+darwin-arm64')
+  }
+
+  test('a staged platform tarball includes the third-party notice', () => {
+    const listing = packedPaths(stagePlatform())
+
+    expect(listing).toContain(NOTICE)
+    expect(() => validatePackedNotice(listing)).not.toThrow()
+  })
+
+  test('a packed listing that omits the third-party notice stops the run', () => {
+    const packageDir = stagePlatform()
+    const manifestPath = join(packageDir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { files: string[] }
+
+    manifest.files = manifest.files.filter((file) => file !== NOTICE)
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+
+    const listing = packedPaths(packageDir)
+
+    expect(existsSync(join(packageDir, NOTICE))).toBe(true)
+    expect(listing).not.toContain(NOTICE)
+    expect(() => validatePackedNotice(listing)).toThrow(NOTICE)
   })
 })

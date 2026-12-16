@@ -1,0 +1,43 @@
+name: Kani proofs
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/proofs.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'rust-toolchain.toml'
+      - 'vendor/turso-core/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: kani-0.68.0
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Verify cursor holes, clock progress, push budgets and database page lengths
+        run: |
+          cargo kani -p kizunasync-protocol --harness cursor_hole_grammar
+          cargo kani -p kizunasync-engine --harness origin_clock_progress
+          cargo kani -p kizunasync-engine --harness budget_
+          cargo kani -p kizunasync-db --harness sqlite_header_length

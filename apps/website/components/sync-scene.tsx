@@ -19,7 +19,7 @@ const SQL_STREAM_KEYFRAMES = `
 }
 `
 
-/** Packets loop between SQLite (tinted by the framework) and Supabase. Under reduced motion both effects return early and the stylesheet stops the animations and hides the packet layer, so the scene is static. */
+/** Packets loop between Turso (tinted by the framework) and Supabase. Under reduced motion both effects return early and the stylesheet stops the animations and hides the packet layer, so the scene is static. */
 
 // MARK: - SyncScene
 
@@ -33,7 +33,7 @@ export function SyncScene({ framework }: { framework: IFramework }) {
         offline ? 'scene-offline' : ''
       }`}
       style={sceneStyle}
-      aria-label={`Diagram: a ${framework.label} app's local SQLite syncing with your Supabase through the internet; when the connection drops, local reads and writes continue and pending changes remain in the local outbox`}
+      aria-label={`Diagram: a ${framework.label} app's local Turso database syncing with your Supabase through the internet; when the connection drops, local reads and writes continue and pending changes remain in the local outbox`}
       role="img"
     >
       <style>{SQL_STREAM_KEYFRAMES}</style>
@@ -117,7 +117,7 @@ function SceneNodeGrid({ framework, offline }: { framework: IFramework; offline:
             {framework.glyph}
           </span>
         </div>
-        <p className="scene-label">sqlite</p>
+        <p className="scene-label">turso</p>
         <p className="scene-caption">writes locally</p>
       </div>
 

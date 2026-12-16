@@ -342,7 +342,10 @@ let kizunasyncTestRowId = "00000000-0000-4000-8000-0000000000b1"
  * without a token stops at `AUTH_SESSION_MISSING` before sending anything, and
  * the owner-bucket pull, which carries a token, fails to connect.
  */
-let kizunasyncTestRemote = KizunaSyncRemoteConfig(url: "https://127.0.0.1:1", publishableKey: "pub-xxx")
+let kizunasyncTestRemote: KizunaSyncRemoteConfig? =
+  ProcessInfo.processInfo.environment["KSYNC_TEST_SCRIPTED_REMOTE"] == "1"
+  ? nil
+  : KizunaSyncRemoteConfig(url: "https://127.0.0.1:1", publishableKey: "pub-xxx")
 
 /// An unsigned JWT naming `subject`: the engine reads the claim, and only the server verifies it.
 private func kizunasyncTestToken(subject: String) -> String {

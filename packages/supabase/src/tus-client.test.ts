@@ -10,6 +10,46 @@ import { SINGLE_SHOT_MAX_BYTES, TUS_CHUNK_SIZE, resolveTusLocation, tusEndpointF
 const HANG_GUARD_MS = 5_000
 
 describe('tus client', () => {
+  test('only explicit upserts overwrite on create, each PATCH and resume', async () => {
+    const endpoint = 'https://storage.example/upload/resumable'
+    const session = endpoint + '/session'
+    const original = globalThis.fetch
+
+    try {
+      for (const upsert of [true, false, undefined]) {
+        const data = new Uint8Array(TUS_CHUNK_SIZE + 1)
+        const args = { endpoint, accessToken: 'test', bucket: 'media', objectName: 'work.bin', contentType: 'application/octet-stream', data, upsert }
+        const calls: Array<[string, string | null]> = []
+
+        globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+          const headers = new Headers(init?.headers)
+          const method = init?.method ?? 'GET'
+
+          calls.push([method, headers.get('x-upsert')])
+
+          if (method === 'POST') {
+            return new Response(null, { status: 201, headers: { Location: session } })
+          }
+          if (method === 'HEAD') {
+            const metadata = 'objectName ' + btoa(args.objectName) + ',bucketName ' + btoa(args.bucket)
+
+            return new Response(null, { headers: { 'Upload-Length': String(data.length), 'Upload-Offset': String(TUS_CHUNK_SIZE), 'Upload-Metadata': metadata } })
+          }
+          const end = Number(headers.get('Upload-Offset')) + Number(headers.get('Content-Length'))
+
+          return new Response(null, { status: 204, headers: { 'Upload-Offset': String(end) } })
+        }) as typeof fetch
+        await tusUpload(args)
+        await tusUpload({ ...args, resumeUrl: session })
+        const value = upsert === true ? 'true' : null
+
+        expect(calls).toEqual([['POST', value], ['PATCH', value], ['PATCH', value], ['HEAD', null], ['PATCH', value]])
+      }
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
   test('threshold constants match Supabase 6 MiB policy', () => {
     expect(TUS_CHUNK_SIZE).toBe(6 * 1024 * 1024)
     expect(SINGLE_SHOT_MAX_BYTES).toBe(TUS_CHUNK_SIZE)
@@ -372,6 +412,36 @@ describe('tus resume and refusals', () => {
 
     expect(result.uploadUrl).toBe(host.created)
     expect(host.requests.some((request) => request.includes('evil.example'))).toBe(false)
+  })
+
+  test('an overwrite starts fresh when the session cannot prove it belongs to this key', async () => {
+    for (const metadata of [null, 'bucketName Yg==,objectName ZQ==', 'bucketName eA==,objectName bw==', 'bucketName Yg==,objectName bw==,objectName ZQ==']) {
+      const headers = new Headers({ 'Upload-Offset': '8', 'Upload-Length': '8' })
+
+      if (metadata !== null) {
+        headers.set('Upload-Metadata', metadata)
+      }
+      const host = fakeTusHost(() => new Response(null, { headers }))
+      const result = await withFetch(host.fetchImpl, () => tusUpload({
+        endpoint: ENDPOINT, accessToken: 't', bucket: 'b', objectName: 'o',
+        contentType: 'application/octet-stream', data: new Uint8Array(8), upsert: true, resumeUrl: EXISTING,
+      }))
+
+      expect(result).toEqual({ uploadUrl: host.created, bytesUploaded: 8 })
+      expect(host.requests).toEqual(['HEAD ' + EXISTING, 'POST ' + ENDPOINT, 'PATCH ' + host.created])
+    }
+  })
+
+  test('impossible offsets from a probe or a PATCH cannot acknowledge bytes', async () => {
+    for (const offset of ['9', '0.5', '1e2']) {
+      const headers = { 'Upload-Offset': offset, 'Upload-Length': '8' }
+      const fetchImpl = (async () => new Response(null, { status: 204, headers })) as unknown as typeof fetch
+
+      await expect(withFetch(fetchImpl, () => resumeUpload(EXISTING))).rejects.toThrow(/offset/i)
+      await expect(withFetch(fetchImpl, () => tusPatchAll({
+        uploadUrl: EXISTING, accessToken: 't', data: new Uint8Array(8), startOffset: 0,
+      }))).rejects.toThrow(/offset/i)
+    }
   })
 
   test('a persisted session that declares another length, or none, is replaced by a new one', async () => {

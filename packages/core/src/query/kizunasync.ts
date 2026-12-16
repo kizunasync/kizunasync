@@ -255,14 +255,9 @@ function toTableConfig(table: string, tableConfig: IResolvedTableConfig): TTable
 }
 
 const toEngineConfig = (config: TKizunaSyncConfig, schemaVersion: number): TEngineConfig => {
-  const tables: Record<string, TTableConfig> = {}
-
-  for (const [table, tableConfig] of Object.entries(config.tables)) {
-    tables[table] = toTableConfig(table, tableConfig)
-  }
   const engineConfig: TEngineConfig = {
     schemaVersion,
-    tables,
+    tables: Object.fromEntries(Object.entries(config.tables).map(([name, entry]) => [name, toTableConfig(name, entry)])),
     defaultLimit: config.pullLimit,
   }
 
@@ -317,7 +312,7 @@ export const createKizunaSync = (db: IStoreLocator, remote: IProtocolRemote, con
   return {
     ...createRefusals(['rpc', 'schema', 'getOpenApiSpec']),
     from: (table) => {
-      const tableConfig = config.tables[table]
+      const tableConfig = Object.prototype.hasOwnProperty.call(config.tables, table) ? config.tables[table] : undefined
 
       // A table absent from config has no bucket, no sync rules: reads and eq-targeted writes on it would silently no-op. Fail loud instead (@../../../../CONVENTIONS.md).
       if (tableConfig === undefined) {

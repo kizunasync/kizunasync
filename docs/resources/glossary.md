@@ -72,7 +72,7 @@ The kernel is `SyncEngine` in `crates/kizunasync-engine`, and it owns apply, pul
 
 ## Local store
 
-The local store is the SQLite database on the device holding application rows, outbox state, cursors, staging tables, rejection records, and attachment-queue metadata. Kizuna application queries read this store instead of issuing remote SELECTs, which is what lets a read succeed with no network. [Your screen uses local SQLite](../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) follows one query through it.
+The local store is the [Turso database](../operations/turso-migration.md) on the device holding application rows, outbox state, cursors, staging tables, rejection records, and attachment-queue metadata. Kizuna application queries read this store instead of issuing remote SELECTs, which is what lets a read succeed with no network. [Your screen uses local SQLite](../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) follows one query through it.
 
 ## Outbox
 

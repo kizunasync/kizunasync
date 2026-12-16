@@ -4,6 +4,8 @@ import { createRustUniffiEngine, EUniffiEngineEventTag, toCreateJson, type TUnif
 import { alwaysOnline } from '../ports/connectivity'
 import { defineConfig } from '../config/config'
 import { createKizunaSync } from './kizunasync'
+import type { IFileStore } from '../ports/file-store'
+import type { ITransfer } from '../ports/transfer'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectReason, ESoftBlockReason, TEngineError, type TEngineEvent } from '../wire/types'
 import { noopLogger, type ILogger } from '../util/logger'
@@ -191,6 +193,12 @@ class FakeFfiEngineError extends Error {
   }
 }
 
+/** The store detail a corrupt migration marker raises. It does not begin with the catalog code. */
+const MIGRATION_MARKER = 'invalid Turso migration marker; inspect the preserved database before retrying'
+
+/** What Expo rejects with for `JavaScriptThrowable`: the catalog code is `code`, not text inside `message`. */
+const expoCodedRejection = (code: string, message: string): Error => Object.assign(new Error(message), { code })
+
 /** A handle whose every member succeeds, for a test to override the one that fails. */
 const succeedingHandle = (): TUniffiHandle => ({
   create: () => undefined,
@@ -316,6 +324,118 @@ describe('the UniFFI engine errors', () => {
     )
 
     expect(rejection).toBe(callFailure)
+    engine.dispose?.()
+  })
+
+  test('a create that throws an Expo coded rejection becomes a TEngineError with its code and detail', () => {
+    const error = thrownBy(() =>
+      engineOver({
+        ...succeedingHandle(),
+        create: () => {
+          throw expoCodedRejection(EEngineErrorCode.STORE, MIGRATION_MARKER)
+        },
+      }),
+    )
+
+    expect(error).toBeInstanceOf(TEngineError)
+    expect(error).toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER, retryable: false })
+  })
+
+  test('a later call keeps the store code when async open rejects with an Expo coded error', async () => {
+    const failure = expoCodedRejection(EEngineErrorCode.STORE, MIGRATION_MARKER)
+    const kizunasync = createKizunaSync({ databasePath: '/tmp/kizunasync-uniffi-expo-open.sqlite' }, remote, defineConfig({ tables: { todos: { sync: 'read-write' } } }), {
+      fileStore: {} as IFileStore,
+      transfer: {} as ITransfer,
+      uniffiHandle: {
+        ...succeedingHandle(),
+        callAsync: async () => {
+          throw failure
+        },
+      },
+      nativeHttpRemote: { url: 'https://example.supabase.co', publishableKey: 'pub' },
+      pollIntervalMs: 0,
+      inspector: false,
+    })
+
+    await expect(kizunasync.attachments.resolveDownload('peer/path')).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
+    await expect(kizunasync.getOutboxDepth()).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
+    await expect(kizunasync.sync()).rejects.toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
+    kizunasync.dispose()
+  })
+
+  test('an Expo host wrapper keeps the cause code and detail instead of its own text', async () => {
+    const cause = expoCodedRejection(EEngineErrorCode.STORE, MIGRATION_MARKER)
+    const wrapped = Object.assign(new Error(`Calling the 'createEngine' function has failed\n→ Caused by: ${MIGRATION_MARKER}`), {
+      code: 'ERR_UNEXPECTED',
+      cause,
+    })
+    const engine = engineOver({
+      ...succeedingHandle(),
+      callAsync: async () => {
+        throw wrapped
+      },
+    })
+    const error = await engine.getOutboxDepth().then(
+      () => null,
+      (reason: unknown) => reason,
+    )
+
+    expect(error).toBeInstanceOf(TEngineError)
+    expect(error).toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
+    engine.dispose?.()
+  })
+
+  test('a callAsync that rejects with the engine failure envelope becomes that catalog error', async () => {
+    const engine = engineOver({
+      ...succeedingHandle(),
+      callAsync: async () => {
+        throw new Error(JSON.stringify({
+          ok: false,
+          error: { kind: 'internal', message: MIGRATION_MARKER, code: EEngineErrorCode.STORE },
+        }))
+      },
+    })
+    const error = await engine.getOutboxDepth().then(
+      () => null,
+      (reason: unknown) => reason,
+    )
+
+    expect(error).toBeInstanceOf(TEngineError)
+    expect(error).toMatchObject({ code: EEngineErrorCode.STORE, message: MIGRATION_MARKER })
+    engine.dispose?.()
+  })
+
+  test('a migration sentence with no structured code passes through unchanged', async () => {
+    const failure = new Error(MIGRATION_MARKER)
+    const engine = engineOver({
+      ...succeedingHandle(),
+      callAsync: async () => {
+        throw failure
+      },
+    })
+    const rejection = await engine.getOutboxDepth().then(
+      () => null,
+      (reason: unknown) => reason,
+    )
+
+    expect(rejection).toBe(failure)
+    engine.dispose?.()
+  })
+
+  test('an Expo rejection whose code is outside the catalog passes through unchanged', async () => {
+    const failure = expoCodedRejection('ERR_UNEXPECTED', 'Calling the createEngine function has failed')
+    const engine = engineOver({
+      ...succeedingHandle(),
+      callAsync: async () => {
+        throw failure
+      },
+    })
+    const rejection = await engine.getOutboxDepth().then(
+      () => null,
+      (reason: unknown) => reason,
+    )
+
+    expect(rejection).toBe(failure)
     engine.dispose?.()
   })
 })

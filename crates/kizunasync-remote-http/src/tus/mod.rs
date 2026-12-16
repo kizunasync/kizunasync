@@ -16,6 +16,8 @@ use kizunasync_transfer::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -175,6 +177,19 @@ pub struct TusTransfer {
     sessions: Mutex<HashMap<String, String>>,
 }
 
+fn matches_metadata(metadata: &str, key: &str, value: &str) -> bool {
+    let mut fields = metadata
+        .split(',')
+        .map(str::split_ascii_whitespace)
+        .filter(|parts| parts.clone().next() == Some(key));
+    let Some(mut field) = fields.next() else {
+        return false;
+    };
+    field.nth(1) == Some(base64::encode(value.as_bytes()).as_str())
+        && field.next().is_none()
+        && fields.next().is_none()
+}
+
 impl TusTransfer {
     /// Binds `config` to a live `reqwest` client.
     ///
@@ -283,14 +298,18 @@ impl TusTransfer {
                 detail: format!("tus HEAD answered a non-numeric Upload-Offset: {cause}"),
             })?;
 
-        // The declared length is what ties a session to these bytes: a session
-        // created for another object, or one that does not say, cannot be
-        // continued with them.
         let declared = response
             .header("Upload-Length")
             .and_then(|value| value.parse::<u64>().ok());
         if declared != Some(total) {
             return Ok(HeadOutcome::Unusable);
+        }
+        if offset > total {
+            return Err(TransferError::Protocol {
+                detail: format!(
+                    "tus HEAD reported offset {offset} beyond the object's {total} bytes"
+                ),
+            });
         }
 
         Ok(HeadOutcome::Offset(offset))
@@ -300,9 +319,23 @@ impl TusTransfer {
         &self,
         upload_url: &str,
         total: u64,
+        target: &UploadTarget,
     ) -> Result<HeadOutcome, TransferError> {
         let response = self.send(self.head_request(upload_url)?).await?;
-        Self::head_outcome(&response, total)
+        let outcome = Self::head_outcome(&response, total)?;
+        // A stale session of equal length must not redirect an overwrite to another key.
+        let matches_target =
+            response
+                .header("Upload-Metadata")
+                .map_or(!self.config.upsert, |metadata| {
+                    matches_metadata(metadata, "bucketName", &target.bucket)
+                        && matches_metadata(metadata, "objectName", &target.path)
+                });
+        Ok(if matches_target {
+            outcome
+        } else {
+            HeadOutcome::Unusable
+        })
     }
 
     async fn create(&self, target: &UploadTarget, size: u64) -> Result<String, TransferError> {
@@ -373,7 +406,8 @@ impl TusTransfer {
         while offset < total {
             let end = (offset + TUS_CHUNK_SIZE).min(total);
             let chunk = slice(bytes, offset, end)?;
-            let mut headers = self.auth_headers(false)?;
+            // Storage rechecks overwrite permission on each chunk, including after a resume.
+            let mut headers = self.auth_headers(self.config.upsert)?;
             headers.push(("Content-Type".into(), OFFSET_CONTENT_TYPE.into()));
             headers.push(("Upload-Offset".into(), offset.to_string()));
             headers.push(("Content-Length".into(), chunk.len().to_string()));
@@ -400,13 +434,6 @@ impl TusTransfer {
                 };
                 match Self::head_outcome(&head, total)? {
                     HeadOutcome::Offset(server_offset) => {
-                        if server_offset > total {
-                            return Err(TransferError::Protocol {
-                                detail: format!(
-                                    "tus HEAD reported offset {server_offset} beyond the object's {total} bytes"
-                                ),
-                            });
-                        }
                         let advanced = server_offset > offset;
                         offset = server_offset;
                         if advanced {
@@ -443,6 +470,13 @@ impl TusTransfer {
                 .map_err(|cause| TransferError::Protocol {
                     detail: format!("tus PATCH answered a non-numeric Upload-Offset: {cause}"),
                 })?;
+            if advanced > end {
+                return Err(TransferError::Protocol {
+                    detail: format!(
+                        "tus PATCH reported offset {advanced} beyond the bytes sent ({end})"
+                    ),
+                });
+            }
             if advanced <= offset {
                 return Err(TransferError::Protocol {
                     detail: format!("tus PATCH did not advance the offset past {offset}"),
@@ -641,7 +675,7 @@ impl Transfer for TusTransfer {
     /// A persisted session URL is dropped, and the upload created again from
     /// zero, when it sits off the endpoint's origin (it is never probed: the
     /// probe would carry the user's token there), when the HEAD answers
-    /// 404/410, or when the session declares another length than these bytes.
+    /// 404/410, or when the session's length or destination check fails.
     /// Any other client error on the HEAD is [`TransferError::SessionRefused`],
     /// which tells the caller to drop the URL it persisted.
     async fn upload_resumable(
@@ -660,7 +694,7 @@ impl Transfer for TusTransfer {
 
         let mut offset = 0;
         if let Some(url) = session.clone() {
-            match self.head_offset(&url, total).await {
+            match self.head_offset(&url, total, target).await {
                 Ok(HeadOutcome::Offset(server_offset)) => offset = server_offset,
                 Ok(HeadOutcome::Unusable) => session = None,
                 Err(error) => {
@@ -730,15 +764,25 @@ impl Transfer for TusTransfer {
         to_local_path: &str,
         sha256: Option<&str>,
     ) -> Result<(), TransferError> {
-        let bytes = self.fetch_object_bytes(target).await?;
-        if let Some(expected) = sha256
-            && sha256_hex(&bytes) != expected
-        {
-            return Err(TransferError::HashMismatch {
-                path: target.path.clone(),
-            });
-        }
+        let bytes = self.verified_bytes(target, sha256).await?;
         atomic_write(Path::new(to_local_path), &bytes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn download_staged(
+        &self,
+        target: &ObjectTarget,
+        _path: &Path,
+        mut staged: std::fs::File,
+        sha256: &str,
+    ) -> Result<(), TransferError> {
+        let bytes = self.verified_bytes(target, Some(sha256)).await?;
+        // The queue owns this private file and the only durable rename.
+        staged
+            .write_all(&bytes)
+            .map_err(|error| TransferError::LocalIo {
+                detail: error.to_string(),
+            })
     }
 
     /// Reads `kizunasync.attachment_metadata`, not the table: the table is
@@ -838,6 +882,22 @@ impl fmt::Debug for SignedUrlResponse {
 }
 
 impl TusTransfer {
+    async fn verified_bytes(
+        &self,
+        target: &ObjectTarget,
+        sha256: Option<&str>,
+    ) -> Result<Vec<u8>, TransferError> {
+        let bytes = self.fetch_object_bytes(target).await?;
+        if let Some(expected) = sha256
+            && sha256_hex(&bytes) != expected
+        {
+            return Err(TransferError::HashMismatch {
+                path: target.path.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
     async fn fetch_object_bytes(&self, target: &ObjectTarget) -> Result<Vec<u8>, TransferError> {
         let mut headers = supabase_http_headers(&self.bearer()?, self.publishable_key());
         headers.push(("Content-Type".into(), "application/json".into()));

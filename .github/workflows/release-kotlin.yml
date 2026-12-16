@@ -7,6 +7,10 @@ on:
         description: 'Version to release (omit the "v", matches an existing v<version> tag)'
         required: true
         type: string
+      turso:
+        description: Passed only by the guarded Turso release workflow.
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +30,7 @@ env:
 
 jobs:
   maven-central:
-    name: kotlin · AARs + Maven Central com.kizunasync:kizunasync and kizunasync-engine
+    name: kotlin · AARs and Maven Central
     # Note: cargo-binstall's cargo-ndk requires glibc 2.39. Android .so files are
     # still built from the NDK, so this isn't an N-API Linux build (those remain on 22.04).
     runs-on: ubuntu-24.04
@@ -37,24 +41,8 @@ jobs:
       - name: Pick release version
         env:
           VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          VERSION="$VERSION_INPUT"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: version '$VERSION' doesn't match X.Y.Z or X.Y.Z-prerelease" >&2
-            exit 1
-          fi
-          CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
-            echo "error: tag version '$VERSION' doesn't match Cargo.toml version '$CARGO_VERSION'" >&2
-            exit 1
-          fi
-          if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "error: tag version '$VERSION' doesn't match package.json version '$PACKAGE_VERSION'" >&2
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          TURSO_GATE: ${{ inputs.turso }}
+        run: bash scripts/release-guard.sh publisher
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -63,19 +51,19 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Restore cargo cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-aar
           cache-on-failure: true
 
       - name: Set up JDK 17
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: "8.7"
 
@@ -87,7 +75,7 @@ jobs:
           link-to-sdk: true
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-ndk
 
@@ -106,6 +94,17 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: bash scripts/build-android-aar.sh
+
+      - name: Verify the staged Android artifacts and channel before signing
+        run: |
+          set -euo pipefail
+          repo="$(mktemp -d "$RUNNER_TEMP/kizunasync-maven.XXXXXX")"
+          kt=crates/kizunasync-ffi/bindings/kotlin
+          "$kt/gradlew" -p "$kt" :engine:publishToMavenLocal :android:publishToMavenLocal \
+            --no-daemon --no-configuration-cache -Dmaven.repo.local="$repo" -PkizunasyncVersion="$VERSION"
+          channel=()
+          if [[ "$TURSO" == false ]]; then channel+=(--main); fi
+          python3 scripts/check-turso-maven.py "$repo" "$VERSION" "${channel[@]}"
 
       - name: Publish to Maven Central
         env:
@@ -136,16 +135,20 @@ jobs:
           fi
           # Create release if it doesn't exist, then upload both AARs
           if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            test "$TURSO" = false
             gh release create "v$VERSION" --title "v$VERSION" --generate-notes $PRERELEASE_FLAG
           fi
-          gh release upload "v$VERSION" "dist/kizunasync-engine-$VERSION.aar" "dist/kizunasync-$VERSION.aar" --clobber
+          set -- "dist/kizunasync-engine-$VERSION.aar" "dist/kizunasync-$VERSION.aar"
+          if [[ "$TURSO" = false ]]; then
+            set -- "$@" --clobber
+          fi
+          gh release upload "v$VERSION" "$@"
 
       - name: Upload kizunasync AAR artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kizunasync-aar
           path: |
             dist/kizunasync-engine-${{ env.VERSION }}.aar
             dist/kizunasync-${{ env.VERSION }}.aar
           retention-days: 14
- 

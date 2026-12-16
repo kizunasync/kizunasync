@@ -591,7 +591,7 @@ fn direct_exposure<'p>(panel: &Panel<'p>, connection: &DirectConnection) -> Expo
     }
 
     match deprovision::exposure_target(connection, panel.context.paths, None, false) {
-        ExposureTarget::ConfigToml => Exposure::ConfigToml(&panel.context.paths.config_toml),
+        ExposureTarget::ConfigFile => Exposure::ConfigFile(&panel.context.paths.config_file),
         ExposureTarget::ManagementApi(_) | ExposureTarget::ByHand => Exposure::ByHand,
     }
 }

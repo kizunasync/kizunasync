@@ -193,16 +193,16 @@ const DEFAULT_CONFLICT: TConflictMode = EConflictMode.arrival
 export const defineConfig = <DB extends TDatabase>(
   input: IKizunaSyncConfigInput<DB>,
 ): TKizunaSyncConfig => {
-  const tables: Record<string, IResolvedTableConfig> = {}
+  const tables: [string, IResolvedTableConfig][] = []
 
   for (const [table, tableConfig] of Object.entries(input.tables)) {
     if (tableConfig === undefined) {
       continue
     }
-    tables[table] = resolveTableConfig<DB>(tableConfig)
+    tables.push([table, resolveTableConfig<DB>(tableConfig)])
   }
   const resolved: TKizunaSyncConfig = {
-    tables,
+    tables: Object.fromEntries(tables),
     pullLimit: input.pullLimit ?? DEFAULT_PULL_LIMIT,
     realtimeWakeups: input.realtimeWakeups ?? DEFAULT_REALTIME_WAKEUPS,
   }

@@ -1,6 +1,6 @@
 ---
 title: Open the browser driver
-description: Open the browser driver, which carries the Rust engine in a dedicated worker over OPFS.
+description: Open the browser driver, which carries the Rust engine in a dedicated worker with OPFS or IndexedDB storage.
 status: alpha
 docType: reference
 library: javascript
@@ -10,7 +10,7 @@ audience: app-developer
 
 # JavaScript: Open the browser driver
 
-`createWebWorkerDriver(name, options?)` from `kizunasync/web` returns the driver a browser client is built on. It runs no SQL on the page. It carries the Rust engine instead, and the client reaches that engine in a dedicated worker, where SQLite is persisted through the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool. Nothing here uses shared memory, so a browser build needs no cross-origin isolation.
+`createWebWorkerDriver(name, options?)` from `kizunasync/web` returns the driver a browser client is built on. A dedicated worker runs the Rust engine and stores the Turso database in the [origin private file system](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) (OPFS) or IndexedDB. The worker uses no shared memory, so a browser build needs no cross-origin isolation.
 
 [Initializing](./initializing.md#create-the-app-client) calls it once, in `src/kizunasync.ts`; nothing else in the app calls it. Read this page to change the database name, to point a bundler that does not rewrite `import.meta.url` at the WebAssembly file, or to understand the errors a store that cannot open raises.
 
@@ -51,11 +51,37 @@ export const kizunasync = createSupabaseKizunaSync({
 
 The driver hands the app client the browser's online and offline signal, so the call passes no `connectivity`. Build the driver once, in the module that exports the app client. A second client on the same name joins the same election, loses it to the first, and runs its own scheduler over the one engine.
 
+### Reopen a known replica
+
+If a browser loses both placement records and hides the file system, an empty profile and a blocked database can look identical. After a successful Turso open, keep the name, origin and backend in the app's independent inventory for this profile. Record `'opfs'` for `'full'` durability and `'indexeddb'` for `'relaxed'`. A memory store has no persistent replica.
+
+```ts
+// src/reopen-replica.ts
+import { createWebWorkerDriver } from 'kizunasync/web'
+
+export function reopenReplica(saved: {
+  name: string
+  origin: string
+  backend: 'opfs' | 'indexeddb'
+}) {
+  return createWebWorkerDriver(saved.name, {
+    existingReplica: { origin: saved.origin, backend: saved.backend },
+  })
+}
+```
+
+Use the recorded origin, including its scheme and port. Reading the current location during recovery would defeat that check. The driver requires Web Locks and the recorded name. The worker requires an intact readiness marker and database on the recorded backend. No part of this open creates a replacement database.
+
+If you are upgrading from the Turso pilot, a committed IndexedDB database may have only a short hash for its name. The worker then requires this option to associate the database with its original name. Confirm the exact name from your app records before opening it.
+
+Close older tabs before switching. Tabs with the same requirement share a leader. A tab with a different open policy competes for the physical store and can receive `STORE_BUSY`. Keep the option in place on retry. See [Existing browser databases](../../operations/turso-migration.md#existing-browser-databases) for recovery steps.
+
 ## Parameters
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `name` | `string` | Yes | The database the engine opens, such as `'todos.db'`. It names the lock and the channel as well, so two clients that pass the same name share one engine, and two names are two independent local stores. `':memory:'` opens a private in-memory store that dies with the tab. |
+| `options.existingReplica` | `{ origin: string, backend: 'opfs' \| 'indexeddb' }` | No | Opens only a previously committed Turso replica. Missing Web Locks or a mismatched origin raise `STORE_UNAVAILABLE` at construction. Omit this for first installs and legacy imports. |
+| `name` | `string` | Yes | Choose a database name such as `'todos.db'`. With Web Locks, tabs that use the same persistent name share an engine. Each client opened with `':memory:'` gets a private worker and its own pending writes, even if another tab also uses `':memory:'`. |
 | `options.wasmUrl` | `string \| URL \| (() => string \| URL \| undefined)` | No | Where the worker fetches `kizunasync_wasm_bg.wasm`: the URL itself, or a function the driver calls when the worker starts, whose `undefined` answer keeps the worker's own reference. Unset under Vite, which rewrites the worker's own reference to the binary; `kizunasync/expo` passes its asset resolver here under Metro, which does not. |
 | `options.logger` | `ILogger` | No | Where the driver reports a degradation. A tab without Web Locks logs a `driver.memory_store` warning here, naming the database it could not share, and so does a tab whose browser refuses OPFS storage, as Safari Private Browsing does. Pass the logger you give `createKizunaSync`. |
 
@@ -68,7 +94,7 @@ The driver hands the app client the browser's online and offline signal, so the 
 | `databasePath` | `string \| null` | — | The `name` this driver was given, unchanged. `':memory:'` reaches the engine as a path and opens a private in-memory store for it. `null` in a tab without Web Locks, where the engine opens a private in-memory store instead of the named database (see Notes). |
 | `engineTransport` | `TEngineTransportFactory` | — | Opens one engine for this database. The app client calls it on its first engine call, and the call joins or wins the election for that name. |
 | `platformPorts` | `{ connectivity?: IConnectivity; foreground?: IForeground }` | — | Holds `connectivity`, the browser's network signal built by [Browser connectivity](./create-web-connectivity.md), which the app client follows unless its own `connectivity` option replaces it. `foreground` is left unset, so `createSupabaseKizunaSync` watches the document instead. |
-| `durability` | `TStoreDurability \| undefined` | — | Absent until the engine has opened its store and answered `store_kind`. `'full'` on the OPFS pool, `'relaxed'` on the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, `'none'` on a private in-memory store. A tab without Web Locks reports `'none'` from the start. |
+| `durability` | `TStoreDurability \| undefined` | — | Absent until the engine has opened its store and answered `store_kind`. `'full'` on OPFS, `'relaxed'` on the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, `'none'` on a private in-memory store. A tab without Web Locks reports `'none'` from the start. |
 
 ## Errors
 
@@ -84,15 +110,15 @@ A leading tab that closes says goodbye first: on `pagehide`, and only on `pagehi
 
 Because the driver carries the engine, a browser client always reports `rust` on [Initializing](./initializing.md#returns). There is no rollback on this path and nothing to select: the transport is the only route to these rows, so a store the worker cannot open fails the client instead of degrading it.
 
-Expo and [React Native](https://reactnative.dev) on device open their local database with [Expo: Open the SQLite driver](../expo/open-expo-driver.md) instead, which returns the same port over expo-sqlite. Expo web returns this driver.
+On iOS and Android, the [Expo driver](../expo/open-expo-driver.md) locates the database for the native Turso engine. Expo web uses `createWebWorkerDriver`.
 
-The worker opens the database on the OPFS pool and falls back to IndexedDB only when the browser lacks that pool: no `navigator.storage.getDirectory`, no synchronous access handles, or storage access refused with `SecurityError`, as in private browsing. Any other OPFS failure, apart from the refused OPFS directory of Safari Private Browsing described below, fails the open with `STORE_UNAVAILABLE` rather than opening IndexedDB, because the database may already live in OPFS and IndexedDB would show an empty store in its place. A browser that exposes neither OPFS nor `IndexedDB` cannot open a store at all, and the worker reports both failures together.
+A new replica normally uses OPFS. If synchronous access handles are unavailable or the browser denies directory access with `SecurityError`, the worker can use IndexedDB. A database already in IndexedDB stays there when OPFS becomes available. If the worker cannot reopen the recorded backend, it reports `STORE_UNAVAILABLE`. See [Existing browser databases](../../operations/turso-migration.md#existing-browser-databases) before changing browser settings or clearing storage.
 
-A pool some other context already holds, one that opened the same underlying database and has not released its handles, is a separate case from a missing pool: the worker retries for about 1.8 seconds and then fails the open with `STORE_BUSY` rather than falling back to IndexedDB, naming the database. Retrying the open once that other context has closed commonly succeeds.
+If another context holds the store, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Close the other tab and reopen the same database.
 
-Tabs share a database through Web Locks, which browsers offer only in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts): a page served over HTTPS, or from `localhost` during development. Without them no two tabs could agree on which one runs the engine, so the driver keeps each tab on a private in-memory store. `databasePath` is `null`, `durability` is `'none'`, writes last only as long as the tab, and `options.logger` receives a `driver.memory_store` warning that names the database. Serve the app from a secure origin to keep the named database, and ask for `':memory:'` when a store that dies with the tab is what you want. A static render in Node has no Web Locks either, so a driver built there reports the same private store and starts nothing, because nothing uses the client during the render.
+Tabs share a database through Web Locks, which browsers offer only in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts): a page served over HTTPS, or from `localhost` during development. Without them no two tabs could agree on which one runs the engine, so the driver keeps each tab on a private in-memory store. `databasePath` is `null`, `durability` is `'none'`, writes last only as long as the tab, and an optional `logger` receives a `driver.memory_store` warning for a named database. Serve the app from a secure origin to keep the named database, and ask for `':memory:'` when a store that dies with the tab is what you want. A static render in Node has no Web Locks either, so a driver built there reports the same private store and starts nothing, because nothing uses the client during the render.
 
-Safari Private Browsing refuses the OPFS directory itself with `UnknownError`, so no OPFS store is reachable in that tab, and the worker keeps a private in-memory store the way a tab without Web Locks does. `durability` is `'none'`, writes last only as long as the tab, and `options.logger` receives a `driver.memory_store` warning that names the database. The worker does not open IndexedDB there, because that would create a second persistent store that can later diverge from an OPFS one.
+If the OPFS directory request fails with `UnknownError`, as it can in Safari Private Browsing, a new replica without a recorded backend or an existing IndexedDB store runs in memory. The driver reports `durability: 'none'` and, if you supply `options.logger`, logs `driver.memory_store`. Pass `existingReplica` when reopening a committed Turso replica. Omit it for the initial import of a legacy SQLite database. With `existingReplica`, the driver rejects an open if it cannot verify the replica or obtain Web Locks.
 
 ## Related reference
 

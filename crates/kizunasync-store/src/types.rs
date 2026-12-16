@@ -118,6 +118,17 @@ pub enum AttachmentState {
     Missing,
 }
 
+/// The attachment observed before the vacuum waited for network or file access.
+#[derive(Debug, Deserialize)]
+pub struct AttachmentGuard {
+    /// The job the vacuum observed.
+    pub upload_id: String,
+    /// The state that made the row eligible.
+    pub state: AttachmentState,
+    /// The file that was eligible for cleanup, if any.
+    pub local_path: Option<String>,
+}
+
 impl AttachmentState {
     /// The stored text, byte for byte what the column and the bridges carry.
     #[must_use]

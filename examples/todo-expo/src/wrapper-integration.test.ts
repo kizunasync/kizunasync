@@ -1,6 +1,6 @@
 /// <reference types="bun" />
-import { beforeEach, describe, expect, test } from 'bun:test'
-import { createKizunaSync } from 'kizunasync'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createKizunaSync, type IKizunaSync } from 'kizunasync'
 import { createTempDatabase } from 'kizunasync/testing'
 import { createRpcRemote } from 'kizunasync/supabase'
 import { makeTodosConfig, makeUuid, type TServerRow } from './test-helpers'
@@ -28,6 +28,8 @@ import { makeTodosConfig, makeUuid, type TServerRow } from './test-helpers'
 
 const OWNER = 'user-1'
 const TODOS = 'todos'
+// A shared runner can spend nearly three seconds opening each of the two stores.
+const TWO_DEVICE_COLD_START_MS = 15_000
 
 /**
  * Fake supabase-js, the EXACT surface createRpcRemote touches.
@@ -173,21 +175,36 @@ class FakeSupabase {
 
 // MARK: - Deterministic id minting
 
-const makeKizunaSync = (backend: FakeSupabase, owner = OWNER) => {
+const devices: IKizunaSync[] = []
+
+const makeKizunaSync = (backend: FakeSupabase, owner = OWNER): IKizunaSync => {
   // The fake structurally satisfies the .schema().rpc() surface the adapter uses.
   const remote = createRpcRemote(backend.clientFor(owner) as never)
 
-  return createKizunaSync(createTempDatabase().driver, remote, makeTodosConfig(), {
+  const device = createKizunaSync(createTempDatabase().driver, remote, makeTodosConfig(), {
     schemaVersion: 1,
     uuid: makeUuid(),
     now: () => new Date(1_900_000_000_000).toISOString(),
+    // Only explicit sync calls should cross the device boundary in these tests.
+    pollIntervalMs: 0,
+    shouldSyncAutomatically: () => false,
   })
+
+  devices.push(device)
+
+  return device
 }
 
 let backend: FakeSupabase
 
 beforeEach(() => {
   backend = new FakeSupabase()
+})
+
+afterEach(() => {
+  while (devices.length > 0) {
+    devices.pop()?.dispose()
+  }
 })
 
 // MARK: - Tests
@@ -215,7 +232,7 @@ describe('the demo works through the wrapper in front of supabase', () => {
     const titles = (await deviceB.from(TODOS).select()).data.map((row) => row.title)
 
     expect(titles).toEqual(['buy ink'])
-  })
+  }, TWO_DEVICE_COLD_START_MS)
 
   test('the supabase stub is touched ONLY by the adapter (pull + push), never on a local read', async () => {
     const device = makeKizunaSync(backend)

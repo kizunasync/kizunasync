@@ -286,6 +286,39 @@ describe('createSignedUrlDownload', () => {
  * injected so a blown deadline is fired on demand rather than waited out.
  */
 describe('createSignedUrlDownload deadlines', () => {
+  test('a stalled body after successful headers still times out and cannot write late bytes', async () => {
+    const timers = manualTimers()
+    const { fileStore, written } = recordingFileStore()
+    const observed: AbortSignal[] = []
+    let finishBody: (bytes: ArrayBuffer) => void = () => undefined
+    const download = createSignedUrlDownload({
+      client: clientAnswering(signed),
+      fileStore,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      fetchBytes: async (_url, signal) => ({
+        ...answer(200),
+        arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => {
+          observed.push(signal)
+          finishBody = resolve
+        }),
+      }),
+    })
+    const pending = failureOf(download({ bucket: 'todos', path: 'drawing' }, '/local/1'))
+
+    while (observed.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(timers.armed()).toEqual([120_000])
+    timers.fireAll()
+    expect(await pending).toMatchObject({ code: ETransferError.timedOut })
+    expect(observed[0]?.aborted).toBe(true)
+    finishBody(BYTES)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(written).toHaveLength(0)
+    expect(timers.armed()).toEqual([])
+  })
+
   test('a hung sign request rejects with the retryable timeout code and never fetches', async () => {
     const timers = manualTimers()
     const { fileStore } = recordingFileStore()

@@ -106,6 +106,7 @@ kotlin {
 
 tasks.test {
     useJUnitPlatform()
+    inputs.property("scriptedRemote", providers.environmentVariable("KSYNC_TEST_SCRIPTED_REMOTE").orElse("0"))
     // Resolves the monorepo root so JNA can find the cargo-built dylib.
     val monorepoRoot = file("../../../..")
     workingDir = if (File(monorepoRoot, "Cargo.toml").isFile) monorepoRoot else projectDir

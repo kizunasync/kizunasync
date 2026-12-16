@@ -3,9 +3,8 @@
  * @kizunasync/* package. Run from the package directory as
  * `bun ../../scripts/build-package.ts`.
  *
- * Entry points come from the dev `exports`: every target that is a `.ts` file
- * under `./src/`, built to `dist/` under its path relative to `./src/` without
- * `.ts` (`./src/config/index.ts` -> `dist/config/index.js`).
+ * The build keeps paths relative to `src/` for public exports and private
+ * imports so each runtime can resolve its own entry in `dist/`.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -15,24 +14,43 @@ import * as esbuild from 'esbuild'
 
 interface IPackageJson {
   exports: Record<string, string>
+  imports?: Record<string, Record<string, string>>
 }
 
 const CWD = process.cwd()
 
 const SOURCE_ENTRY = /^\.\/src\/(.+)\.ts$/
 
-/** Output name (`config/index`) to source path (`./src/config/index.ts`) for every dev export built from TypeScript source. */
-function entryPointsFromExports(exports: Record<string, string>): Record<string, string> {
+export function getRuntimeBuildOptions(pkg: IPackageJson): esbuild.BuildOptions {
   const entryPoints: Record<string, string> = {}
+  const imports = pkg.imports ?? {}
+  const targets = [...Object.values(pkg.exports), ...Object.values(imports).flatMap((conditions) => Object.values(conditions))]
 
-  for (const target of Object.values(exports)) {
+  for (const target of targets) {
     const outName = SOURCE_ENTRY.exec(target)?.[1]
 
     if (outName !== undefined) {
       entryPoints[outName] = target
     }
   }
-  return entryPoints
+  if (Object.keys(entryPoints).length === 0) {
+    throw new Error('package.json names no .ts entry point under ./src/')
+  }
+  return {
+    entryPoints,
+    // Let the app's bundler choose the runtime. esbuild resolves #imports even with packages set to external.
+    external: Object.keys(imports),
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    packages: 'external',
+    outdir: 'dist',
+    sourcemap: true,
+    jsx: 'automatic',
+    logLevel: 'info',
+  }
 }
 
 function listFiles(dir: string): string[] {
@@ -52,29 +70,11 @@ function listFiles(dir: string): string[] {
 
 async function main(): Promise<void> {
   const pkg = JSON.parse(await Bun.file(join(CWD, 'package.json')).text()) as IPackageJson
-  const entryPoints = entryPointsFromExports(pkg.exports)
-
-  if (Object.keys(entryPoints).length === 0) {
-    throw new Error('package.json exports name no .ts entry point under ./src/')
-  }
-
+  const options = getRuntimeBuildOptions(pkg)
   const distDir = join(CWD, 'dist')
 
   rmSync(distDir, { recursive: true, force: true })
-
-  await esbuild.build({
-    entryPoints,
-    bundle: true,
-    splitting: true,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2022',
-    packages: 'external',
-    outdir: 'dist',
-    sourcemap: true,
-    jsx: 'automatic',
-    logLevel: 'info',
-  })
+  await esbuild.build(options)
 
   execFileSync('bunx', ['tsc', '-p', 'tsconfig.build.json'], {
     cwd: CWD,
@@ -94,4 +94,6 @@ async function main(): Promise<void> {
   }
 }
 
-await main()
+if (import.meta.main) {
+  await main()
+}

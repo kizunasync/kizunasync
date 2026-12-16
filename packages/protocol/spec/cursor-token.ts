@@ -100,10 +100,8 @@ export const decodeCursor = (token: string): TCursorToken => {
  * `<start>:`. Non-empty holes are emitted ascending so the token is canonical
  * for a given { start, highWater, holes } set.
  *
- * Throws if any hole is >= highWater or the start is negative: every hole must
- * be a strictly-below-mark in-flight seq, and encoding an invalid token would
- * pass wire-format validation silently (fail loud, never fabricate semantically
- * invalid state; @../../../CONVENTIONS.md).
+ * The start and high-water mark must be nonnegative. Each hole must be
+ * unique, positive and strictly below the mark.
  */
 export const encodeCursor = (token: TCursorToken): string => {
   for (const hole of token.holes) {
@@ -117,6 +115,9 @@ export const encodeCursor = (token: TCursorToken): string => {
   if (token.start !== null && token.start < 0n) {
     throw new Error(`encodeCursor: start ${token.start} must be >= 0`)
   }
+  if (token.highWater < 0n) {
+    throw new Error('encodeCursor: highWater must be >= 0')
+  }
   const prefix = token.start === null ? '' : `${token.start}${START_SEPARATOR}`
 
   if (token.holes.length === 0) {
@@ -124,5 +125,8 @@ export const encodeCursor = (token: TCursorToken): string => {
   }
   const ascending = [...token.holes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 
+  if (ascending.some((hole, index) => index > 0 && hole === ascending[index - 1])) {
+    throw new Error('encodeCursor: duplicate hole')
+  }
   return `${prefix}${token.highWater}${HIGH_WATER_HOLES_SEPARATOR}${ascending.join(HOLE_SEPARATOR)}`
 }

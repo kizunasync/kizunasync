@@ -25,7 +25,7 @@ fancy-regex = "0.14"
 postgres = "0.19"
 # rustls TLS for every hosted connection, no OpenSSL toolchain, same posture as kizunasync-remote-http.
 tokio-postgres-rustls = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 webpki-roots = "1"
 # The Management API transport (`--project-ref`) and doctor's live Data API probe: blocking reqwest, rustls only.
 reqwest = { workspace = true, features = ["blocking"] }
@@ -40,8 +40,9 @@ ctrlc = "3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 # Keyring values arrive base64-wrapped behind go-keyring's `go-keyring-base64:` marker; already in the lockfile under reqwest, so decoding them adds no supply-chain surface.
 base64 = "0.22"
-# supabase/config.toml: parsed, not scanned; already in the lockfile through uniffi.
+# Both config parsers retain byte ranges so edits preserve comments.
 toml = "0.9"
+jsonc-parser = "0.34.2"
 # Migration timestamps: a calendar the standard library lacks, the way the Supabase CLI uses Go's time package.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 
@@ -50,6 +51,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 nix = { version = "0.31", default-features = false, features = ["signal", "term"] }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = { workspace = true }
 
 [features]

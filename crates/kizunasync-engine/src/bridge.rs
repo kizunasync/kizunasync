@@ -347,13 +347,11 @@ fn parse_sync_mode(table: &str, cfg: &Value) -> Result<SyncMode, EngineError> {
 fn parse_conflict_mode(table: &str, cfg: &Value) -> Result<ConflictMode, EngineError> {
     match cfg.get("conflict_mode").or_else(|| cfg.get("conflictMode")) {
         None | Some(Value::Null) => Ok(ConflictMode::Arrival),
-        Some(Value::String(mode)) => match mode.as_str() {
-            "arrival" => Ok(ConflictMode::Arrival),
-            "hlc" => Ok(ConflictMode::Hlc),
-            other => Err(EngineError::Config(format!(
-                "tables.{table}.conflict_mode must be \"arrival\" or \"hlc\", got \"{other}\""
-            ))),
-        },
+        Some(Value::String(mode)) => mode.parse().map_err(|_| {
+            EngineError::Config(format!(
+                "tables.{table}.conflict_mode must be \"arrival\" or \"hlc\", got \"{mode}\""
+            ))
+        }),
         Some(_) => Err(EngineError::Config(format!(
             "tables.{table}.conflict_mode must be a string"
         ))),

@@ -3,6 +3,7 @@ use crate::transport::{DEFAULT_BYTES_TIMEOUT, FakeTransport, HttpResponse, json_
 use kizunasync_transfer::upload_with_policy;
 
 const UPLOAD_URL: &str = "https://abc.storage.supabase.co/upload/resumable/upload-1";
+const TARGET_METADATA: &str = "bucketName bWVkaWE=,objectName dTEvcDEuYmlu";
 
 fn target() -> UploadTarget {
     UploadTarget {
@@ -70,6 +71,7 @@ impl FakeTusServer {
                 let mut headers = vec![("Upload-Offset".into(), self.offset().to_string())];
                 if let Some(length) = *self.length.lock().unwrap() {
                     headers.push(("Upload-Length".into(), length.to_string()));
+                    headers.push(("Upload-Metadata".into(), TARGET_METADATA.to_owned()));
                 }
                 empty(200, headers)
             }
@@ -115,6 +117,7 @@ impl FakeTusServer {
 /// The headers a HEAD on a live session answers with.
 fn session_head(offset: u64, length: u64) -> Vec<(String, String)> {
     vec![
+        ("Upload-Metadata".into(), TARGET_METADATA.into()),
         ("Upload-Offset".into(), offset.to_string()),
         ("Upload-Length".into(), length.to_string()),
     ]
@@ -164,6 +167,65 @@ fn tus_location_must_share_the_endpoint_origin() {
     );
     let err = resolve_tus_location(endpoint, "https://evil.example/steal").unwrap_err();
     assert_eq!(err, TransferError::OriginMismatch);
+}
+
+proptest::proptest! {
+    #[test]
+    fn location_stays_on_the_upload_origin(project in "[a-z]{1,10}", path in "[a-z0-9]{1,32}", port in 1024u16..=65535) {
+        let origin = format!("https://{project}.example");
+        let endpoint = format!("{origin}/upload/resumable");
+        for location in [format!("/{path}"), path.clone(), format!("{origin}:443/{path}")] {
+            proptest::prop_assert_eq!(resolve_tus_location(&endpoint, &location)?, format!("{origin}/{path}"));
+        }
+        for location in [
+            format!("http://{project}.example/{path}"),
+            format!("{origin}:{port}/{path}"),
+            format!("//other.{project}.example/{path}"),
+        ] {
+            proptest::prop_assert_eq!(resolve_tus_location(&endpoint, &location), Err(TransferError::OriginMismatch));
+        }
+    }
+
+    #[test]
+    fn storage_keys_preserve_segment_boundaries(
+        parts in proptest::collection::vec("[a-zA-Z0-9 ._~%#?+é日-]{1,12}", 1..6)
+    ) {
+        let key = parts.join("/");
+        let encoded = encode_object_path(&key);
+        proptest::prop_assert_eq!(encoded.split('/').count(), parts.len());
+        for (segment, source) in encoded.split('/').zip(&parts) {
+            let mut decoded = Vec::new();
+            let mut bytes = segment.bytes();
+            while let Some(b) = bytes.next() {
+                if b == b'%' {
+                    let pair: Vec<_> = bytes.by_ref().take(2).collect();
+                    proptest::prop_assert_eq!(pair.len(), 2);
+                    decoded.push(u8::from_str_radix(std::str::from_utf8(&pair)?, 16)?);
+                } else {
+                    proptest::prop_assert!(b.is_ascii_alphanumeric() || b"-._~".contains(&b));
+                    decoded.push(b);
+                }
+            }
+            proptest::prop_assert_eq!(decoded.as_slice(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    fn head_never_guesses_the_resume_position(length in 1u64..u64::MAX, offset in proptest::num::u64::ANY) {
+        let probe = |value: Option<String>| {
+            let mut headers = vec![("Upload-Length".to_owned(), length.to_string())];
+            if let Some(s) = value {
+                headers.push(("Upload-Offset".to_owned(), s));
+            }
+            TusTransfer::head_outcome(&empty(200, headers), length)
+        };
+        let valid = offset.min(length);
+        proptest::prop_assert!(matches!(probe(Some(valid.to_string())), Ok(HeadOutcome::Offset(pos)) if pos == valid));
+        for invalid in [None, Some(format!("x{offset}")), Some((length+1).to_string())] {
+            let refused = matches!(probe(invalid), Err(TransferError::Protocol { .. }));
+            proptest::prop_assert!(refused);
+        }
+    }
 }
 
 #[test]
@@ -236,9 +298,25 @@ async fn creation_sends_the_documented_tus_headers() {
     assert_eq!(patch.header("Upload-Offset"), Some("0"));
     assert_eq!(patch.header("Content-Type"), Some(OFFSET_CONTENT_TYPE));
     assert_eq!(patch.header("Content-Length"), Some("64"));
-    // Resume-only header: creation already carried the upsert intent.
-    assert_eq!(patch.header("x-upsert"), None);
+    assert_eq!(patch.header("x-upsert"), Some("true"));
     assert_eq!(server.offset(), 64);
+}
+
+#[tokio::test]
+async fn create_only_uploads_never_send_an_overwrite_header() {
+    let server = FakeTusServer::new(None);
+    let (_, transport) = transfer_against(&server);
+    let mut cfg = config();
+    cfg.upsert = false;
+    let transfer = TusTransfer::with_transport(cfg, transport.clone());
+
+    transfer
+        .upload_resumable(&target(), &[1; 64], 0, None)
+        .await
+        .expect("upload");
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.header("x-upsert").is_none()));
 }
 
 #[tokio::test]
@@ -290,6 +368,7 @@ async fn a_mid_chunk_kill_resumes_from_the_server_offset() {
         .rfind(|r| r.method == HttpMethod::Patch)
         .expect("a resumed PATCH");
     assert_eq!(last_patch.header("Upload-Offset"), Some("40"));
+    assert_eq!(last_patch.header("x-upsert"), Some("true"));
 }
 
 /// The network change / process-kill case: no HTTP response at all, so the
@@ -856,6 +935,38 @@ async fn download_writes_signed_bytes_and_verifies_sha256() {
 }
 
 #[tokio::test]
+async fn staged_download_writes_the_open_file_and_refuses_corruption() {
+    use std::io::{Read, Seek};
+
+    let bytes = b"drawing bytes";
+    let (transfer, transport) = signing_transfer("/object/sign/media/u1/p1.bin?token=test", bytes);
+    let (writer, staged) = tempfile::NamedTempFile::new().unwrap().into_parts();
+    let mut observed = writer.try_clone().unwrap();
+    let error = transfer
+        .download_staged(&object_target(), &staged, writer, &sha256_hex(b"other"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransferError::HashMismatch { .. }));
+    assert_eq!(observed.metadata().unwrap().len(), 0);
+
+    transfer
+        .download_staged(
+            &object_target(),
+            &staged,
+            observed.try_clone().unwrap(),
+            &sha256_hex(bytes),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.requests().len(), 4);
+    observed.rewind().unwrap();
+    let mut downloaded = Vec::new();
+    observed.read_to_end(&mut downloaded).unwrap();
+    assert_eq!(downloaded, bytes);
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn download_refuses_bytes_that_miss_the_expected_sha256() {
     let (transfer, _) = signing_transfer("/object/sign/media/u1/p1.bin?token=t0k", b"tampered");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1140,6 +1251,64 @@ async fn a_persisted_session_on_another_origin_is_replaced_by_a_new_one() {
             .all(|r| !r.url.contains("evil.example")),
         "the foreign session must never be contacted"
     );
+}
+
+#[tokio::test]
+async fn an_overwrite_cannot_resume_a_session_for_another_key_of_the_same_length() {
+    for metadata in [
+        None,
+        Some("bucketName bWVkaWE=,objectName b3RoZXI="),
+        Some("objectName dTEvcDEuYmlu,bucketName b3RoZXI="),
+        Some("bucketName bWVkaWE=,objectName dTEvcDEuYmlu,objectName b3RoZXI="),
+    ] {
+        let transport = Arc::new(FakeTransport::new(move |request| {
+            Ok(match request.method {
+                HttpMethod::Head => {
+                    let mut headers = session_head(8, 8);
+                    headers.retain(|(key, _)| key != "Upload-Metadata");
+                    if let Some(value) = metadata {
+                        headers.push(("Upload-Metadata".into(), value.into()));
+                    }
+                    empty(200, headers)
+                }
+                HttpMethod::Post => empty(201, vec![("Location".into(), "/fresh".into())]),
+                HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "8".into())]),
+                _ => empty(405, Vec::new()),
+            })
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport.clone());
+        let progress = transfer
+            .upload_resumable(&target(), &[1; 8], 0, Some(UPLOAD_URL))
+            .await
+            .unwrap();
+        assert_eq!(
+            progress.tus_url.as_deref(),
+            Some("https://abc.storage.supabase.co/fresh")
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].body, [1; 8]);
+    }
+}
+
+#[tokio::test]
+async fn an_impossible_offset_cannot_acknowledge_the_upload() {
+    for resume in [None, Some(UPLOAD_URL)] {
+        let transport = Arc::new(FakeTransport::new(|request| {
+            Ok(match request.method {
+                HttpMethod::Head => empty(200, session_head(9, 8)),
+                HttpMethod::Post => empty(201, vec![("Location".into(), UPLOAD_URL.into())]),
+                HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "9".into())]),
+                _ => empty(405, Vec::new()),
+            })
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport);
+        let error = transfer
+            .upload_resumable(&target(), &[1; 8], 0, resume)
+            .await
+            .expect_err("the server acknowledged bytes we never sent");
+        assert!(matches!(error, TransferError::Protocol { .. }));
+    }
 }
 
 /// A session created for other bytes cannot take these: its declared length

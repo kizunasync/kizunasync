@@ -31,6 +31,13 @@ use remote::JsRemote;
 /// A call that arrived before the page built an engine.
 const NOT_CREATED: &str = "create() has not been called on this engine";
 
+fn storage_error(error: &kizunasync_db::Error) -> EngineError {
+    EngineError::Store(kizunasync_store::StoreError::VfsUnavailable {
+        sahpool: error.to_string(),
+        relaxed_idb: error.to_string(),
+    })
+}
+
 /// The `ENGINE_UNAVAILABLE` envelope, built by the engine so it is byte-identical
 /// to the one [`rpc::dispatch`] returns for every other failure and the page
 /// keeps a single parser.
@@ -49,20 +56,57 @@ fn refused(error: &EngineError) -> JsValue {
     JsValue::from_str(&rpc::error_envelope(error))
 }
 
-/// One live engine: one database, one remote, one event stream.
+/// An open engine and the storage lease that belongs to it.
+///
+/// A call copies both before it awaits, so a later `create` on the handle
+/// cannot move that call onto another lease.
+#[derive(Clone)]
+struct OpenedEngine {
+    engine: Rc<SyncEngine>,
+    lease_id: u32,
+}
+
+/// One live engine: one database, one remote, one event stream, and the
+/// storage lease opened with that database.
 #[wasm_bindgen]
 pub struct KizunaSyncWasmEngine {
-    inner: Rc<Cell<Option<Rc<SyncEngine>>>>,
+    inner: Rc<Cell<Option<OpenedEngine>>>,
     observers: Rc<RefCell<Observers>>,
 }
 
 /// The engine in `slot`, as a reference of the caller's own: the slot is never
 /// borrowed, so nothing is held across an await and a later `create` or
 /// `free()` leaves the caller's engine alive until it lets go.
-fn current(slot: &Cell<Option<Rc<SyncEngine>>>) -> Option<Rc<SyncEngine>> {
-    let engine = slot.take();
-    slot.set(engine.clone());
-    engine
+fn current(slot: &Cell<Option<OpenedEngine>>) -> Option<OpenedEngine> {
+    let opened = slot.take();
+    slot.set(opened.clone());
+    opened
+}
+
+async fn open_browser_store(raw: &Value) -> Result<kizunasync_store::LocalStore, EngineError> {
+    use kizunasync_db::browser::ExistingStorage;
+
+    let path = bridge::database_path(raw)?;
+    let Some(requirement) = raw.get("existing_browser_storage") else {
+        return bridge::open_store_at_async(path).await;
+    };
+    let Some(name) = path.filter(|p| !p.is_empty() && *p != ":memory:") else {
+        return Err(EngineError::Config(
+            "an existing replica needs a database name".into(),
+        ));
+    };
+    let existing = match requirement.as_str() {
+        Some("opfs") => ExistingStorage::Opfs,
+        Some("indexeddb") => ExistingStorage::IndexedDb,
+        _ => {
+            return Err(EngineError::Config(
+                "invalid existing browser storage".into(),
+            ));
+        }
+    };
+    kizunasync_store::LocalStore::open_existing_browser(name, existing)
+        .await
+        .map_err(EngineError::Store)
 }
 
 impl Default for KizunaSyncWasmEngine {
@@ -132,7 +176,7 @@ impl KizunaSyncWasmEngine {
     /// call runs on the engine the handle already had, or answers
     /// `ENGINE_UNAVAILABLE` when there is none, and never sees a half-built
     /// one. Calls already running when it changes finish on the engine they
-    /// started on.
+    /// started on and flush that engine's storage lease.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn create(
         &self,
@@ -146,10 +190,8 @@ impl KizunaSyncWasmEngine {
             let raw: Value = serde_json::from_str(&config_json)
                 .map_err(|e| refused(&EngineError::Config(e.to_string())))?;
             let config = bridge::parse_config(&raw).map_err(|e| refused(&e))?;
-            let path = bridge::database_path(&raw).map_err(|e| refused(&e))?;
-            let store = bridge::open_store_at_async(path)
-                .await
-                .map_err(|e| refused(&e))?;
+            let store = open_browser_store(&raw).await.map_err(|e| refused(&e))?;
+            let lease_id = store.browser_lease_id();
 
             // The app stamps `now` on every call, so the engine's deps read the
             // clock the page pins per dispatch instead of the browser's.
@@ -159,10 +201,17 @@ impl KizunaSyncWasmEngine {
                 Arc::new(JsRemote::new(pull, push)),
                 clock::deps(),
             );
+            // Scope and identity initialization must be durable before READY.
+            kizunasync_db::browser::flush_lease(lease_id)
+                .await
+                .map_err(|error| refused(&storage_error(&error)))?;
             // The engine drops its listeners with itself, so the unsubscribe
             // handle (which borrows the engine) is released before it is stored.
             drop(engine.subscribe(event_sink(observers)));
-            inner.set(Some(Rc::new(engine)));
+            inner.set(Some(OpenedEngine {
+                engine: Rc::new(engine),
+                lease_id,
+            }));
             Ok(JsValue::UNDEFINED)
         })
     }
@@ -177,18 +226,24 @@ impl KizunaSyncWasmEngine {
     /// The call takes its own reference to the engine when it is made, so
     /// `free()` or a garbage collection of the wrapper while it is in flight
     /// drops one reference instead of the engine the call is still using.
-    /// Nothing is borrowed across the await: a local call answers while a
-    /// network call awaits the remote, and the engine runs the calls that pull
-    /// or push one at a time.
+    /// The copy includes that engine's storage lease, and the call flushes
+    /// only that lease. Nothing is borrowed across the await: a local call
+    /// answers while a network call awaits the remote, and the engine runs
+    /// the calls that pull or push one at a time.
     #[wasm_bindgen(unchecked_return_type = "Promise<string>")]
     pub fn call(&self, method: String, params: String) -> js_sys::Promise {
-        let engine = current(&self.inner);
+        let opened = current(&self.inner);
         future_to_promise(async move {
-            let Some(engine) = engine else {
+            let Some(opened) = opened else {
                 return Ok(JsValue::from_str(&unavailable(NOT_CREATED)));
             };
 
-            let response = rpc::dispatch(&engine, &method, &params).await;
+            let response = rpc::dispatch(&opened.engine, &method, &params).await;
+            if let Err(error) = kizunasync_db::browser::flush_lease(opened.lease_id).await {
+                return Ok(JsValue::from_str(&rpc::error_envelope(&storage_error(
+                    &error,
+                ))));
+            }
             Ok(JsValue::from_str(&response))
         })
     }

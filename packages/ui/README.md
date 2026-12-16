@@ -5,7 +5,7 @@
 
 Shared Sumi & Vermilion theme tokens and cross-app React components. Apps import the theme instead of duplicating tokens.
 
-Workspace-only alpha at `0.2.6-alpha.3`. Private monorepo exports, not a published registry API.
+Workspace-only alpha at `0.3.0-alpha.1`. Private monorepo exports, not a published registry API.
 
 ## What this is
 

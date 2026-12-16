@@ -95,10 +95,12 @@ This adapter throws every failure to the queue, which records it on the attachme
 | `AUTH_SESSION_TIMEOUT` | The session lookup before a resumable upload outlived `controlTimeoutMs`. |
 | `ATTACHMENT_NOT_YET_AVAILABLE` | The object answered `404`, which Supabase documents under [error codes](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound). The download entry stays queued rather than failing, because the writing device has probably not uploaded it, and the attempt still counts against the budget. |
 | `ATTACHMENT_UPLOAD_EXPIRED` | The resumable session answered `404` or `410`, so it cannot be resumed. The port documents the session as valid for up to 24 hours; the client detects the end of it from the status rather than from a clock. The stored session URL is dropped and the next attempt starts from zero. |
-| `ATTACHMENT_HASH_MISMATCH` | The downloaded bytes hashed to something other than the expected value, checked before anything is written to the sandbox. |
+| `ATTACHMENT_HASH_MISMATCH` | The upload buffer differs from `options.sha256`, or the downloaded bytes differ from the expected hash. The adapter checks uploads before contacting Storage and checks downloads before writing the file. |
 | (untagged) | A refused upload, a signed URL that failed for any other status, a rejected confirm or vacuum call, or a resumable upload started with no session and no publishable key configured either. |
 
 ## Notes
+
+If you call `createUpload` directly, pass the lowercase SHA-256 digest of the original bytes in `options.sha256`. The queue supplies that value for files imported through [Attach a file](./from-file.md). Both standard and resumable uploads verify the buffer before the first request.
 
 A single-shot upload cannot be aborted, because the Storage client exposes no signal for it. The deadline therefore bounds only how long this adapter waits, and a request that times out may land on the server regardless. That is harmless: the retry re-uploads with overwrite enabled.
 

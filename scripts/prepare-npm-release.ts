@@ -106,7 +106,13 @@ export const PRIVATE_LAYOUT: IWorkspaceLayout[] = [
   { name: '@kizunasync/react', dir: 'packages/react', isBuilt: true, placements: [{ from: 'dist', to: 'dist/react' }] },
   { name: '@kizunasync/vue', dir: 'packages/vue', isBuilt: true, placements: [{ from: 'dist', to: 'dist/vue' }] },
   { name: '@kizunasync/web', dir: 'packages/web', isBuilt: false, placements: [{ from: 'src', to: 'dist/web' }] },
-  { name: '@kizunasync/expo', dir: 'packages/expo', isBuilt: false, placements: [{ from: 'src', to: 'dist/expo' }] },
+  { name: '@kizunasync/expo', dir: 'packages/expo', isBuilt: false, placements: [
+    { from: 'src', to: 'dist/expo' },
+    { from: 'ios', to: 'expo/ios' },
+    { from: 'android', to: 'expo/android' },
+    { from: 'KizunaSyncExpo.podspec', to: 'expo/KizunaSyncExpo.podspec' },
+    unmoved('expo-module.config.json'),
+  ] },
   { name: RN_UNIFFI_PACKAGE_NAME, dir: 'packages/rn-uniffi', isBuilt: false, placements: ['src', 'ios', 'android', 'RnUniffi.podspec', 'ubrn.config.yaml'].map(unmoved) },
 ]
 
@@ -136,7 +142,7 @@ const WEB_WASM_ASSETS = [
 const WEB_PACKAGE_NAME = '@kizunasync/web'
 
 /** What the React Native module needs to autolink and compile from the installed package. */
-const RN_MODULE_FILES = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'src/generated/NativeRnUniffi.ts']
+const RN_MODULE_FILES = ['RnUniffi.podspec', 'ios/RnUniffi.mm', 'android/build.gradle', 'android/proguard-rules.pro', 'src/generated/NativeRnUniffi.ts']
 
 /** ubrn's generated C++ bindings, git-ignored, which the podspec and CMake compile. */
 const RN_GENERATED_CPP_DIR = 'src/generated/cpp'
@@ -151,6 +157,8 @@ const PACK_MIGRATIONS_DIR = 'supabase/migrations'
 const PACKED_PACK_DIR = 'pack'
 
 const LICENSE_FILE = 'LICENSE'
+
+const THIRD_PARTY_NOTICES_FILE = 'THIRD_PARTY_NOTICES.md'
 
 const PACKAGE_JSON_FILE = 'package.json'
 
@@ -252,6 +260,7 @@ export interface IPackageJson {
   version: string
   bin?: Record<string, string>
   exports?: Record<string, TExportTarget>
+  imports?: Record<string, Record<string, string>>
   engines?: Record<string, string>
   dependencies?: TDependencyMap
   peerDependencies?: TDependencyMap
@@ -309,6 +318,29 @@ export interface IComposeOptions {
   files: string[]
 }
 
+function mapStagedImports(packages: IPackageJson[]): NonNullable<IPackageJson['imports']> {
+  const imports: NonNullable<IPackageJson['imports']> = {}
+
+  for (const pkg of packages) {
+    for (const [specifier, conditions] of Object.entries(pkg.imports ?? {})) {
+      if (specifier in imports) {
+        throw new Error(`duplicate package import ${specifier}`)
+      }
+      const layout = layoutOf(pkg.name)
+
+      imports[specifier] = Object.fromEntries(Object.entries(conditions).map(([condition, target]) => {
+        const path = stagedPathOf(layout, packedPathOfExport(layout, target))
+
+        if (path === undefined) {
+          throw new Error(`no placement for ${specifier} (${condition}) in ${pkg.name}`)
+        }
+        return [condition, `./${path}`]
+      }))
+    }
+  }
+  return imports
+}
+
 /** The published `kizunasync` manifest: its own CLI fields plus what the private workspaces need at runtime. */
 export function composePublishedPackageJson(options: IComposeOptions): IPackageJson {
   const { version, publicPackage, privatePackages, files } = options
@@ -333,6 +365,7 @@ export function composePublishedPackageJson(options: IComposeOptions): IPackageJ
     type: 'module',
     bin: publicPackage.bin,
     exports,
+    imports: mapStagedImports(privatePackages),
     files,
     engines: publicPackage.engines,
     dependencies: unionDependencies(privatePackages, 'dependencies'),
@@ -533,6 +566,7 @@ export function placeWorkspace(layout: IWorkspaceLayout, packedDir: string, stag
 
 function copyRootLicense(packageDir: string): void {
   cpSync(join(REPO_ROOT, LICENSE_FILE), join(packageDir, LICENSE_FILE))
+  cpSync(join(REPO_ROOT, THIRD_PARTY_NOTICES_FILE), join(packageDir, THIRD_PARTY_NOTICES_FILE))
 }
 
 function stagedTopLevelFiles(stagedRoot: string): string[] {
@@ -548,11 +582,20 @@ function missingStagedFiles(stagedRoot: string, name: string, packedPaths: strin
   return packedPaths.map((packedPath) => stagedPathOf(layout, packedPath) ?? packedPath).filter((path) => !existsSync(join(stagedRoot, path)))
 }
 
-function validateStagedWebAssets(stagedRoot: string): void {
+export function validateStagedWebAssets(stagedRoot: string): void {
   const missing = missingStagedFiles(stagedRoot, WEB_PACKAGE_NAME, WEB_WASM_ASSETS)
 
   if (missing.length > 0) {
     throw new Error(`staged kizunasync is missing the web driver's wasm glue (run \`bun run cargo:wasm\` first):\n${missing.map((path) => `  ${path}`).join('\n')}`)
+  }
+
+  const wasm = join(stagedRoot, 'dist/web/wasm')
+  const glue = readFileSync(join(wasm, 'kizunasync_wasm.js'), 'utf8')
+  const snippet = /from ["'](\.\/snippets\/kizunasync-db-[\w-]+\/src\/browser-storage\.js)["']/.exec(glue)?.[1]
+  const source = readFileSync(join(REPO_ROOT, 'crates/kizunasync-db/src/browser-storage.js'))
+
+  if (!snippet || !existsSync(join(wasm, snippet)) || !source.equals(readFileSync(join(wasm, snippet)))) {
+    throw new Error('staged browser-storage.js is missing or stale, rebuild with bun run cargo:wasm')
   }
 }
 
@@ -603,6 +646,27 @@ export function validatePublishedExports(stagedRoot: string, exports: Record<str
   }
 }
 
+export function configureStagedExpoModule(stagedRoot: string): void {
+  // React Native takes the first root podspec when none matches the package name.
+  const podspecs = readdirSync(stagedRoot).filter((file) => file.endsWith('.podspec'))
+
+  if (podspecs.length !== 1 || podspecs[0] !== 'RnUniffi.podspec') {
+    throw new Error('React Native needs RnUniffi.podspec as the only root podspec')
+  }
+  const layout = layoutOf('@kizunasync/expo')
+  const expoConfigPath = join(stagedRoot, 'expo-module.config.json')
+  const expoConfig = JSON.parse(readFileSync(expoConfigPath, 'utf8'))
+  const podspec = stagedPathOf(layout, expoConfig.apple.podspecPath)
+  const android = stagedPathOf(layout, expoConfig.android.path)
+
+  if (!podspec || !android || !existsSync(join(stagedRoot, podspec)) || !existsSync(join(stagedRoot, android))) {
+    throw new Error('The staged Expo module needs both the Apple podspec and Android module')
+  }
+  expoConfig.apple.podspecPath = podspec
+  expoConfig.android.path = android
+  writeFileSync(expoConfigPath, `${JSON.stringify(expoConfig, null, 2)}\n`)
+}
+
 function stagePublicPackage(version: string, outDir: string): void {
   const stagedRoot = join(outDir, PUBLIC_PACKAGE_NAME)
   const tmpDir = mkdtempSync(join(tmpdir(), 'kizunasync-npm-pack-'))
@@ -617,6 +681,7 @@ function stagePublicPackage(version: string, outDir: string): void {
     rmSync(tmpDir, { recursive: true, force: true })
   }
   copyRootLicense(stagedRoot)
+  configureStagedExpoModule(stagedRoot)
 
   const privateWorkspaces = PRIVATE_LAYOUT.map((layout) => ({ layout, pkg: readWorkspacePackageJson(layout.dir) }))
   const privatePackages = privateWorkspaces.map(({ pkg }) => pkg)
@@ -631,7 +696,7 @@ function stagePublicPackage(version: string, outDir: string): void {
   validateStagedWebAssets(stagedRoot)
   validateStagedReactNativeModule(stagedRoot)
   validateStagedPack(stagedRoot, join(REPO_ROOT, SUPABASE_PACK_DIR))
-  validatePublishedExports(stagedRoot, pkg.exports ?? {})
+  validatePublishedExports(stagedRoot, { ...pkg.exports, ...pkg.imports })
 }
 
 // MARK: - Platform package generation
@@ -710,7 +775,7 @@ interface IPlatformStagingOptions {
   outDir: string
 }
 
-function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatformStagingOptions): void {
+export function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatformStagingOptions): void {
   const name = platformPackageName(target)
   const destDir = join(outDir, stagedDirName(name))
   const cliPath = `bin/${target.cliBinary}`
@@ -728,7 +793,7 @@ function stagePlatformPackage({ target, version, binariesDir, outDir }: IPlatfor
     cpu: [target.arch],
     ...(target.platform === 'linux' ? { libc: ['glibc'] } : {}),
     ...(engines !== undefined ? { engines } : {}),
-    files: [cliPath, target.napiLibrary, LICENSE_FILE],
+    files: [cliPath, target.napiLibrary, LICENSE_FILE, THIRD_PARTY_NOTICES_FILE],
     publishConfig: { access: 'public' },
   }
 
@@ -755,16 +820,33 @@ interface ISummaryRow {
   unpackedSize: number
 }
 
+interface INpmPackDryRun {
+  name: string
+  version: string
+  entryCount: number
+  unpackedSize: number
+  files?: Array<{ path: string }>
+}
+
+/** Fails the run when a packed tarball omits the third-party notice. */
+export function validatePackedNotice(packedFiles: readonly string[]): void {
+  if (!packedFiles.includes(THIRD_PARTY_NOTICES_FILE)) {
+    throw new Error(`packed npm package is missing ${THIRD_PARTY_NOTICES_FILE}`)
+  }
+}
+
 function packDryRun(packageDir: string): ISummaryRow {
   const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
     cwd: packageDir,
     encoding: 'utf8',
   })
-  const [result] = JSON.parse(output) as Array<{ name: string; version: string; entryCount: number; unpackedSize: number }>
+  const [result] = JSON.parse(output) as INpmPackDryRun[]
 
   if (result === undefined) {
     throw new Error(`npm pack --dry-run produced no result for ${packageDir}`)
   }
+  validatePackedNotice((result.files ?? []).map((file) => file.path))
+
   return { name: result.name, version: result.version, fileCount: result.entryCount, unpackedSize: result.unpackedSize }
 }
 

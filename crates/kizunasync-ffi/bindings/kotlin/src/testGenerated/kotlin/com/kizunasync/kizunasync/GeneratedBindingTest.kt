@@ -10,9 +10,24 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import uniffi.kizunasync_ffi.KizunaSyncEngine as UniffiEngine
 import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
-/** [KSYNC_TEST_REMOTE] as the `remote` object of a raw `create` config, which the packaged build requires. */
-private fun placeholderRemote(): JSONObject =
-    JSONObject().put("url", KSYNC_TEST_REMOTE.url).put("publishable_key", KSYNC_TEST_REMOTE.publishableKey)
+private fun configuration(config: JSONObject): String {
+    val copy = JSONObject(config.toString())
+    if (!copy.has("remote")) {
+        KSYNC_TEST_REMOTE?.let { remote ->
+            copy.put("remote", JSONObject().put("url", remote.url).put("publishable_key", remote.publishableKey))
+        }
+    }
+    return copy.toString()
+}
+
+private fun itemConfig(): String = configuration(
+    JSONObject(
+        """
+        {"client_id":"kotlin-uniffi","schema_version":1,
+         "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}}}
+        """.trimIndent(),
+    ),
+)
 
 /**
  * Exercises the **generated** UniFFI Kotlin binding (`Generated/uniffi/kizunasync_ffi`)
@@ -37,13 +52,7 @@ class GeneratedBindingTest {
          * refuses a config without one. The scenarios set no token, so a sync stops
          * at `AUTH_SESSION_MISSING` before any request reaches the placeholder.
          */
-        override fun create(config: JSONObject) {
-            val withRemote = JSONObject(config.toString())
-            if (!withRemote.has("remote")) {
-                withRemote.put("remote", placeholderRemote())
-            }
-            coded { engine.create(withRemote.toString()) }
-        }
+        override fun create(config: JSONObject) = coded { engine.create(configuration(config)) }
 
         override fun apply(mutation: JSONObject) = coded { engine.apply(mutation.toString()) }
 
@@ -111,7 +120,7 @@ class GeneratedBindingTest {
             try {
                 KizunaSyncScenarioRunner.run(scenario, GeneratedEngineAdapter(), "kotlin-uniffi-scenario")
             } catch (failure: KizunaSyncScenarioException) {
-                if (!needsOfflineScriptedRemote(failure.code)) {
+                if (KSYNC_TEST_REMOTE == null || !needsOfflineScriptedRemote(failure.code)) {
                     throw failure
                 }
                 skipped.add(scenario.optString("id"))
@@ -130,13 +139,7 @@ class GeneratedBindingTest {
     @Test
     fun createApplyQueryThroughGeneratedEngine() {
         val engine = UniffiEngine()
-        engine.create(
-            """
-            {"client_id":"kotlin-uniffi","schema_version":1,
-             "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},
-             "remote":${placeholderRemote()}}
-            """.trimIndent(),
-        )
+        engine.create(itemConfig())
         engine.apply(
             """
             {"table":"items","pk":"p1","op":"insert","mutation_id":"m1",
@@ -171,13 +174,7 @@ class GeneratedBindingTest {
     @Test
     fun applyWithInvalidJsonThrowsTypedException() {
         val engine = UniffiEngine()
-        engine.create(
-            """
-            {"client_id":"kotlin-uniffi","schema_version":1,
-             "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},
-             "remote":${placeholderRemote()}}
-            """.trimIndent(),
-        )
+        engine.create(itemConfig())
         assertFailsWith<KizunaSyncFfiException.Engine> {
             engine.apply("[[not-a-mutation")
         }
@@ -194,13 +191,7 @@ class GeneratedBindingTest {
     @Test
     fun queryWithoutTableThrowsTypedException() {
         val engine = UniffiEngine()
-        engine.create(
-            """
-            {"client_id":"kotlin-uniffi","schema_version":1,
-             "tables":{"items":{"bucket_column":"user_id","bucket_params":{"user_id":"u1"}}},
-             "remote":${placeholderRemote()}}
-            """.trimIndent(),
-        )
+        engine.create(itemConfig())
         assertFailsWith<KizunaSyncFfiException.Engine> {
             engine.query("""{"plan":{}}""")
         }

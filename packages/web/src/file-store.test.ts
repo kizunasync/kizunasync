@@ -302,6 +302,25 @@ describe('createWebFileStore', () => {
 // MARK: - Writes and reads
 
 describe('writes and reads', () => {
+  test.each(['content', 'downloads'])('refuses mismatched bytes without disturbing a shared %s file', async (folder) => {
+    const { store } = await openStore()
+    const good = bytesOf('original')
+    const digest = sha256Hex(good)
+    const path = `${folder}/${digest}`
+
+    await store.writeAtomic(path, good)
+    const uri = await store.toUri(path)
+
+    for (const key of [path, `${folder}//${digest}`]) {
+      await expect(store.writeAtomic(key, bytesOf('tampered'))).rejects.toMatchObject({
+        code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+      })
+    }
+    expect(await store.sha256(path)).toBe(digest)
+    expect(await store.toUri(path)).toBe(uri)
+    await store.delete(path)
+  })
+
   test('writeAtomic then read returns the committed bytes', async () => {
     const { store } = await openStore()
 
@@ -403,6 +422,38 @@ describe('writes and reads', () => {
 // MARK: - Delete and list
 
 describe('delete and list', () => {
+  test('a refused deletion and a refused lookup both remain distinguishable from a missing file', async () => {
+    const { store, opfs } = await openStore()
+    const path = 'uploads/keep'
+
+    await store.writeAtomic(path, bytesOf('keep'))
+    const root = await opfs.root.getDirectoryHandle('kizunasync-attachments')
+    const dir = await root.getDirectoryHandle('uploads')
+    const remove = dir.removeEntry
+    const lookup = root.getDirectoryHandle
+    const denied = async (): Promise<never> => { throw new DOMException('blocked', 'NotAllowedError') }
+
+    dir.removeEntry = denied
+    await expect(store.delete(path)).rejects.toThrow('blocked')
+    expect(await store.exists(path)).toBe(true)
+    dir.removeEntry = remove
+    root.getDirectoryHandle = denied
+    await expect(store.delete(path)).rejects.toThrow('blocked')
+    await expect(store.exists(path)).rejects.toThrow('blocked')
+    root.getDirectoryHandle = lookup
+    await store.delete(path)
+    expect(await store.exists(path)).toBe(false)
+  })
+
+  test('the same client retries an attachment directory that was temporarily unavailable', async () => {
+    installStorage({ getDirectory: async () => { throw new Error('offline') } })
+    const store = createWebFileStore()
+
+    await expect(store.exists('image')).rejects.toThrow('offline')
+    installOpfs()
+    expect(await store.exists('image')).toBe(false)
+  })
+
   test('delete removes the file and treats a missing path as already gone', async () => {
     const { store, opfs } = await openStore()
 
@@ -447,6 +498,42 @@ describe('delete and list', () => {
 // MARK: - Imports
 
 describe('importFromUri', () => {
+  test('replicas isolate identical imports and check both scoped content and downloads', async () => {
+    const { store } = await openStore()
+    const uri = 'data:application/octet-stream;base64,AQIDBA=='
+    const first = await store.importFromUri(uri, 'a'.repeat(64))
+    const other = await store.importFromUri(uri, 'b'.repeat(64))
+
+    expect(first.sha256).toBe(other.sha256)
+    expect(first.path).not.toBe(other.path)
+
+    for (const path of [first.path, first.path.replace('content/', 'downloads/')]) {
+      await expect(store.writeAtomic(path, new ArrayBuffer(1))).rejects.toThrow()
+    }
+    await store.delete(first.path)
+    expect(await store.exists(other.path)).toBe(true)
+  })
+
+  test('reimporting after damage replaces the stale preview only on commit', async () => {
+    const { store, opfs } = await openStore()
+    const picked = 'data:application/octet-stream;base64,AQIDBA=='
+    const { path, sha256 } = await store.importFromUri(picked)
+    const root = await opfs.root.getDirectoryHandle('kizunasync-attachments')
+    const file = await (await root.getDirectoryHandle('content')).getFileHandle(sha256)
+
+    file.bytes[0] = 0
+    const stale = await store.toUri(path)
+
+    opfs.controls.failWrites = true
+    await expect(store.importFromUri(picked)).rejects.toThrow('quota exceeded')
+    expect(await store.toUri(path)).toBe(stale)
+    opfs.controls.failWrites = false
+    await store.importFromUri(picked)
+    expect(await store.sha256(path)).toBe(sha256)
+    expect(await store.toUri(path)).not.toBe(stale)
+    await store.delete(path)
+  })
+
   test('fetches the picked file and stores it under its content key', async () => {
     const { store, opfs } = await openStore()
     const picked = bytesOf('picked image bytes')

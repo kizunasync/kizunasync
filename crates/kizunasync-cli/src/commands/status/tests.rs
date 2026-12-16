@@ -420,13 +420,29 @@ fn config_toml(body: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_for(dir.path());
     std::fs::create_dir_all(&paths.supabase_dir).unwrap();
-    std::fs::write(&paths.config_toml, body).unwrap();
+    std::fs::write(&paths.config_file, body).unwrap();
 
     dir
 }
 
 fn paths_for(root: &Path) -> ProjectPaths {
     ProjectPaths::rooted_at(root.to_path_buf())
+}
+
+#[test]
+fn status_reads_the_json_schema_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("supabase");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("config.json");
+    std::fs::write(&file, r#"{"api":{"schemas":["public"]}}"#).unwrap();
+    let paths = paths_for(dir.path());
+    assert_eq!(
+        describe_api_schemas(&paths),
+        api_schemas_not_exposed("api.schemas")
+    );
+    std::fs::write(&file, r#"{"api":{"schemas":["public","kizunasync"]}}"#).unwrap();
+    assert_eq!(describe_api_schemas(&paths), API_SCHEMAS_EXPOSED);
 }
 
 #[test]
@@ -446,13 +462,13 @@ fn the_api_schema_section_tells_absent_unexposed_and_unparseable_apart() {
     let plain = config_toml("[api]\nschemas = [\"public\"]\n");
     assert_eq!(
         describe_api_schemas(&paths_for(plain.path())),
-        api_schemas_not_exposed()
+        api_schemas_not_exposed("[api].schemas")
     );
 
     let multiline = config_toml("[api]\nschemas = [\n  \"public\",\n]\n");
     assert_eq!(
         describe_api_schemas(&paths_for(multiline.path())),
-        api_schemas_not_exposed()
+        api_schemas_not_exposed("[api].schemas")
     );
 
     let multiline_exposed =
@@ -471,7 +487,7 @@ fn the_api_schema_section_tells_absent_unexposed_and_unparseable_apart() {
     let no_key = config_toml("[api]\nport = 1\n");
     assert_eq!(
         describe_api_schemas(&paths_for(no_key.path())),
-        api_schemas_not_exposed()
+        api_schemas_not_exposed("[api].schemas")
     );
 }
 

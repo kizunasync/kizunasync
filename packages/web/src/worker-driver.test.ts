@@ -16,6 +16,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import fc from 'fast-check'
 import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
 import type { ILogger } from '@kizunasync/core'
 import { createEngineTransport, createWebWorkerDriver } from './worker-driver'
@@ -246,31 +247,56 @@ describe('web worker driver', () => {
     })
   })
 
-  test('a crash after the open resolved fails later calls instead of hanging them', async () => {
-    await withScriptedWorker(async () => {
-      const { transport, worker } = openTransport()
+  for (const event of ['crash', 'close'] as const) {
+    test(`${event} rejects every in-flight and later call without posting more work`, async () => {
+      await fc.assert(
+        fc.asyncProperty(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 1, max: 5 }), async (before, after) => {
+          await withScriptedWorker(async () => {
+            const { transport, worker } = openTransport()
 
-      worker.answer('open', { ok: true, value: '' })
-      await flush()
-      const postedBefore = worker.posted.length
+            worker.answer('open', { ok: true, value: '' })
+            await flush()
+            const posted = worker.posted.length
+            const call = () => transport.call('sync', '{}').then(
+              () => null,
+              (error: unknown) => error,
+            )
+            const pending = Array.from({ length: before }, call)
 
-      worker.crash('the worker was killed')
-      // The open is already fulfilled, so only a latched failure can stop this call from posting to a dead worker and never settling.
-      const later = transport.call('sync', '{}')
-      const settled = await Promise.race([
-        later.then(
-          () => null,
-          (reason: unknown) => reason,
-        ),
-        flush().then(() => 'STILL PENDING' as const),
-      ])
+            await flush()
+            expect(worker.posted.length).toBe(posted + before)
 
-      expect(settled).toBeInstanceOf(TEngineError)
-      expect((settled as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
-      expect((settled as TEngineError).message).toBe('the worker was killed')
-      expect(worker.posted.length).toBe(postedBefore)
+            if (event === 'crash') {
+              worker.crash('the worker was killed')
+            } else {
+              transport.close()
+              worker.answer('close', { ok: true, value: '' })
+            }
+            const sent = worker.posted.length
+            const all = Promise.all([...pending, ...Array.from({ length: after }, call)])
+            const errors = await Promise.race([all, flush().then(() => [])])
+
+            expect(errors).toHaveLength(before + after)
+
+            for (const error of errors) {
+              if (event === 'crash') {
+                expect(error).toBeInstanceOf(TEngineError)
+                expect(error).toHaveProperty('code', EEngineErrorCode.ENGINE_UNAVAILABLE)
+                expect(error).toHaveProperty('message', 'the worker was killed')
+              } else {
+                expect(error).toHaveProperty('message', CLOSED_MESSAGE)
+              }
+            }
+            if (event === 'close') {
+              expect(worker.terminated).toBe(true)
+            }
+            expect(worker.posted.length).toBe(sent)
+          })
+        }),
+        { numRuns: 32, examples: [[0, 1], [1, 1]] },
+      )
     })
-  })
+  }
 
   test('close terminates the worker even when the close is never answered', async () => {
     await withScriptedWorker(async () => {
@@ -303,32 +329,6 @@ describe('web worker driver', () => {
 
       expect(worker.terminated).toBe(true)
       expect((await settled) as Error).toHaveProperty('message', CLOSED_MESSAGE)
-    })
-  })
-
-  test('close terminates the worker and rejects a call left in flight', async () => {
-    await withScriptedWorker(async () => {
-      const { transport, worker } = openTransport()
-
-      worker.answer('open', { ok: true, value: '' })
-      await flush()
-
-      const stranded = transport.call('sync', '{}')
-
-      await flush()
-      // Settled before close(), so the rejection close() causes is observed the moment it happens, not reported as unhandled.
-      const settled = stranded.then(
-        () => null,
-        (reason: unknown) => reason,
-      )
-
-      transport.close()
-      worker.answer('close', { ok: true, value: '' })
-      await flush()
-
-      expect(worker.terminated).toBe(true)
-      expect((await settled) as Error).toHaveProperty('message', CLOSED_MESSAGE)
-      await expect(transport.call('sync', '{}')).rejects.toThrow(CLOSED_MESSAGE)
     })
   })
 
@@ -429,6 +429,27 @@ describe('web worker driver', () => {
       expect(driver.durability).toBe('full')
       expect(logged).toEqual([])
     })
+  })
+
+  test('two memory transports request independent locks even from one driver', async () => {
+    const requests: string[] = []
+    const locks = {
+      request: (name: string, options: unknown, callback: () => unknown) => {
+        requests.push(name)
+
+        return grantAtOnce.request(name, options, callback)
+      },
+    }
+
+    await withScriptedWorker(async () => {
+      const driver = createWebWorkerDriver(':memory:')
+
+      for (let i = 0; i < 2; i += 1) {
+        driver.engineTransport('{}', driver.databasePath, noRemote, noRemote, () => {})
+      }
+      expect(new Set(requests).size).toBe(2)
+      expect(driver.databasePath).toBe(':memory:')
+    }, locks)
   })
 
   test('with Web Locks a driver asked for :memory: logs nothing when the engine reports memory', async () => {

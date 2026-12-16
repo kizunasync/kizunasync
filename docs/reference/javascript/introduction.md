@@ -14,7 +14,7 @@ This reference documents `kizunasync`, the `kizunasync/supabase` adapters, and t
 
 ## Version
 
-`kizunasync` `0.2.6-alpha.3` (Alpha). npm package `kizunasync`, import paths `kizunasync`, `kizunasync/supabase`, and `kizunasync/web`. See [Installing](./installing.md).
+`kizunasync` `0.3.0-alpha.1` (Alpha). npm package `kizunasync`, import paths `kizunasync`, `kizunasync/supabase`, and `kizunasync/web`. See [Installing](./installing.md).
 
 ## What this reference covers
 
@@ -35,7 +35,7 @@ The shortest path through the tree is [Initializing](./initializing.md), then [F
 | Inspector | [Inspector](./inspector.md). |
 | Types | [Types](./types.md). |
 
-The React and Vue bindings wrap this same client: see [React: Introduction](../react/introduction.md) and [Vue: Introduction](../vue/introduction.md). Expo and [React Native](https://reactnative.dev) replace the browser ports with [Expo: Introduction](../expo/introduction.md).
+The React and Vue bindings wrap this same client: see [React: Introduction](../react/introduction.md) and [Vue: Introduction](../vue/introduction.md). On mobile, use the [Expo driver](../expo/introduction.md) or the [bare React Native driver](../expo/rust-engine.md#bare-react-native).
 
 ## What Supabase covers
 

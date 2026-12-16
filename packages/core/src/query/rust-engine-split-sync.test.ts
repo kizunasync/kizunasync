@@ -77,6 +77,8 @@ type TSplitClient = {
 
   /** The split sync's own engine calls, in order, without the queue's construction-time recovery. */
   syncCalls: () => string[]
+
+  mutations: () => string[]
 }
 
 const opened: IAppClientEngine[] = []
@@ -106,9 +108,15 @@ const splitClient = async (script: TScript = {}): Promise<TSplitClient> => {
 
   opened.push(engine)
   // The queue reaches Storage only under a session, so the client signs in the way a host does.
-  await engine.setRemoteAccessToken?.('token')
+  const claims = Buffer.from(JSON.stringify({ sub: 'test-owner' })).toString('base64url')
 
-  return { engine, syncCalls: () => calls.filter((method) => SYNC_METHODS.includes(method)) }
+  await engine.setRemoteAccessToken?.(`e30.${claims}.fixture`)
+
+  return {
+    engine,
+    syncCalls: () => calls.filter((method) => SYNC_METHODS.includes(method)),
+    mutations: () => calls.filter((method) => ['attachment_collect', 'attachment_patch', 'attachment_purge'].includes(method)),
+  }
 }
 
 afterEach(() => {
@@ -126,6 +134,17 @@ describe('the split sync keeps the kernel rule', () => {
     await client.engine.sync()
 
     expect(client.syncCalls()).toEqual(SYNC_METHODS)
+  })
+
+  test('a worker without conditional vacuum writes cannot discard a revived job or stop the pull', async () => {
+    const client = await splitClient({
+      attachment_orphaned: ok([{ reference: 'old', state: 'evicted', local_path: null, upload_id: 'original' }]),
+      attachment_collect: failure({ kind: 'unknown_method', message: 'older worker' }),
+    })
+
+    for (let attempt = 0; attempt < 2; attempt += 1) await client.engine.sync()
+    expect(client.syncCalls()).toEqual([...SYNC_METHODS, ...SYNC_METHODS])
+    expect(client.mutations()).toEqual(['attachment_collect', 'attachment_collect'])
   })
 
   test('a clean push that leaves writes queued keeps the queue parked', async () => {

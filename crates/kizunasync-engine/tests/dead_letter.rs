@@ -11,18 +11,25 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/property.rs"]
+mod property;
+#[path = "support/push.rs"]
+mod push_fixture;
+use push_fixture::{config_with, deps, engine_with};
+
 use async_trait::async_trait;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
-    AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
-    EngineError, EngineEvent, EnqueueUpload, MapAttachmentBytes, ProtocolRemote, SyncEngine,
-    SyncMode, TableConfig,
+    AttachmentSpec, EngineError, EngineEvent, EnqueueUpload, MapAttachmentBytes, ProtocolRemote,
+    SyncEngine,
 };
 use kizunasync_protocol::{
     Op, PullRequest, PullResponse, PushRequest, PushResponse, RowChange, Verdict,
 };
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore, RejectionKind};
 use kizunasync_transfer::FakeTransfer;
+use property::drive;
+use proptest::prelude::*;
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -193,49 +200,6 @@ fn batch_message(size: usize, max: usize) -> String {
 
 fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_string()).collect()
-}
-
-fn config_with(attachments: BTreeMap<String, AttachmentSpec>) -> EngineConfig {
-    let mut tables = BTreeMap::new();
-    let mut params = Map::new();
-    params.insert("owner_id".into(), json!("user-a"));
-    tables.insert(
-        "todos".into(),
-        TableConfig {
-            bucket_column: "owner_id".into(),
-            bucket_params: params,
-            bucket_owner: false,
-            attachments,
-            soft_delete_column: None,
-            sync_mode: SyncMode::ReadWrite,
-            conflict_mode: ConflictMode::Arrival,
-            key: vec!["id".into()],
-        },
-    );
-    EngineConfig {
-        tables,
-        schema_version: 1,
-        default_limit: None,
-        attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
-        client_id: "c1".into(),
-    }
-}
-
-fn config() -> EngineConfig {
-    config_with(BTreeMap::new())
-}
-
-fn deps() -> EngineDeps {
-    EngineDeps {
-        now: Box::new(|| "2024-01-01T00:00:00.000Z".into()),
-        now_millis: Box::new(|| 1_704_067_200_000),
-        ..EngineDeps::default()
-    }
-}
-
-fn engine_with(remote: Arc<dyn ProtocolRemote>) -> SyncEngine {
-    let store = LocalStore::open_in_memory().expect("store");
-    SyncEngine::new(store, config(), remote, deps())
 }
 
 fn insert_todo(engine: &SyncEngine, mutation_id: &str, pk: &str, batch_id: Option<&str>) {
@@ -822,4 +786,122 @@ async fn the_attachment_drive_waits_for_a_clean_push() {
         .expect("status")
         .expect("present");
     assert_eq!(synced.state, AttachmentState::Synced);
+}
+
+fn saw_dead_letter(engine: &SyncEngine) -> bool {
+    engine
+        .recent_event_names()
+        .iter()
+        .any(|name| name == "DEAD_LETTER")
+}
+
+fn kept_single_head(engine: &SyncEngine) -> Result<(), TestCaseError> {
+    prop_assert!(row_exists(engine, "p1"));
+    prop_assert_eq!(engine.get_outbox_depth()?, 1);
+    let queued = engine.list_outbox(1)?;
+    let Some(head) = queued.first() else {
+        return Err(TestCaseError::fail("the queued head is gone"));
+    };
+    prop_assert_eq!(head.mutation_id.as_str(), "m1");
+    prop_assert_eq!(head.pk.as_str(), "p1");
+    prop_assert!(dead_lettered(engine).is_empty());
+    prop_assert!(!saw_dead_letter(engine));
+    Ok(())
+}
+
+async fn permanent_atomic_batch(ids: Vec<String>) -> Result<(), TestCaseError> {
+    let engine = engine_with(Arc::new(FailingRemote { retryable: false }));
+    for id in &ids {
+        insert_todo(&engine, id, id, Some("B"));
+    }
+    // Reverting the insert before the edit would leave the first version visible.
+    let key = ids
+        .first()
+        .ok_or_else(|| TestCaseError::fail("empty batch"))?;
+    engine.apply(LocalMutation {
+        table: "todos".into(),
+        pk: key.clone(),
+        op: Op::Update,
+        columns: Map::from_iter([("title".into(), json!("edited"))]),
+        transforms: None,
+        precondition: None,
+        hlc: None,
+        batch_id: Some("B".into()),
+        mutation_id: Some("edit".into()),
+    })?;
+
+    for _ in 0..(BUDGET - 1) {
+        prop_assert!(engine.sync().await.is_err());
+    }
+    prop_assert!(!saw_dead_letter(&engine));
+    prop_assert_eq!(engine.get_outbox_depth()?, ids.len() + 1);
+    let visible = engine.read_all_rows("todos")?;
+    let edited = visible
+        .iter()
+        .any(|row| row.get("title") == Some(&json!("edited")));
+    prop_assert!(edited);
+    for id in &ids {
+        prop_assert!(row_exists(&engine, id));
+    }
+
+    engine.sync().await?;
+
+    prop_assert!(saw_dead_letter(&engine));
+    prop_assert_eq!(engine.get_outbox_depth()?, 0);
+    for id in &ids {
+        prop_assert!(!row_exists(&engine, id));
+    }
+    let reversed = std::iter::once("edit".to_owned())
+        .chain(ids.into_iter().rev())
+        .collect::<Vec<_>>();
+    prop_assert_eq!(dead_lettered(&engine), reversed);
+    Ok(())
+}
+
+async fn retryable_keeps_the_head(attempts: usize) -> Result<(), TestCaseError> {
+    let engine = engine_with(Arc::new(FailingRemote { retryable: true }));
+    insert_todo(&engine, "m1", "p1", None);
+    for _ in 0..attempts {
+        prop_assert!(engine.sync().await.is_err());
+    }
+    kept_single_head(&engine)
+}
+
+async fn empty_verdict_keeps_the_head(attempts: usize) -> Result<(), TestCaseError> {
+    let engine = engine_with(Arc::new(EmptyVerdictRemote::default()));
+    insert_todo(&engine, "m1", "p1", None);
+    for _ in 0..attempts {
+        let error = engine
+            .sync()
+            .await
+            .err()
+            .ok_or_else(|| TestCaseError::fail("an empty verdict must throw"))?;
+        let code = error.code();
+        prop_assert_eq!(code.as_str(), error_catalog::VERDICT_BIJECTION);
+    }
+    kept_single_head(&engine)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn a_permanent_atomic_batch_reverts_in_reverse_id_order(salts in prop::collection::vec(any::<u64>(), 2..7)) {
+        let ids = salts.iter().enumerate().map(|(i,s)| format!("{i}-{s}")).collect();
+        drive(permanent_atomic_batch(ids))?;
+    }
+
+    #[test]
+    fn a_retryable_failure_past_the_budget_keeps_the_row_and_the_head(
+        attempts in (BUDGET..=BUDGET + 6)
+    ) {
+        drive(retryable_keeps_the_head(attempts))?;
+    }
+
+    #[test]
+    fn an_empty_verdict_past_the_budget_keeps_the_row_and_the_head(
+        attempts in (BUDGET..=BUDGET + 6)
+    ) {
+        drive(empty_verdict_keeps_the_head(attempts))?;
+    }
 }

@@ -5,7 +5,7 @@ export const FEATURES = [
     icon: ICONS.databaseSync,
     title: 'Transactional offline writes',
     body: [
-      'The local row and its outbox entry commit in one SQLite transaction. Durability across abrupt termination still depends on the driver, journal mode, filesystem, and platform; the repository has no complete kill-test matrix.',
+      'The local row and its outbox entry commit in one Turso transaction. Durability across abrupt termination still depends on the driver, journal mode, filesystem, and platform; the repository has no complete kill-test matrix.',
       'Mutation IDs make a committed remote effect replay-safe. Only explicitly permanent failures count toward the five-attempt dead-letter budget; retryable failures remain queued.',
     ],
     href: '/docs/offline-writes',
@@ -40,7 +40,7 @@ export const FEATURES = [
   {
     icon: ICONS.lightningBolt,
     title: 'Reactive local queries',
-    body: ['Engine events invalidate matching in-process subscriptions, so React hooks and Vue composables can refresh reads from local SQLite.'],
+    body: ['Engine events invalidate matching in-process subscriptions, so React hooks and Vue composables can refresh reads from the local Turso database.'],
     href: '/docs/react',
   },
   {
@@ -74,7 +74,7 @@ export const FEATURES = [
     icon: ICONS.database,
     title: 'Explicit driver and engine boundary',
     body: [
-      'IStoreLocator is exported but remains Alpha. A driver names the database file the Rust kernel opens, or hands over an engine it already runs. The repository implements the browser worker driver and the Expo SQLite driver, plus an opt-in op-sqlite adapter.',
+      'IStoreLocator is exported but remains Alpha. A driver names the database file the Rust kernel opens, or hands over an engine it already runs. The repository implements the browser worker driver and the Expo driver for Turso, plus an opt-in op-sqlite adapter.',
       'Browsers run Rust as WebAssembly in the driver\'s worker; Node/Bun and React Native select Rust when the matching binding and database path are available. No Capacitor driver or standalone published TCK exists.',
     ],
     href: '/docs/architecture-overview',

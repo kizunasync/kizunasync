@@ -124,4 +124,11 @@ async fn storage_upload_takes_both_paths() {
         progress.tus_url.is_some(),
         "tus upload must yield a session URL"
     );
+
+    // The first session can finish before its acknowledgement reaches the queue.
+    let replay = transfer
+        .upload_resumable(&large, &bytes, 0, None)
+        .await
+        .expect("retry the same path after a lost response");
+    assert_eq!(replay.bytes_uploaded, bytes.len() as u64);
 }

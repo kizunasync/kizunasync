@@ -12,9 +12,12 @@ mod attachment_fixtures;
 
 use async_trait::async_trait;
 use attachment_fixtures::{Setup, engine, page, pull, server_row, sign_in, state_of, tombstone};
-use kizunasync_engine::{DEFAULT_ATTACHMENT_ATTEMPTS, EngineError, ScriptedRemote, SyncEngine};
+use kizunasync_engine::{
+    AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
+    EngineError, FsAttachmentBytes, ScriptedRemote, SyncEngine, SyncMode, TableConfig,
+};
 use kizunasync_protocol::Op;
-use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
+use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::{
     ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget,
     sha256_hex,
@@ -468,4 +471,951 @@ async fn a_client_without_an_attachment_root_deletes_no_local_file() {
 
     assert_eq!(state_of(&engine, "u1/p1/own.png"), None);
     assert!(cached.exists());
+}
+
+// MARK: - Moved container
+
+const IMPORT: &[u8] = b"png-bytes";
+
+/// An engine whose database and attachment root both live under `support`, so a
+/// test can move that directory the way an app container moves.
+fn open_support(support: &Path, transfer: Arc<dyn Transfer>) -> SyncEngine {
+    std::fs::create_dir_all(support).expect("support directory");
+    let mut attachments = std::collections::BTreeMap::new();
+    attachments.insert(
+        "photo".to_string(),
+        AttachmentSpec {
+            storage_bucket: "media".into(),
+            owner_column: "owner_id".into(),
+        },
+    );
+    let mut params = Map::new();
+    params.insert("owner_id".into(), json!("u1"));
+    let mut tables = std::collections::BTreeMap::new();
+    tables.insert(
+        "todos".into(),
+        TableConfig {
+            bucket_column: "owner_id".into(),
+            bucket_params: params,
+            bucket_owner: false,
+            attachments,
+            soft_delete_column: None,
+            sync_mode: SyncMode::ReadWrite,
+            conflict_mode: ConflictMode::Arrival,
+            key: vec!["id".into()],
+        },
+    );
+    SyncEngine::new(
+        LocalStore::open_path(support.join("local.sqlite")).expect("store"),
+        EngineConfig {
+            tables,
+            schema_version: 1,
+            default_limit: None,
+            attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+            client_id: "c1".into(),
+        },
+        Arc::new(ScriptedRemote::new()),
+        EngineDeps {
+            now: Box::new(|| attachment_fixtures::NOW.into()),
+            uuid: Box::new(|| "9b2c8f1e-3d4a-4c5b-8e6f-7a8b9c0d1e2f".into()),
+            ..EngineDeps::default()
+        },
+    )
+    .with_transfer(transfer)
+    .with_attachment_root(support.join("attachments"))
+}
+
+fn attachment_root(support: &Path) -> PathBuf {
+    support.join("attachments")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("copy destination");
+    for entry in std::fs::read_dir(from).expect("read tree") {
+        let entry = entry.expect("entry");
+        let dest = to.join(entry.file_name());
+        let kind = entry.file_type().expect("file type");
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &dest);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), dest).expect("copy file");
+        }
+    }
+}
+
+fn move_tree(from: &Path, to: &Path) {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).expect("destination parent");
+    }
+    std::fs::rename(from, to).expect("move container");
+}
+
+/// Import `IMPORT` from `picked` and return the queue reference and digest.
+fn import_png(engine: &SyncEngine, picked: &Path) -> (String, String) {
+    insert_row(engine, PK, OWNER);
+    std::fs::write(picked, IMPORT).expect("write the picked file");
+    let imported = engine
+        .from_file(
+            "todos",
+            "photo",
+            PK,
+            picked.to_str().expect("utf-8 path"),
+            Some("image/png"),
+        )
+        .expect("import");
+    (imported.reference, imported.sha256)
+}
+
+fn content_file(root: &Path, sha: &str) -> PathBuf {
+    root.join("content").join(sha)
+}
+
+fn download_file(root: &Path, sha: &str) -> PathBuf {
+    root.join("downloads").join(sha)
+}
+
+async fn upload_queued(engine: &SyncEngine) -> usize {
+    engine
+        .drive_attachment_queue(Arc::new(FsAttachmentBytes), 10)
+        .await
+        .expect("drive")
+}
+
+fn queued_managed(
+    reference: &str,
+    direction: &str,
+    local_path: &Path,
+    sha: &str,
+    state: AttachmentState,
+) -> AttachmentEntry {
+    AttachmentEntry {
+        reference: reference.into(),
+        upload_id: "upload-1".into(),
+        table: "todos".into(),
+        pk: PK.into(),
+        column: "photo".into(),
+        bucket: "media".into(),
+        owner: OWNER.into(),
+        sha256: Some(sha.into()),
+        content_type: Some("image/png".into()),
+        size: Some(i64::try_from(IMPORT.len()).expect("size")),
+        local_path: Some(local_path.to_string_lossy().into_owned()),
+        direction: direction.into(),
+        state,
+        in_flight: false,
+        fingerprint: None,
+        progress: 0,
+        attempts: 0,
+        permanent: false,
+        chunk_offset: 0,
+        tus_url: None,
+        error: None,
+        created_at: attachment_fixtures::NOW.into(),
+        updated_at: attachment_fixtures::NOW.into(),
+        error_code: None,
+    }
+}
+
+/// Point the owner row at `reference` so a drive that fails open reaches the bytes.
+fn carry(engine: &SyncEngine, reference: &str) {
+    insert_row(engine, PK, OWNER);
+    let mut columns = Map::new();
+    columns.insert("photo".into(), json!(reference));
+    engine
+        .apply(LocalMutation {
+            table: "todos".into(),
+            pk: PK.into(),
+            op: Op::Update,
+            columns,
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: Some("m-photo".into()),
+        })
+        .expect("set the photo");
+}
+
+#[tokio::test]
+async fn an_unchanged_root_resolves_and_uploads_an_import_without_a_network_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let support = dir.path().join("support");
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&support, transfer.clone());
+    let (reference, sha) = import_png(&engine, &dir.path().join("picked.png"));
+
+    let resolved = engine
+        .resolve_download(&reference)
+        .await
+        .expect("resolve")
+        .expect("the bytes are local");
+
+    let cached = content_file(&attachment_root(&support), &sha);
+    assert_eq!(PathBuf::from(&resolved), cached);
+    assert_eq!(std::fs::read(&cached).expect("read"), IMPORT);
+    assert_eq!(state_of(&engine, &reference), Some(AttachmentState::Queued));
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+
+    sign_in(&engine, "u1");
+    assert_eq!(upload_queued(&engine).await, 1);
+    assert_eq!(transfer.uploaded.lock().expect("lock").as_slice(), IMPORT);
+    assert_eq!(state_of(&engine, &reference), Some(AttachmentState::Synced));
+}
+
+#[tokio::test]
+async fn a_restart_after_the_container_moves_resolves_the_import_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let transfer = Arc::new(FakeTransfer::new());
+    let (reference, sha) = {
+        let engine = open_support(&old, transfer.clone());
+        let imported = import_png(&engine, &dir.path().join("picked.png"));
+        let resolved = engine
+            .resolve_download(&imported.0)
+            .await
+            .expect("resolve")
+            .expect("present before the move");
+        assert_eq!(
+            PathBuf::from(resolved),
+            content_file(&attachment_root(&old), &imported.1)
+        );
+        imported
+    };
+    let new = dir.path().join("new-container");
+    move_tree(&old, &new);
+
+    let engine = open_support(&new, transfer.clone());
+    let resolved = engine
+        .resolve_download(&reference)
+        .await
+        .expect("resolve")
+        .expect("the moved bytes");
+
+    let cached = content_file(&attachment_root(&new), &sha);
+    assert_eq!(PathBuf::from(&resolved), cached);
+    assert_eq!(std::fs::read(&cached).expect("read"), IMPORT);
+    let row = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, AttachmentState::Queued);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.tus_url, None);
+    assert_eq!(row.chunk_offset, 0);
+    assert_eq!(row.upload_id, "9b2c8f1e-3d4a-4c5b-8e6f-7a8b9c0d1e2f");
+    assert_eq!(row.direction, "upload");
+    assert!(row.error.is_none());
+    assert!(!row.in_flight);
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+    assert!(transfer.uploaded.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_upload_sends_the_same_bytes_after_the_container_moves() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let reference = {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        import_png(&engine, &dir.path().join("picked.png")).0
+    };
+    let new = dir.path().join("new-container");
+    move_tree(&old, &new);
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, transfer.clone());
+    sign_in(&engine, "u1");
+    assert_eq!(upload_queued(&engine).await, 1);
+    assert_eq!(transfer.uploaded.lock().expect("lock").as_slice(), IMPORT);
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+    assert_eq!(state_of(&engine, &reference), Some(AttachmentState::Synced));
+}
+
+#[tokio::test]
+async fn a_download_is_recovered_from_the_current_root_after_the_container_moves() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let sha = sha256_hex(PAYLOAD);
+    let reference = "u2/p9/peer.png";
+    {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        let cached = download_file(&attachment_root(&old), &sha);
+        std::fs::create_dir_all(cached.parent().expect("parent")).expect("downloads");
+        std::fs::write(&cached, PAYLOAD).expect("write");
+        engine
+            .put_attachment(&queued_managed(
+                reference,
+                "download",
+                &cached,
+                &sha,
+                AttachmentState::Queued,
+            ))
+            .expect("queue the download");
+    }
+    let new = dir.path().join("new-container");
+    move_tree(&old, &new);
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, transfer.clone());
+    sign_in(&engine, "u1");
+    let resolved = engine
+        .resolve_download(reference)
+        .await
+        .expect("resolve")
+        .expect("the moved download");
+
+    assert_eq!(
+        PathBuf::from(&resolved),
+        download_file(&attachment_root(&new), &sha)
+    );
+    assert_eq!(std::fs::read(&resolved).expect("read"), PAYLOAD);
+    let row = engine
+        .get_attachment(reference)
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, AttachmentState::Queued);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.direction, "download");
+    assert!(row.tus_url.is_none());
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+}
+
+/// Reports the same resumable offset forever, so one drive persists the session
+/// instead of finishing the upload.
+struct StuckUpload;
+
+#[async_trait]
+impl Transfer for StuckUpload {
+    fn supports_resumable(&self) -> bool {
+        true
+    }
+
+    fn single_shot_max_bytes(&self) -> u64 {
+        4
+    }
+
+    async fn upload_single_shot(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn upload_resumable(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+        _start_offset: u64,
+        _existing_tus_url: Option<&str>,
+    ) -> Result<UploadProgress, TransferError> {
+        Err(TransferError::Interrupted {
+            offset: 4,
+            tus_url: Some("tus://media/resume".into()),
+        })
+    }
+
+    async fn confirm(
+        &self,
+        _target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        _to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_resumable_session_survives_a_move_whose_bytes_no_longer_match() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let (reference, sha) = {
+        let engine = open_support(&old, Arc::new(StuckUpload));
+        let imported = import_png(&engine, &dir.path().join("picked.png"));
+        sign_in(&engine, "u1");
+        assert_eq!(upload_queued(&engine).await, 0);
+        imported
+    };
+    let before = {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        engine
+            .get_attachment(&reference)
+            .expect("read")
+            .expect("interrupted row")
+    };
+    assert_eq!(before.state, AttachmentState::Failed);
+    assert_eq!(before.attempts, 1);
+    assert_eq!(before.chunk_offset, 4);
+    assert!(before.tus_url.is_some());
+
+    let new = dir.path().join("new-container");
+    copy_tree(&old, &new);
+    std::fs::write(
+        content_file(&attachment_root(&new), &sha),
+        b"not-the-import",
+    )
+    .expect("corrupt");
+    // The old root still holds the original bytes. Reading it would upload them.
+    assert_eq!(
+        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old bytes"),
+        IMPORT
+    );
+
+    let again = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, again.clone());
+    sign_in(&engine, "u1");
+    let resolved = engine.resolve_download(&reference).await.expect("resolve");
+    assert!(resolved.is_none());
+    assert_eq!(upload_queued(&engine).await, 0);
+    let after = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    assert_eq!(after, before);
+    assert!(again.uploaded.lock().expect("lock").is_empty());
+    assert!(again.downloaded.lock().expect("lock").is_empty());
+    assert_eq!(
+        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old bytes"),
+        IMPORT
+    );
+}
+
+#[tokio::test]
+async fn missing_bytes_after_a_move_leave_the_queued_upload_intact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let (reference, sha) = {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        import_png(&engine, &dir.path().join("picked.png"))
+    };
+    let new = dir.path().join("new-container");
+    move_tree(&old, &new);
+    std::fs::remove_file(content_file(&attachment_root(&new), &sha)).expect("remove bytes");
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, transfer.clone());
+    let before = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    sign_in(&engine, "u1");
+    assert!(
+        engine
+            .resolve_download(&reference)
+            .await
+            .expect("resolve")
+            .is_none()
+    );
+    assert_eq!(upload_queued(&engine).await, 0);
+    let after = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    assert_eq!(after, before);
+    assert_eq!(after.state, AttachmentState::Queued);
+    assert!(transfer.uploaded.lock().expect("lock").is_empty());
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_in_the_current_root_is_not_followed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let sha = sha256_hex(IMPORT);
+    let reference = format!("{OWNER}/{PK}/upload.png");
+    {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        carry(&engine, &reference);
+        let cached = content_file(&attachment_root(&old), &sha);
+        std::fs::create_dir_all(cached.parent().expect("parent")).expect("content");
+        std::fs::write(&cached, IMPORT).expect("write");
+        engine
+            .put_attachment(&queued_managed(
+                &reference,
+                "upload",
+                &cached,
+                &sha,
+                AttachmentState::Queued,
+            ))
+            .expect("queue");
+    }
+    let new = dir.path().join("new-container");
+    move_tree(&old, &new);
+    let outside = dir.path().join("outside.bin");
+    std::fs::write(&outside, IMPORT).expect("outside bytes");
+    let cached = content_file(&attachment_root(&new), &sha);
+    std::fs::remove_file(&cached).expect("remove the real file");
+    std::os::unix::fs::symlink(&outside, &cached).expect("symlink");
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, transfer.clone());
+    let before = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    sign_in(&engine, "u1");
+    assert!(
+        engine
+            .resolve_download(&reference)
+            .await
+            .expect("resolve")
+            .is_none()
+    );
+    assert_eq!(upload_queued(&engine).await, 0);
+    assert_eq!(
+        engine
+            .get_attachment(&reference)
+            .expect("read")
+            .expect("row"),
+        before
+    );
+    assert_eq!(std::fs::read(&outside).expect("outside"), IMPORT);
+    assert!(
+        cached
+            .symlink_metadata()
+            .expect("link")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(transfer.uploaded.lock().expect("lock").is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_content_directory_is_neither_read_nor_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let support = dir.path().join("support");
+    let root = attachment_root(&support);
+    std::fs::create_dir_all(&root).expect("root");
+    let sha = sha256_hex(IMPORT);
+    let outside = dir.path().join("outside-content");
+    std::fs::create_dir_all(&outside).expect("outside");
+    let outside_file = outside.join(&sha);
+    std::fs::write(&outside_file, IMPORT).expect("outside bytes");
+    std::os::unix::fs::symlink(&outside, root.join("content")).expect("link content");
+
+    let reference = format!("u1/{PK}/upload.png");
+    let stored = root.join("content").join(&sha);
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&support, transfer.clone());
+    carry(&engine, &reference);
+    engine
+        .put_attachment(&queued_managed(
+            &reference,
+            "upload",
+            &stored,
+            &sha,
+            AttachmentState::Queued,
+        ))
+        .expect("queue");
+    let before = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    sign_in(&engine, "u1");
+
+    assert!(
+        engine
+            .resolve_download(&reference)
+            .await
+            .expect("resolve")
+            .is_none()
+    );
+    assert_eq!(upload_queued(&engine).await, 0);
+    assert_eq!(
+        engine
+            .get_attachment(&reference)
+            .expect("read")
+            .expect("row"),
+        before
+    );
+    assert!(transfer.uploaded.lock().expect("lock").is_empty());
+    assert_eq!(std::fs::read(&outside_file).expect("outside"), IMPORT);
+
+    engine.orphan_attachment(&reference).expect("orphan");
+    engine.vacuum_attachments().await.expect("vacuum");
+    assert_eq!(std::fs::read(&outside_file).expect("outside"), IMPORT);
+    assert!(
+        root.join("content")
+            .symlink_metadata()
+            .expect("link")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_downloads_directory_is_neither_read_nor_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let support = dir.path().join("support");
+    let root = attachment_root(&support);
+    std::fs::create_dir_all(&root).expect("root");
+    let sha = sha256_hex(PAYLOAD);
+    let outside = dir.path().join("outside-downloads");
+    std::fs::create_dir_all(&outside).expect("outside");
+    let outside_file = outside.join(&sha);
+    std::fs::write(&outside_file, PAYLOAD).expect("outside bytes");
+    std::os::unix::fs::symlink(&outside, root.join("downloads")).expect("link downloads");
+
+    let reference = format!("u1/{PK}/peer.png");
+    let stored = dir
+        .path()
+        .join("old-container")
+        .join("attachments")
+        .join("downloads")
+        .join(&sha);
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&support, transfer.clone());
+    engine
+        .put_attachment(&queued_managed(
+            &reference,
+            "download",
+            &stored,
+            &sha,
+            AttachmentState::Queued,
+        ))
+        .expect("queue");
+    let before = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    sign_in(&engine, "u1");
+
+    assert!(
+        engine
+            .resolve_download(&reference)
+            .await
+            .expect("resolve")
+            .is_none()
+    );
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+    assert_eq!(
+        engine
+            .get_attachment(&reference)
+            .expect("read")
+            .expect("row"),
+        before
+    );
+    assert_eq!(std::fs::read(&outside_file).expect("outside"), PAYLOAD);
+
+    engine.orphan_attachment(&reference).expect("orphan");
+    engine.vacuum_attachments().await.expect("vacuum");
+    assert_eq!(std::fs::read(&outside_file).expect("outside"), PAYLOAD);
+    assert!(
+        root.join("downloads")
+            .symlink_metadata()
+            .expect("link")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[tokio::test]
+async fn a_stored_path_that_escapes_is_not_opened() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let support = dir.path().join("support");
+    let sha = sha256_hex(IMPORT);
+    let reference = format!("{OWNER}/{PK}/upload.png");
+    let root = attachment_root(&support);
+    // `root/content/../../outside/...` is `support/outside/...` once the OS resolves `..`.
+    let canary = support.join("outside").join("content").join(&sha);
+    std::fs::create_dir_all(canary.parent().expect("parent")).expect("canary dir");
+    std::fs::write(&canary, IMPORT).expect("canary");
+    let stored = root
+        .join("content")
+        .join("..")
+        .join("..")
+        .join("outside")
+        .join("content")
+        .join(&sha);
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&support, transfer.clone());
+    carry(&engine, &reference);
+    engine
+        .put_attachment(&queued_managed(
+            &reference,
+            "upload",
+            &stored,
+            &sha,
+            AttachmentState::Queued,
+        ))
+        .expect("queue");
+    let before = engine
+        .get_attachment(&reference)
+        .expect("read")
+        .expect("row");
+    sign_in(&engine, "u1");
+
+    assert!(
+        engine
+            .resolve_download(&reference)
+            .await
+            .expect("resolve")
+            .is_none()
+    );
+    assert_eq!(upload_queued(&engine).await, 0);
+    assert_eq!(
+        engine
+            .get_attachment(&reference)
+            .expect("read")
+            .expect("row"),
+        before
+    );
+    assert_eq!(std::fs::read(&canary).expect("canary"), IMPORT);
+    assert!(!content_file(&root, &sha).exists());
+    assert!(transfer.uploaded.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn the_old_root_is_left_in_place_when_the_new_root_has_the_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let (reference, sha) = {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        import_png(&engine, &dir.path().join("picked.png"))
+    };
+    let new = dir.path().join("new-container");
+    copy_tree(&old, &new);
+    std::fs::write(
+        content_file(&attachment_root(&old), &sha),
+        b"stale-old-root",
+    )
+    .expect("tamper");
+
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(&new, transfer.clone());
+    sign_in(&engine, "u1");
+    let resolved = engine
+        .resolve_download(&reference)
+        .await
+        .expect("resolve")
+        .expect("current root");
+
+    assert_eq!(
+        PathBuf::from(&resolved),
+        content_file(&attachment_root(&new), &sha)
+    );
+    assert_eq!(std::fs::read(&resolved).expect("read"), IMPORT);
+    assert_eq!(
+        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old"),
+        b"stale-old-root"
+    );
+    assert!(transfer.downloaded.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn the_vacuum_removes_the_relocated_file_and_not_the_old_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let sha = sha256_hex(IMPORT);
+    let reference = "u1/p1/own.png";
+    {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        let cached = content_file(&attachment_root(&old), &sha);
+        std::fs::create_dir_all(cached.parent().expect("parent")).expect("content");
+        std::fs::write(&cached, IMPORT).expect("write");
+        engine
+            .put_attachment(&queued_managed(
+                reference,
+                "upload",
+                &cached,
+                &sha,
+                AttachmentState::Orphaned,
+            ))
+            .expect("orphan");
+    }
+    let new = dir.path().join("new-container");
+    copy_tree(&old, &new);
+
+    let engine = open_support(&new, Arc::new(FakeTransfer::new()));
+    sign_in(&engine, "u1");
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    assert!(!content_file(&attachment_root(&new), &sha).exists());
+    assert_eq!(
+        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old"),
+        IMPORT
+    );
+    assert_eq!(state_of(&engine, reference), None);
+}
+
+#[tokio::test]
+async fn the_vacuum_keeps_a_relocated_file_a_live_row_still_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let new_root = dir.path().join("current").join("attachments");
+    let sha = sha256_hex(IMPORT);
+    let cached = content_file(&new_root, &sha);
+    std::fs::create_dir_all(cached.parent().expect("parent")).expect("content");
+    std::fs::write(&cached, IMPORT).expect("write");
+    let orphan_path = dir
+        .path()
+        .join("previous")
+        .join("attachments")
+        .join("content")
+        .join(&sha);
+    let live_path = dir
+        .path()
+        .join("older")
+        .join("attachments")
+        .join("content")
+        .join(&sha);
+
+    let engine = open_support(&dir.path().join("current"), Arc::new(FakeTransfer::new()));
+    engine
+        .put_attachment(&queued_managed(
+            "u1/p1/live.png",
+            "upload",
+            &live_path,
+            &sha,
+            AttachmentState::Queued,
+        ))
+        .expect("live");
+    engine
+        .put_attachment(&queued_managed(
+            "u1/p1/own.png",
+            "upload",
+            &orphan_path,
+            &sha,
+            AttachmentState::Orphaned,
+        ))
+        .expect("orphan");
+    sign_in(&engine, "u1");
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    assert_eq!(std::fs::read(&cached).expect("shared bytes"), IMPORT);
+    assert_eq!(
+        state_of(&engine, "u1/p1/live.png"),
+        Some(AttachmentState::Queued)
+    );
+    assert_eq!(state_of(&engine, "u1/p1/own.png"), None);
+}
+
+#[tokio::test]
+async fn the_vacuum_keeps_a_relocated_file_whose_bytes_do_not_match() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("old-container");
+    let sha = sha256_hex(IMPORT);
+    {
+        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
+        let cached = content_file(&attachment_root(&old), &sha);
+        std::fs::create_dir_all(cached.parent().expect("parent")).expect("content");
+        std::fs::write(&cached, IMPORT).expect("write");
+        engine
+            .put_attachment(&queued_managed(
+                "u1/p1/own.png",
+                "upload",
+                &cached,
+                &sha,
+                AttachmentState::Orphaned,
+            ))
+            .expect("orphan");
+    }
+    let new = dir.path().join("new-container");
+    copy_tree(&old, &new);
+    let relocated = content_file(&attachment_root(&new), &sha);
+    std::fs::write(&relocated, b"someone-elses-bytes").expect("replace");
+
+    let engine = open_support(&new, Arc::new(FakeTransfer::new()));
+    sign_in(&engine, "u1");
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    assert_eq!(
+        std::fs::read(&relocated).expect("kept"),
+        b"someone-elses-bytes"
+    );
+    assert_eq!(
+        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old"),
+        IMPORT
+    );
+}
+
+#[tokio::test]
+async fn vacuum_does_not_delete_changed_bytes_under_the_original_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let sha = sha256_hex(IMPORT);
+    let cached = content_file(&attachment_root(dir.path()), &sha);
+    let engine = open_support(dir.path(), Arc::new(FakeTransfer::new()));
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"other-file").unwrap();
+    engine
+        .put_attachment(&queued_managed(
+            "u1/p1/own.png",
+            "upload",
+            &cached,
+            &sha,
+            AttachmentState::Orphaned,
+        ))
+        .unwrap();
+    sign_in(&engine, "u1");
+    engine.vacuum_attachments().await.unwrap();
+    assert_eq!(std::fs::read(cached).unwrap(), b"other-file");
+}
+
+#[tokio::test]
+async fn changed_bytes_under_the_original_digest_are_not_returned_or_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = open_support(dir.path(), transfer.clone());
+    let (reference, digest) = import_png(&engine, &dir.path().join("picked.png"));
+    let cached = content_file(&attachment_root(dir.path()), &digest);
+    std::fs::write(&cached, b"bad-bytes").unwrap();
+    assert_eq!(engine.resolve_download(&reference).await.unwrap(), None);
+    sign_in(&engine, "u1");
+    assert_eq!(upload_queued(&engine).await, 0);
+    assert!(transfer.uploaded.lock().unwrap().is_empty());
+    assert!(transfer.confirmed.lock().unwrap().is_empty());
+    assert_eq!(
+        engine.get_attachment(&reference).unwrap().unwrap().attempts,
+        0
+    );
+    std::fs::write(&cached, IMPORT).unwrap();
+    assert_eq!(upload_queued(&engine).await, 1);
+    assert_eq!(transfer.uploaded.lock().unwrap().as_slice(), IMPORT);
+}
+
+#[tokio::test]
+async fn a_download_adapter_cannot_publish_bytes_that_disagree_with_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(PeerStorage::new(Some(sha256_hex(b"different"))));
+    let reference = "u2/p9/drawing.bin";
+    let engine = with_peer_ref(dir.path(), transfer, reference).await;
+    assert_eq!(engine.resolve_download(reference).await.unwrap(), None);
+    let entry = engine.get_attachment(reference).unwrap().unwrap();
+    assert_eq!(entry.state, AttachmentState::Failed);
+    assert_eq!(
+        entry.error_code.as_deref(),
+        Some("ATTACHMENT_HASH_MISMATCH")
+    );
+    assert!(entry.local_path.is_none());
+}
+
+#[test]
+fn importing_a_file_does_not_adopt_damaged_content_with_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, picked) = importer(dir.path());
+    insert_row(&engine, PK, OWNER);
+    let cached = content_file(&dir.path().join("sandbox"), &sha256_hex(IMPORT));
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"bad-bytes").unwrap();
+    assert!(import(&engine, PK, &picked).is_err());
+    assert_eq!(std::fs::read(cached).unwrap(), b"bad-bytes");
+    assert_eq!(
+        engine.pending_attachments("upload").unwrap(),
+        Vec::<kizunasync_store::AttachmentEntry>::new()
+    );
 }

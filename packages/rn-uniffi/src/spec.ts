@@ -99,13 +99,11 @@ export type TUniffiLoadFailure =
 
 export type TUniffiLoadResult = { ok: true; engine: TKizunaSyncNativeEngine } | TUniffiLoadFailure
 
-const GENERATED_MODULE = './generated/index'
-
 /**
  * Soft probe: the generated entry registers the Turbo Module with the host, so
  * it throws wherever no native binary carries it (a Bun process, a browser).
  *
- * `require(GENERATED_MODULE)` runs that registration through the generated
+ * `require('./generated/index')` runs that registration through the generated
  * entry's `TurboModuleRegistry.getEnforcing('RnUniffi')`, which throws in
  * exactly that case. Metro's runtime reports a throw from a top-level require
  * as a FATAL error through `global.ErrorUtils.reportFatalError`, not to this
@@ -140,7 +138,7 @@ function tryRequireGenerated(): { ok: true; module: Partial<TKizunaSyncNativeEng
     return { ok: false, reason: 'not_linked' }
   }
   try {
-    return { ok: true, module: require(GENERATED_MODULE) as Partial<TKizunaSyncNativeEngineModule> }
+    return { ok: true, module: require('./generated/index') as Partial<TKizunaSyncNativeEngineModule> }
   } catch (error) {
     return { ok: false, reason: 'install_failed', cause: error instanceof Error ? error.message : String(error) }
   }

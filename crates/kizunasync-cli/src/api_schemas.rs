@@ -12,6 +12,7 @@
 //! again the same way: only the entry and its separator go.
 
 use std::ops::Range;
+use std::path::Path;
 
 use toml::Spanned;
 
@@ -21,7 +22,23 @@ use crate::supabase_config::{parse, read};
 /// Supabase's documented default exposed schemas plus ours. Writing `schemas`
 /// OVERRIDES the defaults instead of extending them, so a config that had no
 /// key at all must restate the defaults alongside `kizunasync`.
-const DEFAULT_API_SCHEMAS: [&str; 3] = ["public", "graphql_public", SCHEMA];
+pub(crate) const DEFAULT_API_SCHEMAS: [&str; 3] = ["public", "graphql_public", SCHEMA];
+
+pub(crate) fn patch_file(path: &Path, body: &str) -> Patch {
+    if crate::supabase_config::is_json(path) {
+        crate::supabase_config::json::patch(path, body)
+    } else {
+        patch_api_schemas(body)
+    }
+}
+
+pub(crate) fn unpatch_file(path: &Path, body: &str) -> Unpatch {
+    if crate::supabase_config::is_json(path) {
+        crate::supabase_config::json::unpatch(path, body)
+    } else {
+        unpatch_api_schemas(body)
+    }
+}
 
 const API_SECTION_HEADER: &str = "[api]";
 

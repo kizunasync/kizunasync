@@ -35,23 +35,10 @@ pub(crate) fn unknown_op_message(op: &str) -> String {
 pub(crate) fn mutation_from_value(
     v: &Value,
 ) -> Result<LocalMutation, kizunasync_engine::EngineError> {
-    let op = match v.get("op").and_then(Value::as_str) {
-        Some("insert") => Op::Insert,
-        Some("update") => Op::Update,
-        Some("delete") => Op::Delete,
-        Some(other) => {
-            return Err(kizunasync_engine::EngineError::protocol(
-                UNKNOWN_OP,
-                unknown_op_message(other),
-            ));
-        }
-        None => {
-            return Err(kizunasync_engine::EngineError::protocol(
-                UNKNOWN_OP,
-                unknown_op_message("<missing>"),
-            ));
-        }
-    };
+    let raw = v.get("op").and_then(Value::as_str).unwrap_or("<missing>");
+    let op = raw
+        .parse::<Op>()
+        .map_err(|_| EngineError::protocol(UNKNOWN_OP, unknown_op_message(raw)))?;
 
     let columns: Map<String, Value> = v
         .get("columns")

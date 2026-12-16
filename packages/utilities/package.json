@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/utilities",
-  "version": "0.2.6-alpha.3",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Shared example-app devtools: the query log, the live-sync gate and its ports, the demo account catalog, and the todo-board predicates.",
@@ -9,7 +9,8 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./testing/sync-flow": "./src/testing/sync-flow.ts"
   },
   "scripts": {
     "test": "bun test",
@@ -20,7 +21,7 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "typescript": "~7.0.2"
   }
 }

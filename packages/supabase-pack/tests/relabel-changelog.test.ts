@@ -16,9 +16,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const TABLE = '_relabel_rows'
 const OTHER_TABLE = '_relabel_other'
@@ -30,21 +28,7 @@ const DUE_A_IN_UTC = '2024-01-01T00:00:00+00:00'
 const DUE_B = '2024-02-01T00:00:00Z'
 const DUE_B_IN_UTC = '2024-02-01T00:00:00+00:00'
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[relabel-changelog] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('relabel-changelog')
 
 // MARK: - Types
 
