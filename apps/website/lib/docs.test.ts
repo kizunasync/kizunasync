@@ -1171,6 +1171,29 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     assert.ok(contribute.includes(msrv ?? ''), 'contribute MSRV')
   })
 
+  test('the toolchain table states the versions the repository pins', () => {
+    const page = readFileSync(join(REPO_ROOT, 'docs/operations/ci-cd.md'), 'utf8')
+    const pins: ReadonlyArray<[row: string, file: string, version: RegExp]> = [
+      ['Turbo', 'package.json', /"turbo": "([^"]+)"/],
+      ['Next.js', 'apps/website/package.json', /"next": "([^"]+)"/],
+      ['Next.js', 'apps/sync-inspector/package.json', /"next": "([^"]+)"/],
+      ['Supabase CLI', '.github/workflows/ci.yml', /supabase\/setup-cli@[\s\S]*?version: (\S+)/],
+      ['Gradle', '.github/workflows/ci.yml', /gradle-version: "([^"]+)"/],
+      ['Android Gradle Plugin', 'crates/kizunasync-ffi/bindings/kotlin/settings.gradle.kts', /"com\.android\.library"\) version "([^"]+)"/],
+      ['Android NDK', '.github/workflows/ci.yml', /ndk-version: (\S+)/],
+      ['cargo-ndk', '.github/workflows/ci.yml', /cargo-ndk@(\S+)/],
+      ['JDK', '.github/workflows/ci.yml', /java-version: "([^"]+)"/],
+      ['Kani', '.github/workflows/proofs.yml', /kani-verifier --version (\S+)/],
+    ]
+
+    for (const [row, file, version] of pins) {
+      const pin = readFileSync(join(REPO_ROOT, file), 'utf8').match(version)?.[1]
+
+      assert.ok(pin !== undefined, `${file} pins no version for ${row}`)
+      assert.ok(page.includes(`| ${row} | \`${pin}\``), `the ${row} row states ${pin}, as ${file} does`)
+    }
+  })
+
   test('SECRET_NAMES matches secrets referenced by release.yml', () => {
     const script = readFileSync(join(REPO_ROOT, 'scripts/sync-release-secrets.ts'), 'utf8')
     const block = script.split('const SECRET_NAMES = [')[1]?.split(']')[0] ?? ''
