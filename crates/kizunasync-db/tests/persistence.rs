@@ -1055,3 +1055,22 @@ fn a_shorter_wal_that_repeats_checkpointed_pages_is_harmless() {
     fs::write(sidecar(&path, "-wal"), &wal[..32 + 24 + 4096]).unwrap();
     assert_eq!(outbox_count(&path), 10);
 }
+
+#[test]
+fn checkpoint_recovery_obeys_the_authoritative_page_count_over_padding() {
+    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    for stale in [false, true] {
+        let (_dir, path) = reopen_dirty_wal(None);
+        let mut padded = closed.to_vec();
+        padded.extend_from_slice(&[0; 4096]);
+        if stale {
+            padded[92] ^= 1;
+        }
+        fs::write(&path, padded).unwrap();
+        if stale {
+            assert!(Connection::open(&path).is_err());
+        } else {
+            assert_eq!(outbox_count(&path), 10);
+        }
+    }
+}

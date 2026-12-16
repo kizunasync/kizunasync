@@ -101,14 +101,16 @@ fn sqlite_header_truncated(header: &[u8; HEADER_LEN], size: u64) -> bool {
         return true;
     }
 
-    // SQLite's page count is authoritative only when both change counters agree.
+    header_pages(header).is_some_and(|pages| size < page.saturating_mul(pages))
+}
+
+// SQLite's page count is authoritative only when both change counters agree.
+fn header_pages(header: &[u8; HEADER_LEN]) -> Option<u64> {
     if header[24..28] != header[92..96] {
-        return false;
+        return None;
     }
-    let pages = u64::from(u32::from_be_bytes([
-        header[28], header[29], header[30], header[31],
-    ]));
-    pages > 0 && size < page.saturating_mul(pages)
+    let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    (pages != 0).then_some(u64::from(pages))
 }
 
 fn vacant(path: &Path) -> Result<bool> {

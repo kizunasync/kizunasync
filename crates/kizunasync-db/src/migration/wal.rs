@@ -138,7 +138,15 @@ pub(super) fn verify(path: &Path, saved: &Path) -> Result<()> {
     };
     let length = u64::from(commit.pages) * u64::from(commit.page_size);
     let main_size = current.main.metadata()?.len();
-    let mut same_size = main_size == length;
+    let mut same_size = false;
+    if main_size >= length && main_size.is_multiple_of(u64::from(commit.page_size)) {
+        let mut header = [0; super::HEADER_LEN];
+        current.main.read_exact(&mut header)?;
+        same_size = super::sqlite_page_size(&header) == Some(u64::from(commit.page_size))
+            && super::header_pages(&header).map_or(main_size == length, |pages| {
+                pages == u64::from(commit.pages)
+            });
+    }
     if live.try_exists()? {
         wal.rewind()?;
         if digest_reader(File::open(&live)?.take(commit.end))?

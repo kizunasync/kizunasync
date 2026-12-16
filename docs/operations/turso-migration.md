@@ -36,7 +36,7 @@ On the first open, the engine migrates the replica in five steps.
 
 Close every previous app version and any external SQLite writer before upgrading. The migration lock coordinates new Kizuna instances only. If the lock is busy, a copy or integrity check fails, or the engine finds a damaged marker or backup, it stops without replacing the database. A retry preserves the completed snapshot.
 
-If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, an older commit can hide newer pages in the main database. The engine compares the pages a reader would see in each database, including committed WAL frames. A shorter log can still be safe when the main file already contains the same changes.
+If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, an older commit can hide newer pages in the main database. The engine compares the pages a reader would see in each database, including committed WAL frames. A shorter log can still be safe when the main file already contains the same changes. If the SQLite header has a valid page count and matching change counters, padding beyond that count does not add pages.
 
 A schema change can alter those pages during an upgrade. In that case, the engine can open temporary copies of the snapshot and live files beside the database to compare the original rows and columns. Allow space for both copies. If the engine cannot verify the committed data, it stops before creating a schema. Recover the matching files together on a copy and verify your pending edits before retrying.
 
@@ -72,7 +72,7 @@ A checkpoint covers the tables a client requested. When a table, primary key or 
 
 ## Recovering attachments
 
-Keep the managed attachment directory with its replica. The engine checks the digest before using a relocated file. If pending upload bytes are missing, recover the original bytes and retry the job. A cancelled transfer or a change of account can invalidate a reply while it is in flight. Reconnect as the same user and inspect the queue before retrying. Vacuum checks live references and pending edits before removing an orphan.
+Keep the managed attachment directory with its replica. The browser now separates new imports and downloads by database name. Existing references retain their original paths. If older replicas on one origin shared files, back up pending uploads from each replica before resetting or removing one. A replica can only check its own references when it cleans up old paths. The engine checks the digest before using a relocated file. If pending upload bytes are missing, recover the original bytes and retry the job. A cancelled transfer or a change of account can invalidate a reply while it is in flight. Reconnect as the same user and inspect the queue before retrying. Vacuum checks live references and pending edits before removing an orphan.
 
 On native clients, the HTTP adapter writes verified bytes into a private file that the queue has already opened. The queue checks that the transfer still belongs to the current session, verifies the file on disk and syncs it before renaming it into the cache. Existing Rust adapters can keep implementing `Transfer::download`. The default `download_staged` implementation delegates to that method.
 
