@@ -12,7 +12,7 @@ export function SiteFooter() {
       <section className="site-container flex flex-col items-center pt-16 text-center sm:pt-20">
         <RevealOnScroll className="flex w-full flex-col items-center">
           <div className="flex items-center gap-3">
-            <span className="text-site-accent font-display text-6xl leading-none" aria-hidden="true">
+            <span className="text-site-accent font-[family-name:var(--font-geist-sans),serif] font-semibold text-6xl leading-none" aria-hidden="true">
               絆
             </span>
             <span className="text-site-text text-5xl leading-none font-bold tracking-tight">
@@ -77,7 +77,7 @@ function SiteFooterColumns() {
       <div className="site-container grid gap-10 py-12 sm:grid-cols-[1.2fr_repeat(3,1fr)] sm:py-16">
         <div>
           <p className="flex items-baseline gap-1.5 font-semibold tracking-tight">
-            <span className="text-site-accent font-display text-lg leading-none" aria-hidden="true">
+            <span className="text-site-accent font-[family-name:var(--font-geist-sans),serif] text-lg leading-none" aria-hidden="true">
               絆
             </span>
             <span>{SITE_FULL_NAME}</span>

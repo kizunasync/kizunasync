@@ -31,8 +31,11 @@ const STAGING_STORAGE_SUFFIX = 'foreign-owner'
  * free: `public.todos` stamps `updated_at` from a BEFORE UPDATE trigger, so a
  * same-value write still changes the row, and every visit would hand every
  * client a changelog row and a pull for a row nobody edited.
+ *
+ * Resolves to `true` when it wrote the row, and to `false` when the row was
+ * already there or the write was refused.
  */
-export async function stageForeignRow(wireLog: IWireLog): Promise<void> {
+export async function stageForeignRow(wireLog: IWireLog): Promise<boolean> {
   const staging = createPlainSupabaseClient(STAGING_STORAGE_SUFFIX)
 
   try {
@@ -54,8 +57,9 @@ export async function stageForeignRow(wireLog: IWireLog): Promise<void> {
       throw new Error(readError.message)
     }
     const existing: { title?: unknown } | null = data
+    const isMissing = existing === null || existing.title !== FOREIGN_ROW_TITLE
 
-    if (existing === null || existing.title !== FOREIGN_ROW_TITLE) {
+    if (isMissing) {
       const { error: upsertError } = await staging.from(TODOS_TABLE).upsert({
         id: FOREIGN_ROW_ID,
         user_id: FOREIGN_OWNER.id,
@@ -71,12 +75,16 @@ export async function stageForeignRow(wireLog: IWireLog): Promise<void> {
       kind: EWireEntryKind.note,
       text: `staged ${FOREIGN_OWNER.email}'s row. readable by both panes, writable by neither`,
     })
+
+    return isMissing
   } catch {
     // Hosted demo applies 0001_public_demo_hardening.sql, which nulls Mary's password. The seed row is already in public.todos; boot must not throw.
     wireLog.record('A', {
       kind: EWireEntryKind.note,
       text: "could not stage mary's row: expected on the public demo, where sign-in as the seed owner is disabled",
     })
+
+    return false
   } finally {
     await staging.auth.signOut({ scope: 'local' }).catch(() => null)
   }

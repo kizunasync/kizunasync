@@ -1,10 +1,10 @@
 /**
  * Named Symbols Nerd Font glyph catalog: the single owner of codepoint
- * literals so no app hand-types a `\u{...}` escape twice. Every codepoint
- * must resolve to the exact glyph its name claims in the bundled font
- * (apps/website/public/fonts/SymbolsNerdFont-Regular.ttf); a codepoint that
- * exists in the font but names the wrong glyph silently renders the wrong
- * icon. Per-framework brand glyphs (FRAMEWORKS[].glyph, SUPABASE_GLYPH) stay
+ * literals so no app hand-types a `\u{...}` escape twice. Every code point
+ * must be in the bundled subset (`fonts/SymbolsNerdFont-Icons.woff2`, cut from
+ * Symbols Nerd Font 3.4.0) and in the `unicode-range` of `icons.css`, and must
+ * resolve to the exact glyph its name claims: one that names the wrong glyph
+ * silently renders the wrong icon. Per-framework brand glyphs (FRAMEWORKS[].glyph, SUPABASE_GLYPH) stay
  * local to apps/website/lib/frameworks.ts: they are framework identity, not
  * a reusable semantic icon.
  */

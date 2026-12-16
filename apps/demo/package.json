@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && NODE_ENV=production bun --tsconfig-override=./tsconfig.app.json scripts/prerender-shell.tsx",
     "preview": "vite preview",
     "type-check": "tsc -b",
     "test": "bun test",

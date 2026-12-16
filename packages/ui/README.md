@@ -12,6 +12,7 @@ Workspace-only alpha at `0.3.0-alpha.1`. Private monorepo exports, not a publish
 The package surface is small (`src/index.ts`):
 
 - `@kizunasync/ui/theme.css`: full theme for Tailwind apps. Imports `effects.css`, defines `--color-site-*` semantic tokens in a Tailwind `@theme` block, plus the seven `--color-brand-*` framework glyph colors
+- `@kizunasync/ui/icons.css`: the icon font and the `.nf` class that `Icon` needs
 - `@kizunasync/ui/effects.css`: plain `:root` surface effects (gradient tint, online-dot pulse, raised edge, skeleton shimmer, shadow colors). Use this when the consumer has no Tailwind, or owns its own focus rings
 - `@kizunasync/ui/board.css`: board rules shared by the React and Vue todo examples
 - `BrandMark`: 絆 wordmark. Optional `suffix` appends muted text after `Kizuna Sync`

@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Widened the Expo peer ranges to SDK 59 and React Native 0.89.
 - Raised the minimum Node version for developing the repository to 22.18.0 or 24.11.0.
 - Updated the JavaScript toolchain to Bun 1.5.0, TypeScript 7.1, Next.js 16.5.3 and mermaid 13.
+- Showed the website's headline and the demo's first screen before their scripts run.
 
 ### Fixed
 

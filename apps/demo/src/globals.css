@@ -1,6 +1,14 @@
+@layer theme, base, components, utilities;
 @import 'tailwindcss';
 @import '@kizunasync/ui/theme.css';
-@import '@heroui/styles';
+@import '@kizunasync/ui/icons.css';
+@import '@heroui/styles/base/base.css' layer(base);
+@import '@heroui/styles/base/scrollbar.css' layer(base);
+@import '@heroui/styles/components/tooltip.css' layer(components);
+@import '@heroui/styles/components/alert-dialog.css' layer(components);
+@import '@heroui/styles/themes/default' layer(theme);
+@import '@heroui/styles/utilities';
+@import '@heroui/styles/variants';
 
 :root {
   --overlay: var(--color-site-raised);
@@ -10,26 +18,6 @@
 
 @theme {
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
-}
-
-@font-face {
-  font-family: 'Symbols Nerd Font';
-  src: url('/fonts/SymbolsNerdFont-Regular.ttf') format('truetype');
-  font-display: swap;
-}
-
-@font-face {
-  font-family: 'Symbols Nerd Font';
-  src: url('/fonts/SymbolsNerdFont-Icons.woff2') format('woff2');
-  unicode-range: U+E634, U+E755, U+E781, U+E7BA, U+E8B6, U+EA85, U+EACE, U+F09B, U+F012C, U+F0163, U+F0164, U+F02F9, U+F048F, U+F04C5, U+F04E6, U+F0537, U+F05E8, U+F06E6, U+F0844, U+F099B, U+F099D, U+F0BA2, U+F0CFF, U+F140B, U+F1557;
-  font-display: swap;
-}
-
-.nf {
-  font-family: 'Symbols Nerd Font', var(--font-mono);
-  font-style: normal;
-  line-height: 1;
-  display: inline-block;
 }
 
 body {

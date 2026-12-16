@@ -17,7 +17,7 @@ const LINES: { text: ReactNode; dim?: boolean }[] = [
   {
     text: (
       <>
-        <span className="text-site-accent font-display">絆</span>{' '}
+        <span className="text-site-accent font-[family-name:var(--font-geist-sans),serif] font-semibold">絆</span>{' '}
         <span className="font-bold">kizunasync</span>
  <span className="text-site-faint"> · illustrative dry-run plan</span>
       </>
