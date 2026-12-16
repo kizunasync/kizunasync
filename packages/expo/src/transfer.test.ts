@@ -11,7 +11,7 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { ETransferError, sha256Hex } from '@kizunasync/core'
-import { createManualTimers, createRecordingFileStore } from '@kizunasync/core/fakes'
+import { createRecordingFileStore, createVirtualClock } from '@kizunasync/core/fakes'
 
 let fetchCalls: string[] = []
 let fetchSignals: Array<AbortSignal | undefined> = []
@@ -145,92 +145,90 @@ describe('createExpoSupabaseDownload', () => {
 /**
  * Both waits are bounded and the byte fetch carries a real AbortSignal, so a
  * hung socket is dropped rather than merely stopped being waited on. Timers are
- * injected so a blown deadline is fired on demand rather than waited out.
+ * virtual, so each deadline is reached on demand.
  */
 // MARK: - Deadlines
 
-const neverSettles = <T>(): Promise<T> => new Promise<T>(() => undefined)
+/** Where a download stops answering. */
+const STALLS = ['sign', 'headers', 'body', 'nowhere'] as const
 
-/** A download whose deadlines are armed on manual timers and whose writes are recorded. */
-const downloadUnder = (deadlines: { client?: SupabaseClient; controlTimeoutMs?: number; bytesTimeoutMs?: number }) => {
-  const timers = createManualTimers()
-  const { fileStore, writes: written } = createRecordingFileStore()
-  const download = createExpoSupabaseDownload({
-    client: clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null }),
-    fileStore,
-    setTimer: timers.setTimer,
-    clearTimer: timers.clearTimer,
-    ...deadlines,
+/** A wait that never answers, and rejects on abort only when the fetch obeys its signal. */
+const stalled = <T>(signal: AbortSignal | undefined, obeysAbort: boolean): Promise<T> =>
+  new Promise<T>((_resolve, reject) => {
+    if (obeysAbort) {
+      signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    }
   })
 
-  return { download, timers, written }
-}
+/** Every microtask and pending callback queued so far, drained. */
+const drain = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('createExpoSupabaseDownload deadlines', () => {
   beforeEach(() => {
     fetchCalls = []
     fetchSignals = []
-    fetchImpl = async () => ({ ok: true, status: 200, arrayBuffer: async () => BYTES })
   })
 
-  test('a hung signed-URL request rejects with the retryable timeout code', async () => {
-    const client = {
-      storage: { from: () => ({ createSignedUrl: () => neverSettles<TSignedUrlResult>() }) },
-    } as unknown as SupabaseClient
-    const { download, timers } = downloadUnder({ client, controlTimeoutMs: 30_000 })
+  test('a download stalled in any phase ends at its deadline, aborts the request and writes nothing', async () => {
+    const cases = STALLS.flatMap((stall) =>
+      [true, false].flatMap((obeysAbort) =>
+        [undefined, 7_000].flatMap((controlTimeoutMs) => [undefined, 90_000].map((bytesTimeoutMs) => ({ stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs }))),
+      ),
+    )
 
-    const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
+    for (const { stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs } of cases) {
+      const label = { stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs }
+      const clock = createVirtualClock()
+      const { fileStore, writes: written } = createRecordingFileStore()
+      const signed = { data: { signedUrl: 'https://storage.example/signed' }, error: null }
+      const client = {
+        storage: { from: () => ({ createSignedUrl: () => (stall === 'sign' ? stalled(undefined, false) : Promise.resolve(signed)) }) },
+      } as unknown as SupabaseClient
 
-    await Promise.resolve()
-    expect(timers.armed()).toEqual([30_000])
-    timers.fireAll()
+      fetchSignals = []
+      fetchImpl = async (_url, init) => {
+        if (stall === 'headers') {
+          return stalled(init?.signal, obeysAbort)
+        }
+        return { ok: true, status: 200, arrayBuffer: async () => (stall === 'body' ? stalled<ArrayBuffer>(init?.signal, obeysAbort) : BYTES) }
+      }
 
-    const caught: { code?: string; message?: string } = {}
-
-    await pending.catch((error: { code?: string; message?: string }) => {
-      caught.code = error.code
-      caught.message = error.message
-    })
-    expect(caught.code).toBe(ETransferError.timedOut)
-    expect(caught.message).toContain('30000ms')
-    expect(fetchCalls).toEqual([])
-  })
-
-  test('a hung byte fetch is aborted and rejects with the retryable timeout code', async () => {
-    fetchImpl = async (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      const download = createExpoSupabaseDownload({
+        client,
+        fileStore,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        ...(controlTimeoutMs === undefined ? {} : { controlTimeoutMs }),
+        ...(bytesTimeoutMs === undefined ? {} : { bytesTimeoutMs }),
       })
-    const { download, timers, written } = downloadUnder({ bytesTimeoutMs: 120_000 })
+      const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
 
-    const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
+      // Handled here so a rejection that lands while the clock moves is not reported as unhandled.
+      pending.catch(() => undefined)
+      await drain()
 
-    // The fetch having been issued is the observable point at which the byte deadline is the one armed, so wait for that rather than for a number of turns the implementation happens to take.
-    while (fetchSignals.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (stall === 'nowhere') {
+        expect({ label, status: Bun.peek.status(pending), writes: written.length, timers: clock.armedCount() }).toEqual({ label, status: 'fulfilled', writes: 1, timers: 0 })
+        continue
+      }
+
+      // The documented deadlines: 30 s to sign, 120 s for the bytes, or the option given.
+      const deadlineMs = stall === 'sign' ? (controlTimeoutMs ?? 30_000) : (bytesTimeoutMs ?? 120_000)
+
+      await clock.advance(deadlineMs - 1)
+      await drain()
+      expect({ label, status: Bun.peek.status(pending), aborted: fetchSignals[0]?.aborted }).toEqual({ label, status: 'pending', aborted: stall === 'sign' ? undefined : false })
+
+      await clock.advance(1)
+      await drain()
+      expect({ label, status: Bun.peek.status(pending) }).toEqual({ label, status: 'rejected' })
+      await expect(pending).rejects.toMatchObject({ code: 'ATTACHMENT_TRANSFER_TIMEOUT', message: expect.stringContaining(`${deadlineMs}ms`) })
+      expect({ label, signals: fetchSignals.map((signal) => signal?.aborted), writes: written.length, timers: clock.armedCount() }).toEqual({
+        label,
+        signals: stall === 'sign' ? [] : [true],
+        writes: 0,
+        timers: 0,
+      })
     }
-    expect(timers.armed()).toEqual([120_000])
-    expect(fetchSignals[0]?.aborted).toBe(false)
-    timers.fireAll()
-
-    const caught: { code?: string; message?: string } = {}
-
-    await pending.catch((error: { code?: string; message?: string }) => {
-      caught.code = error.code
-      caught.message = error.message
-    })
-    expect(caught.code).toBe(ETransferError.timedOut)
-    expect(caught.message).toContain('120000ms')
-    expect(fetchSignals[0]?.aborted).toBe(true)
-    expect(written).toEqual([])
-  })
-
-  test('a download that settles disarms both deadlines', async () => {
-    const { download, timers, written } = downloadUnder({})
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-
-    expect(written).toHaveLength(1)
-    expect(timers.armed()).toEqual([])
   })
 })
