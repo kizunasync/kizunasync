@@ -1,6 +1,6 @@
 ---
 title: Open the browser driver
-description: Open the browser driver, which carries the Rust engine in a dedicated worker over OPFS.
+description: Open the browser driver, which carries the Rust engine in a dedicated worker with OPFS or IndexedDB storage.
 status: alpha
 docType: reference
 library: javascript
@@ -94,7 +94,7 @@ Close older tabs before switching. Tabs with the same requirement share a leader
 | `databasePath` | `string \| null` | — | The `name` this driver was given, unchanged. `':memory:'` reaches the engine as a path and opens a private in-memory store for it. `null` in a tab without Web Locks, where the engine opens a private in-memory store instead of the named database (see Notes). |
 | `engineTransport` | `TEngineTransportFactory` | — | Opens one engine for this database. The app client calls it on its first engine call, and the call joins or wins the election for that name. |
 | `platformPorts` | `{ connectivity?: IConnectivity; foreground?: IForeground }` | — | Holds `connectivity`, the browser's network signal built by [Browser connectivity](./create-web-connectivity.md), which the app client follows unless its own `connectivity` option replaces it. `foreground` is left unset, so `createSupabaseKizunaSync` watches the document instead. |
-| `durability` | `TStoreDurability \| undefined` | — | Absent until the engine has opened its store and answered `store_kind`. `'full'` on the OPFS pool, `'relaxed'` on the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, `'none'` on a private in-memory store. A tab without Web Locks reports `'none'` from the start. |
+| `durability` | `TStoreDurability \| undefined` | — | Absent until the engine has opened its store and answered `store_kind`. `'full'` on OPFS, `'relaxed'` on the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, `'none'` on a private in-memory store. A tab without Web Locks reports `'none'` from the start. |
 
 ## Errors
 
@@ -110,15 +110,15 @@ A leading tab that closes says goodbye first: on `pagehide`, and only on `pagehi
 
 Because the driver carries the engine, a browser client always reports `rust` on [Initializing](./initializing.md#returns). There is no rollback on this path and nothing to select: the transport is the only route to these rows, so a store the worker cannot open fails the client instead of degrading it.
 
-Expo and [React Native](https://reactnative.dev) on device open their local database with [Expo: Open the SQLite driver](../expo/open-expo-driver.md) instead, which returns the same port over expo-sqlite. Expo web returns this driver.
+On iOS and Android, the [Expo driver](../expo/open-expo-driver.md) locates the database for the native Turso engine. Expo web uses `createWebWorkerDriver`.
 
-The worker opens the database on the OPFS pool and falls back to IndexedDB only when the browser lacks that pool: no `navigator.storage.getDirectory`, no synchronous access handles, or storage access refused with `SecurityError`, as in private browsing. Any other OPFS failure, apart from the refused OPFS directory of Safari Private Browsing described below, fails the open with `STORE_UNAVAILABLE` rather than opening IndexedDB, because the database may already live in OPFS and IndexedDB would show an empty store in its place. A browser that exposes neither OPFS nor `IndexedDB` cannot open a store at all, and the worker reports both failures together.
+A new replica normally uses OPFS. If synchronous access handles are unavailable or the browser denies directory access with `SecurityError`, the worker can use IndexedDB. A database already in IndexedDB stays there when OPFS becomes available. If the worker cannot reopen the recorded backend, it reports `STORE_UNAVAILABLE`. See [Existing browser databases](../../operations/turso-migration.md#existing-browser-databases) before changing browser settings or clearing storage.
 
-A pool some other context already holds, one that opened the same underlying database and has not released its handles, is a separate case from a missing pool: the worker retries for about 1.8 seconds and then fails the open with `STORE_BUSY` rather than falling back to IndexedDB, naming the database. Retrying the open once that other context has closed commonly succeeds.
+If another context holds the store, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Close the other tab and reopen the same database.
 
-Tabs share a database through Web Locks, which browsers offer only in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts): a page served over HTTPS, or from `localhost` during development. Without them no two tabs could agree on which one runs the engine, so the driver keeps each tab on a private in-memory store. `databasePath` is `null`, `durability` is `'none'`, writes last only as long as the tab, and `options.logger` receives a `driver.memory_store` warning that names the database. Serve the app from a secure origin to keep the named database, and ask for `':memory:'` when a store that dies with the tab is what you want. A static render in Node has no Web Locks either, so a driver built there reports the same private store and starts nothing, because nothing uses the client during the render.
+Tabs share a database through Web Locks, which browsers offer only in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts): a page served over HTTPS, or from `localhost` during development. Without them no two tabs could agree on which one runs the engine, so the driver keeps each tab on a private in-memory store. `databasePath` is `null`, `durability` is `'none'`, writes last only as long as the tab, and an optional `logger` receives a `driver.memory_store` warning for a named database. Serve the app from a secure origin to keep the named database, and ask for `':memory:'` when a store that dies with the tab is what you want. A static render in Node has no Web Locks either, so a driver built there reports the same private store and starts nothing, because nothing uses the client during the render.
 
-Safari Private Browsing refuses the OPFS directory itself with `UnknownError`, so no OPFS store is reachable in that tab, and the worker keeps a private in-memory store the way a tab without Web Locks does. `durability` is `'none'`, writes last only as long as the tab, and `options.logger` receives a `driver.memory_store` warning that names the database. The worker does not open IndexedDB there, because that would create a second persistent store that can later diverge from an OPFS one.
+If the OPFS directory request fails with `UnknownError`, as it can in Safari Private Browsing, a new replica without a recorded backend or an existing IndexedDB store runs in memory. The driver reports `durability: 'none'` and, if you supply `options.logger`, logs `driver.memory_store`. Pass `existingReplica` when reopening a committed Turso replica. Omit it for the initial import of a legacy SQLite database. With `existingReplica`, the driver rejects an open if it cannot verify the replica or obtain Web Locks.
 
 ## Related reference
 

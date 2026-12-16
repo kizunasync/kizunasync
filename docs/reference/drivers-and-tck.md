@@ -8,9 +8,9 @@ audience: driver-author
 
 # Drivers and the TCK
 
-A driver is the piece that connects the engine to one platform: its [SQLite](https://grokipedia.com/page/SQLite) build, its network, its files, its notification channel. The engine holds every sync decision behind interfaces, so a driver supplies an implementation and never redefines what a pull or a push means.
+A driver tells the Rust engine where to find the local database or supplies an engine already running in a worker. On each platform, the engine uses [Turso](../operations/turso-migration.md) for storage. Platform adapters provide the network, file and notification services the engine needs to sync.
 
-That split decides what any test can prove about a driver. The shared protocol corpus is the wire oracle, and it says whether an implementation reproduces the recorded conversation. Whether a concrete SQLite build, filesystem, network stack, or app lifecycle keeps its side of the bargain is a separate question with separate tests, and this page is about which is which.
+That split decides what any test can prove about a driver. The shared protocol corpus is the wire oracle, and it says whether an implementation reproduces the recorded conversation. Whether a specific Turso build, filesystem, network stack, or app lifecycle keeps its side of the bargain is a separate question with separate tests, and this page is about which is which.
 
 ## Port model
 
@@ -54,7 +54,7 @@ A capability is the adapter's promise about its platform. It is not evidence tha
 
 `createKizunaSync` runs the Rust engine behind the app client, and what it decides is which artifact reaches that engine on this runtime. It decides once, on the app client's first engine call, so creating the client loads no artifact and cannot fail for a missing one.
 
-A driver that carries its own engine transport wins first, which is the browser path. A [UniFFI](https://mozilla.github.io/uniffi-rs/) handle wins next, which is the [React Native](https://reactnative.dev) path: the host's `uniffiHandle` when it passed one, or else the handle the driver's `loadNativeEngine` loads. A loader that answers a failure ends the selection with its message, and the addon is not tried. [Selection](./expo/rust-engine.md#selection) states the two conditions an [Expo](https://expo.dev) app has to meet. The [N-API](https://nodejs.org/api/n-api.html) addon is tried last, which is the Node and [Bun](https://bun.sh) path. Every one of them needs the driver to report a `databasePath`. A file-backed Rust engine opens its own SQLite connection, so a driver that stays anonymous would leave the engine and the app writing to two different stores. The `kizunasync.engine` field on the returned client is diagnostic rather than a switch. It carries the one value `'rust'`, because the app client either runs the Rust engine or fails, and reading the field opens the engine like any other engine call.
+A driver that carries its own engine transport wins first, which is the browser path. A [UniFFI](https://mozilla.github.io/uniffi-rs/) handle wins next, which is the [React Native](https://reactnative.dev) path: the host's `uniffiHandle` when it passed one, or else the handle the driver's `loadNativeEngine` loads. A loader that answers a failure ends the selection with its message, and the addon is not tried. [Selection](./expo/rust-engine.md#selection) states the two conditions an [Expo](https://expo.dev) app has to meet. The [N-API](https://nodejs.org/api/n-api.html) addon is tried last, which is the Node and [Bun](https://bun.sh) path. Every one of them needs the driver to report a `databasePath`. A file-backed Rust engine opens its own Turso connection, so a driver that stays anonymous would leave the engine and the app writing to two different stores. The `kizunasync.engine` field on the returned client is diagnostic rather than a switch. It carries the one value `'rust'`, because the app client either runs the Rust engine or fails, and reading the field opens the engine like any other engine call.
 
 | Candidate | Outcome |
 |---|---|

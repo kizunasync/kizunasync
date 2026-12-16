@@ -52,7 +52,7 @@ On iOS and Android, Expo Go cannot load the engine, so those targets need a deve
 |---|---|
 | The worker survives as its own chunk | It is spawned from a module URL as an ES module, which bundlers recognize and emit separately. A build that inlines it or rewrites it as a classic worker breaks the module imports it makes. |
 | The WebAssembly file is served where the build put it | The worker imports the engine binary as a URL and hands the runtime an explicit locator for it. Vite rewrites that URL itself; a bundler that cannot, such as Metro, needs the page to resolve the asset and pass it as `options.wasmUrl` to [`createWebWorkerDriver`](./create-web-worker-driver.md), which `openExpoDriver` does automatically on Expo web. Without either route the default guess resolves to the application shell, which then fails to compile as WebAssembly. |
-| No cross-origin isolation is needed | Nothing here needs `COOP` or `COEP` headers, because neither the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool nor the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback uses shared memory. [Expo](https://expo.dev) web opens the same driver and has the same requirement, which is none. |
+| No cross-origin isolation is needed | Nothing here needs `COOP` or `COEP` headers, because neither the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) storage adapter nor the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback uses shared memory. [Expo](https://expo.dev) web opens the same driver and has the same requirement, which is none. |
 
 ## Notes
 

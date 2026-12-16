@@ -159,7 +159,7 @@ The Expo-specific arguments to `createSupabaseKizunaSync`. [JavaScript: Initiali
 | `ENGINE_UNAVAILABLE` | Not thrown here. The first engine call fails with it when the engine cannot open: in Expo Go, which carries no build of the engine, or when the native Expo host cannot open the database or resolve its path. The client keeps that error, so every later call reports it too, and the hooks show it as their error state. [Rust engine](./rust-engine.md#when-neither-condition-holds) covers the causes. |
 | `AUTH_SESSION_TIMEOUT` | Not thrown here. A session lookup that does not settle within `sessionTimeoutMs`, 10 seconds by default, fails one sync attempt retryably and leaves the write queued. [Sync](../javascript/sync.md#errors) lists it with the other retryable failures. |
 
-`openOpSqliteDriver` throws a plain `Error` when `location` is missing, while `src/kizunasync.ts` loads; [op-sqlite driver](./open-op-sqlite-driver.md) quotes it. On Expo web, an engine binary Metro did not register as an asset fails the engine calls with `ENGINE_UNAVAILABLE` rather than the module's import, as [Open the SQLite driver](./open-expo-driver.md#errors) describes.
+`openOpSqliteDriver` throws a plain `Error` when `location` is missing, while `src/kizunasync.ts` loads; [op-sqlite driver](./open-op-sqlite-driver.md) quotes it. On Expo web, an engine binary Metro did not register as an asset fails the engine calls with `ENGINE_UNAVAILABLE` rather than the module's import, as [Open the Expo driver](./open-expo-driver.md#errors) describes.
 
 ## Notes
 
@@ -187,7 +187,7 @@ Nothing else has to run for the data to move. The client syncs on its own when i
 ## Related reference
 
 - [Installing](./installing.md)
-- [Open the SQLite driver](./open-expo-driver.md)
+- [Open the Expo driver](./open-expo-driver.md)
 - [Connectivity](./create-expo-connectivity.md)
 - [Foreground](./create-expo-foreground.md)
 - [JavaScript: Initializing](../javascript/initializing.md)

@@ -8,14 +8,14 @@ audience: app-developer
 
 # Architecture
 
-A Kizuna deployment has two halves. On the device, the engine answers screens from local SQLite. In the Supabase project you own, the [SQL pack](./glossary.md#sql-pack) speaks the sync protocol. Nothing of Kizuna's runs between them: row sync exchanges JSON with [Postgres](https://grokipedia.com/page/PostgreSQL), and attachment bytes travel through Supabase Storage on a separate channel.
+A Kizuna deployment has two halves. On the device, the engine reads from a local Turso database in SQLite format. In the Supabase project you own, the [SQL pack](./glossary.md#sql-pack) speaks the sync protocol. Nothing of Kizuna's runs between them: row sync exchanges JSON with [Postgres](https://grokipedia.com/page/PostgreSQL), and attachment bytes travel through Supabase Storage on a separate channel.
 
 ![The Rust kernel on the device pushes three mutations to the kizunasync schema in your Supabase project, receives an applied verdict, pulls a new checkpoint, sends attachment bytes to Storage on a separate wire, and wakes on a Realtime hint, with no Kizuna service between the two halves.](/docs/images/architecture-two-halves.svg)
 
 ```mermaid
 flowchart LR
     App["Application API"] --> Engine["Kizuna engine"]
-    Engine --> SQLite["Local SQLite"]
+    Engine --> SQLite["Local Turso database"]
     Engine --> Remote["pull / push remote"]
     Remote --> SQL["Kizuna SQL pack in Supabase"]
     SQL --> Tables["Application tables under RLS"]

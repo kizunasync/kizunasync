@@ -18,7 +18,7 @@ audience: app-developer
 
 ## What this reference covers
 
-- [Initializing](./initializing.md) builds the client over the driver, and [Open the SQLite driver](./open-expo-driver.md) is the one every app needs, because it also carries the network and foreground signals. Those two pages are the shortest path to a working native client.
+- [Initializing](./initializing.md) builds the client over the driver, and [Open the Expo driver](./open-expo-driver.md) is the one every app needs, because it also carries the network and foreground signals. Those two pages are the shortest path to a working native client.
 - The rest of the surface covers the alternative [op-sqlite driver](./open-op-sqlite-driver.md) and the [Verify op-sqlite](./verify-op-sqlite-driver.md) check a release runs on a device, the [Connectivity](./create-expo-connectivity.md) and [Foreground](./create-expo-foreground.md) ports for an app that passes its own, the [File store](./open-expo-file-store.md) and [Native download](./create-expo-supabase-download.md) that attachments need, and the [Rust engine](./rust-engine.md) selection on device.
 - Every option the client takes is documented in the [JavaScript](../javascript/introduction.md) tree, and the components that read the client are documented in the [React](../react/introduction.md) tree.
 

@@ -117,7 +117,7 @@ function JourneyApiStep() {
           A scoped supabase-js-like local API.
         </h2>
         <p className="text-site-muted mt-3 leading-relaxed">
-          A documented supabase-js-like subset reads local SQLite while offline.
+          You can query local Turso data offline with a subset of the supabase-js API.
           Unsupported constructs throw LOCAL_UNSUPPORTED according to the compatibility
           matrix; there is no silent network fallback.
         </p>

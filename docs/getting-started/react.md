@@ -193,7 +193,7 @@ Start the dev server against the provisioned project, and sign in if your app ha
 ## Common errors
 
 - `useKizunaSync: no Kizuna client found` means a hook ran outside `KizunaSyncProvider` with no `{ client }` override.
-- An error message under the button means the local database did not open, for example in a browser that can open neither the OPFS pool nor IndexedDB. The app client keeps that error for the life of the page and does not try to open again.
+- An error message under the button means the local database did not open, for example in a browser that can open neither OPFS nor IndexedDB. The app client keeps that error for the life of the page and does not try to open again.
 - Writes stay pending and `health.lastError.code` is `AUTH_SESSION_MISSING` when no user has signed in. Sign in with supabase-js or pass `anonymousSignIn: true`, as step 5 describes. With `anonymousSignIn: true` on a project that has anonymous sign-ins turned off, every sync fails its sign-in until you turn them on.
 - Sync soft-blocks with `identity_changed` after another user signs in on the same browser. Run `reset()`, as step 5 describes.
 - `BUCKET_UNSET` on a pull means a table declared with `byColumn` has no value yet, because [`setBucket`](../reference/javascript/set-bucket.md) never filled it. See [`BUCKET_UNSET`](../operations/troubleshooting.md#bucket_unset).

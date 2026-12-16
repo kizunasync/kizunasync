@@ -55,7 +55,9 @@ The Expo Modules API 2.0 host links a prebuilt `kizunasync-ffi` library, so the 
 
 ## Expo web
 
-Expo web runs on the `kizunasync/web` driver instead of `expo-sqlite`. [`openExpoDriver`](./open-expo-driver.md) branches on the platform and returns that driver. The driver starts a dedicated worker and compiles the Rust core to WebAssembly there. It opens the database through the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool. Where the browser cannot support that pool, the worker opens a relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) store instead. A pool another tab is holding is a different case. The worker retries it for about 1.8 s, then fails with `STORE_BUSY` and names the database. It never swaps in an empty store. Neither backend uses `SharedArrayBuffer`, so the web target needs no COOP or COEP headers.
+On Expo web, [`openExpoDriver`](./open-expo-driver.md) returns the [browser driver](../javascript/create-web-worker-driver.md). The worker runs the Rust engine as WebAssembly and opens the local Turso database. For a new store it prefers OPFS and can use IndexedDB if OPFS is unavailable. With Web Locks, it reuses the recorded backend for an existing store. Without Web Locks, the default driver opens a private memory store and any new edits disappear on reload. If another context holds the database, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Expo web requires no cross-origin isolation headers.
+
+If a Turso pilot database in IndexedDB retained only a hash of its name, `openExpoDriver` cannot confirm the replica. It passes only `wasmUrl`. On web, call [`createWebWorkerDriver`](../javascript/create-web-worker-driver.md#reopen-a-known-replica) directly with the original database name, a Metro-compatible `wasmUrl` resolver and `existingReplica`. Use the original origin and the `indexeddb` backend. Omit `existingReplica` for the initial import of a legacy SQLite database.
 
 That driver carries the engine rather than a SQL connection, so the first condition does not apply to it: there is no Expo module to link. The second holds, and the driver meets it by reporting the `name` passed to it as its `databasePath`. `kizunasync.engine` reads `'rust'` on Expo web, and it cannot fall back, because the worker owns the store and the driver itself exposes no SQL methods to reach it any other way.
 
@@ -84,7 +86,7 @@ Attachments leave the choice open. Both artifacts mount the same queue over the 
 
 ## Related reference
 
-- [Open the SQLite driver](./open-expo-driver.md)
+- [Open the Expo driver](./open-expo-driver.md)
 - [op-sqlite driver](./open-op-sqlite-driver.md)
 - [Initializing](./initializing.md)
 - [Drivers and the TCK](../drivers-and-tck.md)

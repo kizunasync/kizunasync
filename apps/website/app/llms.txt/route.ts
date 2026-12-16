@@ -11,6 +11,10 @@ export function GET(): Response {
 
 Status: Alpha.
 
+Kizuna uses Turso for local storage on native clients and in browsers. Before upgrading,
+keep the original database path or browser origin and name. Follow [Turso migration and recovery](${SITE_URL}/docs/turso-migration)
+to protect unsynced edits and rebuild native clients.
+
 Kizuna (絆, "bond"; pronounced kee-zoo-nah) is a library giving Supabase apps
 offline-first sync of rows and media. The repository implements the Rust engine,
 local query app client, web and Expo drivers, React and Vue bindings, Supabase adapters,

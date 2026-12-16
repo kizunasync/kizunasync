@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Rejected stale WAL overlays and verified saved rows after interrupted schema upgrades.
 - Retired OPFS initialization records before accepting edits and protected concurrent downloads of identical files.
+- Updated the Expo and browser guides to explain how Turso opens existing replicas and reports storage failures.
 - Verified committed WAL frames or their checkpointed pages before resuming a native Turso migration.
 - Protected offline edits from stale OPFS import records and recovered interrupted imports on both browser backends.
 - Hid attachment previews after sign-out and removed abandoned downloads unless another attachment still used the file.

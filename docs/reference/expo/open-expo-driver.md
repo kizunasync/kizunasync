@@ -1,5 +1,5 @@
 ---
-title: Open the SQLite driver
+title: Open the Expo driver
 description: Name the local store and carry the device ports: Turso on device, the kizunasync/web worker driver on Expo web.
 status: alpha
 docType: reference
@@ -8,7 +8,7 @@ pageKind: method
 audience: app-developer
 ---
 
-# Expo: Open the SQLite driver
+# Expo: Open the Expo driver
 
 `openExpoDriver` returns the `IStoreLocator` the client is built on, and the platform decides which one. [Initializing](./initializing.md) passes it to `createSupabaseKizunaSync` in `src/kizunasync.ts`, and nothing else in the app calls it. An app needs this page only to change the database name, to switch to the [op-sqlite driver](./open-op-sqlite-driver.md), or to diagnose an error the first engine call reports.
 
@@ -70,7 +70,7 @@ The app client follows the driver's ports only when it is given none of its own.
 
 One app client per database is what `src/kizunasync.ts` gives you, because every import shares its module-scope client. On web two clients would not corrupt anything, because the second one becomes a follower of the first, but they would run two schedulers over the one engine.
 
-Expo web needs no COOP or COEP headers and no `SharedArrayBuffer`. The store is the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool, or the relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) store where the browser cannot support that pool, and neither uses shared memory. A pool another tab is holding is a different case. The worker retries it for about 1.8 s, then fails with `STORE_BUSY` and names the database. It never swaps in an empty store.
+On Expo web, the [browser driver](../javascript/create-web-worker-driver.md) runs Turso in a worker. It uses OPFS or IndexedDB without `SharedArrayBuffer`, so the app needs no COOP or COEP headers. Without Web Locks the default driver uses private memory and loses edits on reload. Read [the Expo web upgrade notes](./rust-engine.md) before reopening a pilot IndexedDB store. A busy store reports `STORE_BUSY` after retries. Close the other tab and reopen the same database.
 
 [op-sqlite driver](./open-op-sqlite-driver.md) is the alternative on device, over the same `IStoreLocator` port and with the same two ports. Both name a file for the Rust kernel to open; keep this one for the default install and for Expo web, and reach for op-sqlite only when the app already depends on it for another reason.
 

@@ -304,6 +304,25 @@ describe('public documentation registry', () => {
     }
   })
 
+  test('the upgrade guide is available from the agent index and Expo guides use the current engine', () => {
+    const index = readFileSync(join(REPO_ROOT, 'apps/website/app/llms.txt/route.ts'), 'utf8')
+
+    assert.match(index, /\/docs\/turso-migration/)
+
+    for (const file of [
+      'docs/getting-started/how-kizuna-works.md',
+      'docs/resources/faq.md',
+      'docs/reference/javascript/create-web-worker-driver.md',
+      'docs/reference/expo/rust-engine.md',
+      'packages/web/README.md',
+    ]) {
+      const source = readFileSync(join(REPO_ROOT, file), 'utf8')
+
+      assert.match(source, /Turso/, file)
+      assert.doesNotMatch(source, /(?:over expo-sqlite|`expo-sqlite` driver)/i, file)
+    }
+  })
+
   test('expo guide documents UniFFI and Expo Modules API 2.0', () => {
     const source = readFileSync(join(REPO_ROOT, 'docs/getting-started/expo.md'), 'utf8')
 

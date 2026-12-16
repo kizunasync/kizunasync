@@ -55,7 +55,7 @@ Use Expo SDK 58 (`>=58.0.13 <59`) and [React Native](https://reactnative.dev) `>
 
 The Expo Modules API 2.0 module inside `kizunasync` autolinks and links the native engine on iOS and Android, as [Native engine](#native-engine) describes. `@op-engineering/op-sqlite` is an optional peer for the [op-sqlite driver](./open-op-sqlite-driver.md), and nothing loads it until that path is imported.
 
-`kizunasync/expo` also declares `expo-asset` as a peer, the package [Open the SQLite driver](./open-expo-driver.md) reads the engine binary's asset URL through on Expo web. It arrives already, as a dependency of `expo` itself, so `npx expo install` needs nothing further for it. Metro still needs `wasm` in `resolver.assetExts` to bundle that binary:
+`kizunasync/expo` also declares `expo-asset` as a peer, the package [Open the Expo driver](./open-expo-driver.md) reads the engine binary's asset URL through on Expo web. It arrives already, as a dependency of `expo` itself, so `npx expo install` needs nothing further for it. Metro still needs `wasm` in `resolver.assetExts` to bundle that binary:
 
 ```js
 // metro.config.js

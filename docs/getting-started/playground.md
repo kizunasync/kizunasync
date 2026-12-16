@@ -70,7 +70,7 @@ bun run --filter=@kizunasync/example-todo-react dev
 
 It uses React, [`kizunasync/react`](../reference/react/introduction.md), [`createSupabaseKizunaSync`](../reference/javascript/initializing.md), and [`createWebWorkerDriver`](../reference/javascript/create-web-worker-driver.md). Its client declaration is bucketless. The demo RLS shares the board: every visitor reads every row. Writes to an anonymous-owned row come from any visitor; writes to a registered owner's row come only from that owner. The example also shows local queries, locally queued offline mutations, RLS rejection behavior, Realtime [wakeups](../resources/glossary.md#wake-up), attachments, account switching, and lab controls.
 
-The browser driver runs the Rust engine as [WebAssembly](https://grokipedia.com/page/WebAssembly) in a dedicated worker, over the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool or the relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback.
+The [browser driver](../reference/javascript/create-web-worker-driver.md) runs the Rust engine as WebAssembly in a dedicated worker. Turso stores the local copy in OPFS or IndexedDB.
 
 The suite drives `createKizunaSync` on the [N-API](https://nodejs.org/api/n-api.html) addon, so build it first:
 

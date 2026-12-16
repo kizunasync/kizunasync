@@ -36,7 +36,9 @@ On the first open, the engine migrates the replica in five steps.
 
 Close every previous app version and any external SQLite writer before upgrading. The migration lock coordinates new Kizuna instances only. If the lock is busy, a copy or integrity check fails, or the engine finds a damaged marker or backup, it stops without replacing the database. A retry preserves the completed snapshot.
 
-If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, the engine checks that the main database contains the saved pages from that commit and earlier commits. A change to the database header alone cannot establish that the checkpoint finished. If the engine cannot verify the committed data, it stops before creating a schema. Recover the matching files together on a copy and verify your pending edits before retrying.
+If the snapshot includes a write-ahead log (WAL), the engine checks the live WAL through the last valid commit. It ignores any uncommitted tail. If the live log no longer matches, an older commit can hide newer pages in the main database. The engine checks for that conflict before it accepts checkpointed pages.
+
+A schema change can alter those pages during an upgrade. In that case, the engine can open temporary copies of the snapshot and live files beside the database to compare the original rows and columns. Allow space for both copies. If the engine cannot verify the committed data, it stops before creating a schema. Recover the matching files together on a copy and verify your pending edits before retrying.
 
 On subsequent opens, the engine checks the marker contents and the main file before Turso can create a database. A committed image must have a valid SQLite header, whole pages and enough bytes for the header's page count when the change counters agree. A missing or zero-length main beside a marker, snapshot or populated sidecar stops the open. A new path without evidence of a previous replica can initialize normally.
 
@@ -50,7 +52,7 @@ Keep the exact database name you originally passed to the driver, including any 
 
 **Upgrading an IndexedDB replica from the Turso pilot requires the original name.** The pilot used a short hash and could discard the name after a successful import. If the worker asks you to confirm the replica, use the [known replica example](../reference/javascript/create-web-worker-driver.md#reopen-a-known-replica) with the original name, recorded origin and `backend: 'indexeddb'`. This binds the old store to that name. If you cannot verify the name, stop and recover your records before opening it. A hash match alone cannot identify the owner.
 
-Web Locks prevent concurrent writers. If another tab still holds the lock after retries, the worker reports `STORE_BUSY`. Close the other tab and reopen the same database. An existing IndexedDB fallback remains authoritative when a browser later gains OPFS.
+Without Web Locks the default driver uses a private memory store, even if a persistent replica exists. Check `driver.durability` before accepting offline writes. Web Locks prevent concurrent writers. If another tab still holds the lock after retries, the worker reports `STORE_BUSY`. Close the other tab and reopen the same database. An existing IndexedDB fallback remains authoritative when a browser later gains OPFS.
 
 The browser uses a custom worker-local Turso I/O adapter with synchronous OPFS handles or an IndexedDB persistence boundary. It does not use the Turso JavaScript SDK's shared-memory worker. No COOP/COEP headers are required. Turso's internal temporary-database clock requires the narrowly documented [vendored WASM clock patch](../../vendor/README.md).
 

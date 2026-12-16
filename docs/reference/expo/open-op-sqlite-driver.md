@@ -10,7 +10,7 @@ audience: app-developer
 
 # Expo: op-sqlite driver
 
-`openOpSqliteDriver` names the `@op-engineering/op-sqlite` file for the Rust kernel. It is the alternative to [Open the SQLite driver](./open-expo-driver.md) on device: it replaces the `openExpoDriver('todos.db')` call that [Initializing](./initializing.md) passes to `createSupabaseKizunaSync` in `src/kizunasync.ts`, and nothing else in the app calls it. An app needs this page only when it already depends on op-sqlite for another reason.
+`openOpSqliteDriver` names the `@op-engineering/op-sqlite` file for the Rust kernel. It is the alternative to [Open the Expo driver](./open-expo-driver.md) on device: it replaces the `openExpoDriver('todos.db')` call that [Initializing](./initializing.md) passes to `createSupabaseKizunaSync` in `src/kizunasync.ts`, and nothing else in the app calls it. An app needs this page only when it already depends on op-sqlite for another reason.
 
 It ships behind its own entry point, so Metro does not resolve the optional peer for an app that never imports it. The call is synchronous and never loads the peer, because the Rust kernel holds the only connection to the file. `location` is required, because the locator's whole job is to name the file the Rust kernel opens. It takes either an absolute directory path or the `file://` URI Expo's file-system APIs hand out. The scheme and a trailing slash come off, so the locator reports `<location>/<name>` with a plain directory. The locator carries the same NetInfo and `AppState` ports as `openExpoDriver`. [Verify op-sqlite](./verify-op-sqlite-driver.md) is where a live op-sqlite handle opens, for the five-step gate.
 
@@ -94,7 +94,7 @@ A passing run is evidence for the five operations it performs, and for nothing e
 ## Related reference
 
 - [Verify op-sqlite](./verify-op-sqlite-driver.md)
-- [Open the SQLite driver](./open-expo-driver.md)
+- [Open the Expo driver](./open-expo-driver.md)
 - [Initializing](./initializing.md)
 - [Rust engine](./rust-engine.md)
 - [Drivers and the TCK](../drivers-and-tck.md)

@@ -69,7 +69,7 @@ packages/kizunasync     the published npm package: CLI shim, SQL pack copy, one 
 packages/supabase       RPC remote, Storage/TUS transfer, Realtime wakeup
 packages/supabase-pack  installable SQL pack plus local fixtures
 packages/web            worker driver over kizunasync-wasm, OPFS file store, connectivity
-packages/expo           Expo SQLite and op-sqlite drivers, file store, connectivity
+packages/expo           Expo module for Turso, op-sqlite adapter, file store, connectivity
 packages/rn-uniffi      React Native Turbo Module loader for UniFFI
 packages/protocol       wire schemas, decisions, corpus, TypeScript oracle
 packages/react          React provider and hooks

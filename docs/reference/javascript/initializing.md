@@ -225,7 +225,7 @@ The first session token the engine sees names the user the local database belong
 
 On a foreground signal the composition refreshes the session, calls `realtime.connect()` when the client holds channels but the socket reports disconnected, and only then wakes the scheduler. That reconnect matters because a backgrounded tab can lose its socket without a status event, which Supabase describes in [handling silent disconnections](https://supabase.com/docs/guides/troubleshooting/realtime-handling-silent-disconnections-in-backgrounded-applications-592794#understanding-the-problem-why-realtime-stops-silently).
 
-On Expo and [React Native](https://reactnative.dev), [Expo: Open the SQLite driver](../expo/open-expo-driver.md) returns a driver that carries the device's own network and foreground ports, and [Expo: Initializing](../expo/initializing.md#parameters) lists the options that composition takes.
+On Expo and [React Native](https://reactnative.dev), [Expo: Open the Expo driver](../expo/open-expo-driver.md) returns a driver that carries the device's own network and foreground ports, and [Expo: Initializing](../expo/initializing.md#parameters) lists the options that composition takes.
 
 ## Next steps
 

@@ -8,11 +8,13 @@ audience: app-developer
 
 # How Kizuna works
 
-Kizuna is a local-first client plus a protocol implemented by SQL in your Supabase project: screens read and write a local [SQLite](https://grokipedia.com/page/SQLite) database, and the client synchronizes that copy when the scheduler, the app, a connectivity transition, or an optional Realtime wakeup asks it to.
+Kizuna keeps a local copy of your data in [Turso](../operations/turso-migration.md). Your app reads and writes that copy even when the network is down. The client syncs with the SQL pack in your Supabase project on a schedule, on request, when connectivity returns or after a Realtime wakeup.
 
 ## 1. Your screen uses local SQLite
 
-A Kizuna driver names the SQLite file the Rust engine opens, through the shared [locator](../reference/drivers-and-tck.md) port. Browser apps use the [worker driver](../reference/javascript/create-web-worker-driver.md). It hands the client the Rust engine running as [WebAssembly](https://grokipedia.com/page/WebAssembly) in a dedicated worker. That worker opens the database over the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool, or over the relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, so the page itself never opens SQLite. [Expo](https://expo.dev) can use [`expo-sqlite`](../reference/expo/open-expo-driver.md) or the opt-in [op-sqlite driver](../reference/expo/open-op-sqlite-driver.md) on device, and the browser driver on Expo web. Native Swift and Kotlin open a file-backed SQLite database through the Rust engine, and the kernel itself sets `PRAGMA journal_mode = WAL` on that connection: a native driver's job is to name or locate the file, never to open its own connection or choose its own journal mode.
+Turso uses the SQLite file format. Kizuna stores application rows as JSON in `_kizunasync_rows`, keyed by table name and primary key. Use the client query API to read them. The [driver](../reference/drivers-and-tck.md) locates the database. On iOS and Android, the [Expo module](../reference/expo/open-expo-driver.md) finds the existing SQLite file and the Rust engine opens it with Turso. Swift and Kotlin pass the file path directly. The engine controls the write-ahead log (WAL). Close older clients before upgrading so only one engine writes to the file.
+
+On the web, including Expo web, the [browser driver](../reference/javascript/create-web-worker-driver.md) runs the Rust engine as WebAssembly in a dedicated worker. The worker keeps the Turso database in OPFS or IndexedDB. Without Web Locks the default driver uses temporary memory. Check `driver.durability` before making offline edits. Keep the same database name and origin when you upgrade. See [Existing browser databases](../operations/turso-migration.md#existing-browser-databases) for the checks that protect offline edits.
 
 The app-facing query builder deliberately resembles the offline-safe part of supabase-js: [`select`](https://supabase.com/docs/reference/javascript/select) with the [filters](https://supabase.com/docs/reference/javascript/using-filters) and [modifiers](https://supabase.com/docs/reference/javascript/using-modifiers) Kizuna can answer from SQLite. Supported reads and writes never need a network round trip, so the answer comes from the local database rather than from [PostgREST](https://postgrest.org/). An unsupported operator throws `LOCAL_UNSUPPORTED`; it does not silently query Supabase, and [Supported query operators](../reference/query-operators.md) lists what the subset covers.
 
@@ -63,7 +65,7 @@ For the Supabase adapter:
 
 JavaScript attachments use `kizunasync.attachments` and the file and transfer ports. Direct Swift and Kotlin hosts opt in with `attachmentRoot` on [`KizunaSyncClient.create`](../reference/swift/initializing.md) ([`fromFile`](../reference/swift/from-file.md), [`resolveDownload`](../reference/swift/resolve-download.md), [`vacuum`](../reference/swift/vacuum.md), [`watch`](../reference/swift/watch.md)). React Native [UniFFI](https://mozilla.github.io/uniffi-rs/) omits `attachment_root` so the JavaScript host's attachment queue owns bytes. The file picker remains the app's path into `fromFile`.
 
-The queue operations are transactional, and their survival under abrupt process or device loss depends on the file store and the platform's SQLite build; the repository does not contain a complete kill and resume matrix for every platform.
+The engine updates the attachment queue in a transaction. Whether the file and the queue survive an abrupt shutdown depends on the file store and the platform. Test recovery on each device and browser you support.
 
 ## Kernel and app clients
 
@@ -74,7 +76,7 @@ The kernel is Rust, and every application language sits on that same bottom laye
 3. If UniFFI is absent as well, the app client loads the [N-API](https://nodejs.org/api/n-api.html) addon. That is the [Node](https://grokipedia.com/page/Node.js) and [Bun](https://bun.sh) path.
 4. If nothing loaded, that first use fails with `ENGINE_UNAVAILABLE`, naming the artifact to install and every path it tried, rather than running a second implementation of the protocol. The client keeps that error, and every later engine call fails with it.
 
-The driver names the store as `databasePath`, a file path or `null` for a private in-memory database, because the Rust core opens its own SQLite connection. The browser driver always does, using the name you passed it. Swift and Kotlin never reach this choice: `KizunaSyncClient` is generated over UniFFI.
+The driver names the store as `databasePath`, a file path or `null` for a private in-memory database, because the Rust core opens the file with Turso. In a browser, the worker uses the name you pass to the driver. Swift and Kotlin never reach this choice: `KizunaSyncClient` is generated over UniFFI.
 
 No environment variable changes that order or its outcome: a missing artifact is an error, never a downgrade.
 

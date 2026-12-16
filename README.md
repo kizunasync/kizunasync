@@ -32,7 +32,7 @@
 
 ## What Kizuna is
 
-Kizuna gives a Supabase app a local [SQLite](https://grokipedia.com/page/SQLite) database. You keep reading and writing while the device is offline. A SQLite-backed [outbox](./docs/resources/glossary.md#outbox) holds those writes until they reach your project. Pull is incremental and fenced. Push is transactional. Conflict resolution is column-level. Files travel on a separate attachment queue.
+Kizuna uses [Turso](./docs/operations/turso-migration.md) to store a local copy of your Supabase data in SQLite format. You keep reading and writing while the device is offline. A local [outbox](./docs/resources/glossary.md#outbox) holds those writes until they reach your project. Pull is incremental and fenced. Push is transactional. Conflict resolution is column-level. Files travel on a separate attachment queue.
 
 The server half is a readable SQL pack you install into the Supabase project you own. Your project's authentication and [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) stay in charge. Kizuna adds its own schema, ledgers, RPCs, and change log. It attaches a change-tracking trigger to each table you register. Your rows keep their columns. Your policies stay the ones you wrote.
 
@@ -42,7 +42,7 @@ Attachments upload and download on their own queue. A Supabase upload of at most
 
 Browser, vanilla JavaScript, [Expo](https://expo.dev), [React Native](https://reactnative.dev), React, [Vue](https://vuejs.org), Swift, and Kotlin each have an integration. One Rust engine runs behind all of them. It reaches Node and Bun through [N-API](https://nodejs.org/api/n-api.html), React Native, Swift, and Kotlin through [UniFFI](https://mozilla.github.io/uniffi-rs/), and the browser driver's worker as [WebAssembly](https://grokipedia.com/page/WebAssembly). The JavaScript app client opens that engine on its first use, and when the runtime's artifact cannot load, that first use fails with `ENGINE_UNAVAILABLE` and names what to install.
 
-Whether the outbox survives an abrupt kill depends on the engine's SQLite store (WAL journal mode) and the platform underneath it; a driver only locates the database file. [Project status](./docs/getting-started/status.md) lists the current limitations. The [Roadmap](./docs/resources/roadmap.md) covers the planned work.
+Whether the outbox survives an abrupt kill depends on the durability of the local Turso store and the platform underneath it; a driver only locates the database file. [Project status](./docs/getting-started/status.md) lists the current limitations. The [Roadmap](./docs/resources/roadmap.md) covers the planned work.
 
 ## Get started
 
