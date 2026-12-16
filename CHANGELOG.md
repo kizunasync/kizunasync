@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Ran Rust, WebAssembly and Apple builds in parallel and reused the same run’s XCFramework for the Expo simulator.
 - Indexed long string lists in local `IN` queries and reused table matchers across migration files.
 - Avoided duplicate outbox reads for small atomic batches and skipped tombstone lookups for unchanged rows.
 - Reduced the website and demo icon font download to 3,932 bytes for the current glyph set.

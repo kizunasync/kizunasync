@@ -285,7 +285,6 @@ jobs:
   # Builds and tests the wasm32 engine, including clippy and glue verification.
   wasm-build:
     name: wasm · build (kizunasync-wasm) · clippy (engine, store, transfer, wasm)
-    needs: rust
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
@@ -648,7 +647,7 @@ jobs:
   # Build and launch the Expo Modules API 2.0 host with the current Turso binary.
   simulator-smoke:
     name: simulator smoke · iOS (todo-expo)
-    needs: [changes, wasm-build]
+    needs: [changes, wasm-build, ffi-xcframework]
     if: inputs.full == true || needs.changes.outputs.simulator == 'true'
     runs-on: macos-latest
     timeout-minutes: 75
@@ -677,20 +676,23 @@ jobs:
       - name: Generated wasm glue is present
         run: test -s packages/web/src/wasm/kizunasync_wasm.js && test -s packages/web/src/wasm/kizunasync_wasm_bg.wasm
 
-      - name: Install Rust iOS targets
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Download the Turso XCFramework built in this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          name: kizunasync-ffi-xcframework
+          path: crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
 
-      - name: Build the current Turso engine and local typed Swift product
+      - name: Verify the framework and prepare the local typed Swift product
         run: |
-          bash scripts/build-xcframework.sh
+          set -euo pipefail
+          framework="$PWD/crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework"
+          plutil -lint "$framework/Info.plist"
+          test -s "$framework/THIRD_PARTY_NOTICES.md"
           mkdir -p "$RUNNER_TEMP/kizunasync-swift"
           version=$(node -p "require('./packages/expo/package.json').version")
           bash scripts/sync-swift-package.sh "$RUNNER_TEMP/kizunasync-swift" \
             --version "$version" \
-            --local-xcframework "$PWD/crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework"
+            --local-xcframework "$framework"
           echo "KIZUNASYNC_SWIFT_PACKAGE_PATH=$RUNNER_TEMP/kizunasync-swift" >> "$GITHUB_ENV"
 
       - name: expo prebuild --platform ios
@@ -840,8 +842,8 @@ jobs:
   # ── UniFFI XCFramework (per-commit artifact; released in release-swift.yml) ─
   ffi-xcframework:
     name: ffi · xcframework
-    needs: [changes, rust]
-    if: inputs.full == true
+    needs: changes
+    if: inputs.full == true || needs.changes.outputs.simulator == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
