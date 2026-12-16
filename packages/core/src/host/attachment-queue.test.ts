@@ -1891,6 +1891,80 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
   })
 
+  test('reset waits for the outstanding publisher before acknowledging the last shared file', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { queue, session } = trackSession(store, transfer, fs)
+    const cached = 'owner-2/p9/cached.png'
+    const ref = 'owner-2/p9/active.png'
+    const sha = await seedQueuedDownload(store, transfer, cached)
+    const path = 'downloads/' + sha
+
+    await seedQueuedDownload(store, transfer, ref)
+    expect(await queue.resolveDownload(cached)).toBe('mem://' + path)
+    const signing = deferred()
+    const release = deferred()
+
+    transfer.download = async () => {
+      signing.resolve()
+      await release.promise
+
+      throw new Error('signed out')
+    }
+    const active = queue.resolveDownload(ref)
+
+    await signing.promise
+    session.generation = null
+    await store.removeAttachment(cached)
+    await store.removeAttachment(ref)
+    const wipe = queue.clearLocal([path]).then(() => files.has(path))
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    release.resolve()
+    expect(await wipe).toBe(false)
+    expect(await active).toBeNull()
+  })
+
+  test('cancelling during metadata in one queue keeps another queue’s verified bytes', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const first = trackSession(store, transfer, fs)
+    const second = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/download.png'
+    const other = 'owner-2/p9/cancelled.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const path = 'downloads/' + sha
+
+    await seedQueuedDownload(store, transfer, other)
+    const verified = deferred()
+    const release = deferred()
+    const hash = fs.sha256.bind(fs)
+    const metadata = transfer.metadata.bind(transfer)
+
+    fs.sha256 = async (location) => {
+      const result = await hash(location)
+
+      verified.resolve()
+      await release.promise
+
+      return result
+    }
+    transfer.metadata = async (target) => {
+      if (target.path === other) await second.queue.cancel(other)
+
+      return metadata(target)
+    }
+    const active = first.queue.resolveDownload(ref)
+
+    await verified.promise
+    expect(await second.queue.resolveDownload(other)).toBeNull()
+    release.resolve()
+    expect(await active).toBe('mem://' + path)
+    expect(files.has(path)).toBe(true)
+  })
+
   test('a failed download cannot erase another publisher of the same digest', async () => {
     const store = freshStore()
     const { fs, files } = makeFileStore({})

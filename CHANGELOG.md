@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Coordinated attachment cleanup across tabs and made reset wait for pending downloads to release shared files.
 - Allowed migration retries when a shortened WAL and the checkpointed database still yield the same pages.
 - Rejected stale WAL overlays and verified saved rows after interrupted schema upgrades.
 - Retired OPFS initialization records before accepting edits and protected concurrent downloads of identical files.

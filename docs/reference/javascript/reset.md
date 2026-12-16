@@ -47,7 +47,7 @@ The next user who signs in on this device starts from an empty local database, a
 
 ## Returns
 
-`Promise<void>` that settles once the wipe has committed and the sandbox bytes have been deleted. It removes all of the following.
+The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. In browsers with Web Locks, this check also covers downloads in other tabs. File deletion is best effort if the device refuses access. Keep the client open until the promise settles.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
@@ -56,7 +56,7 @@ The next user who signs in on this device starts from an empty local database, a
 | [Outbox](../../resources/glossary.md#outbox) entries | `TOutboxEntry[]` | — | Queued writes are discarded, not sent. A write the server never received is lost, so drain the queue with [Sync](./sync.md) first when that matters. |
 | Rejection journal and dead letters | `TRejectionRecord[]` | — | Every entry [List rejections](./rejections.md) would return, dismissed or not. |
 | Conflict journal rows | — | — | The overwrites recorded for tables whose `conflict_journal` column is on. |
-| Attachment queue rows and their bytes | — | — | The queue is emptied and each sandbox file is deleted, unless a row written during the wipe continues to point at the same [content-addressed](https://grokipedia.com/page/Content-addressable_storage) path. Remote Storage objects are left alone; [Vacuum attachments](./vacuum.md) is what removes those. |
+| Attachment queue rows and their bytes | — | — | The client empties the queue and tries to delete each sandbox file unless a row written during the wipe still points to the same [content-addressed](https://grokipedia.com/page/Content-addressable_storage) path. Remote Storage objects are left alone; [Vacuum attachments](./vacuum.md) is what removes those. |
 | Checkpoint cursor | `TCursor` | — | Reset to `'0'` and the schema version is written again, so [Checkpoint](./checkpoint.md#returns) reports a client that has never pulled. |
 | Soft block | `boolean` | — | Cleared as part of the wipe together with its reason, which is what lets a client that answered the reset signal, or a store that changed hands, sync again. |
 | Store owner and owner buckets | — | — | The user the store belonged to is forgotten, and every `byOwner` bucket goes back to an unset value. The next token, or the next pull or push under the token the engine already holds, records the owner again and fills those buckets with that user's id. |

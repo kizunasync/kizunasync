@@ -76,7 +76,7 @@ On an app client built with attachment ports, the call opens the engine when it 
 
 ## Notes
 
-If you sign out or switch accounts during a download, the client discards the result. It tries to delete the file unless another attachment still uses it. Refreshing the token for the same account keeps the download active.
+When two references have the same SHA-256, they share a sandbox file. If a download finishes after sign-out, cleanup waits for any other downloads to that path and checks for live references before trying to delete the file.
 
 A sync never downloads bytes. The pull schedules a download entry for every peer reference it sees, carrying metadata only, and the entry stays queued until something asks for it, which keeps a large shared bucket from being mirrored onto every device.
 

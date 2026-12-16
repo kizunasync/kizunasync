@@ -436,7 +436,7 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
 
       syncHealth.softBlockChanged(null)
 
-      if (attachments !== null && orphanedPaths.length > 0) {
+      if (attachments !== null) {
         await attachments.clearLocal(orphanedPaths)
       }
     },

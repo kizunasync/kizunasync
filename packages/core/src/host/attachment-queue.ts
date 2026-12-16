@@ -385,8 +385,7 @@ type TQueueState = {
   storageGeneration: (() => TStorageGeneration) | null
   initialUploads: () => Set<string> | null
   resolutions: Map<string, TPendingResolution>
-  publishers: Map<string, number>
-  deletions: Map<string, Promise<void>>
+  downloads: Map<TAttachmentEntry, string>
 
   /**
    * The upload handles a drive currently holds, keyed by reference. `cancel`
@@ -421,8 +420,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     storageGeneration: deps.storageGeneration ?? null,
     initialUploads: deps.initialUploads ?? (() => null),
     resolutions: new Map(),
-    publishers: new Map(),
-    deletions: new Map(),
+    downloads: new Map(),
     inFlightUploads: new Map(),
     cancelling: new Set(),
     // Crash recovery: a process that died mid-transfer leaves a row `in_flight = 1` forever invisible to the candidate SELECT. Fired once, synchronously, at construction, before the queue takes its first call. Opens `pendingWrite`, the chain that orders store writes this queue issues without awaiting them ahead of later calls. The NAPI bridge sends every call from its own tokio task, so arrival order at the engine is the scheduler's, not the caller's. Every entry point awaits the chain before its first store call. A failed write is logged and never propagates: the contract both document.
@@ -956,35 +954,30 @@ async function fetchDownload(
   }
   const sandboxPath = `downloads/${expectedSha}`
 
-  const { publishers, deletions } = state
-
-  publishers.set(sandboxPath, (publishers.get(sandboxPath) ?? 0) + 1)
+  let written = false
   let published = false
 
+  state.downloads.set(entry, sandboxPath)
+
   try {
-    const deleting = deletions.get(sandboxPath)
+    return await withPathAccess(sandboxPath, 'shared', async () => {
+      if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+      await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
+      written = true
+      const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
 
-    if (deleting) await deleting
+      if (stored instanceof TEngineError) throw stored
+      const path = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
 
-    if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+      published = path !== null
 
-    await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
-    const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
-
-    if (stored instanceof TEngineError) throw stored
-    const path = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
-
-    published = path !== null
-
-    return path
+      return path
+    })
   } finally {
-    const remaining = (publishers.get(sandboxPath) ?? 1) - 1
-
-    if (remaining > 0) publishers.set(sandboxPath, remaining)
-    else {
-      publishers.delete(sandboxPath)
-
-      if (!published) await releasePath(state, sandboxPath)
+    try {
+      if (written && !published) await releasePath(state, sandboxPath)
+    } finally {
+      state.downloads.delete(entry)
     }
   }
 }
@@ -1277,35 +1270,53 @@ async function remove(state: TQueueState, ref: string): Promise<void> {
 // MARK: - clearLocal
 
 async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
+  const pending = new Set([...paths, ...state.downloads.values()])
+
   await state.pendingWrite
 
-  for (const path of paths) await releasePath(state, path)
+  for (const path of pending) await releasePath(state, path)
 }
 
-/** References can share a digest before either has persisted its local path. A later publisher waits for deletion to finish. */
-async function releasePath(state: TQueueState, path: string, excludingRef?: string): Promise<void> {
-  const { deletions, publishers, store, fileStore } = state
-
-  if (publishers.has(path)) return
-  const prior = deletions.get(path)
-  const cleanup = async (): Promise<void> => {
-    if (prior) await prior
-
-    if ((await store.countLiveAttachmentsAtLocalPath(path, excludingRef)) > 0) return
+function releasePath(state: TQueueState, path: string, excludingRef?: string): Promise<void> {
+  return withPathAccess(path, 'exclusive', async () => {
+    if ((await state.store.countLiveAttachmentsAtLocalPath(path, excludingRef)) > 0) return
 
     try {
-      await fileStore.delete(path)
+      await state.fileStore.delete(path)
     } catch {
       // An already missing file needs no further cleanup.
     }
-  }
-  const pending = cleanup()
+  })
+}
 
-  deletions.set(path, pending)
+type TAccess = 'shared' | 'exclusive'
+type TPathLocks = {
+  request<T>(name: string, options: { mode: TAccess }, run: () => Promise<T>): Promise<T>
+}
 
-  try {
-    await pending
-  } finally {
-    if (deletions.get(path) === pending) deletions.delete(path)
-  }
+type TLocalAccess = { publishers: Set<Promise<unknown>>; deletion?: Promise<unknown> }
+const localAccess = new Map<string, TLocalAccess>()
+
+/** Two tabs can publish the same digest before either row has a path. Deletion must wait for both publishers and recheck the store. */
+function withPathAccess<T>(path: string, mode: TAccess, run: () => Promise<T>): Promise<T> {
+  const locks = (globalThis as { navigator?: { locks?: TPathLocks } }).navigator?.locks
+
+  if (locks?.request) return locks.request('kizunasync:attachment:' + path, { mode }, run)
+
+  const access: TLocalAccess = localAccess.get(path) ?? { publishers: new Set() }
+
+  localAccess.set(path, access)
+  const prior = mode === 'exclusive' ? [access.deletion, ...access.publishers] : [access.deletion]
+  const action = Promise.allSettled(prior).then(run)
+
+  if (mode === 'exclusive') access.deletion = action
+  else access.publishers.add(action)
+
+  return action.finally(() => {
+    access.publishers.delete(action)
+
+    if (access.deletion === action) delete access.deletion
+
+    if (!access.deletion && !access.publishers.size) localAccess.delete(path)
+  })
 }
