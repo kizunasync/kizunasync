@@ -331,6 +331,8 @@ export interface IRustEngineOptions {
    */
   engineFactory?: TEngineTransportFactory
 
+  browserStorage?: boolean
+
   /** The database file the Rust engine opens. `null` ⇒ a private in-memory store. */
   databasePath: string | null
 
@@ -1056,7 +1058,7 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
 
 /** OPFS is shared by an origin, but each database counts only its own live attachments. */
 function browserReplica(options: IRustEngineOptions): string | undefined {
-  if (options.engineFactory === undefined) return undefined
+  if (!options.browserStorage) return undefined
   const name = options.databasePath
 
   return name === null || name === ':memory:' ? options.uuid() : name
