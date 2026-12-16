@@ -153,6 +153,9 @@ class FakeBroadcastChannel {
   /** When set, `leader-closed` uses this delay and every other message keeps `latencyMs`. */
   static goodbyeLatencyMs: number | null = null
 
+  /** The page is unloading. As in Firefox, a channel opened from here on delivers nothing. */
+  static unloading = false
+
   private readonly listeners: Array<(event: { data: unknown }) => void> = []
   private closed = false
 
@@ -160,7 +163,7 @@ class FakeBroadcastChannel {
   private led = false
 
   /** The page holding this channel stopped executing: nothing more it posts lands. */
-  private gone = false
+  private gone = FakeBroadcastChannel.unloading
 
   /** This leader's answers are lost, while everything else it says still arrives. */
   private answersLost = false
@@ -1508,7 +1511,13 @@ describe('calls a leader accepted', () => {
  * wait out `closeTimeoutMs` before it can trust its own flags.
  */
 const dispatchPageEvent = (type: string): void => {
-  globalThis.dispatchEvent(new Event(type))
+  FakeBroadcastChannel.unloading = type === 'pagehide'
+
+  try {
+    globalThis.dispatchEvent(new Event(type))
+  } finally {
+    FakeBroadcastChannel.unloading = false
+  }
 }
 
 const hearLeaders = (name: string): { heard: TLeaderMessage[]; close: () => void } => {

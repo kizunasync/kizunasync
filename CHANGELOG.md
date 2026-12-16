@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed the later of two quick edits losing on a device whose clock runs ahead.
 - Fixed `arrayUnion` dropping repeated members an array already held.
 - Refused a push whose `hlc` stamp could never be compared.
+- Told the other tabs that the leading tab closed in Firefox, so one takes over at once.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
