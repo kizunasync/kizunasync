@@ -28,35 +28,67 @@ const pilot: Parameters<typeof auditConfig>[1] = [
   { name: 'uniffi_bindgen', version: '0.31.2', source, dependencies: ['askama'] },
 ]
 
-test('the mainline workspace runs the locked audit without an exception file', () => {
-  const lock = Bun.TOML.parse(read('Cargo.lock')) as { package: Parameters<typeof auditConfig>[1] }
+const mainline = '0.3.0-alpha.1'
+const lock = Bun.TOML.parse(read('Cargo.lock')) as { package: Parameters<typeof auditConfig>[1] }
+const manifest = Bun.TOML.parse(read('Cargo.toml')) as { workspace: { package: { version: string } } }
 
-  expect(auditArgs(root)).toEqual(['--locked', 'check'])
-  expect(auditConfig('0.3.0-alpha.1', lock.package, policy)).toBe(policy)
-  expect(() => auditConfig(alpha, lock.package, policy)).toThrow('Review the Turso maintenance exceptions')
-})
+test('the locked audit loads the policy for the workspace version', () => {
+  const version = manifest.workspace.package.version
+  const args = auditArgs(root)
 
-test('only the two maintenance IDs change the policy for the reviewed alpha', () => {
-  const parsed = (config: string): { advisories: { ignore: { id: string }[] } } =>
-    Bun.TOML.parse(config) as { advisories: { ignore: { id: string }[] } }
-  const config = parsed(auditConfig(alpha, pilot, policy))
-
-  expect(config.advisories.ignore.map(entry => entry.id).sort()).toEqual(['RUSTSEC-2026-0374', 'RUSTSEC-2026-0543'])
-  config.advisories.ignore = []
-  expect(config).toEqual(parsed(policy))
-  expect(auditConfig('0.2.7', pilot, policy)).toBe(policy)
-  expect(auditConfig('0.2.7-turso.3', pilot, policy)).toBe(policy)
-  expect(auditConfig('0.3.0-alpha.1', pilot, policy)).toBe(policy)
-})
-
-test('a different checksum, version, duplicate or new caller stops the audit', () => {
-  for (const change of [{ name: 'chrono', checksum: 'changed' }, { name: 'askama', version: '0.15.0' }]) {
-    const changed = pilot.map(pkg => pkg.name === change.name ? { ...pkg, ...change } : pkg)
-
-    expect(() => auditConfig(alpha, changed, policy)).toThrow(change.name)
+  if (version === mainline || version === alpha) {
+    expect(args).toEqual(['--locked', '--config', expect.any(String), 'check'])
+    expect(readFileSync(args[2]!, 'utf8')).toBe(auditConfig(version, lock.package, policy))
+  } else {
+    expect(args).toEqual(['--locked', 'check'])
   }
-  const added = { name: 'other', version: '1', dependencies: ['basic-toml'] }
-
-  expect(() => auditConfig(alpha, [...pilot, added], policy)).toThrow('basic-toml')
-  expect(() => auditConfig(alpha, [...pilot, { name: 'chrono', version: '0.5.0' }], policy)).toThrow('chrono')
 })
+
+test('the pilot and mainline dependency graphs cannot be interchanged', () => {
+  expect(() => auditConfig(mainline, pilot, policy)).toThrow('chrono')
+
+  if (manifest.workspace.package.version === mainline) {
+    expect(() => auditConfig(alpha, lock.package, policy)).toThrow('chrono')
+  }
+})
+
+test('unreviewed releases use the strict policy', () => {
+  for (const version of ['0.2.7', '0.2.7-turso.3', '0.3.0-alpha.2', '0.3.0']) {
+    expect(auditConfig(version, lock.package, policy)).toBe(policy)
+  }
+})
+
+const reviewed: [string, typeof pilot][] = [[alpha, pilot]]
+
+if (manifest.workspace.package.version === mainline) reviewed.push([mainline, lock.package])
+
+for (const [version, packages] of reviewed) {
+  test(version + ' changes only the two maintenance IDs', () => {
+    const parsed = (config: string): { advisories: { ignore: { id: string }[] } } =>
+      Bun.TOML.parse(config) as { advisories: { ignore: { id: string }[] } }
+    const config = parsed(auditConfig(version, packages, policy))
+
+    expect(config.advisories.ignore.map(entry => entry.id).sort()).toEqual(['RUSTSEC-2026-0374', 'RUSTSEC-2026-0543'])
+    config.advisories.ignore = []
+    expect(config).toEqual(parsed(policy))
+  })
+
+  test(version + ' rejects a different checksum, source, version, duplicate or caller', () => {
+    for (const change of [
+      { name: 'chrono', checksum: 'changed' },
+      { name: 'basic-toml', checksum: 'changed' },
+      { name: 'turso_ext', source: 'other' },
+      { name: 'askama', version: '0.15.0' },
+    ]) {
+      const changed = packages.map(pkg => pkg.name === change.name ? { ...pkg, ...change } : pkg)
+
+      expect(() => auditConfig(version, changed, policy)).toThrow(change.name)
+    }
+    for (const name of ['chrono', 'basic-toml', 'turso', 'uniffi']) {
+      const added = { name: 'other', version: '1', dependencies: [name] }
+
+      expect(() => auditConfig(version, [...packages, added], policy)).toThrow(name)
+    }
+    expect(() => auditConfig(version, [...packages, { name: 'chrono', version: '0.5.0' }], policy)).toThrow('chrono')
+  })
+}

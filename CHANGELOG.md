@@ -35,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Rejected negative high-water marks and duplicate holes when encoding cursor tokens.
 - Excluded the Node loader from Hermes and browser bundles and shipped the missing Android ProGuard rules.
 - Documented the Android API 26 requirement and Expo configuration before the first native build.
-- Checked the pilot’s audit rules against its original dependency graph and kept the mainline audit strict.
+- Limited two RustSec maintenance exceptions to the reviewed checksums and dependency paths for the pilot and this alpha.
 - Ran Swift and Kotlin binding tests with the offline remote before checking the HTTP build in CI.
 - Isolated manual retry tests from automatic sync and clarified which events still trigger sync when polling is off.
 - Kept download deadlines active until the file arrived and recognized Supabase Storage errors inside Expo responses.
