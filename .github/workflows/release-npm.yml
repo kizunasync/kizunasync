@@ -9,6 +9,10 @@ on:
           existing tag named 'v<version>'.
         required: true
         type: string
+      turso:
+        description: Passed only by the guarded Turso release workflow.
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +30,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BUN_VERSION: 1.4.2
+  BUN_VERSION: 1.4.5
 
 jobs:
   binaries:
@@ -72,7 +76,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-release-${{ matrix.triple }}
           cache-on-failure: true
@@ -110,7 +114,7 @@ jobs:
           ls -la dist/binaries/${{ matrix.triple }}
 
       - name: Upload binaries as artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: npm-binaries-${{ matrix.triple }}
           path: dist/binaries/${{ matrix.triple }}
@@ -131,30 +135,8 @@ jobs:
       - name: Resolve release version
         env:
           VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          VERSION="$VERSION_INPUT"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: version '$VERSION' does not match X.Y.Z or X.Y.Z-prerelease" >&2
-            exit 1
-          fi
-          CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
-            echo "error: tag version '$VERSION' does not match root Cargo.toml [workspace.package].version '$CARGO_VERSION'" >&2
-            exit 1
-          fi
-          if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "error: tag version '$VERSION' does not match root package.json version '$PACKAGE_VERSION'" >&2
-            exit 1
-          fi
-          NPM_TAG="latest"
-          if [[ "$VERSION" == *-* ]]; then
-            PRERELEASE="${VERSION#*-}"
-            NPM_TAG="${PRERELEASE%%.*}"
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "NPM_TAG=$NPM_TAG" >> "$GITHUB_ENV"
+          TURSO_GATE: ${{ inputs.turso }}
+        run: bash scripts/release-guard.sh publisher
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -162,7 +144,7 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
 
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
@@ -172,7 +154,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Download all platform binaries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: npm-binaries-*
           path: dist/binaries
@@ -190,7 +172,7 @@ jobs:
           find dist/binaries -maxdepth 2 | sort
 
       - name: Cache cargo (for wasm-bindgen CLI)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-wasm
           cache-on-failure: true
@@ -205,7 +187,7 @@ jobs:
 
       - name: Prepare npm release package
         run: >
-          bun scripts/prepare-npm-release.ts "$VERSION" --binaries dist/binaries
+          bun scripts/prepare-npm-release.ts "$VERSION" --binaries dist/binaries --smoke
 
       - name: Install npm 11.20.0 for OIDC support
         run: npm install -g npm@11.20.0
@@ -217,13 +199,16 @@ jobs:
           while read -r dir; do
             [ -n "$dir" ] || continue
             tag="$NPM_TAG"
-            if [ "$tag" != "latest" ]; then
+            if [ "$TURSO" = true ]; then
+              test "$tag" = turso
+              test "$(node -p "require('./$dir/package.json').version")" = "$VERSION"
+            elif [ "$tag" != "latest" ]; then
               pkg_name="$(node -p "require('./$dir/package.json').name")"
               view_status=0
               versions_json="$(npm view "$pkg_name" versions --json 2>/dev/null)" || view_status=$?
               if [ "$view_status" -ne 0 ]; then
                 # E404 covers a never-published name and one whose every version was unpublished.
-                if ! printf '%s\n' "$versions_json" | grep -q '"code": *"E404"'; then
+                if ! grep -q '"code": *"E404"' <<< "$versions_json"; then
                   printf 'npm view %s failed:\n%s\n' "$pkg_name" "$versions_json" >&2
                   exit "$view_status"
                 fi
@@ -248,7 +233,7 @@ jobs:
             set -e
             printf '%s\n' "$output"
             if [ "$status" -ne 0 ]; then
-              if printf '%s\n' "$output" | grep -q 'cannot publish over the previously published versions'; then
+              if [[ "$TURSO" = false ]] && grep -q 'cannot publish over the previously published versions' <<< "$output"; then
                 echo "already on the registry, continuing: $dir"
                 continue
               fi
@@ -271,14 +256,19 @@ jobs:
           if [[ "$VERSION" == 0.* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release view "v$VERSION" >/dev/null 2>&1 ||
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            test "$TURSO" = false
             gh release create "v$VERSION" --title "v$VERSION" --generate-notes $PRERELEASE_FLAG
-          gh release upload "v$VERSION" dist/release/* --clobber
+          fi
+          set -- dist/release/*
+          if [[ "$TURSO" = false ]]; then
+            set -- "$@" --clobber
+          fi
+          gh release upload "v$VERSION" "$@"
 
       - name: Upload prepared npm packages as artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: npm-staged
           path: dist/npm
           retention-days: 14
-     

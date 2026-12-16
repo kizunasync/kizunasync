@@ -1,13 +1,48 @@
-//! The project's `supabase/config.toml`, read through the `toml` crate.
+//! The project's Supabase configuration in TOML, JSON or JSONC.
 //!
 //! One typed read model for the keys `kizunasync` reads (`[db] port`, `[api] port`,
 //! `[api] schemas`); every other key is ignored. A body that does not parse
 //! reads as the defaults through [`read`], and [`parse`] hands the parse error,
 //! with the line and column the crate reports, to the callers that show it.
 
+use std::path::Path;
+
 use serde::Deserialize;
 
-/// The keys `kizunasync` reads from `supabase/config.toml`.
+pub(crate) mod json;
+
+pub(crate) fn is_json(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("json" | "jsonc")
+    )
+}
+
+pub(crate) fn filename(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("json") => "supabase/config.json",
+        Some("jsonc") => "supabase/config.jsonc",
+        _ => "supabase/config.toml",
+    }
+}
+
+pub(crate) fn schemas_key(path: &Path) -> &'static str {
+    if is_json(path) {
+        "api.schemas"
+    } else {
+        "[api].schemas"
+    }
+}
+
+pub(crate) fn parse_file(path: &Path, body: &str) -> Result<SupabaseConfig, ParseError> {
+    if is_json(path) {
+        json::parse(path, body)
+    } else {
+        parse(body)
+    }
+}
+
+/// The keys `kizunasync` reads from the Supabase config.
 #[derive(Debug, Default, Deserialize)]
 pub struct SupabaseConfig {
     /// `[db]`.
@@ -49,7 +84,7 @@ impl ApiSection {
     }
 }
 
-/// A body that is not valid TOML, or not the shape of the keys read here.
+/// A body that does not parse, or not the shape of the keys read here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(String);
 

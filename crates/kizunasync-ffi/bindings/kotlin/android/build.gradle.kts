@@ -37,9 +37,9 @@ android {
 
 dependencies {
     api(project(":engine"))
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
-    implementation("org.json:json:20240303")
+    implementation("org.json:json:20260814")
     // KizunaSyncProcessForegroundSource observes the process lifecycle, which lives
     // in this artifact rather than in the runtime the platform ships.
     implementation("androidx.lifecycle:lifecycle-process:2.8.7")
@@ -50,7 +50,9 @@ dependencies {
 }
 
 mavenPublishing {
-    coordinates("com.kizunasync", "kizunasync", project.version.toString())
+    val releaseVersion = project.version.toString()
+    val artifact = if ("-turso." in releaseVersion) "kizunasync-turso" else "kizunasync"
+    coordinates("com.kizunasync", artifact, releaseVersion)
     configure(
         AndroidSingleVariantLibrary(
             variant = "release",

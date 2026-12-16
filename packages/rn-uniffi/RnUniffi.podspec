@@ -20,10 +20,10 @@ Pod::Spec.new do |s|
 
   # The Swift package's floor (scripts/swift-package/ios-floor.sh); src/podspec.test.ts keeps the two equal.
   s.platforms    = { :ios => "16.0" }
-  s.source       = { :git => "https://github.com/kizunasync/kizunasync.git", :tag => "#{s.version}" }
+  s.source       = { :git => "https://github.com/kizunasync/kizunasync.git", :tag => "v#{s.version}" }
 
   s.source_files = "ios/**/*.{h,m,mm,swift}", "src/generated/cpp/**/*.{hpp,cpp,c,h}"
-  s.dependency    "uniffi-bindgen-react-native", "0.31.0-6"
+  s.dependency    "uniffi-bindgen-react-native", "0.31.0-8"
 
   if File.directory?(File.join(__dir__, engine_xcframework))
     s.vendored_frameworks = engine_xcframework

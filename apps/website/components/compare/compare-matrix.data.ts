@@ -224,7 +224,7 @@ export const COMPARE_GROUPS: ICompareGroup[] = [
         label: 'Local SQL tables that mirror Postgres',
         definition: 'The device keeps relational SQL tables that mirror your Postgres tables, not a key-value cache or a document store.',
         cells: {
-          kizuna: { value: 'yes', detail: 'The Rust engine keeps your synced tables in local SQLite, and screens query that copy.', sourceUrl: '/docs/how-kizuna-works' },
+          kizuna: { value: 'no', detail: 'The Rust engine stores rows as JSON in a shared Turso table. Apps query them through the client API.', sourceUrl: '/docs/how-kizuna-works' },
           powersync: { value: 'yes', detail: 'Each client reads and writes a local SQLite database whose schema tables mirror the synced source tables.', caveat: 'By default those tables are SQLite views over JSON documents.', sourceUrl: 'https://docs.powersync.com/architecture/client-architecture' },
           electric: { value: 'partial', detail: 'The usual client holds shape rows as objects in memory, with a SQL database such as PGlite as an optional place to put them.', caveat: 'PGlite is a separate project, and the Expo guide says it does not yet work in React Native.', sourceUrl: 'https://electric.ax/docs/sync/guides/shapes' },
           zero: { value: 'no', detail: 'The web client stores sync state in IndexedDB, and the React Native adapters are key-value stores, not SQL tables that mirror the server.', sourceUrl: 'https://zero.rocicorp.dev/docs/react-native' },
@@ -243,7 +243,7 @@ export const COMPARE_GROUPS: ICompareGroup[] = [
         label: 'Supabase-style local queries',
         definition: 'Local reads use the same from().select().eq() call shape as supabase-js.',
         cells: {
-          kizuna: { value: 'yes', detail: "kizunasync.from('table').select().eq() runs against local SQLite, and an operator outside the supported subset throws LOCAL_UNSUPPORTED.", sourceUrl: '/docs/query-operators' },
+          kizuna: { value: 'yes', detail: "kizunasync.from('table').select().eq() runs against local Turso data, and an operator outside the supported subset throws LOCAL_UNSUPPORTED.", sourceUrl: '/docs/query-operators' },
           powersync: { value: 'no', detail: 'The client API is SQL through methods such as execute and writeTransaction, not the supabase-js from().select().eq() chain.', sourceUrl: 'https://docs.powersync.com/client-sdks/reference/javascript-web' },
           electric: { value: 'no', detail: 'Application code reads materialized shapes, or TanStack live queries over those shapes, not a supabase-js from().select().eq() builder.', sourceUrl: 'https://electric.ax/docs/sync/guides/shapes' },
           zero: { value: 'no', detail: 'Reads use named ZQL queries, not the supabase-js from().select().eq() builder.', sourceUrl: 'https://zero.rocicorp.dev/docs/mutators' },
@@ -262,7 +262,7 @@ export const COMPARE_GROUPS: ICompareGroup[] = [
         label: 'Offline writes survive restarts',
         definition: 'Writes made offline are stored on disk and sent after the app restarts.',
         cells: {
-          kizuna: { value: 'yes', detail: 'Each write lands in a transactional SQLite outbox together with its row and replays after reconnect.', caveat: 'Whether the queue survives abrupt process death depends on the driver and the platform.', sourceUrl: '/docs/offline-writes' },
+          kizuna: { value: 'yes', detail: 'Each write lands in a transactional Turso outbox together with its row and replays after reconnect.', caveat: 'Whether the queue survives abrupt process death depends on the driver and the platform.', sourceUrl: '/docs/offline-writes' },
           powersync: { value: 'yes', detail: 'Local mutations are stored in the SQLite upload queue and the SDK retries them when connectivity returns.', caveat: 'The in-memory web VFS does not persist, so unuploaded writes in that mode are lost when the tab closes.', sourceUrl: 'https://docs.powersync.com/client-sdks/writing-data' },
           electric: { value: 'partial', detail: 'Electric does not sync writes, so offline writes survive a restart only if you build a persistent local-store pattern yourself.', caveat: 'The documented examples use valtio with localStorage, or a PGlite shadow table and trigger log that you maintain.', sourceUrl: 'https://electric.ax/docs/sync/guides/writes' },
           zero: { value: 'no', detail: 'The fit guide says Zero does not support offline writes, and lists long periods offline as a reason not to use it.', sourceUrl: 'https://zero.rocicorp.dev/docs/when-to-use' },
@@ -527,7 +527,7 @@ export const COMPARE_GROUPS: ICompareGroup[] = [
         label: 'React Native and Expo',
         definition: 'The library supports React Native and Expo apps with a documented setup.',
         cells: {
-          kizuna: { value: 'yes', detail: 'The kizunasync/expo driver runs the engine on device with expo-sqlite or the opt-in op-sqlite driver.', caveat: 'Expo Go cannot run the native engine, so iOS and Android need a development build.', sourceUrl: '/docs/client-libraries' },
+          kizuna: { value: 'yes', detail: 'The kizunasync/expo module opens the local Turso database on iOS and Android. Expo web uses the browser worker.', caveat: 'Expo Go cannot run the native engine, so iOS and Android need a development build.', sourceUrl: '/docs/client-libraries' },
           powersync: { value: 'yes', detail: 'The React Native SDK is listed generally available, and the Supabase guide includes an Expo-style React Native demo.', caveat: 'React Native Web Support and OP-SQLite Support are Beta.', sourceUrl: 'https://docs.powersync.com/resources/feature-status' },
           electric: { value: 'yes', detail: 'The official Expo guide runs the TypeScript client and useShape in a React Native screen, and the native build pauses streams in the background.', caveat: 'PGlite does not yet work in React Native.', sourceUrl: 'https://electric.ax/docs/sync/integrations/expo' },
           zero: { value: 'yes', detail: 'The React Native guide says Zero has built-in React Native and Expo support and shows ZeroProvider with an expo-sqlite or op-sqlite store.', caveat: "Zero's fit guide still lists native mobile apps as a poor fit.", sourceUrl: 'https://zero.rocicorp.dev/docs/react-native' },

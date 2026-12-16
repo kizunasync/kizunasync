@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { callEngine, openEngine, PAGE_PATH } from './harness'
+import { callEngine, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readRowIds, readStoreKind } from './harness'
 
 // MARK: - One engine per database, not per tab
 
@@ -18,6 +18,20 @@ import { callEngine, openEngine, PAGE_PATH } from './harness'
 const DATABASE = 'multi-tab'
 
 const HANDOVER_TIMEOUT_MS = 60_000
+
+test('private memory clients in separate tabs never share a worker or its pending writes', async ({ context }) => {
+  const [first, second] = await Promise.all([context.newPage(), context.newPage()])
+  const name = ':memory:'
+  const options = { name, databasePath: name, table: 'items' }
+
+  await Promise.all([first.goto(PAGE_PATH), second.goto(PAGE_PATH)])
+  await openEngine(first, options)
+  await insertRow(first, { name, table: 'items', columns: { id: 'private' } })
+  await openEngine(second, options)
+  expect(second.workers()).toHaveLength(1)
+  expect(await readRowIds(second, name, 'items')).toEqual([])
+  expect(await readRowIds(first, name, 'items')).toEqual(['private'])
+})
 
 test('a follower calls through the leader and takes over when it closes', async ({ context }) => {
   const leader = await context.newPage()
@@ -104,4 +118,64 @@ test('a closing leader says goodbye, so a follower promotes without waiting out 
   expect(elapsedMs).toBeLessThan(HAND_OVER_BUDGET_MS)
   expect(await callEngine(follower, 'ping')).toBe('pong')
   expect(follower.workers().length).toBe(1)
+})
+
+const DURABLE = 'multi-tab-durable'
+
+const OPFS = { kind: 'opfs-sahpool', durability: 'full' }
+
+test('a known replica refuses an unguarded leader and only shares a matching open', async ({ context }) => {
+  const first = await context.newPage()
+  const next = await context.newPage()
+  const options = { name: DURABLE, databasePath: DURABLE, table: 'items' }
+
+  await first.goto(PAGE_PATH)
+  await openEngine(first, options)
+  await insertRow(first, { name: DURABLE, table: 'items', columns: { id: 'unsent' } })
+  await next.goto(PAGE_PATH)
+  const guarded = { ...options, existingReplica: { origin: new URL(first.url()).origin, backend: 'opfs' as const } }
+  const problem = await openEngineExpectingFailure(next, guarded)
+
+  expect(problem?.code).toBe('STORE_BUSY')
+  expect(await callEngine(first, 'outbox_depth')).toBe(1)
+  await closeEngines(next)
+  await closeEngines(first)
+  await openEngine(next, guarded)
+  await openEngine(first, guarded)
+  expect(first.workers()).toEqual([])
+  expect(await readRowIds(first, DURABLE, 'items')).toEqual(['unsent'])
+  const promotion = first.waitForEvent('worker', { timeout: HANDOVER_TIMEOUT_MS })
+
+  await next.close()
+  await promotion
+  expect(await readStoreKind(first)).toEqual(OPFS)
+  expect(await callEngine(first, 'outbox_depth')).toBe(1)
+})
+
+test('a second tab keeps the recorded store and the queued edit', async ({ context }) => {
+  const leader = await context.newPage()
+
+  await leader.goto(PAGE_PATH)
+  await openEngine(leader, { name: DURABLE, databasePath: DURABLE, table: 'items' })
+  await insertRow(leader, { name: DURABLE, table: 'items', columns: { id: 'from-the-leader' } })
+  expect(await readStoreKind(leader)).toEqual(OPFS)
+
+  const follower = await context.newPage()
+
+  await follower.goto(PAGE_PATH)
+  await openEngine(follower, { name: DURABLE, databasePath: DURABLE, table: 'items' })
+  expect(follower.workers()).toEqual([])
+  expect(await readRowIds(follower, DURABLE, 'items')).toEqual(['from-the-leader'])
+
+  const promoted = follower.waitForEvent('worker', { timeout: HANDOVER_TIMEOUT_MS })
+
+  await leader.close()
+  await promoted
+  expect(await readStoreKind(follower)).toEqual(OPFS)
+  expect(await readRowIds(follower, DURABLE, 'items')).toEqual(['from-the-leader'])
+  expect(await callEngine(follower, 'outbox_depth')).toBe(1)
+
+  const names = await follower.evaluate(async () => (await indexedDB.databases()).map((entry) => entry.name ?? ''))
+
+  expect(names.some((name) => name.startsWith('kizunasync-turso-v1:'))).toBe(false)
 })

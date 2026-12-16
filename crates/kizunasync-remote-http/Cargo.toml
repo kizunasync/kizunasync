@@ -18,9 +18,9 @@ kizunasync-engine = { path = "../kizunasync-engine" }
 kizunasync-transfer = { path = "../kizunasync-transfer" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
-# Per-test directories for the TUS tests, so parallel workspace runs never race on a shared temp path.
+proptest.workspace = true
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

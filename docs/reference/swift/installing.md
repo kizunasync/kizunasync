@@ -19,7 +19,7 @@ In Xcode choose File → Add Package Dependencies and enter `https://github.com/
 ```swift
 // Package.swift
 dependencies: [
-  .package(url: "https://github.com/kizunasync/kizunasync-swift", exact: "0.2.6-alpha.3"),
+  .package(url: "https://github.com/kizunasync/kizunasync-swift", exact: "0.3.0-alpha.1"),
   .package(url: "https://github.com/supabase/supabase-swift.git", from: "2.0.0"),
 ],
 targets: [

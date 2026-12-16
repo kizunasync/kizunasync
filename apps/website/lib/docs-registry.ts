@@ -97,7 +97,7 @@ export const DOCS: IDocEntry[] = [
     title: 'Expo / React Native',
     group: 'Getting started',
     subgroup: 'Frameworks',
-    description: 'Wire the offline-first sync engine into Expo or React Native, from the SQLite driver to session persistence and attachments',
+    description: 'Wire the offline-first sync engine into Expo or React Native, from the Turso driver to session persistence and attachments',
   },
   {
     slug: 'native-clients',
@@ -266,6 +266,13 @@ export const DOCS: IDocEntry[] = [
   },
 
   // MARK: - Testing & operations
+  {
+    slug: 'turso-migration',
+    file: 'docs/operations/turso-migration.md',
+    title: 'Turso migration and recovery',
+    group: 'Testing & operations',
+    description: 'Preserve offline data when upgrading local stores to Turso, verify native builds, and recover failed migrations',
+  },
   {
     slug: 'test-offline-behavior',
     file: 'docs/operations/test-offline-behavior.md',

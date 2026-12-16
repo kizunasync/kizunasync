@@ -32,7 +32,7 @@ const FIGURES: Array<{
   {
     file: 'architecture-two-halves.svg',
     embed: 'docs/resources/architecture.md',
-    labels: ['Two halves.', 'Nothing', 'ON THE DEVICE', 'YOUR SUPABASE PROJECT', 'Your app', 'createKizunaSync / KizunaSyncClient', 'WebAssembly worker', 'N-API', 'UniFFI', 'Rust kernel', 'kizunasync-engine', 'outbox', 'push / pull', 'checkpoint', 'attachment queue', 'local SQLite', 'your tables · RLS', 'kizunasync', 'triggers on synced tables', 'Storage', 'Realtime', 'no Kizuna service', 'push · 3 mutations', 'applied ✓', 'pull · checkpoint', 'bytes', 'wake'],
+    labels: ['Two halves.', 'Nothing', 'ON THE DEVICE', 'YOUR SUPABASE PROJECT', 'Your app', 'createKizunaSync / KizunaSyncClient', 'WebAssembly worker', 'N-API', 'UniFFI', 'Rust kernel', 'kizunasync-engine', 'outbox', 'push / pull', 'checkpoint', 'attachment queue', 'local SQLite', 'Turso', 'your tables · RLS', 'kizunasync', 'triggers on synced tables', 'Storage', 'Realtime', 'no Kizuna service', 'push · 3 mutations', 'applied ✓', 'pull · checkpoint', 'bytes', 'wake'],
   },
   {
     file: 'offline-writes.svg',

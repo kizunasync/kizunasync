@@ -8,7 +8,7 @@ audience: app-developer
 
 # Supported query operators
 
-The app client's `from(table)` builder speaks the query language of supabase-js, and it answers every call from the device's local database. This page lists each method of postgrest-js 2.117.2, the query builder inside supabase-js, with its status in the JavaScript, Swift, and Kotlin app clients.
+The app client's `from(table)` builder speaks the query language of supabase-js, and it answers every call from the device's local database. This page lists each method of postgrest-js 2.120.0, the query builder inside supabase-js, with its status in the JavaScript, Swift, and Kotlin app clients.
 
 A supported method keeps the meaning Supabase documents for it. The Rust kernel evaluates it over the rows earlier pulls delivered and the writes this device made, with the local differences each method's reference page lists, and a write applies locally before it waits in the [outbox](../resources/glossary.md#outbox) for the next push. An unsupported method throws `LOCAL_UNSUPPORTED` with the reason in its message, and no call falls back to the network.
 

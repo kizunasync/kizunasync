@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/protocol",
-  "version": "0.2.6-alpha.3",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna wire-protocol spec and golden conformance corpus: the single test oracle. Machine-readable JSON Schemas, canonical transcripts, validation, and executable conformance harnesses.",
@@ -26,8 +26,9 @@
     "type-check": "tsc -p tsconfig.json"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.2",
-    "@types/node": "^24.19.1",
+    "fast-check": "^4.11.0",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.19.5",
     "ajv": "^8.20.0",
     "typescript": "~7.0.2"
   }

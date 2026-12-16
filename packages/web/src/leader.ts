@@ -12,7 +12,7 @@
  * lead a database it never opened.
  */
 
-import { createTag, SCOPE_PREFIX } from './leader-protocol'
+import { createTag, databaseScope, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderResponse } from './leader-protocol'
 
 type TLeaderRole = 'leader' | 'follower'
@@ -78,7 +78,7 @@ export function hasWebLocks(): boolean {
  * leader's serving channel is busy with calls, and a sender that receives
  * nothing cannot be confused with one.
  */
-function announceOnPageHide(name: string, instance: string): () => void {
+function announceOnPageHide(name: TDatabaseScope, instance: string): () => void {
   const scope = globalThis as {
     addEventListener?: (type: string, listener: () => void) => void
     removeEventListener?: (type: string, listener: () => void) => void
@@ -91,7 +91,7 @@ function announceOnPageHide(name: string, instance: string): () => void {
   const Channel = scope.BroadcastChannel
   let channel: BroadcastChannel | null = null
   const announce = (): void => {
-    channel ??= new Channel(SCOPE_PREFIX + name)
+    channel ??= new Channel(databaseScope(name))
     channel.postMessage({ type: 'leader-closed', leader: instance } satisfies TLeaderResponse)
   }
   scope.addEventListener('pagehide', announce)
@@ -109,7 +109,7 @@ function announceOnPageHide(name: string, instance: string): () => void {
  * takes the follower role and leads its own engine in the same breath: every tab is
  * single-tab, which is why the driver gives that engine a private memory store.
  */
-export function electLeader(name: string, callbacks: ILeaderCallbacks): ILeaderElection {
+export function electLeader(name: TDatabaseScope, callbacks: ILeaderCallbacks): ILeaderElection {
   const locks = readLockManager()
   const instance = createTag()
   let role: TLeaderRole = 'follower'
@@ -159,7 +159,7 @@ export function electLeader(name: string, callbacks: ILeaderCallbacks): ILeaderE
   const queued = new AbortController()
 
   const held = locks
-    .request(SCOPE_PREFIX + name, { mode: 'exclusive', signal: queued.signal }, async () => {
+    .request(databaseScope(name), { mode: 'exclusive', signal: queued.signal }, async () => {
       if (released) {
         return
       }

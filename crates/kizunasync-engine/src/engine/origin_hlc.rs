@@ -183,3 +183,32 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::{MAX_DRIFT_MS, OriginClock};
+
+    #[kani::proof]
+    fn origin_clock_progress() {
+        let physical_ms: i64 = kani::any();
+        let counter: u64 = kani::any();
+        let now: i64 = kani::any();
+        let last = OriginClock {
+            physical_ms,
+            counter,
+            node: String::from("n"),
+        };
+        let next = OriginClock::next(Some(last), now, String::new);
+        assert_eq!(next.node, "n");
+        assert!(next.physical_ms >= now);
+        let stamp = (next.physical_ms, next.counter);
+        if i128::from(physical_ms) - i128::from(now) > i128::from(MAX_DRIFT_MS) || now > physical_ms
+        {
+            assert_eq!(stamp, (now, 0));
+        } else if counter == u64::MAX {
+            assert_eq!(stamp, (physical_ms, counter));
+        } else {
+            assert!(stamp > (physical_ms, counter));
+        }
+    }
+}

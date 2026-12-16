@@ -8,26 +8,10 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { connectOrSkip } from './support/pg'
 
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
-
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[rpc-security-definer] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('rpc-security-definer')
 
 afterAll(async () => {
   if (db !== null) {

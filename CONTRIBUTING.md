@@ -45,7 +45,7 @@ Apps never import from other apps, and packages never import apps or examples, s
 
 ## Local setup
 
-You need [Bun](https://bun.sh/docs/installation) `1.4.2`, the version pinned by the root `packageManager` field. You also need a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`, and [Docker](https://docs.docker.com/get-started/get-docker/) for the local Supabase stack unless it runs on the stack's [native runtime](./docs/cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon.
+You need [Bun](https://bun.sh/docs/installation) `1.4.5`, the version pinned by the root `packageManager` field. You also need a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`, and [Docker](https://docs.docker.com/get-started/get-docker/) for the local Supabase stack unless it runs on the stack's [native runtime](./docs/cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon.
 
 On Linux, building the Rust `kizunasync` CLI also needs `libdbus-1-dev` and `pkg-config` on `PATH`. On Debian or Ubuntu that is `apt install libdbus-1-dev pkg-config`.
 
@@ -164,4 +164,6 @@ If you suspect a vulnerability in the SQL pack, the RPCs, the RLS templates, or 
 
 ## Releases
 
-The repository carries no Changesets configuration. A maintainer merges `develop` into `main` and pushes a `v*` tag; `release.yml` resolves the version from that tag, runs the full test suite, then calls `release-npm.yml`, `release-swift.yml`, and `release-kotlin.yml` in turn, each building and publishing under the same version, before it calls `deploy-demo.yml` and `deploy-website.yml` to deploy the public demo and the website. No other push or pull request publishes or deploys anything. Every package versions in lockstep from that one tag: it must match both root `Cargo.toml`'s `[workspace.package].version` and root `package.json`'s `version`, or the release fails before any artifact builds. Keep `[Unreleased]` in `CHANGELOG.md` accurate.
+All packages share one version from the root `Cargo.toml` and `package.json`. A maintainer cuts the release section from `[Unreleased]` in `CHANGELOG.md` before tagging. For regular releases, merge `develop` into `main` and push the annotated `v<version>` tag there. The release workflow checks the version, runs full CI, publishes Swift and Kotlin before npm, then deploys the demo and website.
+
+For the Turso pilot, branch from `feat/turso-expo58` and open the PR against that branch. Run the full Rust workflow on the PR head, wait for the checks, and tag the merged branch tip with an unused annotated `v0.2.7-turso.N`. The [release workflow](./docs/operations/ci-cd.md) checks the merged PR and repeats full CI. It publishes only to the Turso channels and skips both deployments.

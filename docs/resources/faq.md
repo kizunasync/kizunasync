@@ -32,7 +32,7 @@ No. The adapters and the SQL pack are written for Supabase and depend on Postgre
 
 ### Can I use my own SQLite library?
 
-Only to locate the database file, because the Rust engine opens its own SQLite connection and runs every statement itself. A driver implements the exported `IStoreLocator` interface, which names the database the engine opens or, in the browser, hands over an engine the driver already runs in a worker. Kizuna ships the browser worker driver, an `expo-sqlite` driver, and an opt-in op-sqlite driver. It has no Capacitor driver and no standalone test kit for third-party drivers, and `IStoreLocator` can still change during the Alpha. On Node, Bun, and React Native the compiled engine has to load, or the app client's first use fails with `ENGINE_UNAVAILABLE` and names the missing artifact, while the browser driver always carries its engine. [Drivers and the TCK](../reference/drivers-and-tck.md) describes the boundary a driver implements.
+You can use a library to locate the file. The Rust engine opens it with [Turso](../operations/turso-migration.md) and runs every statement. Close other connections to the file before upgrading. A driver implements the exported `IStoreLocator` interface, which names the database the engine opens or, in the browser, hands over an engine the driver already runs in a worker. Kizuna ships the browser worker driver, the [Expo driver](../reference/expo/open-expo-driver.md), and an opt-in op-sqlite driver. It has no Capacitor driver and no standalone test kit for third-party drivers, and `IStoreLocator` can still change during the Alpha. On Node, Bun, and React Native the compiled engine has to load, or the app client's first use fails with `ENGINE_UNAVAILABLE` and names the missing artifact, while the browser driver always carries its engine. [Drivers and the TCK](../reference/drivers-and-tck.md) describes the boundary a driver implements.
 
 ## Offline and reconciliation
 
@@ -86,7 +86,7 @@ Sync stops until your app calls `reset()`, so one user's queued writes never go 
 
 ### Is the local database encrypted?
 
-No, Kizuna adds no encryption at rest. The engine links a plain SQLite build through rusqlite, not an encrypting build such as SQLCipher. The local database is therefore an ordinary SQLite store in OPFS or IndexedDB in the browser and an ordinary SQLite file on the device for Expo, Swift, and Kotlin. Its protection at rest is the protection your platform gives the app's storage. [How Kizuna works](../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) shows where each driver keeps the database.
+No, Kizuna adds no encryption at rest. The shared Turso engine uses the SQLite file format without enabling database encryption. The local database is therefore an unencrypted store in OPFS or IndexedDB in the browser and an unencrypted file on the device for Expo, Swift, and Kotlin. Its protection at rest is the protection your platform gives the app's storage. [How Kizuna works](../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) shows where each driver keeps the database.
 
 ## Files and media
 

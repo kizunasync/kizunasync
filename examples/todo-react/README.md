@@ -31,7 +31,7 @@ These rules come from the demo-only `0002_example.sql` migration. They are not p
 
 ## Prerequisites
 
-- Bun `1.4.2`, as pinned by the repository
+- Bun `1.4.5`, as pinned by the repository
 - Docker (or another daemon supported by the repository's Supabase CLI setup)
 - This monorepo checkout (`kizunasync` via `workspace:*`)
 

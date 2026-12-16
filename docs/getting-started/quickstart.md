@@ -17,7 +17,7 @@ Provision Kizuna into the Supabase application you already ship, so your app rea
 | Requirement | Notes |
 |---|---|
 | A Supabase project | Hosted on Supabase Cloud, or local through the [Supabase CLI](https://supabase.com/docs/reference/cli/introduction) in your app repository |
-| Your application repository | The tree that contains (or will contain) `supabase/config.toml`, migrations, and app source |
+| Your application repository | The project that holds your Supabase config, migrations and app source |
 | A primary key on every table you sync | One column or several, each `uuid`, `text`, `character varying`, `smallint`, `integer`, or `bigint`. The wizard lists a table without such a key as unavailable, and [Row keys](../sync/sync-rules-and-buckets.md#row-keys) explains the rule |
 | Supabase access | Linked project, local stack, Postgres URL, or account login. The wizard discovers what is available |
 | [Node.js](https://grokipedia.com/page/Node.js) `^20.19.0` or `>=22.12.0` | Required by the `kizunasync` npm launcher |

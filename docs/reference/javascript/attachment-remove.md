@@ -48,11 +48,11 @@ export async function forgetStoppedImage(imagePath: string): Promise<void> {
 
 ## Returns
 
-`Promise<void>` that settles once the row is gone and the sandbox bytes it owned alone have been deleted. A reference the queue has never seen is a no-op.
+The returned `Promise<void>` settles after the row is gone and cleanup has checked whether the file can be deleted. Browsers and Expo keep [older shared files](../../operations/turso-migration.md#recovering-attachments) when ownership is uncertain. A reference the queue has never seen is a no-op.
 
 ## Errors
 
-On an app client built with attachment ports, the call opens the engine when it is the client's first use. When that open fails, on this call or an earlier one, the call rejects with the open's typed error, such as `ENGINE_UNAVAILABLE` or `STORE_BUSY`, which [Initializing](./initializing.md#errors) lists. Apart from that, this method throws nothing. A missing sandbox file during the delete is treated as already gone. On an app client built without both the `fileStore` and `transfer` ports, the call rejects with `ATTACHMENT_PORTS_MISSING`, as every attachment method does; [Troubleshooting](../../operations/troubleshooting.md#attachment_ports_missing) shows the fix.
+On an app client built with attachment ports, the call opens the engine when it is the client's first use. When that open fails, on this call or an earlier one, the call rejects with the open's typed error, such as `ENGINE_UNAVAILABLE` or `STORE_BUSY`, which [Initializing](./initializing.md#errors) lists. A missing file counts as a successful deletion. If a file check or deletion fails, the call rejects and the client remembers the path for its next vacuum or reset. On an app client built without both the `fileStore` and `transfer` ports, the call rejects with `ATTACHMENT_PORTS_MISSING`, as every attachment method does; [Troubleshooting](../../operations/troubleshooting.md#attachment_ports_missing) shows the fix.
 
 ## Notes
 

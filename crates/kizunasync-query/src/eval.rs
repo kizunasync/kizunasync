@@ -6,7 +6,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 
 const fn is_nullish(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null))
@@ -311,6 +312,32 @@ fn membership(cell: Option<&Value>, values: &[Value]) -> Truth {
     }
 }
 
+#[derive(Debug)]
+struct StringMembers<'a> {
+    keys: HashSet<&'a str>,
+    has_null: bool,
+}
+
+impl<'a> StringMembers<'a> {
+    fn build(values: &'a [Value]) -> Option<Self> {
+        if values
+            .iter()
+            .any(|v| !matches!(v, Value::String(_) | Value::Null))
+        {
+            return None;
+        }
+        Some(Self {
+            keys: values.iter().filter_map(Value::as_str).collect(),
+            has_null: values.iter().any(Value::is_null),
+        })
+    }
+
+    fn contains(&self, cell: Option<&Value>) -> Truth {
+        let matched = known(cell)?.as_str().is_some_and(|s| self.keys.contains(s));
+        (matched || !self.has_null).then_some(matched)
+    }
+}
+
 /// A `LIKE` pattern over the cell's text; unknown for a null or absent cell,
 /// false for a cell that has no text form (an array or an object). The regex
 /// is asked for only when there is text to match.
@@ -439,6 +466,12 @@ fn built<T>(
 enum Node<'a> {
     /// A node evaluated from its filter alone.
     Leaf(&'a Filter),
+    In {
+        column: &'a str,
+        values: &'a [Value],
+        seen: Cell<bool>,
+        members: OnceCell<Option<StringMembers<'a>>>,
+    },
     /// A `like` or `ilike` pattern and its regex, built when a row first
     /// reaches it.
     Like {
@@ -470,6 +503,13 @@ enum Node<'a> {
 impl<'a> Node<'a> {
     fn new(filter: &'a Filter) -> Self {
         match filter {
+            // Short lists cost less to scan than to index.
+            Filter::In { column, values } if values.len() >= 32 => Self::In {
+                column,
+                values,
+                seen: Cell::new(false),
+                members: OnceCell::new(),
+            },
             Filter::Like { column, pattern } => Self::like(column, pattern, false),
             Filter::Ilike { column, pattern } => Self::like(column, pattern, true),
             Filter::RegexMatch { column, pattern } => Self::regex(column, pattern, false),
@@ -554,6 +594,22 @@ fn any_of(row: &Row, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
 fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
     match node {
         Node::Leaf(filter) => leaf_truth(row, filter),
+        Node::In {
+            column,
+            values,
+            seen,
+            members,
+        } => {
+            let cell = row.get(*column);
+            // One-shot matches and absent cells never need a hash table.
+            if is_nullish(cell) || !seen.replace(true) {
+                return Ok(membership(cell, values));
+            }
+            Ok(match members.get_or_init(|| StringMembers::build(values)) {
+                Some(index) => index.contains(cell),
+                None => membership(cell, values),
+            })
+        }
         Node::Like {
             column,
             pattern,

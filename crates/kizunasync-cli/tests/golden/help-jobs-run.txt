@@ -20,7 +20,7 @@ Options:
           Print the version and exit
 
       --db-url <URL>
-          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+          Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
 
       --no-color
           Never emit ANSI colour (also honoured: NO_COLOR)
@@ -29,7 +29,7 @@ Options:
           Drive the Supabase Management API against this project instead
 
       --workdir <PATH>
-          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+          Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
 
       --access-token <TOKEN>
           Personal Access Token for --project-ref (else SUPABASE_ACCESS_TOKEN)

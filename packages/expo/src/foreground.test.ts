@@ -10,6 +10,7 @@ const listener: { cb: ((state: string) => void) | null } = { cb: null }
 let currentState: string | null | undefined = 'active'
 
 mock.module('react-native', () => ({
+  Platform: { OS: 'ios' },
   AppState: {
     get currentState() {
       return currentState

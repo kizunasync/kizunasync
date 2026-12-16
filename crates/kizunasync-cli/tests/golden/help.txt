@@ -18,7 +18,7 @@ Commands:
 Options:
   -v, --version         Print the version and exit
       --no-color        Never emit ANSI colour (also honoured: NO_COLOR)
-      --workdir <PATH>  Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+      --workdir <PATH>  Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
   -h, --help            Print help
 
 Docs: https://kizunasync.com/docs/cli

@@ -37,7 +37,7 @@ pub(crate) struct Cli {
     /// Never emit ANSI colour (also honoured: NO_COLOR).
     #[arg(long, global = true)]
     pub(crate) no_color: bool,
-    /// Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.toml above the cwd)
+    /// Project root (else SUPABASE_WORKDIR, else the nearest supabase/config.{json,jsonc,toml} above the cwd)
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) workdir: Option<PathBuf>,
     #[command(subcommand)]
@@ -72,7 +72,7 @@ pub(crate) enum Command {
 /// Management API; everything else resolves a direct Postgres connection.
 #[derive(Args)]
 pub(crate) struct TransportArgs {
-    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
     pub(crate) db_url: Option<String>,
     /// Drive the Supabase Management API against this project instead
@@ -305,7 +305,7 @@ pub(crate) struct SyncArgs {
     /// Schema the synced tables live in (the pack supports public only)
     #[arg(long, default_value = "public")]
     pub(crate) schema: String,
-    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
     pub(crate) db_url: Option<String>,
     /// Configure the hosted project over the Management API
@@ -471,7 +471,7 @@ pub(crate) struct JobsArgs {
     /// Print one JSON object on stdout instead of the human report
     #[arg(long, global = true)]
     pub(crate) json: bool,
-    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, global = true, value_name = "URL")]
     pub(crate) db_url: Option<String>,
     /// Drive the Supabase Management API against this project instead
@@ -567,7 +567,7 @@ pub(crate) struct SeedArgs {
     /// Apply without asking (else KSYNC_ALLOW_MOCK_SEED=1)
     #[arg(long)]
     pub(crate) yes: bool,
-    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
     pub(crate) db_url: Option<String>,
 }
@@ -609,7 +609,7 @@ pub(crate) struct ChurnArgs {
     /// Apply without asking (else KSYNC_ALLOW_MOCK_SEED=1)
     #[arg(long)]
     pub(crate) yes: bool,
-    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, supabase/config.toml)
+    /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
     pub(crate) db_url: Option<String>,
 }

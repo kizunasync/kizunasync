@@ -18,30 +18,14 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const FIXTURE_TABLE = '_change_stamp_recovery'
 const ARM_TRIGGER = 'kizunasync_arm_stamp'
 const STAMP_TRIGGER = 'kizunasync_stamp_transaction'
 const TEST_TIMEOUT_MS = 30_000
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[change-stamp-recovery] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('change-stamp-recovery')
 
 afterAll(async () => {
   if (db !== null) {

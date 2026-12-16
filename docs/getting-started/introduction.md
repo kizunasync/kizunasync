@@ -8,7 +8,7 @@ audience: app-developer
 
 # Introduction
 
-Kizuna is offline-first sync for the Supabase project you already own. Your application keeps reading and writing a local [SQLite](https://grokipedia.com/page/SQLite) cache while you are away from the network. When the connection returns, it pushes the queued mutations and pulls the rows [Postgres](https://grokipedia.com/page/PostgreSQL) has committed. No Kizuna-operated service sits in the data path, and there is no second application datastore to keep honest.
+Kizuna is offline-first sync for the Supabase project you already own. [Turso](../operations/turso-migration.md) keeps a local database in SQLite format, so your app can read and write while offline. When the connection returns, it pushes the queued mutations and pulls the rows [Postgres](https://grokipedia.com/page/PostgreSQL) has committed. No Kizuna-operated service sits in the data path, and there is no second application datastore to keep honest.
 
 ![Offline-first sync for Supabase: a phone keeps writing offline, reconnects, pushes the queued write through kizunasync into your Supabase project, and the applied verdict fans out to the other devices. Your Postgres remains the source of truth.](/docs/images/kizunasync-flow.svg)
 
@@ -29,7 +29,7 @@ Under those clients sits one Rust kernel. Swift and Kotlin reach it through gene
 ## Features
 
 - Application rows never leave your Postgres: Kizuna installs a schema, protocol RPCs, and triggers on the tables you register, and it never moves those rows into another vendor's datastore.
-- Screens query local SQLite, so a read does not wait on the network; an operator the local builder does not implement throws `LOCAL_UNSUPPORTED` instead of falling through to Supabase, and [Supported query operators](../reference/query-operators.md) says which operators exist.
+- Screens query the local Turso database, so a read does not wait on the network; an operator the local builder does not implement throws `LOCAL_UNSUPPORTED` instead of falling through to Supabase, and [Supported query operators](../reference/query-operators.md) says which operators exist.
 - Insert, update, and delete land in a durable outbox and replay after reconnect, so a tunnel, a flaky radio, or a closed laptop does not eat the write; whether that queue survives abrupt process death still depends on the driver and the platform.
 - Two devices that touch different columns of the same row can both keep their edits; competing edits to one column follow server arrival order, or a [Hybrid Logical Clock](../resources/glossary.md#hybrid-logical-clock-hlc) on tables configured that way, which [Conflict resolution](../sync/conflict-resolution.md) sets out in full.
 - [`increment`, `arrayUnion`, and `arrayRemove`](../sync/collaborative-fields.md) are [Firestore](https://firebase.google.com/docs/firestore)-style transforms on an `update`, not a fourth operation and not [CRDTs](https://grokipedia.com/page/Conflict-free_replicated_data_type), so counters and membership lists can move on more than one device without waiting for a lock.

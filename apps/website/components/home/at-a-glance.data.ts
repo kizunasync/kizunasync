@@ -13,7 +13,7 @@ export const AT_A_GLANCE = [
   ['Kizuna-operated data plane', 'None; clients call SQL and Storage in your Supabase project'],
   ['Data + media sync', 'Rows plus attachment references; standard upload through 6 MiB, then TUS'],
   ['Conflict handling', 'Column LWW by server arrival by default; optional clamped-HLC mode'],
-  ['Query API', 'Documented supabase-js-like subset over local SQLite; unsupported operations throw'],
+  ['Query API', 'The local Turso database supports a subset of supabase-js queries. Unsupported operations throw.'],
   ['Deletes', 'Retained tombstones plus CHECKPOINT_EXPIRED rehydration beyond the horizon'],
   ['Status', 'Alpha; published on npm, Swift Package Manager, and Maven Central'],
 ] as const

@@ -3,9 +3,9 @@
   <span style="margin: 0; font-size: 1.2em;">@kizunasync/web</span>
 </h1>
 
-Browser driver for Kizuna. It runs the Rust engine, compiled to WebAssembly, in a dedicated module Worker over the OPFS synchronous-access-handle pool. It also ships adapters for connectivity and for OPFS-backed attachment storage.
+The Kizuna browser driver runs the Rust engine as WebAssembly in a dedicated worker. Turso stores the local database in OPFS or IndexedDB. The package also supplies connectivity and OPFS attachment adapters.
 
-Browser counterpart of `kizunasync/expo`'s `expo-sqlite` driver on native, and what `kizunasync/expo` itself returns on Expo web. Pass `createWebWorkerDriver` to `createKizunaSync` from `kizunasync`. Query API and reactivity live in `kizunasync`; the engine behind them runs in the worker.
+Pass `createWebWorkerDriver(name)` to `createKizunaSync` from `kizunasync`. Expo web uses this driver too. Native Expo apps use the Turso module in `kizunasync/expo`.
 
 ## Install
 
@@ -51,9 +51,11 @@ There is no rollback and nothing to select. A store the worker cannot open fails
 
 ## Storage and durability
 
-The worker installs the OPFS synchronous-access-handle pool first. It falls back to a relaxed IndexedDB VFS only when the browser lacks that pool entirely: no dedicated-worker OPFS entry point, or storage access refused outright, as in private browsing. If another tab still holds the pool, the worker retries for about 1.8 s and then fails loud, naming the database; any other OPFS failure fails loud right away. Neither case swaps in an empty IndexedDB store behind a database that may still live in OPFS. Both paths are worker-only and neither uses `SharedArrayBuffer`. COOP, COEP, and `crossOriginIsolated` therefore do not matter to this driver.
+A new replica normally uses OPFS. The worker can use IndexedDB if the browser lacks synchronous access handles or denies the directory request with `SecurityError`. A replica already in IndexedDB stays there when OPFS becomes available. If the store is busy, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Neither backend requires cross-origin isolation.
 
-The engine answers `store_kind` with the store it opened and the durability an acknowledged write gets there: `full` for the OPFS pool, `relaxed` for IndexedDB (survives orderly shutdown, not proven against an abrupt one), `none` for the private memory store a tab keeps without `navigator.locks`. `:memory:` opens that same kind of private in-memory store explicitly, on any tab, and it dies with the tab either way. `createWebWorkerDriver`'s optional `logger` reports why a tab fell back to the memory store.
+To reopen a committed Turso replica, pass `existingReplica` with its original origin and backend to `createWebWorkerDriver`. A mismatch or missing replica stops the open. Omit this option on a first install and when importing a legacy SQLite database. See [Turso migration and recovery](../../docs/operations/turso-migration.md#existing-browser-databases) before changing the name or clearing storage.
+
+After opening the store, check `driver.durability`. OPFS reports `'full'` and IndexedDB reports `'relaxed'`. A private memory store reports `'none'`. This can happen without Web Locks or when the browser refuses the OPFS directory with `UnknownError` on a fresh open. Use `:memory:` to select temporary storage explicitly. Writes in memory disappear when the tab closes.
 
 ## One engine per database, not per tab
 
@@ -61,7 +63,7 @@ Every tab on a database races for an exclusive Web Lock named after it. The winn
 
 When the leading tab closes or its worker dies, the lock is released and a waiting tab is promoted. It starts a worker behind the same transport object the client already holds, so the client is never rebuilt. A tab the user closes posts `leader-closed` on `pagehide`, so a follower can promote without waiting out the close timeout. A call no leader has taken yet is re-posted to the newly announced leader and still runs exactly once; a call a leader already accepted waits for its answer and fails with `ENGINE_UNAVAILABLE` only when that leader says goodbye without answering, or when leadership changes again and the hand-over budget passes with no answer.
 
-Without `navigator.locks` (an insecure context, or a browser too old), there is nothing to race on: the page leads its own engine and keeps a private memory store, reporting `durability: 'none'`.
+Without `navigator.locks`, the default driver keeps a private memory store. Passing `existingReplica` requires Web Locks and a matching persistent store.
 
 Bun tests cover the transport protocol, election, follower handover, and worker runtime against a scripted worker. The real browser round trip lives in the Playwright suite under `conformance/`.
 

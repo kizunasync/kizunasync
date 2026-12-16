@@ -10,7 +10,9 @@ audience: app-developer
 
 # JavaScript: Browser file store
 
-`createWebFileStore()` from `kizunasync/web` builds the [content-addressed](https://grokipedia.com/page/Content-addressable_storage) sandbox attachment bytes live in. It sits in its own [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) subtree, separate from the database file, so writing an image never contends with the exclusive handle [SQLite](https://grokipedia.com/page/SQLite) holds.
+`createWebFileStore()` from `kizunasync/web` builds the [content-addressed](https://grokipedia.com/page/Content-addressable_storage) sandbox attachment bytes live in. It sits in its own [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) subtree, separate from the database file, so writing an image never contends with the database handles Turso uses.
+
+When the browser client imports or downloads a file, it includes a hash of the database name in the new path. Two references with identical bytes in the same replica can share a file. Two named replicas on the same origin keep separate copies. An upgrade preserves old paths. See [Recovering attachments](../../operations/turso-migration.md#recovering-attachments) before clearing an older replica.
 
 [Initializing](./initializing.md#with-attachments) calls it once, in `src/kizunasync.ts`, when a table declares an attachment column; nothing else in the app calls it. Read this page to see where attachment bytes live on the device, or to understand the errors a browser without OPFS raises.
 
@@ -73,10 +75,10 @@ Building the store touches no storage, so the module stays safe to import during
 | `writeAtomic` | `(path: string, data: ArrayBuffer) => Promise<void>` | — | Writes through a writable stream whose close commits the file, so a partial write is never observable and cannot poison the content-addressed cache. |
 | `read` / `readRange` | `(path, ...) => Promise<ArrayBuffer>` | — | Reads the whole file, or the given byte window. |
 | `exists` / `stat` | `(path: string) => Promise<...>` | — | Existence, and size with the last modified time. |
-| `delete` | `(path: string) => Promise<void>` | — | Removes the file and revokes any object URL handed out for it. A file that is already gone resolves rather than throwing. |
+| `delete` | `(path: string) => Promise<void>` | — | Removes the file and revokes any object URL handed out for it. A missing file counts as a successful deletion. If the browser refuses access, the call rejects so the client can retry. |
 | `list` | `(prefix: string) => Promise<string[]>` | — | Shallow listing of one directory. OPFS has no recursive match, so this does not walk subtrees. |
 | `sha256` | `(path: string) => Promise<string>` | — | Hashes the file by streaming it rather than buffering it. |
-| `importFromUri` | `(uri: string) => Promise<{ path; sha256; size; contentType }>` | — | Fetches an externally picked file and writes it to a path derived from its hash, which is why two identical files share one local copy. This is the call [Attach a file](./from-file.md) makes. |
+| `importFromUri` | `(uri: string, replicaHash?: string) => Promise<{ path; sha256; size; contentType }>` | — | Fetches an externally picked file and writes it to a path derived from its hash, which is why two identical files share one local copy. This is the call [Attach a file](./from-file.md) makes. |
 | `toUri` | `(path: string) => Promise<string>` | — | Returns an object URL for the file, cached per path and revoked on delete. The caller must not assume it outlives the file. |
 | `capabilities` | `IFileStoreCapabilities` | — | All four are declared: atomic rename, streams, quota, and content URIs. |
 

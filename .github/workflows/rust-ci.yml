@@ -68,6 +68,7 @@ jobs:
           base: develop
           filters: |
             bindings:
+              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -75,6 +76,7 @@ jobs:
               - 'scripts/cargo-bindgen.sh'
               - '.github/workflows/rust-ci.yml'
             examples:
+              - 'vendor/**'
               - 'examples/**'
               - 'packages/core/**'
               - 'crates/**'
@@ -83,12 +85,18 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/workflows/rust-ci.yml'
             simulator:
+              - 'vendor/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
               - 'examples/todo-expo/**'
               - 'packages/expo/**'
               - 'packages/rn-uniffi/**'
               - 'packages/core/**'
+              - 'scripts/check-android-engine.py'
               - '.github/workflows/rust-ci.yml'
             prebuild:
+              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -97,6 +105,7 @@ jobs:
               - 'packages/core/src/native/**'
               - '.github/workflows/rust-ci.yml'
             ffi_ios:
+              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -105,6 +114,7 @@ jobs:
               - 'crates/kizunasync-ffi/bindings/swift/**'
               - '.github/workflows/rust-ci.yml'
             ffi_android:
+              - 'vendor/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -128,7 +138,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      BUN_VERSION: 1.4.2 # Matches package.json and used in ci.yml.
+      BUN_VERSION: 1.4.5 # Matches package.json and used in ci.yml.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -144,16 +154,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
 
       # Speedup: install prebuilt cargo tools instead of building from scratch.
       - name: Install cargo tools (nextest, cargo-deny)
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-nextest,cargo-deny
+
+      - name: Release channel and branch safeguards
+        run: python3 scripts/test-release-guard.py
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -190,14 +203,17 @@ jobs:
       - name: cargo run -p kizunasync-conformance
         run: cargo run -p kizunasync-conformance
 
-      # Check supply chain security and licensing.
-      - name: cargo deny check
-        run: cargo deny check
-
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+
+      - name: cargo deny check
+        env:
+          KSYNC_SKIP_RUST: "0"
+        run: |
+          bun test ./scripts/turso-advisories.test.ts
+          bun run cargo:deny
 
       - name: bun install
         run: bun install --frozen-lockfile
@@ -254,7 +270,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-msrv
           cache-on-failure: true
@@ -269,16 +285,15 @@ jobs:
   # Builds and tests the wasm32 engine, including clippy and glue verification.
   wasm-build:
     name: wasm · build (kizunasync-wasm) · clippy (engine, store, transfer, wasm)
-    needs: rust
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-wasm
           cache-on-failure: true
@@ -307,12 +322,13 @@ jobs:
         run: bun run cargo:wasm
 
       - name: Upload the generated wasm glue
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wasm-glue
           path: |
             packages/web/src/wasm/kizunasync_wasm.js
             packages/web/src/wasm/kizunasync_wasm_bg.wasm
+            packages/web/src/wasm/snippets/
           if-no-files-found: error
           retention-days: 1
 
@@ -343,12 +359,12 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-wasm
           cache-on-failure: true
@@ -366,6 +382,9 @@ jobs:
       - name: bun run cargo:wasm
         run: bun run cargo:wasm
 
+      - name: Browser storage recovery and durability
+        run: bun test ./crates/kizunasync-db/tests/browser-storage.test.mjs
+
       # Install Chromium so @playwright/test runs reliably.
       - name: Install Chromium
         working-directory: packages/web
@@ -376,7 +395,7 @@ jobs:
 
       - name: Upload the Playwright report
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: browser-conformance-report
           path: |
@@ -404,24 +423,35 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
 
       - name: Install JDK 17
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Install Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: "8.7"
 
+      - name: Build the scripted remote for Kotlin
+        run: |
+          test -f crates/kizunasync-ffi/bindings/kotlin/Generated/uniffi/kizunasync_ffi/kizunasync_ffi.kt
+          cargo build --locked -p kizunasync-ffi --no-default-features
+
+      - name: Run Kotlin scenarios with the scripted remote
+        working-directory: crates/kizunasync-ffi/bindings/kotlin
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test --no-daemon --console=plain
+
       - name: cargo build -p kizunasync-ffi --features http
-        run: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
 
       - name: assert native artifacts exist
         run: |
@@ -434,7 +464,7 @@ jobs:
 
       - name: Upload Kotlin test report
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kotlin-binding-test-report
           path: crates/kizunasync-ffi/bindings/kotlin/build/reports/tests/test
@@ -443,7 +473,7 @@ jobs:
   bindings-swift:
     name: bindings · swift (XCTest on Generated)
     needs: [changes, rust]
-    if: inputs.full == true
+    if: inputs.full == true || needs.changes.outputs.bindings == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -455,7 +485,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
@@ -463,16 +493,26 @@ jobs:
       - name: swift --version
         run: swift --version
 
+      - name: Run Swift scenarios with the scripted remote
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: |
+          test -f crates/kizunasync-ffi/bindings/swift/Generated/kizunasync_ffi.swift
+          test ! -d crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
+          cargo build --locked -p kizunasync-ffi --no-default-features
+          swift test --package-path crates/kizunasync-ffi/bindings/swift
+
       - name: cargo build -p kizunasync-ffi --features http
-        run: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
 
       - name: assert native artifacts exist
         run: |
           set -euo pipefail
           test -f target/debug/libkizunasync_ffi.dylib
 
+      # SwiftPM can reuse a test binary linked against the scripted library at the same path.
       - name: swift test
-        run: swift test --package-path crates/kizunasync-ffi/bindings/swift
+        run: swift test --package-path crates/kizunasync-ffi/bindings/swift --scratch-path "$RUNNER_TEMP/swift-http"
 
   # ── @kizunasync/core on the Rust engine ────────────────────────────────────
   # Tests the @kizunasync/core suite using the Rust-native engine.
@@ -482,7 +522,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -492,7 +532,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
@@ -529,7 +569,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
     steps:
@@ -541,7 +581,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
@@ -604,15 +644,15 @@ jobs:
           --filter=@kizunasync/example-todo-expo
 
   # ── Simulator smoke · iOS ───────────────────────────────────────────────────
-  # Builds and launches the TurboModule for iOS, asserts the engine writes as expected.
+  # Build and launch the Expo Modules API 2.0 host with the current Turso binary.
   simulator-smoke:
     name: simulator smoke · iOS (todo-expo)
-    needs: [changes, wasm-build]
-    if: inputs.full == true
+    needs: [changes, wasm-build, ffi-xcframework]
+    if: inputs.full == true || needs.changes.outputs.simulator == 'true'
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
       # The smoke checks only which engine the app selects, so placeholder Supabase values are enough and failing sync calls are expected.
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
@@ -628,7 +668,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Download the generated wasm glue
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: wasm-glue
           path: packages/web/src/wasm
@@ -636,18 +676,24 @@ jobs:
       - name: Generated wasm glue is present
         run: test -s packages/web/src/wasm/kizunasync_wasm.js && test -s packages/web/src/wasm/kizunasync_wasm_bg.wasm
 
-      - name: Install Rust iOS targets
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Download the Turso XCFramework built in this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          name: kizunasync-ffi-xcframework
+          path: crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
 
-      - name: ubrn build ios
-        working-directory: packages/rn-uniffi
-        run: bun run ubrn:ios
-
-      - name: rn-uniffi generated bindings are committed and fresh
-        run: git diff --exit-code -- packages/rn-uniffi/src/generated
+      - name: Verify the framework and prepare the local typed Swift product
+        run: |
+          set -euo pipefail
+          framework="$PWD/crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework"
+          plutil -lint "$framework/Info.plist"
+          test -s "$framework/THIRD_PARTY_NOTICES.md"
+          mkdir -p "$RUNNER_TEMP/kizunasync-swift"
+          version=$(node -p "require('./packages/expo/package.json').version")
+          bash scripts/sync-swift-package.sh "$RUNNER_TEMP/kizunasync-swift" \
+            --version "$version" \
+            --local-xcframework "$framework"
+          echo "KIZUNASYNC_SWIFT_PACKAGE_PATH=$RUNNER_TEMP/kizunasync-swift" >> "$GITHUB_ENV"
 
       - name: expo prebuild --platform ios
         working-directory: examples/todo-expo
@@ -699,7 +745,7 @@ jobs:
           xcrun simctl install "$udid" "$app"
           xcrun simctl launch "$udid" "$bundle_id"
           for _ in 1 2 3 4 5; do
-            xcrun simctl spawn "$udid" launchctl list | grep -q "$bundle_id"
+            xcrun simctl spawn "$udid" launchctl list | grep -F "$bundle_id" >/dev/null
             sleep 2
           done
           container=$(xcrun simctl get_app_container "$udid" "$bundle_id" data)
@@ -724,9 +770,9 @@ jobs:
   napi-prebuild:
     name: napi prebuild · ${{ matrix.platform }}-${{ matrix.arch }}
     needs: [changes, rust]
-    if: inputs.full == true
+    if: inputs.full == true || needs.changes.outputs.prebuild == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -743,6 +789,10 @@ jobs:
             platform: darwin
             arch: arm64
             lib: libkizunasync_napi.dylib
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+            lib: libkizunasync_napi.dylib
           - os: windows-latest
             platform: win32
             arch: x64
@@ -756,14 +806,17 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-napi-prebuild
           cache-on-failure: true
 
-      # Linux here does not need libdbus, and rusqlite is bundled.
+      # The shared Turso backend has no libdbus dependency.
       - name: cargo build -p kizunasync-napi --release
         run: cargo build -p kizunasync-napi --release
+
+      - name: Native Turso migration, recovery, and engine contracts
+        run: cargo test -p kizunasync-db -p kizunasync-store -p kizunasync-engine --locked
 
       # Copy the dynamic library into the directory expected by the loader.
       - name: Copy cdylib into packages/core/src/native
@@ -779,7 +832,7 @@ jobs:
           ls -la "$dest"
 
       - name: Upload ${{ matrix.platform }}-${{ matrix.arch }} prebuild
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kizunasync-napi-${{ matrix.platform }}-${{ matrix.arch }}
           path: packages/core/src/native/${{ matrix.platform }}-${{ matrix.arch }}/${{ matrix.lib }}
@@ -789,8 +842,8 @@ jobs:
   # ── UniFFI XCFramework (per-commit artifact; released in release-swift.yml) ─
   ffi-xcframework:
     name: ffi · xcframework
-    needs: [changes, rust]
-    if: inputs.full == true
+    needs: changes
+    if: inputs.full == true || needs.changes.outputs.simulator == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -803,7 +856,7 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-xcframework
           cache-on-failure: true
@@ -812,7 +865,7 @@ jobs:
         run: bash scripts/build-xcframework.sh
 
       - name: Upload KizunaSyncFfi.xcframework
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kizunasync-ffi-xcframework
           path: crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
@@ -836,19 +889,19 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-aar
           cache-on-failure: true
 
       - name: Install JDK 17
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Install Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: "8.7"
 
@@ -860,7 +913,7 @@ jobs:
           link-to-sdk: true
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-ndk
 
@@ -874,7 +927,7 @@ jobs:
         run: bash scripts/build-android-aar.sh
 
       - name: Upload kizunasync-ffi AARs
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kizunasync-ffi-aar
           path: |
@@ -890,7 +943,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     env:
-      BUN_VERSION: 1.4.2
+      BUN_VERSION: 1.4.5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -906,7 +959,7 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-xcframework
           cache-on-failure: true
@@ -961,8 +1014,70 @@ jobs:
           xcrun simctl install "$udid" "$app"
           xcrun simctl launch "$udid" com.kizunasync.todo-ios
           sleep 4
-          xcrun simctl spawn "$udid" launchctl list | grep -q com.kizunasync.todo-ios
+          xcrun simctl spawn "$udid" launchctl list | grep -F com.kizunasync.todo-ios >/dev/null
           echo "todo-ios simulator smoke OK"
+
+  expo-android:
+    name: Expo SDK 58 · Modules API 2.0 · Android assembly
+    needs: [changes, rust, wasm-build]
+    if: inputs.full == true || needs.changes.outputs.simulator == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      KSYNC_SKIP_RUST: '1'
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.2'
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          link-to-sdk: true
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-ndk
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: wasm-glue
+          path: packages/web/src/wasm
+      - name: Build and verify the Android artifacts for the current channel
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          bash scripts/build-android-aar.sh
+          cd crates/kizunasync-ffi/bindings/kotlin
+          ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
+          version=$(node -p "require('../../../../package.json').version")
+          channel=()
+          if [[ "$version" != *-turso.* ]]; then channel+=(--main); fi
+          python3 ../../../../scripts/check-turso-maven.py "$HOME/.m2/repository" "$version" "${channel[@]}"
+          echo "KIZUNASYNC_MAVEN_REPO=$HOME/.m2/repository" >> "$GITHUB_ENV"
+      - name: Prebuild the SDK 58 app and compile the Modules API 2.0 host
+        working-directory: examples/todo-expo
+        run: |
+          bun x expo prebuild --platform android --no-install
+          cd android
+          ./gradlew :kizunasync-expo:testDebugUnitTest :app:assembleDebug --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64
+      - name: Verify the APK embeds the current Turso engine for every supported ABI
+        run: python3 scripts/check-android-engine.py examples/todo-expo/android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: expo-sdk58-android
+          path: examples/todo-expo/android/app/build/outputs/apk/debug/app-debug.apk
 
   todo-android-host:
     name: todo-android · host tests
@@ -979,13 +1094,13 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
 
       - name: Install JDK 17
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
@@ -1013,13 +1128,13 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-aar
           cache-on-failure: true
 
       - name: Install JDK 17
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
@@ -1035,7 +1150,7 @@ jobs:
           link-to-sdk: true
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-ndk
 
@@ -1046,10 +1161,10 @@ jobs:
 
       - name: assembleDebug
         working-directory: examples/todo-android
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: todo-android-debug
           path: examples/todo-android/app/build/outputs/apk/debug/app-debug.apk

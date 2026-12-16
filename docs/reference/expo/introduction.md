@@ -10,15 +10,15 @@ audience: app-developer
 
 # Expo: Introduction
 
-`kizunasync/expo` supplies the platform ports a [React Native](https://reactnative.dev) app needs: the SQLite driver, the NetInfo connectivity signal, the `AppState` foreground signal, the file sandbox for attachments, and the native download half of the transfer port. The client itself is built with [`createSupabaseKizunaSync`](../javascript/initializing.md), and the hooks come from [`kizunasync/react`](../react/introduction.md).
+`kizunasync/expo` supplies the platform ports a [React Native](https://reactnative.dev) app needs: the Turso driver, the NetInfo connectivity signal, the `AppState` foreground signal, the file sandbox for attachments, and the native download half of the transfer port. The client itself is built with [`createSupabaseKizunaSync`](../javascript/initializing.md), and the hooks come from [`kizunasync/react`](../react/introduction.md).
 
 ## Version
 
-`kizunasync/expo` `0.2.6-alpha.3` (Alpha). npm package `kizunasync`, import path `kizunasync/expo`; Expo SDK and React Native optional peers. See [Installing](./installing.md).
+`kizunasync/expo` `0.3.0-alpha.1` (Alpha). npm package `kizunasync`, import path `kizunasync/expo`; Expo SDK and React Native optional peers. See [Installing](./installing.md).
 
 ## What this reference covers
 
-- [Initializing](./initializing.md) builds the client over the driver, and [Open the SQLite driver](./open-expo-driver.md) is the one every app needs, because it also carries the network and foreground signals. Those two pages are the shortest path to a working native client.
+- [Initializing](./initializing.md) builds the client over the driver, and [Open the Expo driver](./open-expo-driver.md) is the one every app needs, because it also carries the network and foreground signals. Those two pages are the shortest path to a working native client.
 - The rest of the surface covers the alternative [op-sqlite driver](./open-op-sqlite-driver.md) and the [Verify op-sqlite](./verify-op-sqlite-driver.md) check a release runs on a device, the [Connectivity](./create-expo-connectivity.md) and [Foreground](./create-expo-foreground.md) ports for an app that passes its own, the [File store](./open-expo-file-store.md) and [Native download](./create-expo-supabase-download.md) that attachments need, and the [Rust engine](./rust-engine.md) selection on device.
 - Every option the client takes is documented in the [JavaScript](../javascript/introduction.md) tree, and the components that read the client are documented in the [React](../react/introduction.md) tree.
 

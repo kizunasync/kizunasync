@@ -93,7 +93,7 @@ pub fn run(argv: &[String], session: &Session, ui: &mut Ui) -> i32 {
     // `--version` is handled here rather than by clap's own action so its
     // payload is the bare version and a newline, never clap's "kizunasync <version>"
     // form: the same bytes `kizunasync version` writes.
-    if cli.version {
+    if cli.version || matches!(cli.command, Some(Command::Version)) {
         ui.write_stdout(&format!("{VERSION}\n"));
 
         return OK;
@@ -103,26 +103,34 @@ pub fn run(argv: &[String], session: &Session, ui: &mut Ui) -> i32 {
         return run_bare(cli.workdir.as_deref(), session, ui);
     };
 
-    dispatch(
-        command,
-        &build_context(cli.workdir.as_deref(), session, ui),
-        ui,
-    )
+    match build_context(cli.workdir.as_deref(), session, ui) {
+        Ok(context) => dispatch(command, &context, ui),
+        Err(code) => code,
+    }
 }
 
 /// Everything derived from the session once per invocation, resolved here so
 /// every command reads the same root.
-fn build_context<'a>(workdir: Option<&Path>, session: &'a Session, ui: &mut Ui) -> Context<'a> {
+fn build_context<'a>(
+    workdir: Option<&Path>,
+    session: &'a Session,
+    ui: &mut Ui,
+) -> std::result::Result<Context<'a>, i32> {
     let paths = workdir::resolve(&session.cwd, &session.env, workdir);
     if paths.is_relocated_from(&session.cwd) {
         ui.log(&format!("resolved project root: {}", paths.root.display()));
     }
 
-    Context {
+    paths.validate_config().map_err(|cause| {
+        ui.error(&cause);
+        UNUSABLE
+    })?;
+
+    Ok(Context {
         session,
         env_files: env_file::load(&paths.root),
         paths,
-    }
+    })
 }
 
 /// Bare `kizunasync`.
@@ -138,7 +146,10 @@ fn run_bare(workdir: Option<&Path>, session: &Session, ui: &mut Ui) -> i32 {
         return OK;
     }
 
-    let context = build_context(workdir, session, ui);
+    let context = match build_context(workdir, session, ui) {
+        Ok(context) => context,
+        Err(code) => return code,
+    };
     // `new()`'s only failure is `NotInteractive`, ruled out by the `is_interactive()`
     // guard above; `.ok()` degrades to a headless run rather than assume that
     // invariant can never race a TOCTOU change in the terminal.
@@ -718,7 +729,7 @@ fn purge_target(
                 .map(|http| ManagementApi::new(http, &token.token, project_ref, None))
         }
         (deprovision::ExposureTarget::ManagementApi(_), None)
-        | (deprovision::ExposureTarget::ConfigToml | deprovision::ExposureTarget::ByHand, _) => {
+        | (deprovision::ExposureTarget::ConfigFile | deprovision::ExposureTarget::ByHand, _) => {
             None
         }
     };
@@ -737,8 +748,8 @@ fn exposure_over<'a>(
         (deprovision::ExposureTarget::ManagementApi(project_ref), Some(api)) => {
             deprovision::Exposure::ManagementApi { api, project_ref }
         }
-        (deprovision::ExposureTarget::ConfigToml, _) => {
-            deprovision::Exposure::ConfigToml(&paths.config_toml)
+        (deprovision::ExposureTarget::ConfigFile, _) => {
+            deprovision::Exposure::ConfigFile(&paths.config_file)
         }
         (deprovision::ExposureTarget::ManagementApi(_), None)
         | (deprovision::ExposureTarget::ByHand, _) => deprovision::Exposure::ByHand,
@@ -1239,6 +1250,53 @@ mod tests {
         let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/supabase-pack");
 
         Env::from_pairs(&[("KSYNC_PACK_DIR", pack.to_string_lossy().as_ref())])
+    }
+
+    #[test]
+    fn ambiguous_json_files_block_commands_before_any_write() {
+        let (dir, session) = empty_session();
+        let root = dir.path().join("supabase");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["config.json", "config.jsonc"] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        let (code, capture) = drive(&["init", "--yes", "--local-only"], &session);
+        assert_eq!(code, UNUSABLE);
+        assert!(
+            capture
+                .stderr()
+                .contains("both supabase/config.json and supabase/config.jsonc")
+        );
+        assert!(!root.join("migrations").exists());
+        assert_eq!(drive(&["version"], &session).0, OK);
+        assert_eq!(drive(&["--help"], &session).0, OK);
+    }
+
+    #[test]
+    fn malformed_json_never_falls_back_to_toml_or_the_default_port() {
+        let (dir, session) = empty_session();
+        let root = dir.path().join("supabase");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("config.toml"), "[db]\nport = 55555\n").unwrap();
+        for body in [
+            r#"{"db":{"port":"no"}}"#,
+            r#"{"project_id":"do-not-print",}"#,
+        ] {
+            std::fs::write(root.join("config.json"), body).unwrap();
+            let (code, capture) = drive(&["init", "--yes", "--local-only"], &session);
+            assert_eq!(code, UNUSABLE);
+            assert!(
+                capture
+                    .stderr()
+                    .contains("supabase/config.json does not parse")
+            );
+            assert!(!capture.stderr().contains("do-not-print"));
+            assert!(!root.join("migrations").exists());
+            assert_eq!(
+                std::fs::read_to_string(root.join("config.json")).unwrap(),
+                body
+            );
+        }
     }
 
     #[test]

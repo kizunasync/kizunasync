@@ -91,6 +91,6 @@ The `module` option exists so the same gate runs in a unit test without a native
 ## Related reference
 
 - [op-sqlite driver](./open-op-sqlite-driver.md)
-- [Open the SQLite driver](./open-expo-driver.md)
+- [Open the Expo driver](./open-expo-driver.md)
 - [Initializing](./initializing.md)
 - [Drivers and the TCK](../drivers-and-tck.md#what-a-driver-needs-beyond-the-corpus)

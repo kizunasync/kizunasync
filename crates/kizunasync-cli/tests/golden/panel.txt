@@ -1,6 +1,6 @@
 ┌  Kizuna Sync · local stack
 │
-│  Pack        0.2.6-alpha.3 · matches this CLI
+│  Pack        0.3.0-alpha.1 · matches this CLI
 │  Tables      2 synced · todos (read-write, key id) ·
 │              notes (pull-only, key id)
 │  Jobs        3 scheduled · last compact 12 min ago
@@ -20,7 +20,7 @@
 
 ┌  Kizuna Sync · project abcdefghijklmnopqrst · Management API
 │
-│  Pack        0.2.6-alpha.3 · matches this CLI
+│  Pack        0.3.0-alpha.1 · matches this CLI
 │  Tables      2 synced · todos (read-write, key id) ·
 │              notes (pull-only, key id)
 │  Jobs        3 scheduled · last compact 12 min ago

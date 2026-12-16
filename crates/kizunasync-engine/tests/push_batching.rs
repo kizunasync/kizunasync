@@ -10,15 +10,19 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/property.rs"]
+mod property;
+#[path = "support/push.rs"]
+mod push_fixture;
+use push_fixture::engine_with;
+
 use async_trait::async_trait;
-use kizunasync_engine::{
-    ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
-    ProtocolRemote, ScriptedRemote, SyncEngine, SyncMode, TableConfig,
-};
+use kizunasync_engine::{EngineError, ProtocolRemote, ScriptedRemote, SyncEngine};
 use kizunasync_protocol::{Op, PullRequest, PullResponse, PushRequest, PushResponse};
-use kizunasync_store::{LocalMutation, LocalStore};
+use kizunasync_store::LocalMutation;
+use property::drive;
+use proptest::prelude::*;
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// One over the 500-entry scan bound: a batch this size would split into a
@@ -49,42 +53,6 @@ impl ProtocolRemote for PermanentlyFailingRemote {
     async fn push(&self, _req: PushRequest) -> Result<PushResponse, EngineError> {
         Err(EngineError::permanent_remote("bad request"))
     }
-}
-
-fn config() -> EngineConfig {
-    let mut tables = BTreeMap::new();
-    let mut params = Map::new();
-    params.insert("owner_id".into(), json!("user-a"));
-    tables.insert(
-        "todos".into(),
-        TableConfig {
-            bucket_column: "owner_id".into(),
-            bucket_params: params,
-            bucket_owner: false,
-            attachments: BTreeMap::new(),
-            soft_delete_column: None,
-            sync_mode: SyncMode::ReadWrite,
-            conflict_mode: ConflictMode::Arrival,
-            key: vec!["id".into()],
-        },
-    );
-    EngineConfig {
-        tables,
-        schema_version: 1,
-        default_limit: None,
-        attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
-        client_id: "c1".into(),
-    }
-}
-
-fn engine_with(remote: Arc<dyn ProtocolRemote>) -> SyncEngine {
-    let store = LocalStore::open_in_memory().expect("store");
-    let deps = EngineDeps {
-        now: Box::new(|| "2024-01-01T00:00:00.000Z".into()),
-        now_millis: Box::new(|| 1_704_067_200_000),
-        ..EngineDeps::default()
-    };
-    SyncEngine::new(store, config(), remote, deps)
 }
 
 fn insert_todo(engine: &SyncEngine, mutation_id: &str, pk: &str, batch_id: Option<&str>) {
@@ -172,4 +140,65 @@ async fn an_oversized_atomic_batch_dead_letters_whole() {
         engine.read_all_rows("todos").expect("rows"),
         Vec::<serde_json::Map<String, serde_json::Value>>::new()
     );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn an_unbatched_prefix_then_an_atomic_group_leaves_in_two_pushes(
+        prefix in 1usize..=5, group in 2usize..=6, salt in any::<u64>()
+    ) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let engine = engine_with(remote.clone());
+            let ids: Vec<_> = (0..prefix + group).map(|i| format!("{salt}-{i}")).collect();
+            for (i, id) in ids.iter().enumerate() {
+                insert_todo(&engine, id, id, (i >= prefix).then_some("B"));
+            }
+            for (atomic, expected, depth) in [(false, &ids[..prefix], group), (true, &ids[prefix..], 0)] {
+                engine.push_once().await?;
+                let sent = remote.last_push.lock().expect("lock").take().expect("push");
+                prop_assert_eq!(sent.batch.atomic, atomic);
+                let sent: Vec<_> = sent.batch.mutations.into_iter().map(|m| m.mutation_id).collect();
+                prop_assert_eq!(sent.as_slice(), expected);
+                prop_assert_eq!(engine.get_outbox_depth()?, depth);
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn an_exact_page_stops_before_a_different_batch() {
+    let remote = Arc::new(ScriptedRemote::new());
+    let engine = engine_with(remote.clone());
+    fill_batch(&engine, OVERSIZED_BATCH - 1, Some("B"));
+    insert_todo(&engine, "tail", "tail", Some("C"));
+    engine.push_once().await.expect("push");
+    let sent = remote.last_push.lock().expect("lock").take().expect("push");
+    assert!(sent.batch.atomic);
+    assert_eq!(sent.batch.mutations.len(), OVERSIZED_BATCH - 1);
+    assert_eq!(engine.get_outbox_depth().expect("depth"), 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4))]
+
+    #[test]
+    fn sync_drains_multiple_unbatched_pages(extra in 1usize..=600) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let engine = engine_with(remote.clone());
+            fill_batch(&engine, 500 + extra, None);
+            engine.sync().await?;
+            prop_assert_eq!(engine.get_outbox_depth()?, 0);
+            let sent = remote.last_push.lock().expect("lock").take().expect("push");
+            prop_assert!(!sent.batch.atomic);
+            prop_assert_eq!(sent.batch.mutations.len(), (extra - 1) % 500 + 1);
+            let last = sent.batch.mutations.last().expect("non-empty last page");
+            prop_assert_eq!(&last.mutation_id, &format!("m{}", 499 + extra));
+            Ok(())
+        })?;
+    }
 }

@@ -1,8 +1,8 @@
 use super::LocalStore;
 use crate::error::StoreError;
 use crate::types::{LocalMutation, LocalRow, OutboxEntry, op_as_str};
+use kizunasync_db::{OptionalExtension, params};
 use kizunasync_protocol::{ColumnValues, Op};
-use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -289,12 +289,7 @@ impl LocalStore {
         reset: &BTreeSet<(String, String)>,
         now: &str,
     ) -> Result<(), StoreError> {
-        let depth = self.outbox_depth()?;
-        if depth == 0 {
-            return Ok(());
-        }
-
-        for entry in self.list_outbox(depth)? {
+        for entry in self.list_outbox(usize::MAX)? {
             self.overlay_entry(&entry, reset, now)?;
         }
         Ok(())
@@ -318,8 +313,9 @@ impl LocalStore {
         match entry.op {
             Op::Delete => self.apply_tombstone(&entry.table, &entry.pk, "0", now),
             Op::Insert | Op::Update => {
-                if self.has_tombstone(&entry.table, &entry.pk)?
+                if reset.is_empty()
                     || !reset.contains(&(entry.table.clone(), entry.pk.clone()))
+                    || self.has_tombstone(&entry.table, &entry.pk)?
                 {
                     return Ok(());
                 }

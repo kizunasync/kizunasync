@@ -25,7 +25,9 @@ use crate::error::EngineError;
 use crate::error_catalog as catalog;
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_query::{Filter, QueryPlan};
-use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, StoreError};
+use kizunasync_store::{
+    AttachmentEntry, AttachmentGuard, AttachmentState, LocalMutation, StoreError,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -175,9 +177,16 @@ struct AttachmentDirectionRequest {
 }
 
 #[derive(Deserialize)]
+struct AttachmentClaimRepair {
+    upload_id: String,
+}
+
+#[derive(Deserialize)]
 struct AttachmentClaimRequest {
     reference: String,
     state: AttachmentState,
+    #[serde(default)]
+    repair: Option<AttachmentClaimRepair>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +201,20 @@ struct AttachmentPatchRequest {
     reference: String,
     #[serde(default)]
     patch: ColumnValues,
+}
+
+#[derive(Deserialize)]
+struct AttachmentCollectRequest {
+    reference: String,
+    expected: AttachmentGuard,
+    change: CollectionChange,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CollectionChange {
+    Patch(ColumnValues),
+    Purge,
 }
 
 // MARK: - Dispatch
@@ -394,6 +417,7 @@ async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, R
         "attachment_claim" => attachment_claim(engine, parse(params)?),
         "attachment_patch" => attachment_patch(engine, parse(params)?),
         "attachment_orphan" => attachment_orphan(engine, parse(params)?),
+        "attachment_collect" => attachment_collect(engine, parse(params)?),
         "attachment_purge" => attachment_purge(engine, parse(params)?),
         "attachment_retry" => attachment_retry(engine, parse(params)?),
         "attachment_cancel" => attachment_cancel(engine, parse(params)?),
@@ -480,6 +504,7 @@ fn store_kind(engine: &SyncEngine) -> Value {
     json!({
         "kind": kind.name(),
         "durability": kind.durability(),
+        "engine": "turso",
     })
 }
 
@@ -591,9 +616,15 @@ fn attachment_claim(
     engine: &SyncEngine,
     request: AttachmentClaimRequest,
 ) -> Result<Value, RpcError> {
-    Ok(json!(
-        engine.claim_attachment(&request.reference, request.state)?
-    ))
+    let repair_upload_id = request
+        .repair
+        .as_ref()
+        .map(|repair| repair.upload_id.as_str());
+    Ok(json!(engine.claim_attachment_for_embedder(
+        &request.reference,
+        request.state,
+        repair_upload_id,
+    )?))
 }
 
 fn attachment_patch(
@@ -611,6 +642,28 @@ fn attachment_orphan(engine: &SyncEngine, request: ReferenceRequest) -> Result<V
 
 fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
     engine.purge_attachment(&request.reference)?;
+    Ok(Value::Null)
+}
+
+/// Older workers ignore unknown fields on unconditional mutations. A separate
+/// RPC makes a version mismatch fail before either write can touch a revived row.
+fn attachment_collect(
+    engine: &SyncEngine,
+    request: AttachmentCollectRequest,
+) -> Result<Value, RpcError> {
+    let expected = Some(&request.expected);
+    match request.change {
+        CollectionChange::Patch(columns) => engine.store.update_attachment_if(
+            &request.reference,
+            &columns,
+            &(engine.deps.now)(),
+            expected,
+        ),
+        CollectionChange::Purge => engine
+            .store
+            .purge_attachment_if(&request.reference, expected),
+    }
+    .map_err(EngineError::from)?;
     Ok(Value::Null)
 }
 
@@ -953,7 +1006,7 @@ mod tests {
         let envelope: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(
             envelope,
-            json!({ "ok": true, "value": { "kind": "memory", "durability": "none" } })
+            json!({ "ok": true, "value": { "kind": "memory", "durability": "none", "engine": "turso" } })
         );
     }
 
@@ -1043,6 +1096,48 @@ mod tests {
         );
         let status = dispatch(engine, "attachment_status", &params).await;
         serde_json::from_str::<Value>(&status).unwrap()["value"]["state"].clone()
+    }
+
+    #[tokio::test]
+    async fn vacuum_writes_match_the_job_state_and_detached_path_in_one_statement() {
+        let engine = memory_engine();
+        let reference = "u1/p1/own.png";
+        put_uploaded(&engine, reference).await;
+        let unguarded = json!({"reference": reference, "change": "purge"}).to_string();
+        let refused = dispatch(&engine, "attachment_collect", &unguarded).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&refused).unwrap()["ok"],
+            false
+        );
+        assert!(engine.get_attachment(reference).unwrap().is_some());
+        for (id, state, path) in [
+            ("changed", "synced", None),
+            ("photo", "evicted", None),
+            ("photo", "synced", Some("different")),
+            ("photo", "synced", None),
+        ] {
+            let matches = id == "photo" && state == "synced" && path.is_none();
+            for change in [json!({"patch": {"attempts": 3}}), json!("purge")] {
+                let args = json!({
+                    "reference": reference,
+                    "expected": {"upload_id": id, "state": state, "local_path": path},
+                    "change": change
+                })
+                .to_string();
+                let response = dispatch(&engine, "attachment_collect", &args).await;
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response).unwrap()["ok"],
+                    true,
+                    "{response}"
+                );
+                let row = engine.get_attachment(reference).unwrap();
+                if change == "purge" {
+                    assert_eq!(row.is_none(), matches);
+                } else {
+                    assert_eq!(row.unwrap().attempts, if matches { 3 } else { 0 });
+                }
+            }
+        }
     }
 
     /// The host's orphan call hands the vacuum only an object of the user

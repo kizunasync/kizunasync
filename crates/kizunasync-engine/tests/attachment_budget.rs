@@ -12,12 +12,19 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod attachment_fixtures;
+
+use attachment_fixtures::{Setup, page, sign_in};
 use kizunasync_engine::{
-    DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, ScriptedRemote, SyncEngine,
+    DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EnqueueUpload, MapAttachmentBytes,
+    ScriptedRemote, SyncEngine, rpc,
 };
-use kizunasync_store::{AttachmentEntry, AttachmentState, LocalStore};
-use serde_json::{Map, json};
+use kizunasync_protocol::Op;
+use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
+use kizunasync_transfer::{FakeTransfer, sha256_hex};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 const REFERENCE: &str = "u1/p1/photo.png";
@@ -243,4 +250,203 @@ fn remove_forgets_the_row_and_hands_back_the_sandbox_path() {
         engine.remove_attachment(REFERENCE).expect("remove again"),
         None
     );
+}
+
+// MARK: - Native sync wakes
+
+struct PendingUploads {
+    engine: SyncEngine,
+    bytes: Arc<MapAttachmentBytes>,
+    remote: Arc<ScriptedRemote>,
+    recipient: Arc<FakeTransfer>,
+}
+
+impl PendingUploads {
+    async fn new(root: &Path) -> Self {
+        let bytes = Arc::new(MapAttachmentBytes::new());
+        let remote = Arc::new(ScriptedRemote::new());
+        let recipient = Arc::new(FakeTransfer::new());
+        let engine = attachment_fixtures::engine(Setup {
+            remote: remote.clone(),
+            transfer: recipient.clone(),
+            root: Some(root.to_owned()),
+            attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+        })
+        .with_attachment_bytes(bytes.clone());
+        sign_in(&engine, "u1");
+        engine.seed_checkpoint("1").await.unwrap();
+        Self {
+            engine,
+            bytes,
+            remote,
+            recipient,
+        }
+    }
+
+    fn add(&self, index: usize) {
+        let pk = format!("p{index:03}");
+        let reference = photo(index);
+        let payload = reference.as_bytes().to_vec();
+        let mut columns = Map::new();
+        columns.insert("owner_id".into(), json!("u1"));
+        columns.insert("photo".into(), json!(reference));
+        self.engine
+            .apply(LocalMutation {
+                table: "todos".into(),
+                pk: pk.clone(),
+                op: Op::Insert,
+                columns,
+                transforms: None,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: Some(format!("m-{pk}")),
+            })
+            .unwrap();
+        let local_path = format!("/sandbox/{pk}.png");
+        self.engine
+            .enqueue_upload(EnqueueUpload {
+                reference,
+                upload_id: pk.clone(),
+                table: "todos".into(),
+                pk,
+                column: "photo".into(),
+                bucket: "media".into(),
+                owner: "u1".into(),
+                local_path: local_path.clone(),
+                size: i64::try_from(payload.len()).unwrap(),
+                sha256: None,
+                content_type: None,
+            })
+            .unwrap();
+        self.bytes.insert(local_path, payload);
+    }
+
+    fn mark_moved(&self, index: usize) {
+        let reference = photo(index);
+        let digest = sha256_hex(reference.as_bytes());
+        let mut patch = Map::new();
+        patch.insert("sha256".into(), json!(digest));
+        patch.insert(
+            "local_path".into(),
+            json!(format!("/previous/content/{digest}")),
+        );
+        self.engine.patch_attachment(&reference, &patch).unwrap();
+    }
+
+    async fn wake(&self, cursor: &str) {
+        self.remote.enqueue_pull(page(cursor, vec![], vec![]));
+        self.engine.sync().await.unwrap();
+        assert_eq!(self.engine.get_checkpoint().unwrap(), cursor);
+        assert_eq!(self.engine.get_outbox_depth().unwrap(), 0);
+    }
+
+    async fn pending(&self) -> usize {
+        let answer = rpc::dispatch(
+            &self.engine,
+            "attachment_pending",
+            r#"{"direction":"upload"}"#,
+        )
+        .await;
+        let envelope: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(envelope["ok"], true);
+        envelope["value"].as_array().unwrap().len()
+    }
+
+    fn confirmed(&self) -> Vec<String> {
+        self.recipient
+            .confirmed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(target, meta, table)| {
+                assert_eq!(table, "todos");
+                assert_eq!(target.bucket, "media");
+                assert_eq!(meta.sha256, sha256_hex(target.path.as_bytes()));
+                target.path.clone()
+            })
+            .collect()
+    }
+}
+
+fn photo(index: usize) -> String {
+    format!("u1/p{index:03}/photo.png")
+}
+
+#[tokio::test]
+async fn each_wake_gives_the_pull_a_turn_after_at_most_32_uploads() {
+    for size in [31_usize, 32, 33, 65] {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = PendingUploads::new(dir.path()).await;
+        for index in 0..size {
+            batch.add(index);
+        }
+        assert_eq!(batch.pending().await, size);
+        for wake in 1..=size.div_ceil(32) {
+            batch.wake(&(wake + 1).to_string()).await;
+            let sent = (wake * 32).min(size);
+            assert_eq!(batch.confirmed(), (0..sent).map(photo).collect::<Vec<_>>());
+            assert_eq!(batch.pending().await, size - sent);
+            assert_eq!(
+                batch.recipient.uploaded.lock().unwrap().as_slice(),
+                photo(sent - 1).as_bytes()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_missing_prefix_cannot_starve_later_uploads_or_postpone_repaired_rows_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let batch = PendingUploads::new(dir.path()).await;
+    for index in 0..67 {
+        batch.add(index);
+        if index < 65 && index != 17 {
+            batch.mark_moved(index);
+        }
+    }
+    batch.wake("2").await;
+    assert_eq!(batch.confirmed(), [photo(17)]);
+    assert_eq!(batch.pending().await, 66);
+
+    let mut repair = Map::new();
+    repair.insert("local_path".into(), json!("/sandbox/p000.png"));
+    batch.engine.patch_attachment(&photo(0), &repair).unwrap();
+    batch.engine.remove_attachment(&photo(31)).unwrap();
+    for index in 67..102 {
+        batch.add(index);
+    }
+    batch.wake("3").await;
+    assert_eq!(batch.confirmed(), [photo(17)]);
+    batch.wake("4").await;
+    let mut expected = vec![photo(17)];
+    expected.extend((65..96).map(photo));
+    assert_eq!(batch.confirmed(), expected);
+    batch.wake("5").await;
+    let sent = batch.confirmed();
+    assert!(sent.contains(&photo(0)));
+    assert!(sent.contains(&photo(66)));
+    let untouched = batch.engine.get_attachment(&photo(1)).unwrap().unwrap();
+    assert_eq!(untouched.attempts, 0);
+    assert_eq!(untouched.state, AttachmentState::Queued);
+    assert!(!untouched.in_flight);
+}
+
+#[tokio::test]
+async fn resetting_a_store_discards_any_stalled_upload_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let batch = PendingUploads::new(dir.path()).await;
+    for index in 10..43 {
+        batch.add(index);
+        batch.mark_moved(index);
+    }
+    batch.wake("2").await;
+    assert_eq!(batch.confirmed(), Vec::<String>::new());
+    batch.engine.reset().await.unwrap();
+    sign_in(&batch.engine, "u1");
+    batch.engine.seed_checkpoint("3").await.unwrap();
+    batch.add(1);
+    batch.add(99);
+    batch.wake("4").await;
+    assert_eq!(batch.confirmed(), [photo(1), photo(99)]);
 }

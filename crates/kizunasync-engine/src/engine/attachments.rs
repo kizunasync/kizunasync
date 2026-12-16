@@ -347,7 +347,10 @@ impl SyncEngine {
     /// [`EngineError::Store`] when the cursor cannot be written.
     pub async fn seed_checkpoint(&self, cursor: &str) -> Result<(), EngineError> {
         let _turn = self.network.lock().await;
-        self.store.set_cursor(cursor)?;
-        Ok(())
+        let registration = self.registration()?;
+        self.store.transaction(|| {
+            self.store.set_cursor(cursor)?;
+            self.meta_set(super::pull::REGISTRATION_KEY, &registration)
+        })
     }
 }

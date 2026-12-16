@@ -25,7 +25,7 @@ Install `kizunasync` and `@supabase/supabase-js` from npm as shown in [JavaScrip
 
 No bundler configuration is needed for the driver. `kizunasync/web` starts its worker with `new URL('./worker.ts', import.meta.url)`, and that worker loads its WebAssembly the same way, so Vite emits both as real chunks without help.
 
-The engine runs inside the worker. The worker compiles the Rust core to WebAssembly and opens the database through the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous-access-handle pool. Where the browser cannot support that pool, the worker opens a relaxed [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) store instead. A pool another tab is holding is a different case. The worker retries it for about 1.8 s, then fails with an error naming the database, rather than opening an empty store. Neither backend uses `SharedArrayBuffer`, so the page needs no COOP or COEP headers.
+The worker runs the Rust engine as WebAssembly and opens the local Turso database. For a new store it prefers OPFS and can use IndexedDB if OPFS is unavailable. With Web Locks, it reuses the recorded backend for an existing store. Without Web Locks, the default driver opens a private memory store and any new edits disappear on reload. If another context holds the database, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. See [browser storage and recovery](../operations/turso-migration.md#existing-browser-databases) before upgrading a client with offline edits.
 
 ## 2. Connect Supabase
 
@@ -177,7 +177,7 @@ Run the dev server, sign in if your app has a sign-in screen, and add a todo. Th
 - A second client on one database appears when more than one module calls `createSupabaseKizunaSync` for the same database name. Create it once, in `src/kizunasync.ts`. See [Local web database will not open](../operations/troubleshooting.md#local-web-database-will-not-open).
 - An error message in place of the list means the worker could not open the local database, and the message is the reason. The app client keeps that error for the life of the page and does not try to open again.
 - Writes stay pending and `kizunasync.getSyncHealth().lastError?.code` is `AUTH_SESSION_MISSING` when no user has signed in. Sign in with supabase-js or pass `anonymousSignIn: true`, as step 5 describes.
-- No persistent store means the worker reports that neither the OPFS pool nor the IndexedDB fallback could be installed.
+- No persistent store means the worker reports that neither OPFS nor the IndexedDB fallback could be installed.
 - If the list never updates after an insert, confirm the view subscribes to `LOCAL_CHANGED` through the client it writes with.
 
 ## Next steps

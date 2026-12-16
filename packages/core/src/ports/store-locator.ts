@@ -6,9 +6,9 @@
  * connection to that store. A driver names it and never executes SQL against
  * it.
  *
- * Three drivers ship. `@kizunasync/expo`'s `createStoreLocator` reports the
- * `expo-sqlite` or `op-sqlite` file the kernel then opens through UniFFI, and
- * carries the loader for that engine.
+ * On iOS and Android the Expo driver resolves the database path through
+ * the native module. The optional op-sqlite driver names its own file.
+ * Both carry a loader for the same UniFFI engine.
  * `@kizunasync/web`'s `createWebWorkerDriver` reports the database its worker
  * opens on OPFS and carries the transport to the engine running there. A
  * host that wants a private store passes `{ databasePath: null }`.
@@ -42,10 +42,9 @@ export interface IStoreLocator {
   readonly engineTransport?: TEngineTransportFactory
 
   /**
-   * Loads the Rust engine a native build links. The `@kizunasync/expo` drivers
-   * fill it on iOS and Android through `@kizunasync/rn-uniffi`, which they
-   * declare and this package does not, so a strict install layout resolves it
-   * from them. The app client calls it once, on its first engine call, unless
+   * Loads the Rust engine a native build links. On iOS and Android, Expo
+   * drivers use the Expo Modules API 2.0 host. The app client calls the loader
+   * once, on its first engine call, unless
    * the host injected a `uniffiHandle`; a failure fails that call with
    * `ENGINE_UNAVAILABLE` carrying `message`.
    */

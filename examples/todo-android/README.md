@@ -24,7 +24,7 @@ Opt-in attachments exist on the Kotlin app client. This example declares no atta
 
 ## Toolchain and layout
 
-Committed wrapper: Gradle 8.7 with AGP 8.6.1. Kotlin 1.9.24, Java 17. Android module: compile/target SDK 35, min SDK 26. Those declarations are not evidence of a successful current APK build.
+Committed wrapper: Gradle 8.7 with AGP 8.6.1. Kotlin 1.9.25, Java 17. Android module: compile/target SDK 35, min SDK 26. Those declarations are not evidence of a successful current APK build.
 
 | Path | Role |
 |---|---|

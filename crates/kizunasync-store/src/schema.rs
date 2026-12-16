@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS _kizunasync_overwrites (
   at INTEGER NOT NULL,
   dismissed INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS _kizunasync_overwrites_winner ON _kizunasync_overwrites
+    (table_name, pk, column_name, winner_mutation_id, winner_seq);
 CREATE TABLE IF NOT EXISTS _kizunasync_pushed (
   mutation_id TEXT PRIMARY KEY,
   pushed_at TEXT NOT NULL

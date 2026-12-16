@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 env:
-  # Lock toolchain to the repo's packageManager version (bun@1.4.2, package.json).
-  BUN_VERSION: 1.4.2
+  # Lock toolchain to the repo's packageManager version (bun@1.4.5, package.json).
+  BUN_VERSION: 1.4.5
   # Disable Turbo's TUI in CI (local dev uses ui: tui per turbo.json).
   TURBO_UI: false
   # Vercel Remote Cache is auto-enabled if both secrets are set.
@@ -65,7 +65,7 @@ jobs:
       # wasm-bindgen CLI is cached using the same key as rust-ci.yml's wasm-build;
       # cache saves source builds where possible.
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-wasm
           cache-on-failure: true
@@ -98,6 +98,9 @@ jobs:
           bun run turbo run type-check test build --ui stream
           ${{ (inputs.full != true && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') && '--affected' || '' }}
 
+      - name: Check npm layout and React Native package resolution
+        run: bun test ./scripts/prepare-npm-release.test.ts
+
       # Check that all generated artifacts are up-to-date and committed.
       # Each generator's output must be consistent (wire types, decision index, etc.).
       # `bun run` takes one script and passes any further words to it as arguments, so each check gets its own invocation.
@@ -129,9 +132,9 @@ jobs:
 
       # Setup the Supabase CLI devDependency early, so supabase commands work throughout.
       - name: Setup Supabase CLI
-        uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
+        uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
         with:
-          version: latest
+          version: 3.6.0
 
       # supabase/setup-cli installs its own Bun into ~/.bun/bin, so the pinned Bun is set up after it.
       - name: Setup Bun
@@ -147,7 +150,7 @@ jobs:
 
       # Cache cargo for both CLI and demo browser lane runs.
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-wasm
           cache-on-failure: true
@@ -232,7 +235,7 @@ jobs:
       # If browser tests fail, upload their reports for inspection.
       - name: Upload the Playwright report
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: demo-lane-report
           path: |

@@ -1,4 +1,5 @@
 import Foundation
+import KizunaSync
 import KizunaSyncFfi
 import KizunaSyncScenarioSupport
 
@@ -10,20 +11,16 @@ import KizunaSyncScenarioSupport
 final class GeneratedEngineAdapter: KizunaSyncScenarioEngine {
   private let engine = KizunaSyncFfi.KizunaSyncEngine()
 
-  func create(config: [String: Any]) throws {
+  static func configuration(_ config: [String: Any]) -> String {
     var config = config
-    if config["remote"] == nil {
-      /**
-       * The packaging build (the `http`-featured engine this binding links)
-       * refuses a `create` config without a `remote`. The shared scenario oracle
-       * carries none, since the same corpus also replays against lanes that run
-       * an offline scripted remote. A build without `http` refuses any `remote`.
-       * The scenarios set no token, so a sync stops at `AUTH_SESSION_MISSING`
-       * before any request reaches the placeholder.
-       */
-      config["remote"] = ["url": "https://127.0.0.1:1", "publishable_key": "pub-xxx"]
+    if config["remote"] == nil, let remote = kizunasyncTestRemote {
+      config["remote"] = ["url": remote.url, "publishable_key": remote.publishableKey]
     }
-    try coded { try engine.create(configJson: Self.jsonString(config)) }
+    return jsonString(config)
+  }
+
+  func create(config: [String: Any]) throws {
+    try coded { try engine.create(configJson: Self.configuration(config)) }
   }
 
   func apply(mutation: [String: Any]) throws {

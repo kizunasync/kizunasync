@@ -19,7 +19,7 @@
 
 import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
 import type { IEngineTransport } from '@kizunasync/core'
-import { createTag, isLeaderMessage, SCOPE_PREFIX } from './leader-protocol'
+import { createTag, databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderRequest, TLeaderResponse } from './leader-protocol'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -150,7 +150,7 @@ interface IFollowerState {
 }
 
 export function createFollowerTransport(
-  name: string,
+  name: TDatabaseScope,
   onEvent: (eventJson: string) => void,
   options: IFollowerOptions = {},
 ): IFollowerTransport {
@@ -158,7 +158,7 @@ export function createFollowerTransport(
   const state: IFollowerState = {
     timeoutMs,
     handOverMs: options.handOverMs ?? timeoutMs,
-    channel: new BroadcastChannel(SCOPE_PREFIX + name),
+    channel: new BroadcastChannel(databaseScope(name)),
     pending: new Map(),
     idleWaiters: [],
     closedWaiters: [],

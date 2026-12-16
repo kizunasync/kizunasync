@@ -1737,6 +1737,44 @@ fn config_toml_path(dir: &Path) -> PathBuf {
 }
 
 #[test]
+fn jsonc_dry_run_and_apply_select_the_same_config_and_leave_toml_alone() {
+    let dir = api_schemas_dir();
+    let toml = config_toml_path(dir.path());
+    let jsonc = toml.with_extension("jsonc");
+    let body = "{\r\n  // 絆\r\n  \"api\":{\"schemas\":[\"public\",]},\r\n}\r\n";
+    std::fs::write(&toml, CONFIG_TOML_NOT_EXPOSED).unwrap();
+    std::fs::write(&jsonc, body).unwrap();
+
+    for dry_run in [true, false] {
+        let (code, capture) = run_in(
+            dir.path(),
+            &InitFlags {
+                yes: !dry_run,
+                dry_run,
+                local_only: true,
+                ..base_flags()
+            },
+            None,
+        );
+
+        assert_eq!(code, OK, "{}", capture.stderr());
+        assert!(capture.stderr().contains("supabase/config.jsonc"));
+        assert!(capture.stderr().contains("api.schemas"));
+        assert!(!capture.stderr().contains("config.toml"));
+        let expected = if dry_run {
+            body.to_owned()
+        } else {
+            body.replace("\"public\"", r#""public", "kizunasync""#)
+        };
+        assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), expected);
+        assert_eq!(
+            std::fs::read_to_string(&toml).unwrap(),
+            CONFIG_TOML_NOT_EXPOSED
+        );
+    }
+}
+
+#[test]
 fn api_schemas_dry_run_plans_the_patch_and_writes_nothing() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), CONFIG_TOML_NOT_EXPOSED).unwrap();

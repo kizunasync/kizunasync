@@ -55,7 +55,7 @@ export interface IFileStore {
    * fetch, RN filesystem) kept behind the port so the queue stays
    * platform-free. Returns the sandbox path plus integrity metadata.
    */
-  importFromUri(uri: string): Promise<{
+  importFromUri(uri: string, replicaHash?: string): Promise<{
     path: string
     sha256: string
     size: number
@@ -71,6 +71,9 @@ export interface IFileStore {
 }
 
 /** The content-addressed store path for a payload with hash `sha`. */
-export function contentKey(sha: string): string {
-  return `content/${sha}`
+export function contentKey(sha: string, replicaHash?: string): string {
+  if (replicaHash !== undefined && !/^[a-f0-9]{64}$/.test(replicaHash)) {
+    throw new Error('Invalid replica hash')
+  }
+  return 'content/' + (replicaHash ? replicaHash + '-' : '') + sha
 }

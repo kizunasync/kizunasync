@@ -6,8 +6,8 @@ pluginManagement {
     }
     plugins {
         id("com.android.library") version "8.6.1"
-        kotlin("android") version "1.9.24"
-        kotlin("jvm") version "1.9.24"
+        kotlin("android") version "1.9.25"
+        kotlin("jvm") version "1.9.25"
         id("com.vanniktech.maven.publish") version "0.34.0"
     }
 }

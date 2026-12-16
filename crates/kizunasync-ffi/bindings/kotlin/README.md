@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Kotlin bindings</span>
 </h1>
 
-Gradle project that is the source of two Maven artifacts and hosts the JVM tests. `com.kizunasync:kizunasync` (module `:android`) is the Kotlin app client. `com.kizunasync:kizunasync-engine` (module `:engine`) carries only the native library, and `@kizunasync/rn-uniffi` depends on it too when built outside the monorepo. `release-kotlin.yml` publishes both coordinates to Maven Central. App developers add `com.kizunasync:kizunasync`, not this path, and Gradle pulls in the engine through that artifact's POM.
+This Gradle project runs the JVM tests and publishes two AARs. For the main release, add `com.kizunasync:kizunasync:0.3.0-alpha.1` to the app. Gradle resolves `com.kizunasync:kizunasync-engine` at the same version. The Expo SDK 58 host uses the client, and the separate React Native Turbo Module depends directly on the engine. Keep only one channel on the classpath.
 
 ## Surfaces
 
@@ -42,7 +42,7 @@ Pass `needsResetSource` reading `client.checkpoint().softBlocked` so the schedul
 
 ## Tests
 
-Checked-in wrapper: Gradle 8.7. Kotlin 1.9.24, JVM 17, JNA 5.14.0 when generated bindings are present.
+Checked-in wrapper: Gradle 8.7. Kotlin 1.9.25, JVM 17, JNA 5.19.1 when generated bindings are present.
 
 ```bash
 cargo build -p kizunasync-ffi --features http
@@ -51,6 +51,16 @@ env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test
 ```
 
 Clearing the SDK variables keeps this command on the JVM-only modules.
+
+For offline queue and attachment scenarios, run these commands from the repository root with the generated Kotlin binding present. The test flag omits the HTTP configuration so the library can use its scripted remote.
+
+```bash
+cargo build --locked -p kizunasync-ffi --no-default-features
+env -u ANDROID_HOME -u ANDROID_SDK_ROOT KSYNC_TEST_SCRIPTED_REMOTE=1 \
+  crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin test
+```
+
+Rebuild with `--features http` before testing a networked client.
 
 | Source set | Backend | Coverage |
 | --- | --- | --- |
@@ -68,7 +78,7 @@ A remote works only when the loaded library was built with `http`, as the test b
 
 ## Publishing
 
-`release-kotlin.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release-kotlin.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
+For the regular channel, `release-kotlin.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=0.3.0-alpha.1` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release-kotlin.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
 
 ## Regenerate
 

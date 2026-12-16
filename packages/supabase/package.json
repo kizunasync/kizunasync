@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/supabase",
-  "version": "0.2.6-alpha.3",
+  "version": "0.3.0-alpha.1",
   "private": true,
   "description": "Supabase client integration for Kizuna: the fenced `kizunasync.pull`/`push` RPC remote (createRpcRemote), the Supabase Storage transfer adapter (createSupabaseTransfer), and the Realtime doorbell wakeup (createRealtimeWakeup).",
   "license": "Apache-2.0",
@@ -32,9 +32,9 @@
     "@supabase/supabase-js": "^2.0.0"
   },
   "devDependencies": {
-    "@supabase/supabase-js": "^2.117.2",
-    "@types/bun": "^1.4.2",
-    "@types/node": "^24.19.1",
+    "@supabase/supabase-js": "^2.120.0",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.19.5",
     "typescript": "~7.0.2"
   }
 }

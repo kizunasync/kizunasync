@@ -76,4 +76,17 @@ describe('sha256', () => {
     new Uint8Array(buf).set(u8)
     expect(sha256Hex(buf)).toBe(sha256Hex(u8))
   })
+
+  test('hashes only the requested bytes of an attachment buffer', () => {
+    const buffer = new Uint8Array([1, 2, 255, 0, 128, 65, 195, 40, 0, 254, 3])
+    const view = buffer.subarray(2, 10)
+    const expected = '92947f0bb16999617385aafdea1ae869565e536e871735843594216da981b322'
+    const hash = createSha256()
+
+    hash.update(view.subarray(0, 3))
+    hash.update(view.subarray(3))
+    expect(hash.digest()).toBe(expected)
+    expect(sha256Hex(view)).toBe(expected)
+    expect(Array.from(view)).toEqual([255, 0, 128, 65, 195, 40, 0, 254])
+  })
 })

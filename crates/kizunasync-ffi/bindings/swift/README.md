@@ -56,6 +56,15 @@ swift test --package-path crates/kizunasync-ffi/bindings/swift
 
 `bun run test:swift` runs `scripts/check-xcframework-fresh.sh` first so a stale framework never passes a green suite.
 
+The HTTP build cannot acknowledge a test push without a server. For offline queue and attachment scenarios, use a checkout without a local XCFramework. Run these commands from the repository root with the generated Swift binding present.
+
+```bash
+cargo build --locked -p kizunasync-ffi --no-default-features
+KSYNC_TEST_SCRIPTED_REMOTE=1 swift test --package-path crates/kizunasync-ffi/bindings/swift
+```
+
+Rebuild with `--features http` before testing a networked client. The test flag controls only the configuration that XCTest sends to the native binding.
+
 | Target | Backend | Coverage |
 | --- | --- | --- |
 | `KizunaSyncFfiTests` | Generated `KizunaSyncFfi` linked to `libkizunasync_ffi` | Shared scenarios, builders, inspector, scheduler, typed error mapping |

@@ -29,9 +29,51 @@
  * (`absent`), as a private-mode window refuses it (`rejecting`), or as an OPFS
  * that exists and fails (`failing`).
  */
-export type TOpfsRefusal = 'absent' | 'rejecting' | 'failing'
+export type TOpfsRefusal = 'absent' | 'rejecting' | 'failing' | 'directory' | 'file' | 'handle' | 'before-main' | 'partial-wal'
+
+function refuseEntry(method: 'getDirectoryHandle' | 'getFileHandle', name: string): string {
+  return `
+    const prototype = FileSystemDirectoryHandle.prototype
+    const original = prototype.${method}
+    prototype.${method} = async function (name, options) {
+      if (name === '${name}') throw new DOMException('Refused entry', 'SecurityError')
+      return original.call(this, name, options)
+    }
+  `
+}
+
+function interruptCopy(name: string, prefix: number): string {
+  return `
+    const original = FileSystemFileHandle.prototype.createSyncAccessHandle
+    FileSystemFileHandle.prototype.createSyncAccessHandle = async function (...args) {
+      const handle = await original.apply(this, args)
+      if (this.name === '${name}') {
+        const write = handle.write.bind(handle)
+        handle.write = (bytes, options) => {
+          if (${prefix}) {
+            write(bytes.subarray(0, ${prefix}), options)
+            handle.flush()
+          }
+          throw new DOMException('Interrupted migration', 'QuotaExceededError')
+        }
+      }
+      return handle
+    }
+  `
+}
 
 const REFUSALS: Record<TOpfsRefusal, string> = {
+  directory: refuseEntry('getDirectoryHandle', 'turso-v1'),
+  file: refuseEntry('getFileHandle', 'database'),
+  handle: `
+    const original = FileSystemFileHandle.prototype.createSyncAccessHandle
+    FileSystemFileHandle.prototype.createSyncAccessHandle = async function (...args) {
+      if (this.name === 'database') throw new DOMException('Refused handle', 'SecurityError')
+      return original.apply(this, args)
+    }
+  `,
+  'before-main': interruptCopy('database', 0),
+  'partial-wal': interruptCopy('database-wal', 8),
   absent: 'delete Object.getPrototypeOf(navigator.storage).getDirectory',
   rejecting:
     "navigator.storage.getDirectory = () => Promise.reject(new DOMException('OPFS refused by the conformance page', 'SecurityError'))",

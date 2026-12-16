@@ -5,8 +5,8 @@ pluginManagement {
         gradlePluginPortal()
     }
     plugins {
-        kotlin("jvm") version "1.9.24"
-        kotlin("android") version "1.9.24"
+        kotlin("jvm") version "1.9.25"
+        kotlin("android") version "1.9.25"
         id("com.android.application") version "8.6.1"
         id("com.android.library") version "8.6.1"
         // :kizunasync-android applies it; the version has to be declared where the build starts.

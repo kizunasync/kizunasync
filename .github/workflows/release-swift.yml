@@ -9,6 +9,10 @@ on:
           This must match an existing "v<version>" tag.
         required: true
         type: string
+      turso:
+        description: Passed only by the guarded Turso release workflow.
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +30,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BUN_VERSION: 1.4.2
+  BUN_VERSION: 1.4.5
 
 jobs:
   swift-package:
@@ -40,34 +44,8 @@ jobs:
       - name: Resolve release version
         env:
           VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-
-          VERSION="$VERSION_INPUT"
-
-          # Check version formatting
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: version '$VERSION' does not match X.Y.Z or X.Y.Z-prerelease" >&2
-            exit 1
-          fi
-
-          # Read versions from Cargo.toml and package.json
-          CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
-
-          # Check that all versions agree
-          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
-            echo "error: tag version '$VERSION' does not match root Cargo.toml [workspace.package].version '$CARGO_VERSION'" >&2
-            exit 1
-          fi
-
-          if [[ "$VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "error: tag version '$VERSION' does not match root package.json version '$PACKAGE_VERSION'" >&2
-            exit 1
-          fi
-
-          # Export
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          TURSO_GATE: ${{ inputs.turso }}
+        run: bash scripts/release-guard.sh publisher
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -75,7 +53,7 @@ jobs:
           toolchain: stable
 
       - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: kizunasync-workspace
           cache-on-failure: true
@@ -109,21 +87,23 @@ jobs:
 
           # Create the release if it does not exist, or update it otherwise
           if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            test "$TURSO" = false
             gh release create "v$VERSION" \
               --title "v$VERSION" \
               --generate-notes \
               $PRERELEASE_FLAG
           fi
-          gh release upload "v$VERSION" \
-            dist/KizunaSyncFfi.xcframework.zip \
-            dist/KizunaSyncFfi.xcframework.zip.checksum \
-            --clobber
+          set -- dist/KizunaSyncFfi.xcframework.zip dist/KizunaSyncFfi.xcframework.zip.checksum
+          if [[ "$TURSO" = false ]]; then
+            set -- "$@" --clobber
+          fi
+          gh release upload "v$VERSION" "$@"
 
       - name: Checkout kizunasync/kizunasync-swift for package update
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: kizunasync/kizunasync-swift
-          ref: main
+          ref: ${{ env.SWIFT_BRANCH }}
           path: dist/kizunasync-swift
           ssh-key: ${{ secrets.KSYNC_SWIFT_DEPLOY_KEY }}
           persist-credentials: true
@@ -142,14 +122,13 @@ jobs:
           git config user.email "kizunasync@smartsquad.io"
           git add -A
           if ! git diff --cached --quiet; then
-            git commit -m "Release $VERSION"
+            git commit -s -m "chore: release $VERSION"
           fi
           git tag -a "$VERSION" -m "Release $VERSION"
-          git push origin HEAD:main
-          git push origin "$VERSION"
+          git push --atomic origin "HEAD:refs/heads/$SWIFT_BRANCH" "refs/tags/$VERSION"
 
       - name: Upload KizunaSyncFfi.xcframework as workflow artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: KizunaSyncFfi.xcframework
           path: dist/KizunaSyncFfi.xcframework.zip

@@ -43,7 +43,7 @@ import type { ILogger } from '../util/logger'
 import { verdictToMessage } from '../util/verdict-message'
 import type { IInspectorSnapshot } from './inspector'
 import type { IAppClientEngine } from './select-engine'
-import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectionKind, ESoftBlockReason, TEngineError, type TConflictMode, type TBucketParams, type TCheckpointState, type TColumnValues, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TEngineEventType, type TLocalMutation, type TOutboxEntry, type TOverwriteRecord, type TQueryResult, type TRejectReason, type TRejectionKind, type TRejectionRecord, type TSoftBlockReason, type TTableConfig, type TTransform } from '../wire/types'
+import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectionKind, ESoftBlockReason, TEngineError, type TConflictMode, type TBucketParams, type TCheckpointState, type TColumnValues, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TEngineEventType, type TOutboxEntry, type TOverwriteRecord, type TQueryResult, type TRejectReason, type TRejectionKind, type TRejectionRecord, type TSoftBlockReason, type TTableConfig, type TTransform } from '../wire/types'
 
 // MARK: - Rust payload shapes
 
@@ -258,13 +258,8 @@ export const toRustConfig = (
   config: TEngineConfig,
   clientId: string,
 ): Record<string, unknown> => {
-  const tables: Record<string, unknown> = {}
-
-  for (const [name, table] of Object.entries(config.tables)) {
-    tables[name] = toRustTableConfig(table)
-  }
   const rustConfig: Record<string, unknown> = {
-    tables,
+    tables: Object.fromEntries(Object.entries(config.tables).map(([name, table]) => [name, toRustTableConfig(table)])),
     schema_version: config.schemaVersion,
     client_id: clientId,
   }
@@ -387,7 +382,7 @@ function openNative(options: IRustEngineOptions, ports: INativePorts): INapiEngi
 }
 
 export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine => {
-  const { config, now, uuid } = options
+  const { config, now } = options
   // Connectivity-gated: an offline attempt leaves the write queued; it does not burn a failure.
   const connectivity = options.deps.connectivity ?? alwaysOnline
   // The sync-health diagnostics surface (see host/sync-health.ts), built here so a UI reads a consistent shape. Ahead of the engine, because the event bus feeds it the two server signals a resolved pull still carries.
@@ -399,12 +394,12 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
   const native: INapiEngine = options.native ?? openNative(options, createNativePorts(options, bus.emit))
   const chain = createCallChain(native, now)
   const { call } = chain
-  const session: ISessionState = { token: null }
+  const session: ISessionState = { storageSession: null, revision: 0, initialUploads: new Set() }
 
   issueOpeningCalls({ options, call, session, syncHealth })
-  const writes = createLocalWrites({ options, config, uuid, chain })
-  const attachments = createEngineAttachments({ options, call, apply: writes.apply })
-  const storageGate = createStorageGate(call, session)
+  const writes = createLocalWrites({ options, config, chain })
+  const storageGate = createStorageGate({ call, session, connectivity })
+  const attachments = createEngineAttachments({ options, chain, apply: writes.apply, storageGate, session })
   const network: TEngineSyncParts = {
     call,
     attachments,
@@ -436,14 +431,16 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
     getOutboxDepth: reads.getOutboxDepth,
     subscribe: bus.subscribe,
     reset: async () => {
-      // The engine emits LOCAL_CHANGED itself and returns the sandbox paths whose rows it wiped: the store has no file port, so the bytes are deleted here, through the queue that owns them.
-      const orphanedPaths = (await call('reset')) as string[]
+      // Reserve both lanes now. A later write must not pass the wipe while a different tab is importing.
+      const paths = await chain.schedule(
+        ECallLane.both,
+        async (send) => (await send('reset')) as string[],
+        attachments?.fenceImports,
+      )
 
       syncHealth.softBlockChanged(null)
 
-      if (attachments !== null && orphanedPaths.length > 0) {
-        await attachments.clearLocal(orphanedPaths)
-      }
+      if (attachments) await attachments.clearLocal(paths)
     },
     seedCheckpoint: async (cursor) => {
       await call('seed_checkpoint', { cursor })
@@ -474,15 +471,52 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
 
 // MARK: - The session the attachment queue runs under
 
-/** The token the host last handed the engine, null once it cleared it. */
+/** A change of subject invalidates pending attachment decisions, including a sign-out and back in. */
 interface ISessionState {
-  token: string | null
+  storageSession: { subject: string; generation: symbol } | null
+  revision: number
+  initialUploads: Set<string> | null
 }
 
-/** Hands the engine `token`, and records it for the storage gate once the engine took it. */
+/** An opaque token cannot authorize the host queue. The engine checks ownership and Storage enforces RLS. */
+function storageSubject(token: string): string | null {
+  const parts = token.split('.')
+  const payload = parts[1]
+
+  if (parts.length !== 3 || !payload || !/^[a-zA-Z0-9_-]+=*$/.test(payload)) return null
+
+  try {
+    const decoded = globalThis.atob(payload.replaceAll('-', '+').replaceAll('_', '/'))
+    const bytes = Uint8Array.from(decoded, (value) => value.charCodeAt(0))
+    const claims: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+
+    return typeof claims === 'object' && claims !== null && 'sub' in claims &&
+      typeof claims.sub === 'string' && claims.sub.length > 0 ? claims.sub : null
+  } catch {
+    return null
+  }
+}
+
 async function setAccessToken(call: TEngineCall, session: ISessionState, token: string | null): Promise<void> {
-  await call('set_access_token', { token })
-  session.token = token
+  const subject = token === null ? null : storageSubject(token)
+  const revision = ++session.revision
+
+  session.initialUploads = null
+
+  // The local lane orders the handover before any checkpoint that can authorize this generation. Concurrent Supabase refreshes for one subject share it.
+  if (subject === null) {
+    session.storageSession = null
+  } else if (session.storageSession?.subject !== subject) {
+    session.storageSession = { subject, generation: Symbol() }
+  }
+
+  try {
+    await call('set_access_token', { token })
+  } catch (error) {
+    if (revision === session.revision) session.storageSession = null
+
+    throw error
+  }
 }
 
 /**
@@ -492,14 +526,28 @@ async function setAccessToken(call: TEngineCall, session: ISessionState, token: 
  */
 type TStorageGate = () => Promise<boolean>
 
-function createStorageGate(call: TEngineCall, session: ISessionState): TStorageGate {
-  return async () => {
-    if (session.token === null || session.token === '') {
-      return false
-    }
-    const checkpoint = (await call('checkpoint')) as TRustCheckpoint
+type TStorageContext = {
+  call: TEngineCall
+  session: ISessionState
+  connectivity: IConnectivity
+}
 
-    return !checkpoint.soft_blocked
+async function storageSessionAllows(call: TEngineCall, session: ISessionState): Promise<boolean> {
+  const current = session.storageSession
+
+  if (current === null) return false
+  const checkpoint = (await call('checkpoint')) as TRustCheckpoint
+
+  return !checkpoint.soft_blocked && session.storageSession === current
+}
+
+function createStorageGate({ call, session, connectivity }: TStorageContext): TStorageGate {
+  return async () => {
+    if (!connectivity.isOnline() || session.storageSession === null) return false
+
+    const allowed = await storageSessionAllows(call, session)
+
+    return allowed && connectivity.isOnline()
   }
 }
 
@@ -740,6 +788,11 @@ interface ICallChain {
   network: Promise<void>
 
   call: TEngineCall
+  schedule<T>(
+    lane: TCallLane,
+    run: (send: TEngineCall) => Promise<T>,
+    reserve?: (start: () => Promise<T>) => Promise<T>,
+  ): Promise<T>
 
   /** Closes the engine once both lanes drain, at once when no call is in flight. */
   close: (onFailure: (error: unknown) => void) => void
@@ -756,7 +809,7 @@ function ignoreOutcome(pending: Promise<unknown>): Promise<void> {
 function createCallChain(native: INapiEngine, now: () => string): ICallChain {
   let inFlight = 0
   // Every call carries the injected clock so Rust stamps rows, the outbox and the rejection journal with the app's (or the test's) time, not its own.
-  const send = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+  const send: TEngineCall = async (method, params = {}) => {
     const stamp = now()
     const raw = await native.call(method, JSON.stringify({ ...params, now: stamp, now_ms: Date.parse(stamp) }))
 
@@ -765,12 +818,15 @@ function createCallChain(native: INapiEngine, now: () => string): ICallChain {
   const chain: ICallChain = {
     local: Promise.resolve(),
     network: Promise.resolve(),
-    call: async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
-      const lane = CALL_LANES.get(method) ?? ECallLane.local
+    call: (method, params) =>
+      chain.schedule(CALL_LANES.get(method) ?? ECallLane.local, () => send(method, params)),
+    schedule: (lane, operation, reserve) => {
       const { local, network } = chain
       const ready = lane === ECallLane.local ? local : Promise.all([network, local])
-      const run = ready.then(async () => send(method, params))
-      const done = ignoreOutcome(run)
+      const start = () => ready.then(() => operation(send))
+      // Register the cross-tab request in issue order, even when this client's previous call is still running.
+      const run = reserve ? reserve(start) : start()
+      const done = reserve ? Promise.all([ignoreOutcome(ready), ignoreOutcome(run)]).then(() => undefined) : ignoreOutcome(run)
 
       inFlight += 1
       void done.then(() => {
@@ -813,12 +869,11 @@ function createCallChain(native: INapiEngine, now: () => string): ICallChain {
 type TLocalWritesContext = {
   options: IRustEngineOptions
   config: TEngineConfig
-  uuid: () => string
   chain: ICallChain
 }
 
 function requireTable(config: TEngineConfig, table: string): void {
-  if (config.tables[table] === undefined) {
+  if (!Object.prototype.hasOwnProperty.call(config.tables, table) || config.tables[table] === undefined) {
     throw new TEngineError(
       EEngineErrorCode.UNKNOWN_TABLE,
       `table "${table}" is not in the engine config (fail loud)`,
@@ -827,25 +882,29 @@ function requireTable(config: TEngineConfig, table: string): void {
   }
 }
 
+function makeApply({ config, uuid }: IRustEngineOptions, call: TEngineCall): IAppClientEngine['apply'] {
+  return async (mutation) => {
+    requireTable(config, mutation.table)
+    await call('apply', {
+      table: mutation.table,
+      pk: mutation.pk,
+      op: mutation.op,
+      columns: mutation.columns,
+      precondition: mutation.precondition ?? null,
+      batch_id: mutation.batchId ?? null,
+      hlc: mutation.hlc ?? null,
+      transforms: mutation.transforms ?? null,
+      mutation_id: uuid(),
+    })
+  }
+}
+
 function createLocalWrites(context: TLocalWritesContext): Pick<IAppClientEngine, 'apply' | 'applyWhere' | 'setBucket'> {
-  const { options, config, uuid, chain } = context
+  const { options, config, chain } = context
   const { call } = chain
 
   return {
-    apply: async (mutation: TLocalMutation): Promise<void> => {
-      requireTable(config, mutation.table)
-      await call('apply', {
-        table: mutation.table,
-        pk: mutation.pk,
-        op: mutation.op,
-        columns: mutation.columns,
-        precondition: mutation.precondition ?? null,
-        batch_id: mutation.batchId ?? null,
-        hlc: mutation.hlc ?? null,
-        transforms: mutation.transforms ?? null,
-        mutation_id: uuid(),
-      })
-    },
+    apply: makeApply(options, call),
     applyWhere: async (request): Promise<string[] | TColumnValues[]> =>
       (await call('apply_where', {
         table: request.table,
@@ -965,8 +1024,10 @@ function createJournal(
 /** What the attachment queue is built from: the engine's calls and its local write. */
 type TEngineAttachmentsSource = {
   options: IRustEngineOptions
-  call: TEngineCall
+  chain: ICallChain
   apply: IAppClientEngine['apply']
+  storageGate: TStorageGate
+  session: ISessionState
 }
 
 /**
@@ -977,21 +1038,48 @@ type TEngineAttachmentsSource = {
  * FFI.
  */
 function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQueue | null {
-  const { options, call, apply } = source
+  const { options, chain, apply } = source
+  const { call } = chain
   const { fileStore, transfer } = options.deps
 
   return fileStore !== undefined && transfer !== undefined
     ? createAttachmentQueue({
         store: createNapiAttachmentStore(call),
+        // Calls inside a reservation must not join the lane again behind a later reset.
+        runLocal: (run, reserve) => chain.schedule(
+          ECallLane.local,
+          (send) => run({ store: createNapiAttachmentStore(send), apply: makeApply(options, send) }),
+          reserve,
+        ),
         config: options.config,
         fileStore,
         transfer,
+        replica: attachmentReplica(options),
+        initialUploads: () => source.session.initialUploads,
+        storageGeneration: () => source.session.storageSession?.generation ?? null,
+        canTransfer: async (operation) => {
+          if (operation === 'read') return storageSessionAllows(call, source.session)
+
+          if (options.deps.connectivity?.isOnline() === false) return false
+
+          if (operation === 'metadata') await options.deps.beforeNetwork?.()
+
+          return source.storageGate()
+        },
         apply,
         now: options.now,
         uuid: options.uuid,
         logger: options.logger.child('attachments'),
       })
     : null
+}
+
+/** OPFS and Expo document storage each serve multiple databases with independent reference counts. */
+function attachmentReplica(options: IRustEngineOptions): string | undefined {
+  if (!options.engineFactory && !options.native) return undefined
+  const name = options.databasePath
+
+  return name === null || name === ':memory:' ? options.uuid() : name
 }
 
 // MARK: - Sync

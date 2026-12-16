@@ -14,8 +14,9 @@ Kizuna has no product account, API token, dashboard signup, or hosted sync endpo
 
 ## Before you begin
 
-- The repository is Alpha. Every JavaScript workspace and Rust crate is version `0.2.6-alpha.3`.
-- The CLI reports the workspace version `0.2.6-alpha.3` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
+- The repository is Alpha. Every JavaScript workspace and Rust crate is version `0.3.0-alpha.1`.
+- The CLI reports the workspace version `0.3.0-alpha.1` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
+- For this release, use the exact `kizunasync@0.3.0-alpha.1` package. Keep the existing database path, account and origin. Read [Turso migration and recovery](../operations/turso-migration.md) before upgrading.
 - Invoke the product [CLI](../cli/cli.md) through the user's package manager: `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`. Do not tell the user to run a Cargo debug binary.
 - The CLI implementation is the Rust binary in `crates/kizunasync-cli`; `packages/kizunasync` is the published npm package, with a resolver shim for that binary.
 - Product topology: Rust kernel (`kizunasync-engine`), [UniFFI](https://mozilla.github.io/uniffi-rs/)/[N-API](https://nodejs.org/api/n-api.html)/[WebAssembly](https://grokipedia.com/page/WebAssembly) bridges, peer app clients (`createKizunaSync`, Swift/Kotlin `KizunaSyncClient`). Do not put `selectEngine` at the root. There is no public Rust app SDK. Read [Repository layout](../resources/repository-layout.md).
@@ -38,7 +39,7 @@ Read `CONVENTIONS.md` before changing code or documentation. No root `AGENTS.md`
 
 ## 2. Check tools
 
-The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.4.2`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
+The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.4.5`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
 
 ```bash
 git --version
@@ -138,7 +139,8 @@ Use [`kizunasync sync`](../cli/cli.md#kizunasync-sync) for later table additions
 |---|---|---|
 | Browser | Browser worker and the `kizunasync-wasm` build | Rust [wasm](https://grokipedia.com/page/WebAssembly) engine exercised |
 | [Node](https://grokipedia.com/page/Node.js) / Bun Rust | Built N-API addon plus a driver with `databasePath` | Rust N-API engine exercised |
-| React Native Rust | Linked React Native [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) plus a `kizunasync/expo` driver, which reports `databasePath` and loads the module | Rust UniFFI engine exercised |
+| Expo on iOS and Android | A development build with `KizunaSyncExpo` and a `kizunasync/expo` driver that resolves `databasePath` | Rust through the Expo Modules API 2.0 host and UniFFI |
+| Other React Native hosts | A host-supplied UniFFI handle or a locator that loads the [Turbo Module](https://reactnative.dev/docs/turbo-native-modules-introduction) | Rust through the supplied handle |
 | No engine | No transport, no linked UniFFI handle, and no loadable addon | The app client's first engine call fails with `ENGINE_UNAVAILABLE` |
 | Direct Swift / Kotlin | Generated UniFFI host package and native library | Rust UniFFI host exercised |
 

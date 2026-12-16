@@ -1,7 +1,7 @@
 use super::LocalStore;
 use crate::error::StoreError;
 use crate::types::{NewOverwrite, OverwriteRecord};
-use rusqlite::params;
+use kizunasync_db::params;
 
 const OVERWRITE_SELECT: &str = "SELECT id, table_name, pk, column_name, loser_value,
     winner_mutation_id, conflict_mode, winner_seq, at, dismissed
@@ -12,28 +12,55 @@ impl LocalStore {
     /// what a peer replaced (D-conflict-journal-visibility). Not keyed by our
     /// `mutation_id`: the winner is a peer's push.
     ///
+    /// A row already stored for the same table, primary key, column, winning
+    /// mutation, and winning sequence is left as it is, including when that
+    /// row was dismissed.
+    ///
     /// # Errors
     ///
     /// [`StoreError::Json`] when `loser_value` cannot be encoded, or
     /// [`StoreError::Sqlite`] when the row cannot be written.
     pub fn record_overwrite(&self, overwrite: &NewOverwrite<'_>) -> Result<(), StoreError> {
-        self.conn.execute(
+        self.record_overwrite_if_new(overwrite)?;
+        Ok(())
+    }
+
+    /// Inserts `overwrite` when no journal row matches its table, primary key,
+    /// column, winning mutation, and winning sequence. Dismissed rows match.
+    /// Returns the number of rows inserted.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Json`] when `loser_value` cannot be encoded, or
+    /// [`StoreError::Sqlite`] when the row cannot be written.
+    pub fn record_overwrite_if_new(
+        &self,
+        overwrite: &NewOverwrite<'_>,
+    ) -> Result<usize, StoreError> {
+        let loser_value = serde_json::to_string(overwrite.loser_value)?;
+        // `winner_seq` is nullable, so `IS` matches two absent sequences.
+        let inserted = self.conn.execute(
             "INSERT INTO _kizunasync_overwrites(
                 table_name, pk, column_name, loser_value, winner_mutation_id,
                 conflict_mode, winner_seq, at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE NOT EXISTS (
+                SELECT 1 FROM _kizunasync_overwrites
+                WHERE table_name = ?1 AND pk = ?2 AND column_name = ?3
+                  AND winner_mutation_id = ?5 AND winner_seq IS ?7
+             )",
             params![
                 overwrite.table,
                 overwrite.pk,
                 overwrite.column,
-                serde_json::to_string(overwrite.loser_value)?,
+                loser_value,
                 overwrite.winner_mutation_id,
                 overwrite.conflict_mode,
                 overwrite.winner_seq,
                 overwrite.at,
             ],
         )?;
-        Ok(())
+        Ok(inserted)
     }
 
     /// Newest first: the order a "what did a peer overwrite" surface shows.

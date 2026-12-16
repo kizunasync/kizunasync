@@ -18,9 +18,11 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 async-trait = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { workspace = true }
+
 [dev-dependencies]
 kizunasync-transfer = { path = ".", features = ["test-support"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

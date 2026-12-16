@@ -424,22 +424,28 @@ pub(crate) fn read_settings(applier: &dyn Applier) -> Result<Option<SettingsStat
 }
 
 pub(crate) const API_SCHEMAS_EXPOSED: &str = "exposed";
-pub(crate) const API_SCHEMAS_NO_FILE: &str = "no supabase/config.toml";
+pub(crate) const API_SCHEMAS_NO_FILE: &str = "no Supabase config";
 pub(crate) const API_SCHEMAS_UNPARSEABLE: &str =
     "unparseable (supabase/config.toml is not valid TOML)";
 
-pub(crate) fn api_schemas_not_exposed() -> String {
-    format!("not exposed (add \"{SCHEMA}\" to [api].schemas)")
+pub(crate) fn api_schemas_not_exposed(key: &str) -> String {
+    format!("not exposed (add \"{SCHEMA}\" to {key})")
 }
 
-/// Whether `supabase/config.toml` exposes the kizunasync schema, as the one
+/// Whether the Supabase config exposes the kizunasync schema, as the one
 /// status section that needs no connection.
 pub(crate) fn describe_api_schemas(paths: &ProjectPaths) -> String {
-    let Ok(body) = std::fs::read_to_string(&paths.config_toml) else {
+    let Ok(body) = std::fs::read_to_string(&paths.config_file) else {
         return API_SCHEMAS_NO_FILE.to_owned();
     };
 
-    let Ok(config) = crate::supabase_config::parse(&body) else {
+    let Ok(config) = crate::supabase_config::parse_file(&paths.config_file, &body) else {
+        if crate::supabase_config::is_json(&paths.config_file) {
+            return format!(
+                "unparseable ({})",
+                crate::supabase_config::filename(&paths.config_file)
+            );
+        }
         return API_SCHEMAS_UNPARSEABLE.to_owned();
     };
 
@@ -451,5 +457,5 @@ pub(crate) fn describe_api_schemas(paths: &ProjectPaths) -> String {
         return API_SCHEMAS_EXPOSED.to_owned();
     }
 
-    api_schemas_not_exposed()
+    api_schemas_not_exposed(crate::supabase_config::schemas_key(&paths.config_file))
 }

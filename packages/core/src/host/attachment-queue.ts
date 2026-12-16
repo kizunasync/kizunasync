@@ -19,6 +19,7 @@
 import { EAttachmentState, EEngineErrorCode, TEngineError } from '../wire/types'
 import type { TAttachmentState, TColumnValues, TEngineConfig, TEngineErrorCode, TLocalMutation } from '../wire/types'
 import type { IFileStore } from '../ports/file-store'
+import { sha256Hex } from '../util/sha256'
 import { ETransferError, type ITransfer, type IUploadHandle } from '../ports/transfer'
 import { noopLogger, type ILogger } from '../util/logger'
 import { extForMime } from '../util/mime'
@@ -89,6 +90,7 @@ export type TAttachmentInsert = {
  * left untouched; updatedAt is always restamped.
  */
 export type TAttachmentPatch = {
+  direction?: TAttachmentEntry['direction']
   state?: TAttachmentState
   progress?: number
   fingerprint?: string | null
@@ -196,8 +198,15 @@ export interface IAttachmentQueue extends IAttachmentClient {
    */
   drive(): Promise<void>
 
-  /** Delete sandbox bytes for the given paths: the reset wrapper's file wipe. */
+  /** Wait for pending imports before wiping rows, then release the paths the wipe detached. */
+  fenceImports(wipe: () => Promise<string[]>): Promise<string[]>
+
   clearLocal(paths: string[]): Promise<void>
+}
+
+/** The upload id a synced repair must still match. A lost repair writes nothing. */
+export type TAttachmentRepair = {
+  uploadId: string
 }
 
 /**
@@ -216,11 +225,11 @@ export interface IAttachmentStore {
   enqueueAttachment(entry: TAttachmentInsert): Promise<void>
   getAttachment(ref: string): Promise<TAttachmentEntry | null>
   pendingAttachments(direction: 'upload' | 'download'): Promise<TAttachmentEntry[]>
-  claimAttachment(ref: string, state: TAttachmentState, now: string): Promise<boolean>
-  updateAttachment(ref: string, patch: TAttachmentPatch, now: string): Promise<void>
+  claimAttachment(ref: string, state: TAttachmentState, now: string, repair?: TAttachmentRepair): Promise<boolean>
+  updateAttachment(ref: string, patch: TAttachmentPatch, now: string, expected?: TAttachmentEntry): Promise<void>
   markAttachmentOrphaned(ref: string, now: string): Promise<void>
   orphanedAttachments(): Promise<TAttachmentEntry[]>
-  purgeAttachment(ref: string): Promise<void>
+  purgeAttachment(ref: string, expected?: TAttachmentEntry): Promise<void>
 
   /**
    * Back to `queued` with attempts cleared and `permanent` off, so the next
@@ -256,11 +265,36 @@ export interface IAttachmentStore {
   countLiveAttachmentsAtLocalPath(localPath: string, excludingRef?: string): Promise<number>
 }
 
+type TStorageGeneration = symbol | null
+
+/** Local `read` stays available offline. Every other operation reaches Storage. */
+type TTransferGate = (operation: 'metadata' | 'bytes' | 'confirm' | 'remove' | 'read') => Promise<boolean>
+
+type TLocalPorts = {
+  store: IAttachmentStore
+  apply: (mutation: TLocalMutation) => Promise<void>
+}
+
+type TRunLocal = <T>(run: (ports: TLocalPorts) => Promise<T>, reserve: (start: () => Promise<T>) => Promise<T>) => Promise<T>
+
 type TAttachmentQueueDeps = {
+  runLocal?: TRunLocal
   store: IAttachmentStore
   config: TEngineConfig
   fileStore: IFileStore
   transfer: ITransfer
+  canTransfer?: TTransferGate
+
+  /**
+   * The storage session a resolution belongs to. Absent means one implicit
+   * session, so pending downloads still join by reference.
+   */
+  storageGeneration?: () => TStorageGeneration
+
+  /** Only picks made by this client before its first token handover can be previewed without a session. */
+  initialUploads?: () => Set<string> | null
+
+  replica?: string
 
   /** The engine's local write, which `fromFile` puts the ref onto the row with. */
   apply: (mutation: TLocalMutation) => Promise<void>
@@ -341,6 +375,11 @@ export const DEFAULT_ATTACHMENT_ATTEMPTS = 5
 
 // MARK: - Factory
 
+type TPendingResolution = {
+  generation: TStorageGeneration
+  promise: Promise<string | null>
+}
+
 /**
  * What every phase below reads: the injected ports, the per-reference
  * bookkeeping, and the chain that orders the queue's store writes.
@@ -350,11 +389,19 @@ type TQueueState = {
   config: TEngineConfig
   fileStore: IFileStore
   transfer: ITransfer
-  apply: (mutation: TLocalMutation) => Promise<void>
+  runLocal: TRunLocal
   now: () => string
   uuid: () => string
   logger: ILogger
   watchers: Map<string, Set<(status: TAttachmentStatus) => void>>
+  canTransfer: TTransferGate
+  storageGeneration: (() => TStorageGeneration) | null
+  initialUploads: () => Set<string> | null
+  resolutions: Map<string, TPendingResolution>
+  downloads: Map<TAttachmentEntry, string>
+  deletions: Set<Promise<void>>
+  failedDeletions: Set<string>
+  fileScope?: string
 
   /**
    * The upload handles a drive currently holds, keyed by reference. `cancel`
@@ -380,11 +427,19 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     config,
     fileStore,
     transfer,
-    apply,
+    runLocal: deps.runLocal ?? ((run, reserve) => reserve(() => run({ store, apply }))),
     now,
     uuid,
     logger,
     watchers: new Map(),
+    canTransfer: deps.canTransfer ?? (async () => true),
+    storageGeneration: deps.storageGeneration ?? null,
+    initialUploads: deps.initialUploads ?? (() => null),
+    resolutions: new Map(),
+    downloads: new Map(),
+    deletions: new Set(),
+    failedDeletions: new Set(),
+    fileScope: deps.replica === undefined ? undefined : sha256Hex(new TextEncoder().encode(JSON.stringify(deps.replica))),
     inFlightUploads: new Map(),
     cancelling: new Set(),
     // Crash recovery: a process that died mid-transfer leaves a row `in_flight = 1` forever invisible to the candidate SELECT. Fired once, synchronously, at construction, before the queue takes its first call. Opens `pendingWrite`, the chain that orders store writes this queue issues without awaiting them ahead of later calls. The NAPI bridge sends every call from its own tokio task, so arrival order at the engine is the scheduler's, not the caller's. Every entry point awaits the chain before its first store call. A failed write is logged and never propagates: the contract both document.
@@ -396,7 +451,10 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
   }
 
   return {
-    fromFile: (args) => fromFile(state, args),
+    fromFile: (args) => state.runLocal(
+      (ports) => fromFile(state, args, ports),
+      (start) => withPathAccess(importLock(state), 'shared', start),
+    ),
     drive: () => drive(state),
     resolveDownload: (ref) => resolveDownload(state, ref),
     vacuum: () => vacuum(state),
@@ -423,23 +481,30 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
         }
       }
     },
+    fenceImports: (wipe) => withPathAccess(importLock(state), 'exclusive', wipe),
     clearLocal: (paths) => clearLocal(state, paths),
     retry: (ref) => retry(state, ref),
     cancel: (ref) => cancel(state, ref),
-    remove: (ref) => remove(state, ref),
+    remove: (ref) => trackDeletion(state, remove(state, ref)),
   }
 }
 
 // MARK: - Status
 
 async function getStatus(state: TQueueState, ref: string): Promise<TAttachmentStatus | null> {
+  const generation = currentStorageGeneration(state)
+
   await state.pendingWrite
   const entry = await state.store.getAttachment(ref)
 
   if (entry === null) {
     return null
   }
-  const localUri = entry.localPath !== null ? await state.fileStore.toUri(entry.localPath) : null
+  const preview = state.initialUploads()?.has(ref) === true
+  const uri = preview
+    ? await verifiedUri(state.fileStore, entry)
+    : await cachedUri(state, entry, generation)
+  const localUri = preview && !state.initialUploads()?.has(ref) ? null : uri
 
   return {
     state: entry.state,
@@ -486,8 +551,14 @@ function resolveSpec(
   return spec
 }
 
-async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromFileResult> {
-  const { store, fileStore, now, uuid, logger } = state
+/** The final digest is unknown until import finishes. Hold this lease until the row owns its bytes. */
+function importLock(state: TQueueState): string {
+  return 'imports:' + (state.fileScope ?? 'local')
+}
+
+async function fromFile(state: TQueueState, args: TFromFileArgs, ports: TLocalPorts): Promise<TFromFileResult> {
+  const { fileStore, now, uuid, logger } = state
+  const { store } = ports
   const spec = resolveSpec(state.config, args)
 
   await state.pendingWrite
@@ -513,7 +584,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
       `an attachment reference needs a uuid owner and primary key, not "${owner}" and "${args.pk}"`,
     )
   }
-  const imported = await fileStore.importFromUri(args.uri)
+  const imported = await fileStore.importFromUri(args.uri, state.fileScope)
 
   logger.debug('fromFile imported', { size: imported.size, type: imported.contentType })
   const contentType = args.mediaType ?? imported.contentType
@@ -536,7 +607,8 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
     state: 'queued',
     createdAt: now(),
   })
-  await writeReference(state, { args, ref })
+  state.initialUploads()?.add(ref)
+  await writeReference({ ...ports, now, logger }, { args, ref })
   const localUri = await fileStore.toUri(imported.path)
 
   notify(state, ref)
@@ -551,7 +623,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
  * which lets the vacuum delete its bytes without asking Storage, and the
  * caller sees the write's own failure.
  */
-async function writeReference(state: TQueueState, write: { args: TFromFileArgs; ref: string }): Promise<void> {
+async function writeReference(state: TLocalPorts & Pick<TQueueState, 'now' | 'logger'>, write: { args: TFromFileArgs; ref: string }): Promise<void> {
   const { args, ref } = write
 
   try {
@@ -600,12 +672,14 @@ async function driveUpload(state: TQueueState, entry: TAttachmentEntry): Promise
   try {
     const sandbox = await guardUpload(state, entry)
 
-    if (sandbox !== null) {
+    if (sandbox !== null && await mayContinue(state, { entry, operation: 'bytes' })) {
       await transferUpload(state, { entry, ...sandbox })
     }
   } catch (error) {
     logger.error('upload failed', { ref: entry.ref, error: errorMessage(error) })
     await state.pendingWrite
+
+    if (!(await holdsClaim(state, entry))) return
     await store.updateAttachment(entry.ref, uploadFailurePatch(state, entry, error), now())
     notify(state, entry.ref)
   } finally {
@@ -631,6 +705,13 @@ function uploadFailurePatch(state: TQueueState, entry: TAttachmentEntry, error: 
   }
   if (errorStatus(error) === HTTP_UNAUTHORIZED) {
     return { state: 'queued', inFlight: false, error: null, errorCode: null, fingerprint }
+  }
+  const code = failureCode(error)
+
+  if (code === EEngineErrorCode.STORE || code === EEngineErrorCode.STORE_UNAVAILABLE ||
+      code === EEngineErrorCode.ATTACHMENT_HASH_MISMATCH || code === EEngineErrorCode.ATTACHMENT_UNVERIFIED) {
+    // A restored file can still upload. A local refusal spends no network attempt.
+    return { state: 'failed', inFlight: false, error: errorMessage(error), errorCode: code }
   }
   return { ...failurePatch(entry, error), fingerprint }
 }
@@ -698,23 +779,40 @@ async function guardUpload(
 
     return null
   }
-  if (entry.localPath === null || entry.sha256 === null) {
-    await store.updateAttachment(
-      entry.ref,
-      { state: 'failed', inFlight: false, error: 'missing sandbox bytes', errorCode: EEngineErrorCode.STORE },
-      now(),
-    )
-    notify(state, entry.ref)
+  const file = await inspectBytes(state.fileStore, entry)
 
-    return null
-  }
-  return { localPath: entry.localPath, sha256: entry.sha256 }
+  if (file instanceof TEngineError) throw file
+
+  return file
 }
 
 type TReadyUpload = {
   entry: TAttachmentEntry
   localPath: string
   sha256: string
+}
+
+/** A late completion cannot reclaim an entry canceled by the user or retired by a pull. */
+async function holdsClaim(state: TQueueState, entry: TAttachmentEntry): Promise<boolean> {
+  const live = await state.store.getAttachment(entry.ref)
+  const expected = entry.direction === 'upload' ? EAttachmentState.uploading : EAttachmentState.downloading
+
+  return live !== null && live.inFlight && live.state === expected && live.uploadId === entry.uploadId &&
+    live.direction === entry.direction && !state.cancelling.has(entry.ref)
+}
+
+type TTransferStep = { entry: TAttachmentEntry; operation: 'bytes' | 'confirm'; generation?: TStorageGeneration }
+
+/** Signing out or going offline between requests leaves the claim retryable without spending an attempt. */
+async function mayContinue(state: TQueueState, { entry, operation, generation }: TTransferStep): Promise<boolean> {
+  const allowed = await state.canTransfer(operation)
+
+  if (!(await holdsClaim(state, entry))) return false
+
+  if (allowed && (generation === undefined || sessionStillOwns(state, generation))) return true
+  await releaseClaim(state, entry)
+
+  return false
 }
 
 async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise<void> {
@@ -754,6 +852,15 @@ async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise
     notify(state, entry.ref)
   }
   await handle.done
+  await confirmUpload(state, upload)
+}
+
+async function confirmUpload(state: TQueueState, { entry, sha256 }: TReadyUpload): Promise<void> {
+  const { store, now, transfer, logger } = state
+
+  await state.pendingWrite
+
+  if (!(await mayContinue(state, { entry, operation: 'confirm' }))) return
   await transfer.confirm(
     { bucket: entry.bucket, path: entry.ref },
     {
@@ -763,8 +870,9 @@ async function transferUpload(state: TQueueState, upload: TReadyUpload): Promise
     },
     entry.table,
   )
-  // Keep the sandbox file as the local cache (no re-download on this device); vacuum / a cache cap reclaims it later.
-  await state.pendingWrite
+
+  // The host can retire this reference while Storage confirms the upload.
+  if (!(await holdsClaim(state, entry))) return
   await store.updateAttachment(
     entry.ref,
     { state: 'synced', progress: 100, inFlight: false, error: null, errorCode: null },
@@ -787,68 +895,302 @@ async function notifyBudgetStop(state: TQueueState, ref: string): Promise<void> 
   }
 }
 
-async function driveDownload(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  const { store, transfer, now, logger } = state
+function currentStorageGeneration(state: TQueueState): TStorageGeneration {
+  return state.storageGeneration?.() ?? null
+}
 
-  if (entry.permanent) {
-    return
+function sessionStillOwns(state: TQueueState, generation: TStorageGeneration): boolean {
+  if (state.storageGeneration === null) return true
+
+  const current = state.storageGeneration()
+
+  return current !== null && current === generation
+}
+
+async function releaseClaim(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
+  await state.store.updateAttachment(entry.ref, { state: 'queued', inFlight: false }, state.now())
+  notify(state, entry.ref)
+}
+
+function repairedDownload(entry: TAttachmentEntry): TAttachmentEntry {
+  return {
+    ...entry,
+    direction: 'download',
+    state: 'downloading',
+    localPath: null,
+    attempts: 0,
+    progress: 0,
+    fingerprint: null,
+    error: null,
+    errorCode: null,
   }
-  if (!(await store.claimAttachment(entry.ref, 'downloading', now()))) {
+}
+
+async function claimDownload(state: TQueueState, entry: TAttachmentEntry): Promise<TAttachmentEntry | null> {
+  const repair = entry.state === 'synced' ? { uploadId: entry.uploadId } : undefined
+  const claimed = await state.store.claimAttachment(entry.ref, 'downloading', state.now(), repair)
+
+  if (!claimed) return null
+
+  if (repair === undefined) return entry
+
+  return repairedDownload(entry)
+}
+
+type TDownloadedFile = {
+  sandboxPath: string
+  sha256: string
+}
+
+async function commitDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+  file: TDownloadedFile,
+): Promise<string | null> {
+  if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+  await state.store.updateAttachment(
+    entry.ref,
+    {
+      state: 'synced',
+      localPath: file.sandboxPath,
+      sha256: file.sha256,
+      inFlight: false,
+      error: null,
+      errorCode: null,
+    },
+    state.now(),
+  )
+
+  // A concurrent reset can make the patch a successful zero-row update.
+  const current = await state.store.getAttachment(entry.ref)
+
+  if (current?.uploadId !== entry.uploadId || current.state !== 'synced' || current.localPath !== file.sandboxPath ||
+    !sessionStillOwns(state, generation)) return null
+  state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
+  notify(state, entry.ref)
+
+  return file.sandboxPath
+}
+
+async function fetchDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const meta = await state.transfer.metadata({ bucket: entry.bucket, path: entry.ref })
+  // The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused.
+  const expectedSha = [meta?.sha256, entry.sha256].find(isSha256)
+
+  if (expectedSha === undefined) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
+  }
+  const sandboxPath = 'downloads/' + (state.fileScope ? state.fileScope + '-' : '') + expectedSha
+
+  let written = false
+  let published = false
+
+  state.downloads.set(entry, sandboxPath)
+
+  try {
+    return await withPathAccess(sandboxPath, 'shared', async () => {
+      if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+      await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
+      written = true
+      const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
+
+      if (stored instanceof TEngineError) throw stored
+      const path = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
+
+      published = path !== null
+
+      return path
+    })
+  } finally {
+    if (written && !published) await releaseDetached(state, sandboxPath)
+
+    // A lost acknowledgement can leave either path detached. The live count protects the current one.
+    if (written && entry.localPath !== null && entry.localPath !== sandboxPath) {
+      await releaseDetached(state, entry.localPath)
+    }
+    state.downloads.delete(entry)
+  }
+}
+
+async function recordDownloadFailure(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+  error: unknown,
+): Promise<null> {
+  state.logger.error('download failed', { ref: entry.ref, error: errorMessage(error) })
+
+  if (!(await holdsClaim(state, entry))) return null
+
+  if (!sessionStillOwns(state, generation)) {
+    await releaseClaim(state, entry)
+
+    return null
+  }
+  await state.store.updateAttachment(entry.ref, downloadFailurePatch(entry, error), state.now())
+  notify(state, entry.ref)
+
+  return null
+}
+
+async function driveDownload(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const claimed = await claimDownload(state, entry)
+
+  if (claimed === null) {
     await notifyBudgetStop(state, entry.ref)
 
-    return
+    return null
   }
+
   try {
-    const meta = await transfer.metadata({ bucket: entry.bucket, path: entry.ref })
-    // The server's hash, else the one this device kept: a peer's ref never names the file, and bytes nothing can verify are refused.
-    const expectedSha = [meta?.sha256, entry.sha256].find(isSha256)
+    // Repair detaches the old path at claim time, even if signing the replacement later fails.
+    if (entry.state === 'synced' && entry.localPath !== null) await releaseDetached(state, entry.localPath)
 
-    if (expectedSha === undefined) {
-      throw new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, `${entry.ref} has no known SHA-256`)
-    }
-    const sandboxPath = `downloads/${expectedSha}`
+    if (!(await mayContinue(state, { entry: claimed, operation: 'bytes', generation }))) return null
 
-    await transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, {
-      sha256: expectedSha,
-    })
-    await store.updateAttachment(
-      entry.ref,
-      { state: 'synced', localPath: sandboxPath, sha256: expectedSha, inFlight: false, error: null, errorCode: null },
-      now(),
-    )
-    logger.debug('download ok', { ref: entry.ref, path: sandboxPath })
-    notify(state, entry.ref)
+    return await fetchDownload(state, claimed, generation)
   } catch (error) {
-    logger.error('download failed', { ref: entry.ref, error: errorMessage(error) })
-    await store.updateAttachment(entry.ref, downloadFailurePatch(entry, error), now())
-    notify(state, entry.ref)
+    return recordDownloadFailure(state, claimed, generation, error)
   }
 }
 
 // MARK: - resolveDownload
 
-async function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
-  const { store, fileStore } = state
+type TStoredBytes = Pick<TAttachmentEntry, 'localPath' | 'sha256'>
+type TVerifiedBytes = { localPath: string; sha256: string }
 
+/** A path can survive a purge or an interrupted replacement. A matching length alone cannot identify a drawing. */
+async function inspectBytes(fileStore: IFileStore, file: TStoredBytes): Promise<TVerifiedBytes | TEngineError> {
+  const { localPath, sha256 } = file
+
+  if (localPath === null || !(await fileStore.exists(localPath))) {
+    return new TEngineError(EEngineErrorCode.STORE, 'missing sandbox bytes')
+  }
+  if (!isSha256(sha256)) {
+    return new TEngineError(EEngineErrorCode.ATTACHMENT_UNVERIFIED, 'missing sandbox SHA-256')
+  }
+  if ((await fileStore.sha256(localPath)) !== sha256) {
+    return new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'sandbox bytes changed')
+  }
+  return { localPath, sha256 }
+}
+
+async function verifiedUri(fileStore: IFileStore, file: TStoredBytes): Promise<string | null> {
+  if (file.localPath === null) return null
+  const stored = await inspectBytes(fileStore, file)
+
+  return stored instanceof TEngineError ? null : fileStore.toUri(stored.localPath)
+}
+
+function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
+  const generation = currentStorageGeneration(state)
+  const pending = state.resolutions.get(ref)
+
+  if (pending !== undefined && pending.generation === generation && sessionStillOwns(state, generation)) {
+    return pending.promise
+  }
+  const promise = resolveOnce(state, ref, generation).finally(() => {
+    const current = state.resolutions.get(ref)
+
+    if (current?.promise === promise) state.resolutions.delete(ref)
+  })
+
+  state.resolutions.set(ref, { generation, promise })
+
+  return promise
+}
+
+function canFetch(entry: TAttachmentEntry): boolean {
+  if (entry.inFlight || entry.permanent) return false
+
+  return entry.state === 'synced' ||
+    (entry.direction === 'download' && (entry.state === 'queued' || entry.state === 'failed'))
+}
+
+async function freshEntry(
+  state: TQueueState,
+  ref: string,
+  generation: TStorageGeneration,
+): Promise<TAttachmentEntry | null> {
   await state.pendingWrite
-  const entry = await store.getAttachment(ref)
 
-  if (entry === null) {
-    // No locator on this device: the pull-apply schedules a download entry for any peer ref it sees, so a missing entry means the ref never arrived.
-    return null
-  }
-  if (entry.localPath !== null) {
-    return fileStore.toUri(entry.localPath)
-  }
-  if (entry.direction === 'download' && (entry.state === 'queued' || entry.state === 'failed')) {
-    await driveDownload(state, entry)
-    const refreshed = await store.getAttachment(ref)
+  // Read through the bridge even without a session so a failed open reaches the caller.
+  const entry = await state.store.getAttachment(ref)
 
-    if (refreshed !== null && refreshed.localPath !== null) {
-      return fileStore.toUri(refreshed.localPath)
-    }
-  }
-  return null
+  if (!sessionStillOwns(state, generation)) return null
+
+  // No locator on this device: the pull-apply schedules a download for any peer ref it sees, so a missing entry means the ref never arrived.
+  if (entry === null) return null
+
+  return entry
+}
+
+async function cachedUri(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const uri = await verifiedUri(state.fileStore, entry)
+
+  return authorizeUri(state, uri, generation)
+}
+
+async function metadataAllowed(state: TQueueState, generation: TStorageGeneration): Promise<boolean> {
+  const allowed = await state.canTransfer('metadata')
+
+  return allowed && sessionStillOwns(state, generation)
+}
+
+function sameFetchableJob(
+  entry: TAttachmentEntry,
+  current: TAttachmentEntry | null,
+): current is TAttachmentEntry {
+  return current !== null && current.uploadId === entry.uploadId && canFetch(current)
+}
+
+async function downloadUri(
+  state: TQueueState,
+  entry: TAttachmentEntry,
+  generation: TStorageGeneration,
+): Promise<string | null> {
+  const path = await driveDownload(state, entry, generation)
+
+  if (path === null || !sessionStillOwns(state, generation)) return null
+
+  return authorizeUri(state, await state.fileStore.toUri(path), generation)
+}
+
+async function authorizeUri(state: TQueueState, uri: string | null, generation: TStorageGeneration): Promise<string | null> {
+  if (uri === null || !sessionStillOwns(state, generation)) return null
+
+  if (state.storageGeneration !== null && !(await state.canTransfer('read'))) return null
+
+  return sessionStillOwns(state, generation) ? uri : null
+}
+
+async function resolveOnce(state: TQueueState, ref: string, generation: TStorageGeneration): Promise<string | null> {
+  const entry = await freshEntry(state, ref, generation)
+
+  if (entry === null) return null
+  const uri = await cachedUri(state, entry, generation)
+
+  if (uri !== null || !canFetch(entry)) return uri
+
+  if (!(await metadataAllowed(state, generation))) return null
+  const current = await state.store.getAttachment(ref)
+
+  if (!sameFetchableJob(entry, current) || !sessionStillOwns(state, generation)) return null
+
+  return downloadUri(state, current, generation)
 }
 
 // MARK: - vacuum
@@ -856,12 +1198,24 @@ async function resolveDownload(state: TQueueState, ref: string): Promise<string 
 async function vacuum(state: TQueueState): Promise<void> {
   await state.pendingWrite
 
+  for (const path of [...state.failedDeletions]) await releaseDetached(state, path)
+
   for (const entry of await state.store.orphanedAttachments()) {
-    if (entry.state === EAttachmentState.evicted) {
-      await evictLocally(state, entry)
-      continue
+    try {
+      if (entry.state === EAttachmentState.evicted) {
+        await evictLocally(state, entry)
+        continue
+      }
+      if (!(await state.canTransfer('remove'))) return
+      const current = await state.store.getAttachment(entry.ref)
+
+      if (current?.state === EAttachmentState.orphaned && current.uploadId === entry.uploadId) {
+        await vacuumOrphan(state, current)
+      }
+    } catch (error) {
+      // The unchanged row is the retry record. A blocked sandbox or older worker must not stop the pull.
+      state.logger.error('attachment vacuum deferred', { code: failureCode(error) })
     }
-    await vacuumOrphan(state, entry)
   }
 }
 
@@ -887,12 +1241,13 @@ async function vacuumOrphan(state: TQueueState, entry: TAttachmentEntry): Promis
       entry.ref,
       { attempts: entry.attempts + 1, error: errorMessage(error), errorCode: failureCode(error) },
       now(),
+      entry,
     )
 
     return
   }
-  await releaseOrphanBytes(state, entry)
-  await store.purgeAttachment(entry.ref)
+  if (entry.localPath !== null) await releasePath(state, entry.localPath)
+  await store.purgeAttachment(entry.ref, entry)
 }
 
 /** Whether a failed removal ends here: Storage refused this session or its access, or the attempt just made spent the budget. */
@@ -909,30 +1264,13 @@ function givesUpOnRemoval(state: TQueueState, entry: TAttachmentEntry, error: un
  * hash that verifies the object again. Storage is never asked.
  */
 async function evictLocally(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  await releaseOrphanBytes(state, entry)
+  if (entry.localPath !== null) await releasePath(state, entry.localPath)
   await state.store.updateAttachment(
     entry.ref,
     { state: EAttachmentState.evicted, inFlight: false, localPath: null, error: null, errorCode: null },
     state.now(),
+    entry,
   )
-}
-
-/** Deletes the sandbox bytes a row the vacuum owns cached, unless a live row still shares them. */
-async function releaseOrphanBytes(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  if (entry.localPath === null) {
-    return
-  }
-  // Content addressing means another LIVE row can share this exact sandbox path (identical bytes), never delete bytes it still needs.
-  const shared =
-    (await state.store.countLiveAttachmentsAtLocalPath(entry.localPath, entry.ref)) > 0
-
-  if (!shared) {
-    try {
-      await state.fileStore.delete(entry.localPath)
-    } catch {
-      // best-effort: a missing sandbox file is fine.
-    }
-  }
 }
 
 // MARK: - The app's own controls
@@ -962,45 +1300,113 @@ async function cancel(state: TQueueState, ref: string): Promise<void> {
 }
 
 async function remove(state: TQueueState, ref: string): Promise<void> {
-  const { store, fileStore } = state
-
   await state.pendingWrite
-  const localPath = await store.removeAttachment(ref)
+  const localPath = await state.store.removeAttachment(ref)
 
-  if (localPath === null) {
-    notify(state, ref)
+  state.initialUploads()?.delete(ref)
 
-    return
-  }
-  // Same shared-bytes rule as vacuum: content addressing means another live row can cache these exact bytes, and the row that asked to be forgotten is already gone, so there is no ref of its own to exclude.
-  if ((await store.countLiveAttachmentsAtLocalPath(localPath)) === 0) {
-    try {
-      await fileStore.delete(localPath)
-    } catch {
-      // best-effort: a missing sandbox file is fine.
-    }
-  }
+  if (localPath !== null) await releasePath(state, localPath)
   notify(state, ref)
 }
 
 // MARK: - clearLocal
 
 async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
-  const { store, fileStore } = state
-
   await state.pendingWrite
+  const pending = new Set([...paths, ...state.downloads.values()])
 
-  for (const path of paths) {
-    // store.reset() has already wiped every attachment row by the time this runs, but a fresh fromFile() racing the reset can re-import the SAME content-addressed path into a brand-new live row before we get here; same shared-bytes rule as vacuum, no ref of our own to exclude.
-    const shared = (await store.countLiveAttachmentsAtLocalPath(path)) > 0
+  for (const { localPath } of state.downloads.keys()) {
+    if (localPath !== null) pending.add(localPath)
+  }
+  const results = await Promise.allSettled(state.deletions)
 
-    if (shared) {
-      continue
-    }
+  for (const path of state.failedDeletions) pending.add(path)
+  const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason as unknown)
+
+  for (const path of pending) {
     try {
-      await fileStore.delete(path)
-    } catch {
-      // best-effort during reset.
+      await releasePath(state, path)
+    } catch (error) {
+      failures.push(error)
     }
   }
+  if (failures.length > 0) throw failures[0]
+}
+
+/** A remove can have detached its row before a reset collects the remaining paths. */
+function trackDeletion(state: TQueueState, pending: Promise<void>): Promise<void> {
+  state.deletions.add(pending)
+
+  return pending.finally(() => { state.deletions.delete(pending) })
+}
+
+/** A failed file check must not change the outcome of an already committed download. */
+async function releaseDetached(state: TQueueState, path: string): Promise<void> {
+  try {
+    await releasePath(state, path)
+  } catch (error) {
+    state.logger.error('attachment cleanup deferred', { code: failureCode(error) })
+  }
+}
+
+function releasePath(state: TQueueState, path: string): Promise<void> {
+  // One replica cannot establish ownership of a legacy file shared across the origin or app.
+  if (state.fileScope && /^(?:content|downloads)\/[a-f0-9]{64}$/.test(path)) return Promise.resolve()
+
+  const removeFile = async (store: IAttachmentStore): Promise<void> => {
+    if ((await store.countLiveAttachmentsAtLocalPath(path)) > 0) return
+
+    try {
+      await state.fileStore.delete(path)
+    } catch (error) {
+      if (await state.fileStore.exists(path)) throw error
+    }
+  }
+  const pending = withPathAccess(path, 'exclusive', () => path.startsWith('downloads/')
+    ? removeFile(state.store)
+    : state.runLocal(
+        ({ store }) => removeFile(store),
+        (start) => withPathAccess(importLock(state), 'exclusive', start),
+      ))
+
+  return trackDeletion(state, pending.then(
+    () => { state.failedDeletions.delete(path) },
+    (error: unknown) => {
+      state.failedDeletions.add(path)
+
+      throw error
+    },
+  ))
+}
+
+type TAccess = 'shared' | 'exclusive'
+type TPathLocks = {
+  request<T>(name: string, options: { mode: TAccess }, run: () => Promise<T>): Promise<T>
+}
+
+type TLocalAccess = { publishers: Set<Promise<unknown>>; deletion?: Promise<unknown> }
+const localAccess = new Map<string, TLocalAccess>()
+
+/** Two tabs can publish the same digest before either row has a path. Deletion must wait for both publishers and recheck the store. */
+function withPathAccess<T>(path: string, mode: TAccess, run: () => Promise<T>): Promise<T> {
+  const locks = (globalThis as { navigator?: { locks?: TPathLocks } }).navigator?.locks
+
+  if (locks?.request) return locks.request('kizunasync:attachment:' + path, { mode }, run)
+
+  const access: TLocalAccess = localAccess.get(path) ?? { publishers: new Set() }
+
+  localAccess.set(path, access)
+  const prior = mode === 'exclusive' ? [access.deletion, ...access.publishers] : [access.deletion]
+  const action = Promise.allSettled(prior).then(run)
+
+  if (mode === 'exclusive') access.deletion = action
+  else access.publishers.add(action)
+
+  return action.finally(() => {
+    access.publishers.delete(action)
+
+    if (access.deletion === action) delete access.deletion
+
+    if (!access.deletion && !access.publishers.size) localAccess.delete(path)
+  })
 }

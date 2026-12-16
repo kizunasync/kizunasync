@@ -1,8 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, noopLogger, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
+import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 import { sessionTimeoutError } from './session-errors'
-import { SINGLE_SHOT_MAX_BYTES, storageErrorStatus, storageResponseStatus, tusEndpointFromSupabaseUrl, tusUpload, type TTusUploadResult } from './tus-client'
+import { SINGLE_SHOT_MAX_BYTES, tusEndpointFromSupabaseUrl, tusUpload, type TTusUploadResult } from './tus-client'
 
 // MARK: - Supabase transfer adapter
 
@@ -181,7 +181,7 @@ export function createSupabaseTransfer(options: {
   return {
     createUpload: (localPath, target, uploadOptions) => startUpload(context, { localPath, target, uploadOptions }),
     download: createSignedUrlDownload({
-      client: withMeantStatuses(client),
+      client,
       fileStore,
       logger,
       controlTimeoutMs,
@@ -247,6 +247,10 @@ async function startUpload(context: ITransferContext, request: TUploadRequest): 
   const buffer = await context.fileStore.read(localPath)
   const bytes = new Uint8Array(buffer)
 
+  // The file can change after the queue checks it. Verify the same buffer both upload modes send.
+  if (sha256Hex(bytes) !== request.uploadOptions.sha256) {
+    throw new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'upload bytes changed')
+  }
   context.logger.debug('upload bytes', { bytes: bytes.byteLength, path: target.path })
 
   const abort: IUploadAbort = { aborted: false, controller: new AbortController() }
@@ -445,32 +449,15 @@ function createProgressFeed(): IProgressFeed {
 
 // MARK: - Download
 
-/** The download's byte fetch: a plain fetch whose body goes through {@link blobToArrayBuffer}, which also works on React Native. A refusal reports the status Storage means. */
+/** Expo supplies its own reader because React Native cannot always build a Blob. */
 async function fetchBlobBytes(url: string, signal: AbortSignal): ReturnType<ICreateSignedUrlDownloadOptions['fetchBytes']> {
   const response = await fetch(url, { signal })
-  const status = response.ok ? response.status : storageResponseStatus(response.status, await response.text().catch(() => ''))
 
   return {
     ok: response.ok,
-    status,
+    status: response.status,
+    text: async () => response.text(),
     arrayBuffer: async () => blobToArrayBuffer(await response.blob()),
-  }
-}
-
-/** The client the signed-URL download signs through, whose sign refusals report the status Storage means. */
-function withMeantStatuses(client: SupabaseClient): ICreateSignedUrlDownloadOptions['client'] {
-  return {
-    storage: {
-      from: (bucket) => ({
-        createSignedUrl: async (path, expiresIn) => {
-          const signed = await client.storage.from(bucket).createSignedUrl(path, expiresIn)
-
-          return signed.error === null
-            ? signed
-            : { data: null, error: { message: signed.error.message, status: storageErrorStatus(signed.error) } }
-        },
-      }),
-    },
   }
 }
 

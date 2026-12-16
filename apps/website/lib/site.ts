@@ -9,6 +9,7 @@ export const SITE_FULL_NAME = 'Kizuna Sync'
  */
 export const SITE_URL = process.env.NEXT_PUBLIC_WEBSITE_SITE_URL ?? 'https://kizunasync.com'
 export const DEMO_URL = 'https://demo.kizunasync.com'
+export const KIZUNA_SEARCH_URL = 'https://search.kizunasync.com/'
 export const GITHUB_URL = 'https://github.com/kizunasync/kizunasync'
 export const TAGLINE = 'Offline-first sync for Supabase'
 export const DESCRIPTION =

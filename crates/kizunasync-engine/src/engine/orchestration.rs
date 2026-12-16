@@ -1,7 +1,6 @@
 //! Orchestration: `sync` and its push/pull halves, the dead-letter budget, and
 //! dead-lettering the slice that owns a permanent failure.
 
-use super::push::select_push_entries;
 use super::{DeadLetterBudget, SyncEngine};
 use crate::config::EngineEvent;
 use crate::error::EngineError;
@@ -9,7 +8,7 @@ use crate::error::EngineError;
 // the budget drops a write (parity with `sync-engine.ts`); the catalog owns it.
 use crate::error_catalog::PERMANENT_TRANSPORT;
 use crate::{AttachmentBytes, FsAttachmentBytes};
-use kizunasync_store::{DeadLetterRecord, OutboxEntry};
+use kizunasync_store::{AttachmentEntry, DeadLetterRecord, OutboxEntry};
 use std::sync::{Arc, PoisonError};
 
 /// Consecutive PERMANENT push failures charged to the same head (a lone
@@ -38,6 +37,11 @@ const MAX_PUSH_ROUNDS: u32 = MAX_PULL_PAGES;
 /// How many pending attachment rows one `sync()` drives. Matches a small
 /// in-process batch, not the whole table: a later tick continues.
 const ATTACHMENT_DRIVE_LIMIT: usize = 32;
+
+pub(super) struct UploadCursor {
+    after: (String, String),
+    through: (String, String),
+}
 
 /// Whether a permanent failure of the slice that was SENT names its write. A
 /// lone unbatched write does, and an atomic batch is one request, so the whole
@@ -132,7 +136,7 @@ impl SyncEngine {
     /// bucket or token change, and a journal read answer between the awaits of
     /// a `sync()` in flight. The calls that pull or push (`sync`,
     /// [`Self::sync_push`], [`Self::sync_pull`], [`Self::push_once`],
-    /// [`Self::pull_once`]), [`Self::resolve_download`],
+    /// [`Self::pull_once`]), remote fetches in [`Self::resolve_download`],
     /// [`Self::vacuum_attachments`], [`Self::reset`] and
     /// [`Self::seed_checkpoint`] run one at a time: each waits, in arrival
     /// order, until the one before it returned. So two `sync()` calls never
@@ -166,12 +170,57 @@ impl SyncEngine {
                 .attachment_bytes
                 .clone()
                 .unwrap_or_else(|| Arc::new(FsAttachmentBytes));
-            self.drive_attachment_queue(bytes, ATTACHMENT_DRIVE_LIMIT)
-                .await?;
+            self.drive_uploads(bytes, ATTACHMENT_DRIVE_LIMIT).await?;
         }
 
         let pulled = self.pull_sequence().await;
         pushed.and(pulled)
+    }
+
+    /// One lookahead row distinguishes a full page from the end of this pass.
+    pub(crate) fn upload_page(&self, limit: usize) -> Result<Vec<AttachmentEntry>, EngineError> {
+        let mut cursor = self
+            .upload_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = limit.saturating_add(1);
+        let pending = self.store.pending_attachments_after(
+            "upload",
+            count,
+            cursor.as_ref().map(|window| &window.after),
+        )?;
+        if pending.is_empty() && cursor.is_some() {
+            *cursor = None;
+            return Ok(self.store.list_pending_attachments("upload", count)?);
+        }
+        Ok(pending)
+    }
+
+    /// Skip a stalled prefix on the next wake, without advancing if the drive was cancelled.
+    pub(crate) fn finish_upload_page(
+        &self,
+        page: &[AttachmentEntry],
+        limit: usize,
+        completed: usize,
+    ) -> Result<(), EngineError> {
+        let mut cursor = self
+            .upload_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if limit == 0 || page.len() <= limit || (completed == limit && cursor.is_none()) {
+            *cursor = None;
+            return Ok(());
+        }
+        let last = &page[limit - 1];
+        let after = (last.created_at.clone(), last.reference.clone());
+        let through = match cursor.take() {
+            Some(window) => Some(window.through),
+            None => self.store.last_pending_attachment_key("upload")?,
+        };
+        *cursor = through
+            .filter(|end| *end > after)
+            .map(|through| UploadCursor { after, through });
+        Ok(())
     }
 
     /// The push half of [`Self::sync`], callable on its own so an embedder that
@@ -260,16 +309,15 @@ impl SyncEngine {
     /// time the slice is one write, which owns its failure.
     async fn push_with_budget(&self) -> Result<(), EngineError> {
         loop {
-            let outbox = self.push_candidates()?;
-            let Some(head) = outbox.first() else {
+            let (run, atomic) = self.push_candidates()?;
+            let Some(head) = run.first() else {
                 self.with_budget(|budget| *budget = DeadLetterBudget::default());
                 return Ok(());
             };
             let head_seq = head.seq;
-            let (run, atomic) = select_push_entries(&outbox);
             let sent = self.with_budget(|budget| {
                 budget.follow(head_seq);
-                budget.limit(run, atomic)
+                budget.limit(&run, atomic)
             });
 
             let error = match self.push_entries(sent, atomic).await {
@@ -443,5 +491,54 @@ mod tests {
             engine.page_cursor().unwrap().as_deref(),
             Some(MAX_PULL_PAGES.to_string().as_str())
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{BATCH_TOO_LARGE, DeadLetterBudget, EngineError};
+
+    #[kani::proof]
+    fn budget_follows_only_the_current_head() {
+        let previous: Option<i64> = kani::any();
+        let next: i64 = kani::any();
+        let failures: u32 = kani::any();
+        let isolated: bool = kani::any();
+        let cap: Option<usize> = kani::any();
+        let mut budget = DeadLetterBudget {
+            consecutive_failures: failures,
+            head_seq: previous,
+            isolate_head: isolated,
+            slice_cap: cap,
+        };
+        budget.follow(next);
+        assert_eq!(budget.head_seq, Some(next));
+        assert_eq!(budget.slice_cap, cap);
+        if previous == Some(next) {
+            assert_eq!(budget.consecutive_failures, failures);
+            assert_eq!(budget.isolate_head, isolated);
+        } else {
+            assert_eq!(budget.consecutive_failures, 0);
+            assert!(!budget.isolate_head);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn budget_narrows_rejected_runs() {
+        let sent: usize = kani::any();
+        kani::assume(sent > 1);
+        let too_large: bool = kani::any();
+        let error = EngineError::permanent_remote(String::new())
+            .with_code(too_large.then(|| BATCH_TOO_LARGE.to_owned()));
+        let mut budget = DeadLetterBudget::default();
+        budget.narrow(sent, &error);
+        let remaining = if budget.isolate_head {
+            1
+        } else {
+            budget.slice_cap.unwrap_or(sent)
+        };
+        assert!(remaining > 0 && remaining < sent);
+        assert_eq!(budget.isolate_head, !too_large);
     }
 }

@@ -719,8 +719,10 @@ template <> struct Bridging<RustBuffer> {
     // View-handoff: hand JS a `Uint8Array` view aliasing the Rust-owned bytes
     // (no boundary copy). The single mandatory copy now happens inside
     // `converter.lift(view)` (string decode, byte-array `set`, field-by-field
-    // record reads). The codegen-emitted try/finally calls `rustbuffer_free`
-    // on the view after `lift` returns, releasing the Rust allocation.
+    // record reads). Whoever calls `toJs` owns the free: for a return value,
+    // the codegen-emitted try/finally calls `rustbuffer_free` on the view
+    // after `lift` returns; for a callback argument, `CallbackFunction.cpp`
+    // frees the buffer when the callback's body exits.
     //
     // Capacity hint: Rust may return a buffer where `capacity > len`. The
     // view's `byteLength` is `len` (so converters that decode the whole view
@@ -731,7 +733,7 @@ template <> struct Bridging<RustBuffer> {
     // `rustbufferAlloc(n)` where `byteLength == capacity` already.
     //
     // CMutableBuffer is non-owning here: its destructor leaves `buf.data`
-    // alone. Only the codegen-emitted `rustbuffer_free` path frees it.
+    // alone. Only those two owners free it.
     auto payload = std::make_shared<uniffi_jsi::CMutableBuffer>(
         buf.data, static_cast<size_t>(buf.len));
     auto view = uniffi_jsi::arraybufferToUint8Array(
@@ -936,8 +938,8 @@ namespace uniffi::kizunasync_ffi::cb::rustfuturecontinuationcallback {
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return;
         }
 
@@ -1055,8 +1057,8 @@ namespace uniffi::kizunasync_ffi::cb::foreignfuturedroppedcallback {
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return;
         }
 
@@ -1172,8 +1174,8 @@ namespace uniffi::kizunasync_ffi::st::vtablecallbackinterfaceattachmentlistener:
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return;
         }
 
@@ -1287,8 +1289,8 @@ namespace uniffi::kizunasync_ffi::st::vtablecallbackinterfaceeventobserver::vtab
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return;
         }
 
@@ -2329,8 +2331,8 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceclone::vtablecallbackinte
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return 0;
         }
         uint64_t uniffi_result = 0;
@@ -2417,6 +2419,10 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceattachmentlistenermethod0
             ,uint64_t rs_uniffiHandle
             ,RustBuffer rs_status
             ,void * rs_uniffiOutReturn, RustCallStatus* uniffi_call_status) {
+        struct Free_rs_status {
+            RustBuffer buf;
+            ~Free_rs_status() { uniffi::kizunasync_ffi::Bridging<RustBuffer>::rustbuffer_free(buf); }
+        } free_rs_status { rs_status };
 
         // Convert the arguments from Rust, into jsi::Values.
         // We'll use the Bridging class to do this…
@@ -2457,8 +2463,9 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceattachmentlistenermethod0
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
+            uniffi::kizunasync_ffi::Bridging<RustBuffer>::rustbuffer_free(rs_status);
             return;
         }
 
@@ -2622,8 +2629,8 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceclone::vtablecallbackinte
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
             return 0;
         }
         uint64_t uniffi_result = 0;
@@ -2710,6 +2717,10 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceeventobservermethod0::vta
             ,uint64_t rs_uniffiHandle
             ,RustBuffer rs_event
             ,void * rs_uniffiOutReturn, RustCallStatus* uniffi_call_status) {
+        struct Free_rs_event {
+            RustBuffer buf;
+            ~Free_rs_event() { uniffi::kizunasync_ffi::Bridging<RustBuffer>::rustbuffer_free(buf); }
+        } free_rs_event { rs_event };
 
         // Convert the arguments from Rust, into jsi::Values.
         // We'll use the Bridging class to do this…
@@ -2750,8 +2761,9 @@ namespace uniffi::kizunasync_ffi::cb::callbackinterfaceeventobservermethod0::vta
         //
         // If rsLamda is null, then there is no runtime to call into.
         if (rsLambda == nullptr) {
-            // This only occurs when destructors are calling into Rust free/drop,
-            // which causes the JS callback to be dropped.
+            // Rust can still call after the runtime is gone: a destructor dropping
+            // the JS callback, or a Rust thread calling one of its methods.
+            uniffi::kizunasync_ffi::Bridging<RustBuffer>::rustbuffer_free(rs_event);
             return;
         }
 

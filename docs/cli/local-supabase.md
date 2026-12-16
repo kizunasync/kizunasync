@@ -12,7 +12,7 @@ Start the repository's local Supabase stack, apply its migrations, inspect the r
 
 ## Before you begin
 
-- [Install Bun](https://bun.sh/docs/installation) `1.4.2`, the version the repository pins through its `packageManager` field. When another version is already on your `PATH`, that page's [older-version instructions](https://bun.sh/docs/installation#installing-older-versions) install `bun-v1.4.2`. Then run `bun install` from the repository root.
+- [Install Bun](https://bun.sh/docs/installation) `1.4.5`, the version the repository pins through its `packageManager` field. When another version is already on your `PATH`, that page's [older-version instructions](https://bun.sh/docs/installation#installing-older-versions) install `bun-v1.4.5`. Then run `bun install` from the repository root.
 - [Install Docker](https://docs.docker.com/get-started/get-docker/) or another Docker-compatible daemon the Supabase CLI supports. Without one, the stack runs on its [native runtime](https://supabase.com/docs/guides/local-development/docker-and-native-runtimes) on Linux (amd64 and arm64) and on macOS 14 or later on Apple silicon.
 - The prerequisites in [Troubleshooting](../operations/troubleshooting.md#before-you-begin), which lists what has to be running before a local service answers at all.
 

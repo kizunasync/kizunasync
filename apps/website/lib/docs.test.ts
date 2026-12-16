@@ -304,10 +304,29 @@ describe('public documentation registry', () => {
     }
   })
 
-  test('expo guide documents UniFFI and the React Native module', () => {
+  test('the upgrade guide is available from the agent index and Expo guides use the current engine', () => {
+    const index = readFileSync(join(REPO_ROOT, 'apps/website/app/llms.txt/route.ts'), 'utf8')
+
+    assert.match(index, /\/docs\/turso-migration/)
+
+    for (const file of [
+      'docs/getting-started/how-kizuna-works.md',
+      'docs/resources/faq.md',
+      'docs/reference/javascript/create-web-worker-driver.md',
+      'docs/reference/expo/rust-engine.md',
+      'packages/web/README.md',
+    ]) {
+      const source = readFileSync(join(REPO_ROOT, file), 'utf8')
+
+      assert.match(source, /Turso/, file)
+      assert.doesNotMatch(source, /(?:over expo-sqlite|`expo-sqlite` driver)/i, file)
+    }
+  })
+
+  test('expo guide documents UniFFI and Expo Modules API 2.0', () => {
     const source = readFileSync(join(REPO_ROOT, 'docs/getting-started/expo.md'), 'utf8')
 
-    assert.match(source, /React Native module inside `kizunasync`/)
+    assert.match(source, /Expo Modules API 2.0 host inside `kizunasync`/)
     assert.match(source, /UniFFI/)
   })
 
@@ -332,6 +351,7 @@ describe('public documentation links', () => {
         })),
       ),
       { file: 'README.md', renderedInSite: false },
+      { file: 'packages/kizunasync/README.md', renderedInSite: false },
     ]
 
     for (const sourceDoc of linkSources) {
@@ -348,8 +368,10 @@ describe('public documentation links', () => {
           )
           continue
         }
-        if (link.href.startsWith('/docs/')) {
-          const route = link.href.split(/[?#]/, 1)[0] ?? ''
+        const publicPath = link.href.replace(/^https:\/\/kizunasync\.com\//, '/')
+
+        if (publicPath.startsWith('/docs/')) {
+          const route = publicPath.split(/[?#]/, 1)[0] ?? ''
           const slugPath = route.slice('/docs/'.length)
           const referenceMatch = /^reference\/([a-z]+)\/([a-z0-9-]+)$/.exec(slugPath)
 
@@ -919,6 +941,8 @@ describe('repository Markdown links', () => {
       .trim()
       .split('\n')
       .filter((file) => file.length > 0 && existsSync(join(REPO_ROOT, file)))
+      // Upstream docs link outside the published crate; our vendor/README stays checked.
+      .filter((file) => !file.startsWith('vendor/turso-core/'))
     const anchorCache = new Map<string, Set<string>>()
     const anchorsFor = (path: string): Set<string> => {
       const cached = anchorCache.get(path)
@@ -1104,11 +1128,15 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     }
   })
 
-  test('rust-ci clippy flags match turbo.json kizunasync-cargo#lint', () => {
-    const turbo = JSON.parse(readFileSync(join(REPO_ROOT, 'turbo.json'), 'utf8')) as {
-      tasks: Record<string, { command?: string[] }>
+  test('rust-ci clippy flags match the Cargo task adapter', () => {
+    const adapter = JSON.parse(readFileSync(join(REPO_ROOT, 'tools/cargo/package.json'), 'utf8')) as {
+      scripts: { lint: string }
     }
-    const command = turbo.tasks['kizunasync-cargo#lint']?.command ?? []
+    const command = adapter.scripts.lint.split(' ').filter((token) =>
+      token !== '--manifest-path' && token !== '../../Cargo.toml',
+    )
+
+    assert.ok(command.length > 0, 'the adapter must declare its Clippy command')
     const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/rust-ci.yml'), 'utf8')
     const step = workflow.split('- name: cargo clippy')[1]?.split('- name:')[0] ?? ''
 
@@ -1127,12 +1155,13 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
 
     assert.ok(page.includes(`\`${pkg.packageManager}\``), 'packageManager')
     assert.ok(page.includes(`\`${pkg.engines.bun}\``), 'engines.bun')
-    assert.ok(page.includes('`1.4.2`') && bunExact === '1.4.2', 'workflow bun')
+    assert.ok(page.includes(`| Bun, workflows | \`${bunExact}\` |`), 'workflow bun')
 
-    for (const file of ['ci.yml', 'rust-ci.yml', 'release-npm.yml', 'deploy-demo.yml', 'deploy-website.yml']) {
+    for (const file of ['ci.yml', 'rust-ci.yml', 'release-npm.yml', 'release-swift.yml', 'release-kotlin.yml', 'deploy-demo.yml', 'deploy-website.yml']) {
       const text = readFileSync(join(REPO_ROOT, '.github/workflows', file), 'utf8')
+      const versions = [...text.matchAll(/^\s*BUN_VERSION:\s*([^\s#]+)/gm)].map((match) => match[1])
 
-      assert.match(text, new RegExp(`BUN_VERSION:\\s*${bunExact}`), file)
+      assert.deepEqual([...new Set(versions)], [bunExact], file)
     }
     const cargo = readFileSync(join(REPO_ROOT, 'Cargo.toml'), 'utf8')
     const msrv = cargo.match(/rust-version\s*=\s*"([^"]+)"/)?.[1]

@@ -6,7 +6,7 @@
 //!
 //! # Concurrency
 //!
-//! [`LocalStore`] is `Send` and not `Sync` (it owns a `rusqlite::Connection`),
+//! [`LocalStore`] is `Send` and not `Sync` (it owns a `kizunasync_db::Connection`),
 //! so one store serves one thread at a time.
 
 #![forbid(unsafe_code)]
@@ -36,9 +36,9 @@ pub use schema::{CLIENT_ID_KEY, ORIGIN_HLC_KEY};
 pub use store::{LocalStore, PUSHED_IDS_KEPT};
 pub use transforms::{TransformError, apply_transforms};
 pub use types::{
-    AttachmentEntry, AttachmentFailure, AttachmentState, DEAD_LETTER_KIND, DeadLetterEntry,
-    DeadLetterRecord, LocalMutation, LocalRow, NewOverwrite, OutboxEntry, OverwriteRecord,
-    RejectionKind, RejectionRecord, op_as_str,
+    AttachmentEntry, AttachmentFailure, AttachmentGuard, AttachmentState, DEAD_LETTER_KIND,
+    DeadLetterEntry, DeadLetterRecord, LocalMutation, LocalRow, NewOverwrite, OutboxEntry,
+    OverwriteRecord, RejectionKind, RejectionRecord, op_as_str,
 };
 
 /// Which `SQLite` VFS backs a [`LocalStore`] connection.

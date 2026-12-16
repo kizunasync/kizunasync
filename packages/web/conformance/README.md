@@ -12,7 +12,7 @@ The wasm engine, proven in a real browser. `run-corpus.html` builds the `@kizuna
 | `multi-tab.spec.ts` | Follower tab calls answered by the leader; promotion with its own worker when the leader closes |
 | `fallback.spec.ts` | Both no-OPFS shapes (method absent, private-mode `SecurityError`) reach `relaxed-idb` at relaxed durability; an OPFS that exists and fails with any other error fails the open with `STORE_UNAVAILABLE` and creates no IndexedDB store |
 | `durability.spec.ts` | Default path is `opfs-sahpool` at full durability; a row written before close is read back after reopen |
-| `two-databases.spec.ts` | Two databases in one page each get the OPFS pool and keep only their own rows |
+| `two-databases.spec.ts` | Two databases on one page use separate OPFS files and keep only their own rows |
 | `busy.spec.ts` | A second worker on a held store retries and then fails loud, rather than falling back to IndexedDB silently |
 
 `demo.spec.ts` is the eighth file here and belongs to the demo project; see below.
@@ -49,7 +49,7 @@ bunx playwright test --project=conformance --output=/tmp/pw-loop/$i --reporter=l
 
 `?opfs=absent`, `?opfs=off` and `?opfs=failing` wrap `globalThis.Worker` so the spawned worker is a blob module that takes OPFS away, or makes it fail, before importing the real entry. Playwright's `page.addInitScript` never reaches a dedicated worker's global, and the worker URL is built inside `worker-driver.ts`. The wrapper buffers messages across its dynamic import so the driver's `open` is not lost. None of this exists in shipped code. `refuse-opfs.ts` carries the three shapes and why the first two are not one.
 
-Corpus cases run on the private in-memory store, with a distinct driver name each so no two share a lock or channel. That is a speed choice: the sahpool takes one pool directory per database name, so a page may hold several OPFS databases at once (`two-databases.spec.ts`). Store obligations sit where they can be asserted precisely in `durability.spec.ts`; the demo's reload spec covers survival across a real page load in the `db-tests` lane.
+Corpus cases use private in-memory stores and distinct names so they share neither locks nor channels. The `two-databases.spec.ts` test checks isolation between OPFS databases, and `durability.spec.ts` checks persistence after reopening a store. The demo reload test verifies that data survives a page load in the `db-tests` job.
 
 Everything that closes an engine awaits the driver's teardown through `whenClosed()`, which settles once the worker is terminated. That lets reopen happen in the same page without racing the outgoing worker for the store it still holds.
 

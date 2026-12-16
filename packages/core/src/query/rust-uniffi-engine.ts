@@ -9,14 +9,14 @@
  * queue. A present root would attach `TusTransfer` and double-drive bytes.
  */
 
-import { isJsonObject, parseEngineJson, readEngineJson } from './engine-envelope'
+import { asEngineErrorCode, isJsonObject, parseEngineJson, parseFailureEnvelope, readEngineJson } from './engine-envelope'
 import { createRustEngine, type IRustEngineOptions } from './rust-engine'
 import type { IEngineTransport, TEngineTransportFactory } from '../ports/engine-transport'
 import type { IAppClientEngine } from './select-engine'
 import { EEngineErrorCode, EEngineEventType, TEngineError, type TEngineDeps } from '../wire/types'
 
 /**
- * One engine event as the Turbo Module delivers it, mirroring the generated
+ * One engine event as the native host delivers it, mirroring the generated
  * `FfiEngineEvent` union: `tag` names the variant and `inner` carries its
  * fields. Declared here because `@kizunasync/core` imports no adapter, so the shape
  * the bridge hands over is written down on both sides of it.
@@ -63,8 +63,8 @@ export type TUniffiEventObserver = {
 }
 
 /**
- * The Turbo Module handle `@kizunasync/rn-uniffi` loads, and the whole contract a
- * host injecting one through `TEngineDeps.uniffiHandle` takes on: the app client
+ * The Expo host, React Native Turbo Module and hosts injecting a handle
+ * through `TEngineDeps.uniffiHandle` share this contract. The app client
  * runs every engine call through `callAsync`, subscribes to every engine event
  * through it, and releases the engine's store and runtime through it.
  * `isUniffiHandle` requires the same six members.
@@ -173,14 +173,37 @@ export function toCreateJson({ configJson, databasePath, http }: ICreateJsonOpti
   })
 }
 
-/** A UniFFI `KizunaSyncFfiError.Engine` names only its variant in `message`; its catalog code and detail sit on `inner`, so they become the engine error every other host throws. */
-function toEngineError(cause: unknown): unknown {
-  const inner = (cause as { inner?: { code?: unknown; msg?: unknown } } | null)?.inner
+function expoRejection(failure: unknown): TEngineError | null {
+  if (!isJsonObject(failure) || typeof failure.code !== 'string') return null
+  const code = asEngineErrorCode(failure.code)
 
-  if (typeof inner?.code !== 'string') {
-    return cause
+  if (code === null) return null
+  const detail = typeof failure.message === 'string' && failure.message.length > 0 ? failure.message : code
+
+  return new TEngineError(code, detail)
+}
+
+/** UniFFI stores the catalog error in inner. Expo exposes it directly or as a wrapped cause. */
+function toEngineError(cause: unknown): unknown {
+  if (cause instanceof TEngineError) return cause
+
+  if (isJsonObject(cause)) {
+    const inner = cause.inner
+
+    if (isJsonObject(inner) && typeof inner.code === 'string') {
+      return new TEngineError(inner.code as TEngineError['code'], typeof inner.msg === 'string' ? inner.msg : inner.code)
+    }
+    const expo = expoRejection(cause.cause) ?? expoRejection(cause)
+
+    if (expo !== null) return expo
   }
-  return new TEngineError(inner.code as TEngineError['code'], typeof inner.msg === 'string' ? inner.msg : inner.code)
+  return envelopeRejection(cause)
+}
+
+function envelopeRejection(cause: unknown): unknown {
+  const text = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : null
+
+  return text?.startsWith('{') === true ? parseFailureEnvelope(text) ?? cause : cause
 }
 
 function rethrowAsEngineError<T>(run: () => T): T {
