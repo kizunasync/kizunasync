@@ -385,6 +385,8 @@ type TQueueState = {
   storageGeneration: (() => TStorageGeneration) | null
   initialUploads: () => Set<string> | null
   resolutions: Map<string, TPendingResolution>
+  publishers: Map<string, number>
+  deletions: Map<string, Promise<void>>
 
   /**
    * The upload handles a drive currently holds, keyed by reference. `cancel`
@@ -419,6 +421,8 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     storageGeneration: deps.storageGeneration ?? null,
     initialUploads: deps.initialUploads ?? (() => null),
     resolutions: new Map(),
+    publishers: new Map(),
+    deletions: new Map(),
     inFlightUploads: new Map(),
     cancelling: new Set(),
     // Crash recovery: a process that died mid-transfer leaves a row `in_flight = 1` forever invisible to the candidate SELECT. Fired once, synchronously, at construction, before the queue takes its first call. Opens `pendingWrite`, the chain that orders store writes this queue issues without awaiting them ahead of later calls. The NAPI bridge sends every call from its own tokio task, so arrival order at the engine is the scheduler's, not the caller's. Every entry point awaits the chain before its first store call. A failed write is logged and never propagates: the contract both document.
@@ -952,10 +956,18 @@ async function fetchDownload(
   }
   const sandboxPath = `downloads/${expectedSha}`
 
-  if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+  const { publishers, deletions } = state
+
+  publishers.set(sandboxPath, (publishers.get(sandboxPath) ?? 0) + 1)
   let published = false
 
   try {
+    const deleting = deletions.get(sandboxPath)
+
+    if (deleting) await deleting
+
+    if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
+
     await state.transfer.download({ bucket: entry.bucket, path: entry.ref }, sandboxPath, { sha256: expectedSha })
     const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
 
@@ -966,8 +978,14 @@ async function fetchDownload(
 
     return path
   } finally {
-    // An abandoned download has no local_path for a later reset to discover.
-    if (!published) await clearLocal(state, [sandboxPath])
+    const remaining = (publishers.get(sandboxPath) ?? 1) - 1
+
+    if (remaining > 0) publishers.set(sandboxPath, remaining)
+    else {
+      publishers.delete(sandboxPath)
+
+      if (!published) await releasePath(state, sandboxPath)
+    }
   }
 }
 
@@ -1217,20 +1235,7 @@ async function evictLocally(state: TQueueState, entry: TAttachmentEntry): Promis
 
 /** Deletes the sandbox bytes a row the vacuum owns cached, unless a live row still shares them. */
 async function releaseOrphanBytes(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  if (entry.localPath === null) {
-    return
-  }
-  // Content addressing means another LIVE row can share this exact sandbox path (identical bytes), never delete bytes it still needs.
-  const shared =
-    (await state.store.countLiveAttachmentsAtLocalPath(entry.localPath, entry.ref)) > 0
-
-  if (!shared) {
-    try {
-      await state.fileStore.delete(entry.localPath)
-    } catch {
-      // best-effort: a missing sandbox file is fine.
-    }
-  }
+  if (entry.localPath !== null) await releasePath(state, entry.localPath, entry.ref)
 }
 
 // MARK: - The app's own controls
@@ -1260,47 +1265,47 @@ async function cancel(state: TQueueState, ref: string): Promise<void> {
 }
 
 async function remove(state: TQueueState, ref: string): Promise<void> {
-  const { store, fileStore } = state
-
   await state.pendingWrite
-  const localPath = await store.removeAttachment(ref)
+  const localPath = await state.store.removeAttachment(ref)
 
   state.initialUploads()?.delete(ref)
 
-  if (localPath === null) {
-    notify(state, ref)
-
-    return
-  }
-  // Same shared-bytes rule as vacuum: content addressing means another live row can cache these exact bytes, and the row that asked to be forgotten is already gone, so there is no ref of its own to exclude.
-  if ((await store.countLiveAttachmentsAtLocalPath(localPath)) === 0) {
-    try {
-      await fileStore.delete(localPath)
-    } catch {
-      // best-effort: a missing sandbox file is fine.
-    }
-  }
+  if (localPath !== null) await releasePath(state, localPath)
   notify(state, ref)
 }
 
 // MARK: - clearLocal
 
 async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
-  const { store, fileStore } = state
-
   await state.pendingWrite
 
-  for (const path of paths) {
-    // A different attachment may already own these content-addressed bytes.
-    const shared = (await store.countLiveAttachmentsAtLocalPath(path)) > 0
+  for (const path of paths) await releasePath(state, path)
+}
 
-    if (shared) {
-      continue
-    }
+/** References can share a digest before either has persisted its local path. A later publisher waits for deletion to finish. */
+async function releasePath(state: TQueueState, path: string, excludingRef?: string): Promise<void> {
+  const { deletions, publishers, store, fileStore } = state
+
+  if (publishers.has(path)) return
+  const prior = deletions.get(path)
+  const cleanup = async (): Promise<void> => {
+    if (prior) await prior
+
+    if ((await store.countLiveAttachmentsAtLocalPath(path, excludingRef)) > 0) return
+
     try {
       await fileStore.delete(path)
     } catch {
       // An already missing file needs no further cleanup.
     }
+  }
+  const pending = cleanup()
+
+  deletions.set(path, pending)
+
+  try {
+    await pending
+  } finally {
+    if (deletions.get(path) === pending) deletions.delete(path)
   }
 }

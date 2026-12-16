@@ -1891,6 +1891,45 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(await store.getAttachment(ref)).toMatchObject({ attempts: 0, state: EAttachmentState.synced })
   })
 
+  test('a failed download cannot erase another publisher of the same digest', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { queue } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/up-9.png'
+    const other = 'owner-2/p9/other.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const path = 'downloads/' + sha
+
+    await seedQueuedDownload(store, transfer, other)
+    const verified = deferred()
+    const release = deferred()
+    const hash = fs.sha256.bind(fs)
+    const original = transfer.download.bind(transfer)
+
+    fs.sha256 = async (location) => {
+      const result = await hash(location)
+
+      verified.resolve()
+      await release.promise
+
+      return result
+    }
+    transfer.download = async (target, location, options) => {
+      if (target.path === other) throw new Error('signing rejected')
+
+      return original(target, location, options)
+    }
+    const first = queue.resolveDownload(ref)
+
+    await verified.promise
+    expect(await queue.resolveDownload(other)).toBeNull()
+    release.resolve()
+    expect(await first).toBe('mem://' + path)
+    expect(files.has(path)).toBe(true)
+    expect((await queue.getStatus(ref))?.localUri).toBe('mem://' + path)
+  })
+
   test('discarding a signed-out download preserves bytes shared with another row', async () => {
     const store = freshStore()
     const { fs, files } = makeFileStore({})

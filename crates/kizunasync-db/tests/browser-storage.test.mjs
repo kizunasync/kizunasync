@@ -239,6 +239,8 @@ function createOpfs() {
         return fileHandle(child, `${path}/${name}`)
       },
       async removeEntry(name) {
+        if (hooks.failRemove === name) throw new Error("removal denied")
+
         if (!node.children.has(name)) throw notFound()
 
         node.children.delete(name)
@@ -2431,6 +2433,27 @@ test('a recorded OPFS publication prevents replay from stale initialization file
     env.opfs.ops.length = 0
     await expectRefusal(env, 'no committed database', 1)
     expect(same(env.opfs.read(turso(env, 'database')), closed)).toBe(true)
+    expect(mutations(env)).toEqual([])
+  })
+})
+
+test('a failed initialization cleanup cannot replay over edits after losing placement', async () => {
+  await withStorage(true, async (env, open) => {
+    const id = await open()
+
+    env.opfs.hooks.failRemove = 'initializing-v1'
+    fileWrite(id, 'database', 0, dirty)
+    markReady(id)
+    await flushStorage()
+    fileWrite(id, 'database-wal', 0, dirtyWal)
+    await flushStorage()
+    await closeSettled(id)
+    env.idb.drop(placementDb)
+    env.opfs.seed(turso(env, 'ready'), new Uint8Array())
+    env.opfs.ops.length = 0
+    await expectRefusal(env, 'readiness marker is empty')
+    expect(same(env.opfs.read(turso(env, 'database')), dirty)).toBe(true)
+    expect(same(env.opfs.read(turso(env, 'database-wal')), dirtyWal)).toBe(true)
     expect(mutations(env)).toEqual([])
   })
 })

@@ -952,6 +952,7 @@ async function opfsStorage(name, path, root, requireExisting) {
       if (!mainHandle || !plausibleHandle(mainHandle))
         throw recovery('The committed Turso database image is unusable')
 
+      await retireInitialization(location)
       // A clean database has no WAL file. The engine still opens that name.
       const wal = walHandle ?? (await ensureHandle(location, 'database-wal', held))
 
@@ -1428,6 +1429,21 @@ export function markReady(id) {
     state.readyRequested = true
   }
 }
+async function retireInitialization(location) {
+  // Neither a lost placement record nor a damaged marker may re-enable destructive replay.
+  try {
+    await location.removeEntry(initializingName)
+  } catch (error) {
+    if (!notMissing(error)) return
+    await writeClosedFile(location, initializingName, new Uint8Array())
+  }
+
+  try {
+    await location.removeEntry(prepareName)
+  } catch {
+    // Preparation alone cannot authorize a restart.
+  }
+}
 async function publishOpfs(state) {
   if (!state.ready) {
     beginInitialization(state)
@@ -1441,17 +1457,12 @@ async function publishOpfs(state) {
       }
       syncPendingFiles(state)
       writeImage(handle, committedMarker)
-      state.ready = true
     } finally {
       handle.close()
     }
 
-    try {
-      await state.location.removeEntry(initializingName)
-      await state.location.removeEntry(prepareName)
-    } catch {
-      // The readiness marker is already durable.
-    }
+    await retireInitialization(state.location)
+    state.ready = true
   }
   await commitPlacement(state)
 }

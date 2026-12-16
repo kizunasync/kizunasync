@@ -971,3 +971,49 @@ fn rewritten_uncommitted_wal_tail_does_not_hide_the_last_good_commit() {
     let backup = sidecar(&path, ".kizunasync-pre-turso");
     assert_eq!(fs::read(backup.join("database-wal")).unwrap(), saved);
 }
+
+#[test]
+fn checkpointed_pages_do_not_hide_an_older_committed_wal() {
+    let closed = include_bytes!("../../kizunasync-store/tests/fixtures/closed.fixture");
+    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    // The first valid transaction creates the schema without the ten queued mutations.
+    let stale = &wal[..140_112];
+    let (_dir, path) = reopen_dirty_wal(Some(stale));
+    fs::write(&path, closed).unwrap();
+    let error = Connection::open(&path).err().unwrap().to_string();
+    assert!(error.contains("committed WAL is incomplete"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), closed);
+    assert_eq!(fs::read(sidecar(&path, "-wal")).unwrap(), stale);
+    assert!(!sidecar(&path, ".kizunasync-turso-v1").exists());
+}
+
+#[test]
+fn checkpoint_after_index_creation_preserves_verified_mutations() {
+    let wal = include_bytes!("../../kizunasync-store/tests/fixtures/dirty-wal.fixture-wal");
+    for erase in [false, true] {
+        let (_dir, path) = reopen_dirty_wal(Some(wal));
+        let backup = sidecar(&path, ".kizunasync-pre-turso");
+        let saved = tree_bytes(&backup);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX _kizunasync_overwrites_winner ON _kizunasync_overwrites
+            (table_name, pk, column_name, winner_mutation_id, winner_seq)",
+        )
+        .unwrap();
+        if erase {
+            conn.execute_batch("DELETE FROM _kizunasync_outbox WHERE seq = (SELECT min(seq) FROM _kizunasync_outbox)").unwrap();
+        }
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        drop(conn);
+        assert!(!sidecar(&path, ".kizunasync-turso-v1").exists());
+        if erase {
+            assert!(Connection::open(&path).is_err());
+        } else {
+            assert_eq!(outbox_count(&path), 10);
+        }
+        assert_eq!(tree_bytes(&backup), saved);
+    }
+}
