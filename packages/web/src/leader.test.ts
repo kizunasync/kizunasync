@@ -23,6 +23,7 @@ import type { ILeaderFailure } from './leader'
 import { isLeaderMessage } from './leader-protocol'
 import type { TLeaderMessage } from './leader-protocol'
 import { createTakenCalls } from './taken-calls'
+import { FakeWorker, flush, noRemote, withBrowserGlobals } from './test-helpers'
 import { installVirtualClock } from './testing/virtual-clock'
 import { createEngineTransport, createWebWorkerDriver } from './worker-driver'
 import type { IRoleTransport, IWebEngineDriver } from './worker-driver'
@@ -257,7 +258,7 @@ class FakeBroadcastChannel {
  * stall its answers, delay its close acknowledgement, refuse to be constructed,
  * and crash: the handover cases need each of those.
  */
-class LeaderWorker {
+class LeaderWorker extends FakeWorker {
   static readonly spawned: LeaderWorker[] = []
 
   /** Spawns and terminations in order, so a test can see which came first. */
@@ -298,12 +299,7 @@ class LeaderWorker {
       .length
   }
 
-  readonly posted: TWorkerRequest[] = []
   readonly ran: string[] = []
-  readonly listeners: Record<string, Array<(event: { data: unknown }) => void>> = {
-    message: [],
-    error: [],
-  }
   holdCalls = LeaderWorker.holdNewCalls
   closeDelayMs = LeaderWorker.defaultCloseDelayMs
   private dead = false
@@ -311,7 +307,9 @@ class LeaderWorker {
   private closeWaiters: Array<() => void> = []
   private readonly stalled: TWorkerRequest[] = []
 
-  constructor(_url: unknown, _options: unknown) {
+  constructor() {
+    super()
+
     if (LeaderWorker.failNextSpawn) {
       LeaderWorker.failNextSpawn = false
 
@@ -327,12 +325,8 @@ class LeaderWorker {
     return this.posted.filter((message) => message.type === 'call').map((message) => message.method)
   }
 
-  addEventListener(type: string, callback: (event: { data: unknown }) => void): void {
-    ;(this.listeners[type] ??= []).push(callback)
-  }
-
-  postMessage(message: TWorkerRequest): void {
-    this.posted.push(message)
+  override postMessage(message: TWorkerRequest): void {
+    super.postMessage(message)
 
     if (message.type === 'remote-result') {
       return
@@ -357,7 +351,8 @@ class LeaderWorker {
     this.answer(message, message.type === 'call' ? LeaderWorker.callDelayMs : 0)
   }
 
-  terminate(): void {
+  override terminate(): void {
+    super.terminate()
     this.markDead()
     LeaderWorker.trace.push('terminate')
   }
@@ -377,16 +372,14 @@ class LeaderWorker {
 
   /** The engine's own event stream, as the worker forwards it to the page. */
   emitEvent(eventJson: string): void {
-    this.emit({ type: 'event', eventJson })
+    const response: TWorkerResponse = { type: 'event', eventJson }
+
+    this.emit('message', response)
   }
 
-  /** An `error` event carries its text on `message`, not on `data`. */
-  crash(message: string): void {
+  override crash(message: string): void {
     this.markDead()
-
-    for (const callback of this.listeners.error ?? []) {
-      ;(callback as unknown as (event: { message: string }) => void)({ message })
-    }
+    super.crash(message)
   }
 
   private markDead(): void {
@@ -416,11 +409,12 @@ class LeaderWorker {
       if (this.dead) {
         return
       }
-      this.emit(
+      const response: TWorkerResponse =
         refusal === null
           ? { type: 'result', id: message.id, ok: true, value }
-          : { type: 'result', id: message.id, ok: false, error: refusal },
-      )
+          : { type: 'result', id: message.id, ok: false, error: refusal }
+
+      this.emit('message', response)
 
       if (message.type === 'call') {
         this.outstanding -= 1
@@ -439,12 +433,6 @@ class LeaderWorker {
       setTimeout(respond, delayMs)
     }
   }
-
-  private emit(response: TWorkerResponse): void {
-    for (const callback of this.listeners.message ?? []) {
-      callback({ data: response })
-    }
-  }
 }
 
 const opened: IEngineTransport[] = []
@@ -452,14 +440,7 @@ const opened: IEngineTransport[] = []
 let locks = new FakeLockManager()
 
 const withTabs = async <T>(body: () => Promise<T>): Promise<T> => {
-  const scope = globalThis as { BroadcastChannel?: unknown; Worker?: unknown }
-  const previousChannel = scope.BroadcastChannel
-  const previousWorker = scope.Worker
-
-  scope.BroadcastChannel = FakeBroadcastChannel as unknown
-  scope.Worker = LeaderWorker as unknown
   locks = new FakeLockManager()
-  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
   LeaderWorker.spawned.length = 0
   LeaderWorker.trace.length = 0
   LeaderWorker.failNextSpawn = false
@@ -477,30 +458,34 @@ const withTabs = async <T>(body: () => Promise<T>): Promise<T> => {
   FakeBroadcastChannel.goodbyeLatencyMs = null
   opened.length = 0
 
-  try {
-    return await body()
-  } finally {
-    // Closed here, not in each body: a failing assertion would otherwise leak an open channel and a worker into the next test. Followers close on the same tick as the leader, so no promotion outlives the fakes.
-    for (const transport of opened) {
-      transport.close()
+  return withBrowserGlobals({ Worker: LeaderWorker, BroadcastChannel: FakeBroadcastChannel, locks }, async () => {
+    try {
+      return await body()
+    } finally {
+      // Closed here, not in each body: a failing assertion would otherwise leak an open channel and a worker into the next test. Followers close on the same tick as the leader, so no promotion outlives the fakes.
+      for (const transport of opened) {
+        transport.close()
+      }
+      opened.length = 0
     }
-    opened.length = 0
-    scope.BroadcastChannel = previousChannel
-    scope.Worker = previousWorker
-    delete (navigator as { locks?: unknown }).locks
-  }
+  })
 }
 
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-const noRemote = async (): Promise<string> => '{"ok":true,"data":{}}'
 
 const track = <T extends IEngineTransport>(transport: T): T => {
   opened.push(transport)
 
   return transport
+}
+
+const firstWorker = (): LeaderWorker => {
+  const worker = LeaderWorker.spawned[0]
+
+  if (worker === undefined) {
+    throw new Error('no worker was spawned')
+  }
+  return worker
 }
 
 interface ITab {
@@ -672,11 +657,8 @@ describe('leader election across tabs', () => {
       const leader = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       // A worker that takes its time acknowledging the close is exactly the case the 5 s budget exists for; the next tab must still wait for it.
       worker.closeDelayMs = 30
       openTab('todos.db')
@@ -698,11 +680,8 @@ describe('leader election across tabs', () => {
       const follower = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       const wire = watchWire('todos.db')
 
       worker.holdCalls = true
@@ -802,11 +781,8 @@ describe('leader election across tabs', () => {
       const follower = openTab('todos.db')
 
       await flush()
-      const first = LeaderWorker.spawned[0]
+      const first = firstWorker()
 
-      if (first === undefined) {
-        throw new Error('no worker was spawned')
-      }
       first.holdCalls = true
       first.closeDelayMs = 30
 
@@ -886,11 +862,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 300)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
       const stranded = follower.call('stranded', '{}').then(
         () => null,
@@ -920,11 +893,8 @@ describe('leader election across tabs', () => {
       const tab = openImpatientTab('todos.db', 200)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.closeDelayMs = 40
       let torn = false
 
@@ -949,11 +919,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 40)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
 
       const stranded = follower.call('stranded', '{}').then(
@@ -990,11 +957,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 80, (eventJson) => seen.push(eventJson))
 
       await flush()
-      const first = LeaderWorker.spawned[0]
+      const first = firstWorker()
 
-      if (first === undefined) {
-        throw new Error('no worker was spawned')
-      }
       // An accepted call nobody will answer keeps the hand-over open, which is the only window in which this tab both leads and still holds a follower.
       first.holdCalls = true
       const stranded = follower.call('stranded', '{}').then(
@@ -1223,34 +1187,32 @@ describe('leader election across tabs', () => {
 
   test('the single-tab fallback fails a call at once rather than at the timeout', async () => {
     expect((navigator as { locks?: unknown }).locks).toBeUndefined()
-    const scope = globalThis as { Worker?: unknown }
-    const previous = scope.Worker
 
-    scope.Worker = LeaderWorker as unknown
     LeaderWorker.failNextSpawn = true
 
     try {
-      const driver = createWebWorkerDriver('todos.db')
-      const transport = driver.engineTransport(
-        '{"client_id":"c1"}',
-        'todos.db',
-        noRemote,
-        noRemote,
-        () => {},
-      )
+      await withBrowserGlobals({ Worker: LeaderWorker, locks: null }, async () => {
+        const driver = createWebWorkerDriver('todos.db')
+        const transport = driver.engineTransport(
+          '{"client_id":"c1"}',
+          'todos.db',
+          noRemote,
+          noRemote,
+          () => {},
+        )
 
-      // Issued in the same tick, with no timer advanced and not even a microtask: with no lock manager there is no second tab to wait for, so the reason has to be on the call that is already being made.
-      const failure = await transport.call('ping', '{}').then(
-        () => null,
-        (reason: unknown) => reason,
-      )
+        // Issued in the same tick, with no timer advanced and not even a microtask: with no lock manager there is no second tab to wait for, so the reason has to be on the call that is already being made.
+        const failure = await transport.call('ping', '{}').then(
+          () => null,
+          (reason: unknown) => reason,
+        )
 
-      expect(failure).toBeInstanceOf(TEngineError)
-      expect((failure as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
-      expect((failure as TEngineError).message).toBe(`this tab's own promotion failed: ${BLOCKED}`)
-      transport.close()
+        expect(failure).toBeInstanceOf(TEngineError)
+        expect((failure as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
+        expect((failure as TEngineError).message).toBe(`this tab's own promotion failed: ${BLOCKED}`)
+        transport.close()
+      })
     } finally {
-      scope.Worker = previous
       LeaderWorker.failNextSpawn = false
     }
   })
@@ -1260,11 +1222,8 @@ describe('leader election across tabs', () => {
       const leader = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
       // The leader's upload holds its claim for as long as the transfer runs.
       const uploading = outcomeOf(leader.call('attachment_claim', '{"reference":"a","state":"uploading"}'))
@@ -1552,6 +1511,19 @@ const dispatchPageEvent = (type: string): void => {
   globalThis.dispatchEvent(new Event(type))
 }
 
+const hearLeaders = (name: string): { heard: TLeaderMessage[]; close: () => void } => {
+  const heard: TLeaderMessage[] = []
+  const channel = new BroadcastChannel(`kizunasync:${name}`)
+
+  channel.addEventListener('message', (event: MessageEvent<unknown>) => {
+    if (isLeaderMessage(event.data)) {
+      heard.push(event.data)
+    }
+  })
+
+  return { heard, close: () => channel.close() }
+}
+
 describe('leader pagehide', () => {
   test('a leading page posts leader-closed on pagehide, naming itself', async () => {
     await withTabs(async () => {
@@ -1560,14 +1532,7 @@ describe('leader pagehide', () => {
       openTab('todos.db')
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       dispatchPageEvent('pagehide')
       await flush()
@@ -1576,7 +1541,7 @@ describe('leader pagehide', () => {
       const leader = ready !== undefined && 'leader' in ready ? ready.leader : 'no leader-ready was heard'
 
       expect(heard.find((message) => message.type === 'leader-closed')).toEqual({ type: 'leader-closed', leader })
-      listener.close()
+      close()
       wire.close()
     })
   })
@@ -1586,20 +1551,13 @@ describe('leader pagehide', () => {
       openTab('todos.db')
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       dispatchPageEvent('visibilitychange')
       await flush()
 
       expect(heard).toEqual([])
-      listener.close()
+      close()
     })
   })
 
@@ -1612,21 +1570,14 @@ describe('leader pagehide', () => {
       leader.close()
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       // The tab that gave up the lock unregistered its listener, so the goodbye on this pagehide is the promoted tab's, once, not twice.
       dispatchPageEvent('pagehide')
       await flush()
 
       expect(heard.filter((message) => message.type === 'leader-closed')).toHaveLength(1)
-      listener.close()
+      close()
     })
   })
 })

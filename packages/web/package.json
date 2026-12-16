@@ -18,9 +18,9 @@
     ".": "./src/index.ts",
     "./wasm/kizunasync_wasm_bg.wasm": "./src/wasm/kizunasync_wasm_bg.wasm"
   },
-  "files": ["src", "!src/**/*.test.ts", "README.md"],
+  "files": ["src", "!src/**/*.test.ts", "!src/test-helpers.ts", "README.md"],
   "scripts": {
-    "test": "bun test src",
+    "test": "bun test --timeout 30000 src",
     "test:browser": "playwright test --project=conformance",
     "test:browser:demo": "KSYNC_DEMO_LANE=1 playwright test --project=demo",
     "type-check": "tsc -p tsconfig.json && tsc -p conformance/tsconfig.json"

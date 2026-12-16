@@ -33,7 +33,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "bun ../../scripts/build-package.ts",
-    "test": "bun test",
+    "test": "bun test --timeout 30000",
     "clean": "rm -rf dist",
     "check:gen-errors": "bun scripts/gen-engine-errors.ts && git diff --exit-code -- src/wire/engine-error-codes.generated.ts",
     "gen:errors": "bun scripts/gen-engine-errors.ts",

@@ -11,61 +11,9 @@ import '../happydom'
 import { describe, expect, test } from 'bun:test'
 import * as React from 'react'
 import { act, render } from '@testing-library/react'
-import { EEngineEventType, ERejectReason, ERejectionKind, type IKizunaSync, type TEngineEvent, type TRejectionRecord } from '@kizunasync/core'
+import { EEngineEventType, ERejectReason, type IKizunaSync } from '@kizunasync/core'
+import { createJournalClient, makeRejectionRecord } from '@kizunasync/core/fakes'
 import { useRejections, type IRejectionsResult } from './use-rejections'
-
-const makeRecord = (mutationId: string, dismissed = false): TRejectionRecord => ({
-  mutationId,
-  table: 'todos',
-  pk: 'p1',
-  kind: ERejectionKind.REJECTED,
-  reason: ERejectReason.RLS_DENIED,
-  changedColumns: ['title'],
-  columns: dismissed ? null : { title: 'draft' },
-  serverRow: null,
-  at: 0,
-  dismissed,
-})
-
-const makeClient = (initial: TRejectionRecord[]): {
-  client: IKizunaSync
-  emit: (event: TEngineEvent) => void
-  setRecords: (next: TRejectionRecord[]) => void
-  failReadsWith: (failure: Error | null) => void
-  failDismissWith: (failure: Error | null) => void
-} => {
-  let records = initial
-  let readFailure: Error | null = null
-  let dismissFailure: Error | null = null
-  const handlers = new Set<(event: TEngineEvent) => void>()
-  const client = {
-    on: (handler: (event: TEngineEvent) => void) => {
-      handlers.add(handler)
-
-      return () => handlers.delete(handler)
-    },
-    rejections: (options?: { includeDismissed?: boolean }) =>
-      readFailure !== null
-        ? Promise.reject(readFailure)
-        : Promise.resolve(records.filter((r) => options?.includeDismissed === true || !r.dismissed)),
-    dismissRejection: (mutationId: string) => {
-      if (dismissFailure !== null) {
-        return Promise.reject(dismissFailure)
-      }
-      records = records.map((r) => (r.mutationId === mutationId ? { ...r, dismissed: true, columns: null } : r))
-
-      return Promise.resolve()
-    },
-  } as unknown as IKizunaSync
-
-  return {
-    client,
-    emit: (event) => handlers.forEach((handler) => handler(event)),
-    setRecords: (next) => { records = next },
-    failReadsWith: (failure) => { readFailure = failure },
-    failDismissWith: (failure) => { dismissFailure = failure },
-  }
-}
 
 const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 10)) })
 
@@ -79,7 +27,7 @@ function Probe({ client, includeDismissed }: { client: IKizunaSync; includeDismi
 
 describe('useRejections', () => {
   test('loads the journal on mount', async () => {
-    const { client } = makeClient([makeRecord('m1')])
+    const { client } = createJournalClient('rejections', [makeRejectionRecord('m1')])
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -90,21 +38,21 @@ describe('useRejections', () => {
   })
 
   test('re-reads when a MUTATION_REJECTED event fires', async () => {
-    const { client, emit, setRecords } = makeClient([])
+    const { client, emit, setRecords } = createJournalClient('rejections', [])
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
     })
     expect(latest?.rejections).toEqual([])
 
-    setRecords([makeRecord('m2')])
+    setRecords([makeRejectionRecord('m2')])
     emit({ type: EEngineEventType.MUTATION_REJECTED, mutationId: 'm2', reason: ERejectReason.RLS_DENIED })
     await flush()
     expect(latest?.rejections.map((r) => r.mutationId)).toEqual(['m2'])
   })
 
   test('dismiss hides the entry (round trip through dismissRejection + re-read)', async () => {
-    const { client } = makeClient([makeRecord('m3')])
+    const { client } = createJournalClient('rejections', [makeRejectionRecord('m3')])
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -118,7 +66,7 @@ describe('useRejections', () => {
   })
 
   test('includeDismissed surfaces already-dismissed entries', async () => {
-    const { client } = makeClient([makeRecord('m4', true)])
+    const { client } = createJournalClient('rejections', [makeRejectionRecord('m4', true)])
 
     await act(async () => {
       render(React.createElement(Probe, { client, includeDismissed: true }))
@@ -128,7 +76,7 @@ describe('useRejections', () => {
   })
 
   test('a failed read surfaces the error instead of an empty journal', async () => {
-    const { client, failReadsWith } = makeClient([makeRecord('m5')])
+    const { client, failReadsWith } = createJournalClient('rejections', [makeRejectionRecord('m5')])
 
     failReadsWith(new Error('local store is closed'))
     await act(async () => {
@@ -140,7 +88,7 @@ describe('useRejections', () => {
   })
 
   test('a read that recovers clears the error', async () => {
-    const { client, emit, failReadsWith } = makeClient([makeRecord('m6')])
+    const { client, emit, failReadsWith } = createJournalClient('rejections', [makeRejectionRecord('m6')])
 
     failReadsWith(new Error('local store is closed'))
     await act(async () => {
@@ -156,7 +104,7 @@ describe('useRejections', () => {
   })
 
   test('dismiss rejects when dismissRejection itself fails', async () => {
-    const { client, failDismissWith } = makeClient([makeRecord('m7')])
+    const { client, failDismissWith } = createJournalClient('rejections', [makeRejectionRecord('m7')])
 
     failDismissWith(new Error('journal write failed'))
     await act(async () => {
@@ -166,7 +114,7 @@ describe('useRejections', () => {
   })
 
   test('a dismiss whose refresh fails still resolves, and reports the failure', async () => {
-    const { client, failReadsWith } = makeClient([makeRecord('m8')])
+    const { client, failReadsWith } = createJournalClient('rejections', [makeRejectionRecord('m8')])
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
