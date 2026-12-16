@@ -52,7 +52,11 @@ export function createWebFileStore(): IFileStore {
   let opened: Promise<IWebFileStoreState> | undefined
   // Every operation opens the subtree first, so where OPFS is missing each one fails the same typed way before it reads its arguments.
   const open = (): Promise<IWebFileStoreState> => {
-    opened ??= openAttachmentRoot().then((root) => ({ root, uriCache: new Map() }))
+    opened ??= openAttachmentRoot().then((root) => ({ root, uriCache: new Map() }), (error: unknown) => {
+      opened = undefined
+
+      throw error
+    })
 
     return opened
   }
@@ -97,6 +101,10 @@ async function openAttachmentRoot(): Promise<FileSystemDirectoryHandle> {
   }
 }
 
+function isMissing(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'NotFoundError'
+}
+
 /** One directory lookup under the root, and whether it creates what is missing. */
 type TDirLookup = {
   dirs: string[]
@@ -109,8 +117,10 @@ async function dirFor(state: IWebFileStoreState, lookup: TDirLookup): Promise<Fi
   for (const dir of lookup.dirs) {
     try {
       handle = await handle.getDirectoryHandle(dir, { create: lookup.create })
-    } catch {
-      return null
+    } catch (error) {
+      if (isMissing(error)) return null
+
+      throw error
     }
   }
   return handle
@@ -132,8 +142,10 @@ async function fileHandle(state: IWebFileStoreState, lookup: TFileLookup): Promi
   }
   try {
     return await dir.getFileHandle(name, { create })
-  } catch {
-    return null
+  } catch (error) {
+    if (isMissing(error)) return null
+
+    throw error
   }
 }
 
@@ -218,8 +230,8 @@ async function deleteFile(state: IWebFileStoreState, path: string): Promise<void
   }
   try {
     await dir.removeEntry(name)
-  } catch {
-    // already gone, and the delete is best-effort.
+  } catch (error) {
+    if (!isMissing(error)) throw error
   }
 }
 

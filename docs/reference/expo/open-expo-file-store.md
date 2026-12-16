@@ -87,7 +87,7 @@ The `transfer` option spreads `createSupabaseTransfer` and replaces its `downloa
 | `readRange` | `(path: string, offset: number, length: number) => Promise<ArrayBuffer>` | — | Reads the byte range starting at `offset`, through the range read the pinned `expo-file-system/legacy` entry point exposes. |
 | `exists` | `(path: string) => Promise<boolean>` | — | Whether the sandbox file is present. |
 | `stat` | `(path: string) => Promise<IFileStat \| null>` | — | `{ size, modifiedAt }` with `modifiedAt` in epoch milliseconds, or `null` when the file is absent. |
-| `delete` | `(path: string) => Promise<void>` | — | Removes the file. Deleting an absent file is not an error. |
+| `delete` | `(path: string) => Promise<void>` | — | Removes the file. A missing file counts as a successful deletion. If the device refuses access, the call rejects so the client can retry. |
 | `list` | `(prefix: string) => Promise<string[]>` | — | The entries under a sandbox prefix, each returned as a full path. An unreadable directory yields an empty list. |
 | `sha256` | `(path: string) => Promise<string>` | — | Hashes the file with the JavaScript implementation in `kizunasync`, which keeps hashing free of a native crypto dependency. |
 | `importFromUri` | `(uri: string, replicaHash?: string) => Promise<{ path: string; sha256: string; size: number; contentType: string \| null }>` | — | Copies an externally picked `file:` or content URI into the sandbox at its content-addressed path, and reports the hash, the size, and the media type inferred from the extension. |

@@ -75,7 +75,7 @@ Building the store touches no storage, so the module stays safe to import during
 | `writeAtomic` | `(path: string, data: ArrayBuffer) => Promise<void>` | — | Writes through a writable stream whose close commits the file, so a partial write is never observable and cannot poison the content-addressed cache. |
 | `read` / `readRange` | `(path, ...) => Promise<ArrayBuffer>` | — | Reads the whole file, or the given byte window. |
 | `exists` / `stat` | `(path: string) => Promise<...>` | — | Existence, and size with the last modified time. |
-| `delete` | `(path: string) => Promise<void>` | — | Removes the file and revokes any object URL handed out for it. A file that is already gone resolves rather than throwing. |
+| `delete` | `(path: string) => Promise<void>` | — | Removes the file and revokes any object URL handed out for it. A missing file counts as a successful deletion. If the browser refuses access, the call rejects so the client can retry. |
 | `list` | `(prefix: string) => Promise<string[]>` | — | Shallow listing of one directory. OPFS has no recursive match, so this does not walk subtrees. |
 | `sha256` | `(path: string) => Promise<string>` | — | Hashes the file by streaming it rather than buffering it. |
 | `importFromUri` | `(uri: string, replicaHash?: string) => Promise<{ path; sha256; size; contentType }>` | — | Fetches an externally picked file and writes it to a path derived from its hash, which is why two identical files share one local copy. This is the call [Attach a file](./from-file.md) makes. |

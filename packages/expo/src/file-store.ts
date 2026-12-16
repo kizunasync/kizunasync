@@ -51,7 +51,11 @@ export function openExpoFileStore(): IFileStore {
   let opened: Promise<IExpoFileStoreState> | undefined
   // Every operation opens the sandbox first, so without a documentDirectory each one fails the same typed way before it reads its arguments.
   const open = (): Promise<IExpoFileStoreState> => {
-    opened ??= openSandbox()
+    opened ??= openSandbox().catch((error: unknown) => {
+      opened = undefined
+
+      throw error
+    })
 
     return opened
   }
@@ -65,7 +69,7 @@ export function openExpoFileStore(): IFileStore {
     exists: async (path) => (await FileSystem.getInfoAsync(fullPath(await open(), path))).exists,
     stat: async (path) => statFile(await open(), path),
     delete: async (path) => {
-      await FileSystem.deleteAsync(fullPath(await open(), path), { idempotent: true }).catch(() => undefined)
+      await FileSystem.deleteAsync(fullPath(await open(), path), { idempotent: true })
     },
     list: async (prefix) => listPrefix(await open(), prefix),
     sha256: async (path) => {

@@ -178,6 +178,27 @@ describe('expo file-store (real module)', () => {
     expect(await readBack(store, path)).toEqual([5, 6, 7])
   })
 
+  test('delete propagates a temporary failure so the queue can retry the same path', async () => {
+    const fs = makeFs()
+    let blocked = true
+
+    mock.module('expo-file-system/legacy', () => ({
+      ...fs,
+      deleteAsync: async (uri: string) => {
+        if (blocked) throw new Error('denied')
+        await fs.deleteAsync(uri)
+      },
+    }))
+    const store = openExpoFileStore()
+
+    await store.writeAtomic('downloads/test', bytes([1]))
+    await expect(store.delete('downloads/test')).rejects.toThrow('denied')
+    expect(await store.exists('downloads/test')).toBe(true)
+    blocked = false
+    await store.delete('downloads/test')
+    expect(await store.exists('downloads/test')).toBe(false)
+  })
+
   test('named replicas keep independent imports and validate each scoped download before writing', async () => {
     files.set(EXTERNAL_URI, EXTERNAL_B64)
     const store = openExpoFileStore()

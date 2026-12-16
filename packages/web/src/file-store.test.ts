@@ -422,6 +422,38 @@ describe('writes and reads', () => {
 // MARK: - Delete and list
 
 describe('delete and list', () => {
+  test('a refused deletion and a refused lookup both remain distinguishable from a missing file', async () => {
+    const { store, opfs } = await openStore()
+    const path = 'uploads/keep'
+
+    await store.writeAtomic(path, bytesOf('keep'))
+    const root = await opfs.root.getDirectoryHandle('kizunasync-attachments')
+    const dir = await root.getDirectoryHandle('uploads')
+    const remove = dir.removeEntry
+    const lookup = root.getDirectoryHandle
+    const denied = async (): Promise<never> => { throw new DOMException('blocked', 'NotAllowedError') }
+
+    dir.removeEntry = denied
+    await expect(store.delete(path)).rejects.toThrow('blocked')
+    expect(await store.exists(path)).toBe(true)
+    dir.removeEntry = remove
+    root.getDirectoryHandle = denied
+    await expect(store.delete(path)).rejects.toThrow('blocked')
+    await expect(store.exists(path)).rejects.toThrow('blocked')
+    root.getDirectoryHandle = lookup
+    await store.delete(path)
+    expect(await store.exists(path)).toBe(false)
+  })
+
+  test('the same client retries an attachment directory that was temporarily unavailable', async () => {
+    installStorage({ getDirectory: async () => { throw new Error('offline') } })
+    const store = createWebFileStore()
+
+    await expect(store.exists('image')).rejects.toThrow('offline')
+    installOpfs()
+    expect(await store.exists('image')).toBe(false)
+  })
+
   test('delete removes the file and treats a missing path as already gone', async () => {
     const { store, opfs } = await openStore()
 
