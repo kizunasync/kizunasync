@@ -33,7 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Protected pending uploads during repair, retried failed cleanup and preserved restored attachments during vacuum.
+- Waited for pending imports before reset and protected shared files from earlier browser and Expo versions.
+- Retried failed attachment cleanup without interrupting pulls or hiding verified downloads.
+- Required the worker to check attachment ownership before vacuum changed a queue entry.
 - Isolated Expo imports and downloads by database and checked the content hash before replacing a file.
 - Honored the SQLite header’s logical page count when verifying padded databases after a checkpoint.
 - Separated new browser attachment files by replica and protected restored references during vacuum and reset.

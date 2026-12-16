@@ -47,9 +47,11 @@ The next user who signs in on this device starts from an empty local database, a
 
 ## Returns
 
-The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. The client also waits for pending local deletions. In browsers with Web Locks, downloads to the same path in other tabs participate in the same check. File deletion is best effort if the device refuses access. Keep the client open until the promise settles. If a cleanup check fails, the client still visits the other paths and remembers the failed path for another reset on that client.
+The returned `Promise<void>` waits for pending imports before wiping the rows. It then waits for sandbox cleanup, including local deletions already in progress. If a download is writing to a file, cleanup waits for the transfer to settle and checks whether another attachment still needs the file. In browsers with Web Locks, imports and writes to the same file in other tabs participate in these checks.
 
-**Browser upgrades.** A reset leaves [legacy upload files](../../operations/turso-migration.md#recovering-attachments) in place because another database on the same origin may still need them. A reset alone cannot guarantee complete erasure on those devices.
+Keep the client open until the promise settles. If a file check or deletion fails, the client still visits the other paths and rejects the promise after the database wipe. Fix the storage problem and retry cleanup on the same client with [Vacuum attachments](./vacuum.md) when signed in and online, or retry the reset before adding new data.
+
+After a browser or Expo upgrade, a reset leaves [older shared attachments](../../operations/turso-migration.md#recovering-attachments) in place because another database may still need them. A reset alone cannot guarantee complete erasure on those devices.
 
 | Name | Type | Required | Description |
 |---|---|---|---|

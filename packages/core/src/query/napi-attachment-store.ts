@@ -79,10 +79,6 @@ const toEntry = (raw: TRustAttachmentEntry): TAttachmentEntry => ({
  * the column, the same distinction `updateAttachment` draws in
  * `host/attachment-queue.ts`.
  */
-const guard = (entry?: TAttachmentEntry) => entry === undefined ? {} : {
-  expected: { state: entry.state, upload_id: entry.uploadId, local_path: entry.localPath },
-}
-
 const toPatchColumns = (patch: TAttachmentPatch): Record<string, unknown> => {
   const columns: Record<string, unknown> = {}
   const assignments: [string, unknown][] = [
@@ -108,6 +104,13 @@ const toPatchColumns = (patch: TAttachmentPatch): Record<string, unknown> => {
   }
   return columns
 }
+
+/** A worker from an older tab must reject the call instead of ignoring the condition. */
+const collect = (entry: TAttachmentEntry, change: 'purge' | { patch: Record<string, unknown> }) => ({
+  reference: entry.ref,
+  expected: { state: entry.state, upload_id: entry.uploadId, local_path: entry.localPath },
+  change,
+})
 
 // MARK: - Factory
 
@@ -162,7 +165,10 @@ export const createNapiAttachmentStore = (call: TEngineCall): IAttachmentStore =
       ...(repair === undefined ? {} : { repair: { upload_id: repair.uploadId } }),
     })) as boolean,
   updateAttachment: async (ref, patch, _now, expected) => {
-    await call('attachment_patch', { reference: ref, patch: toPatchColumns(patch), ...guard(expected) })
+    const columns = toPatchColumns(patch)
+
+    if (expected) await call('attachment_collect', collect(expected, { patch: columns }))
+    else await call('attachment_patch', { reference: ref, patch: columns })
   },
   markAttachmentOrphaned: async (ref) => {
     await call('attachment_orphan', { reference: ref })
@@ -173,7 +179,8 @@ export const createNapiAttachmentStore = (call: TEngineCall): IAttachmentStore =
     return raw.map(toEntry)
   },
   purgeAttachment: async (ref, expected) => {
-    await call('attachment_purge', { reference: ref, ...guard(expected) })
+    if (expected) await call('attachment_collect', collect(expected, 'purge'))
+    else await call('attachment_purge', { reference: ref })
   },
   retryAttachment: async (ref) =>
     (await call('attachment_retry', { reference: ref })) as boolean,

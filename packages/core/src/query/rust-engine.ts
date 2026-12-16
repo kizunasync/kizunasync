@@ -431,14 +431,16 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
     getOutboxDepth: reads.getOutboxDepth,
     subscribe: bus.subscribe,
     reset: async () => {
-      // The engine emits LOCAL_CHANGED itself and returns the sandbox paths whose rows it wiped: the store has no file port, so the bytes are deleted here, through the queue that owns them.
-      const orphanedPaths = (await call('reset')) as string[]
+      const wipe = async (): Promise<string[]> => {
+        const paths = (await call('reset')) as string[]
 
-      syncHealth.softBlockChanged(null)
+        syncHealth.softBlockChanged(null)
 
-      if (attachments !== null) {
-        await attachments.clearLocal(orphanedPaths)
+        return paths
       }
+
+      if (attachments === null) await wipe()
+      else await attachments.clearLocal(wipe)
     },
     seedCheckpoint: async (cursor) => {
       await call('seed_checkpoint', { cursor })

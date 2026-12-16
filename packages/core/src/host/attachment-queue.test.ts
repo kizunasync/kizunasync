@@ -1933,12 +1933,116 @@ describe('attachment downloads stay inside the storage session', () => {
     const pending = enqueueApplied(store, queue)
 
     await entered.promise
-    const cleanup = queue.clearLocal([path])
+    const cleanup = queue.clearLocal(async () => [path])
 
     await new Promise((resolve) => setTimeout(resolve, 0))
     release.resolve()
     await Promise.all([pending, cleanup])
     expect(files.has(path)).toBe(true)
+  })
+
+  test('a reset in another tab waits for the import before it wipes the last reference', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({ 'pick://a': PNG })
+    const transfer = makeTransfer(files)
+    const first = queueOver(store, transfer, fs, { replica: 'shared' })
+    const second = queueOver(store, transfer, fs, { replica: 'shared' })
+    const put = store.enqueueAttachment
+    const entered = deferred()
+    const release = deferred()
+
+    store.enqueueAttachment = async (entry) => {
+      entered.resolve()
+      await release.promise
+      await put(entry)
+    }
+    const importing = enqueueApplied(store, second)
+
+    await entered.promise
+    let wiped = false
+    const resetting = first.clearLocal(async () => {
+      wiped = true
+      const entries = await store.pendingAttachments('upload')
+
+      for (const entry of entries) await store.removeAttachment(entry.ref)
+      store.deleteRow('todos', PK)
+
+      return entries.flatMap((entry) => entry.localPath ?? [])
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const premature = wiped
+
+    release.resolve()
+    const [ref] = await Promise.all([importing, resetting])
+
+    expect(premature).toBe(false)
+    expect(await first.getStatus(ref)).toBeNull()
+    expect(await first.resolveDownload(ref)).toBeNull()
+    expect(await store.getRow('todos', PK)).toBeNull()
+    expect(files.size).toBe(0)
+  })
+
+  test('a sandbox outage leaves a durable eviction to retry without blocking the queue', async () => {
+    const { store, fs, files, queue } = setup({ 'pick://a': PNG })
+    const ref = await enqueueApplied(store, queue)
+    const path = 'sandbox/' + sha256Hex(PNG.bytes)
+    const original = { delete: fs.delete, exists: fs.exists }
+    const refused = async (): Promise<never> => { throw new Error('unavailable') }
+
+    await store.updateAttachment(ref, { state: EAttachmentState.evicted }, 'T')
+    fs.delete = refused
+    fs.exists = refused
+    await queue.vacuum()
+    await queue.vacuum()
+    expect((await store.getAttachment(ref))?.localPath).toBe(path)
+    Object.assign(fs, original)
+    await queue.vacuum()
+    expect(files.has(path)).toBe(false)
+    expect((await store.getAttachment(ref))?.localPath).toBeNull()
+  })
+
+  test('an acknowledged download releases the old file even when sign-out suppresses its URI', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const { queue, session } = trackSession(store, transfer, fs)
+    const ref = 'owner-2/p9/late.png'
+    const update = store.updateAttachment
+
+    await seedQueuedDownload(store, transfer, ref)
+    files.set('sandbox/missing', new Uint8Array([0]))
+    store.updateAttachment = async (...args) => {
+      await update(...args)
+
+      if (args[1].state === EAttachmentState.synced) session.generation = null
+    }
+    expect(await queue.resolveDownload(ref)).toBeNull()
+    expect(files.has('sandbox/missing')).toBe(false)
+    await queue.clearLocal(async () => [await store.removeAttachment(ref) ?? 'missing'])
+    expect(files.size).toBe(0)
+  })
+
+  test('an old-path count failure does not hide a verified replacement and vacuum retries it', async () => {
+    const store = freshStore()
+    const { fs, files } = makeFileStore({})
+    const transfer = makeTransfer(files)
+    const queue = queueOver(store, transfer, fs)
+    const ref = 'owner-2/p9/new.png'
+    const sha = await seedQueuedDownload(store, transfer, ref)
+    const count = store.countLiveAttachmentsAtLocalPath
+
+    files.set('sandbox/missing', new Uint8Array([0]))
+    store.countLiveAttachmentsAtLocalPath = async () => {
+      store.countLiveAttachmentsAtLocalPath = count
+
+      throw new Error('count interrupted')
+    }
+    expect(await queue.resolveDownload(ref)).toBe('mem://downloads/' + sha)
+    expect(files.has('sandbox/missing')).toBe(true)
+    await queue.vacuum()
+    expect(files.has('sandbox/missing')).toBe(false)
+    expect(files.has('downloads/' + sha)).toBe(true)
   })
 
   test('a revived orphan keeps the new job but releases the detached path', async () => {
@@ -1956,7 +2060,7 @@ describe('attachment downloads stay inside the storage session', () => {
     expect(files.has(sandboxPath)).toBe(false)
   })
 
-  test('a queued download releases its old unscoped path after replacement', async () => {
+  test('a queued download retains its old shared path for offline replicas after replacement', async () => {
     const store = freshStore()
     const { fs, files } = makeFileStore({})
     const transfer = makeTransfer(files)
@@ -1970,7 +2074,9 @@ describe('attachment downloads stay inside the storage session', () => {
     await store.updateAttachment(ref, { localPath: path }, 'T')
     fs.exists = async (file) => file !== path && exists(file)
     expect(await queue.resolveDownload(ref)).not.toBeNull()
-    expect(files.has(path)).toBe(false)
+    await queue.remove(ref)
+    await queue.clearLocal(async () => [path])
+    expect(files.has(path)).toBe(true)
   })
 
   test('a failed cleanup still visits later paths and retries the failure on the next reset', async () => {
@@ -1986,9 +2092,9 @@ describe('attachment downloads stay inside the storage session', () => {
 
       throw new Error('count interrupted')
     }
-    await expect(queue.clearLocal(['first', 'second'])).rejects.toThrow('count interrupted')
+    await expect(queue.clearLocal(async () => ['first', 'second'])).rejects.toThrow('count interrupted')
     expect(files.has('second')).toBe(false)
-    await queue.clearLocal([])
+    await queue.clearLocal(async () => [])
     expect(files.has('first')).toBe(false)
   })
 
@@ -2043,7 +2149,7 @@ describe('attachment downloads stay inside the storage session', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(await store.getAttachment(cached)).toBeNull()
     await store.removeAttachment(ref)
-    const wipe = first.queue.clearLocal([]).then(() => files.has(path))
+    const wipe = first.queue.clearLocal(async () => []).then(() => files.has(path))
 
     await new Promise((resolve) => setTimeout(resolve, 0))
     release.resolve()
@@ -2134,7 +2240,7 @@ describe('attachment downloads stay inside the storage session', () => {
     session.generation = null
     await store.removeAttachment(cached)
     await store.removeAttachment(ref)
-    const wipe = queue.clearLocal([path]).then(() => files.has(path))
+    const wipe = queue.clearLocal(async () => [path]).then(() => files.has(path))
 
     await new Promise((resolve) => setTimeout(resolve, 0))
     release.resolve()

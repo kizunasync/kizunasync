@@ -72,7 +72,9 @@ A checkpoint covers the tables a client requested. When a table, primary key or 
 
 ## Recovering attachments
 
-Keep the managed attachment directory with its replica. The browser now separates new imports and downloads by database name. Existing references retain their original paths. If older replicas on one origin shared files, back up pending uploads from each replica before resetting or removing one. Older uploads used `content/<sha256>` without a database identifier. A browser replica cannot tell whether another database still needs one of those files, so automatic cleanup preserves it even after reset. Account for those files separately if your app promises to erase all local data on sign-out.
+Keep the attachment directory with its replica. In browsers and Expo, each database now has its own paths for new uploads and downloads. Existing references still use their original paths.
+
+Older databases on the same browser origin or in the same Expo app could share `content/<sha256>` and `downloads/<sha256>`. One database cannot tell whether another still needs a file for a pending upload or an offline preview. Cleanup leaves these files in place even after a reset. Before erasing them on sign-out, check every database that used the directory and back up any pending uploads. Close older tabs and reopen them on the same version so the worker can check which attachment a cleanup request belongs to.
 
 The engine checks the digest before using a relocated file. If pending upload bytes are missing, recover the original bytes and retry the job. A cancelled transfer or a change of account can invalidate a reply while it is in flight. Reconnect as the same user and inspect the queue before retrying. Vacuum checks live references and pending edits before removing an orphan.
 

@@ -198,8 +198,8 @@ export interface IAttachmentQueue extends IAttachmentClient {
    */
   drive(): Promise<void>
 
-  /** Delete sandbox bytes for the given paths: the reset wrapper's file wipe. */
-  clearLocal(paths: string[]): Promise<void>
+  /** Wait for pending imports before wiping rows, then release the paths the wipe detached. */
+  clearLocal(wipe: () => Promise<string[]>): Promise<void>
 }
 
 /** The upload id a synced repair must still match. A lost repair writes nothing. */
@@ -468,7 +468,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
         }
       }
     },
-    clearLocal: (paths) => clearLocal(state, paths),
+    clearLocal: (wipe) => clearLocal(state, wipe),
     retry: (ref) => retry(state, ref),
     cancel: (ref) => cancel(state, ref),
     remove: (ref) => trackDeletion(state, remove(state, ref)),
@@ -947,9 +947,11 @@ async function commitDownload(
     state.now(),
   )
 
-  if (!sessionStillOwns(state, generation)) return null
-  state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
-  notify(state, entry.ref)
+  // The patch may have committed before sign-out. URI authorization runs after cleanup.
+  if (sessionStillOwns(state, generation)) {
+    state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
+    notify(state, entry.ref)
+  }
 
   return file.sandboxPath
 }
@@ -988,15 +990,13 @@ async function fetchDownload(
       return path
     })
   } finally {
-    try {
-      if (written && !published) await releasePath(state, sandboxPath)
+    if (written && !published) await releaseDetached(state, sandboxPath)
 
-      if (published && entry.localPath !== null && entry.localPath !== sandboxPath) {
-        await releasePath(state, entry.localPath)
-      }
-    } finally {
-      state.downloads.delete(entry)
+    // A lost acknowledgement can leave either path detached. The live count protects the current one.
+    if (written && entry.localPath !== null && entry.localPath !== sandboxPath) {
+      await releaseDetached(state, entry.localPath)
     }
+    state.downloads.delete(entry)
   }
 }
 
@@ -1036,7 +1036,7 @@ async function driveDownload(
 
   try {
     // Repair detaches the old path at claim time, even if signing the replacement later fails.
-    if (entry.state === 'synced' && entry.localPath !== null) await releasePath(state, entry.localPath)
+    if (entry.state === 'synced' && entry.localPath !== null) await releaseDetached(state, entry.localPath)
 
     if (!(await mayContinue(state, { entry: claimed, operation: 'bytes', generation }))) return null
 
@@ -1181,16 +1181,23 @@ async function resolveOnce(state: TQueueState, ref: string, generation: TStorage
 async function vacuum(state: TQueueState): Promise<void> {
   await state.pendingWrite
 
-  for (const entry of await state.store.orphanedAttachments()) {
-    if (entry.state === EAttachmentState.evicted) {
-      await evictLocally(state, entry)
-      continue
-    }
-    if (!(await state.canTransfer('remove'))) return
-    const current = await state.store.getAttachment(entry.ref)
+  for (const path of [...state.failedDeletions]) await releaseDetached(state, path)
 
-    if (current?.state === EAttachmentState.orphaned && current.uploadId === entry.uploadId) {
-      await vacuumOrphan(state, current)
+  for (const entry of await state.store.orphanedAttachments()) {
+    try {
+      if (entry.state === EAttachmentState.evicted) {
+        await evictLocally(state, entry)
+        continue
+      }
+      if (!(await state.canTransfer('remove'))) return
+      const current = await state.store.getAttachment(entry.ref)
+
+      if (current?.state === EAttachmentState.orphaned && current.uploadId === entry.uploadId) {
+        await vacuumOrphan(state, current)
+      }
+    } catch (error) {
+      // The unchanged row is the retry record. A blocked sandbox or older worker must not stop the pull.
+      state.logger.error('attachment vacuum deferred', { code: failureCode(error) })
     }
   }
 }
@@ -1287,11 +1294,17 @@ async function remove(state: TQueueState, ref: string): Promise<void> {
 
 // MARK: - clearLocal
 
-async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
+async function clearLocal(state: TQueueState, wipe: () => Promise<string[]>): Promise<void> {
+  const paths = await withPathAccess(importLock(state), 'exclusive', async () => {
+    await state.pendingWrite
+
+    return wipe()
+  })
   const pending = new Set([...paths, ...state.downloads.values()])
 
-  await state.pendingWrite
-
+  for (const { localPath } of state.downloads.keys()) {
+    if (localPath !== null) pending.add(localPath)
+  }
   const results = await Promise.allSettled(state.deletions)
 
   for (const path of state.failedDeletions) pending.add(path)
@@ -1314,9 +1327,18 @@ function trackDeletion(state: TQueueState, pending: Promise<void>): Promise<void
   return pending.finally(() => { state.deletions.delete(pending) })
 }
 
+/** A failed file check must not change the outcome of an already committed download. */
+async function releaseDetached(state: TQueueState, path: string): Promise<void> {
+  try {
+    await releasePath(state, path)
+  } catch (error) {
+    state.logger.error('attachment cleanup deferred', { code: failureCode(error) })
+  }
+}
+
 function releasePath(state: TQueueState, path: string): Promise<void> {
-  // An older browser replica may still have a pending upload at an unscoped content key.
-  if (state.fileScope && /^content\/[a-f0-9]{64}$/.test(path)) return Promise.resolve()
+  // One replica cannot establish ownership of a legacy file shared across the origin or app.
+  if (state.fileScope && /^(?:content|downloads)\/[a-f0-9]{64}$/.test(path)) return Promise.resolve()
 
   const removeFile = async (): Promise<void> => {
     if ((await state.store.countLiveAttachmentsAtLocalPath(path)) > 0) return

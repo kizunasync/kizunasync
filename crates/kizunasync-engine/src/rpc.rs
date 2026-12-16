@@ -143,7 +143,6 @@ struct AccessTokenRequest {
 #[derive(Deserialize)]
 struct ReferenceRequest {
     reference: String,
-    expected: Option<AttachmentGuard>,
 }
 
 /// One durable queue row as the embedder's queue enqueues it: the locator plus
@@ -200,9 +199,22 @@ struct AttachmentCountRequest {
 #[derive(Deserialize)]
 struct AttachmentPatchRequest {
     reference: String,
-    expected: Option<AttachmentGuard>,
     #[serde(default)]
     patch: ColumnValues,
+}
+
+#[derive(Deserialize)]
+struct AttachmentCollectRequest {
+    reference: String,
+    expected: AttachmentGuard,
+    change: CollectionChange,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CollectionChange {
+    Patch(ColumnValues),
+    Purge,
 }
 
 // MARK: - Dispatch
@@ -405,6 +417,7 @@ async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, R
         "attachment_claim" => attachment_claim(engine, parse(params)?),
         "attachment_patch" => attachment_patch(engine, parse(params)?),
         "attachment_orphan" => attachment_orphan(engine, parse(params)?),
+        "attachment_collect" => attachment_collect(engine, parse(params)?),
         "attachment_purge" => attachment_purge(engine, parse(params)?),
         "attachment_retry" => attachment_retry(engine, parse(params)?),
         "attachment_cancel" => attachment_cancel(engine, parse(params)?),
@@ -618,15 +631,7 @@ fn attachment_patch(
     engine: &SyncEngine,
     request: AttachmentPatchRequest,
 ) -> Result<Value, RpcError> {
-    engine
-        .store
-        .update_attachment_if(
-            &request.reference,
-            &request.patch,
-            &(engine.deps.now)(),
-            request.expected.as_ref(),
-        )
-        .map_err(EngineError::from)?;
+    engine.patch_attachment(&request.reference, &request.patch)?;
     Ok(Value::Null)
 }
 
@@ -636,10 +641,29 @@ fn attachment_orphan(engine: &SyncEngine, request: ReferenceRequest) -> Result<V
 }
 
 fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    engine
-        .store
-        .purge_attachment_if(&request.reference, request.expected.as_ref())
-        .map_err(EngineError::from)?;
+    engine.purge_attachment(&request.reference)?;
+    Ok(Value::Null)
+}
+
+/// Older workers ignore unknown fields on unconditional mutations. A separate
+/// RPC makes a version mismatch fail before either write can touch a revived row.
+fn attachment_collect(
+    engine: &SyncEngine,
+    request: AttachmentCollectRequest,
+) -> Result<Value, RpcError> {
+    let expected = Some(&request.expected);
+    match request.change {
+        CollectionChange::Patch(columns) => engine.store.update_attachment_if(
+            &request.reference,
+            &columns,
+            &(engine.deps.now)(),
+            expected,
+        ),
+        CollectionChange::Purge => engine
+            .store
+            .purge_attachment_if(&request.reference, expected),
+    }
+    .map_err(EngineError::from)?;
     Ok(Value::Null)
 }
 
@@ -1079,6 +1103,13 @@ mod tests {
         let engine = memory_engine();
         let reference = "u1/p1/own.png";
         put_uploaded(&engine, reference).await;
+        let unguarded = json!({"reference": reference, "change": "purge"}).to_string();
+        let refused = dispatch(&engine, "attachment_collect", &unguarded).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&refused).unwrap()["ok"],
+            false
+        );
+        assert!(engine.get_attachment(reference).unwrap().is_some());
         for (id, state, path) in [
             ("changed", "synced", None),
             ("photo", "evicted", None),
@@ -1086,24 +1117,24 @@ mod tests {
             ("photo", "synced", None),
         ] {
             let matches = id == "photo" && state == "synced" && path.is_none();
-            let args = json!({
-                "reference": reference,
-                "expected": {"upload_id": id, "state": state, "local_path": path},
-                "patch": {"attempts": 3}
-            })
-            .to_string();
-            for method in ["attachment_patch", "attachment_purge"] {
-                let response = dispatch(&engine, method, &args).await;
+            for change in [json!({"patch": {"attempts": 3}}), json!("purge")] {
+                let args = json!({
+                    "reference": reference,
+                    "expected": {"upload_id": id, "state": state, "local_path": path},
+                    "change": change
+                })
+                .to_string();
+                let response = dispatch(&engine, "attachment_collect", &args).await;
                 assert_eq!(
                     serde_json::from_str::<Value>(&response).unwrap()["ok"],
                     true,
                     "{response}"
                 );
                 let row = engine.get_attachment(reference).unwrap();
-                if method == "attachment_patch" {
-                    assert_eq!(row.unwrap().attempts, if matches { 3 } else { 0 });
-                } else {
+                if change == "purge" {
                     assert_eq!(row.is_none(), matches);
+                } else {
+                    assert_eq!(row.unwrap().attempts, if matches { 3 } else { 0 });
                 }
             }
         }
