@@ -36,6 +36,7 @@ fn key_row(table: &str, column: &str, data_type: &str) -> Row {
     text_row(&[
         ("table_name", table),
         ("constraint_name", &format!("{table}_pkey")),
+        ("deferrable", "f"),
         ("column_name", column),
         ("data_type", data_type),
         ("base_type", data_type),

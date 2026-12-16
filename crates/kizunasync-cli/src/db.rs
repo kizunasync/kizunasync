@@ -631,9 +631,10 @@ pub fn rls_disabled_query(schema: &str) -> Result<String> {
 }
 
 /// The primary key of every table in `schema` that has one: the constraint's
-/// name, which is also its index's, then each key column in key order with its
-/// declared type, the type under every domain it is declared as, its identity
-/// (`a` always, `d` by default, null for none), and its default.
+/// name, which is also its index's, whether Postgres may postpone its check,
+/// then each key column in key order with its declared type, the type under
+/// every domain it is declared as, its identity (`a` always, `d` by default,
+/// null for none), and its default.
 ///
 /// A domain over a domain names its parent in `typbasetype`, so the base type
 /// is the end of that walk rather than one step of it.
@@ -644,7 +645,7 @@ pub fn primary_keys_query(schema: &str) -> Result<String> {
     let literal = assert_schema_literal(schema)?;
 
     Ok(format!(
-        "select t.relname as table_name, ic.relname as constraint_name, a.attname as column_name, format_type(a.atttypid, a.atttypmod) as data_type, base.base_type, nullif(a.attidentity::text, '') as identity, pg_get_expr(d.adbin, d.adrelid) as default_expression\n\
+        "select t.relname as table_name, ic.relname as constraint_name, not i.indimmediate as deferrable, a.attname as column_name, format_type(a.atttypid, a.atttypmod) as data_type, base.base_type, nullif(a.attidentity::text, '') as identity, pg_get_expr(d.adbin, d.adrelid) as default_expression\n\
          from pg_index i\n\
          join pg_class t on t.oid = i.indrelid\n\
          join pg_class ic on ic.oid = i.indexrelid\n\

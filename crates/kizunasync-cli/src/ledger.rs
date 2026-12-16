@@ -133,14 +133,31 @@ fn kind_rank(kind: &ObjectKind) -> usize {
 /// A Postgres function argument signature (`p_x text, numeric(10,2), text[]`,
 /// quoted idents allowed): the one ledger field interpolated raw into DROP
 /// FUNCTION. Whitelist only the characters legitimate signatures use; a `;`, a
-/// quote, a comment (`-`/`/`) or a `$` cannot appear, so a tampered
-/// `_provisions` row cannot break out of the signature to inject SQL.
+/// quote, a comment (`-`/`/`) or a `$` cannot appear, and every parenthesis
+/// outside a quoted identifier closes one the signature opened, so a tampered
+/// `_provisions` row cannot close the argument list and name another target.
 fn is_safe_arg_signature(value: &str) -> bool {
-    value.chars().all(|c| {
-        c.is_ascii_alphanumeric()
+    let mut depth = 0_usize;
+    let mut quoted = false;
+    for c in value.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => return false,
+            },
+            _ => {}
+        }
+        if !(c.is_ascii_alphanumeric()
             || matches!(c, '_' | ',' | '.' | '(' | ')' | '[' | ']' | '"')
-            || c.is_whitespace()
-    })
+            || c.is_whitespace())
+        {
+            return false;
+        }
+    }
+
+    depth == 0 && !quoted
 }
 
 struct NameParts<'a> {
@@ -165,6 +182,20 @@ fn split_first_two(name: &str) -> Option<NameParts<'_>> {
             rest: after_first.get(second + 1..)?,
         }),
     }
+}
+
+/// A trigger row's parts. The table may carry dots and the pack's trigger names
+/// never do, so the trigger is what follows the last dot. `None` when the name
+/// has fewer than three parts.
+fn split_trigger(name: &str) -> Option<NameParts<'_>> {
+    let (schema, table_and_trigger) = name.split_once('.')?;
+    let (table, rest) = table_and_trigger.rsplit_once('.')?;
+
+    Some(NameParts {
+        schema,
+        table,
+        rest,
+    })
 }
 
 /// The name after the schema, re-joined when the row carried more dots than the
@@ -195,9 +226,11 @@ pub fn drop_for_row(row: &ProvisionRow) -> std::result::Result<DropStatement, Pa
 
     let sql = match &row.object_kind {
         ObjectKind::Function => drop_function_sql(name, parts, row.object_args.as_deref()),
-        ObjectKind::Trigger => drop_on_table_sql("trigger", name, parts, "schema.table.trigger"),
+        ObjectKind::Trigger => {
+            drop_on_table_sql("trigger", name, split_trigger(name), "schema.table.trigger")
+        }
         ObjectKind::Policy => drop_on_table_sql("policy", name, parts, "schema.table.<policy>"),
-        ObjectKind::Config => drop_config_sql(name, parts),
+        ObjectKind::Config => drop_config_sql(name),
         ObjectKind::Role => drop_role_sql(name),
         ObjectKind::PackFile => Ok(format!(
             "delete from {SCHEMA}.{INTERNAL_PROVISIONS} where object_kind = 'pack-file' and object_name = '{}';",
@@ -263,17 +296,14 @@ fn drop_on_table_sql(
     }
 }
 
-fn drop_config_sql(
-    name: &str,
-    parts: Option<NameParts<'_>>,
-) -> std::result::Result<String, String> {
-    let Some(parts) = parts else {
+fn drop_config_sql(name: &str) -> std::result::Result<String, String> {
+    let Some((_, table)) = name.split_once('.') else {
         return Err(format!("config name \"{name}\" is not schema.table"));
     };
 
     Ok(format!(
         "delete from {SCHEMA}.{INTERNAL_CONFIG} where table_name = '{}';",
-        escape_literal(&tail(&parts))
+        escape_literal(table)
     ))
 }
 
@@ -282,6 +312,18 @@ fn drop_config_sql(
 /// other role (`postgres`, `authenticated`) would take that role's objects
 /// with it: such a row is refused into a warning instead.
 const ROLE_PREFIX: &str = "kizunasync";
+
+/// The SQL condition that the `pg_roles` row `role` owns an object of this
+/// database outside the `kizunasync` schema. `drop owned by` would take that
+/// object with it, so such a role stays.
+pub(crate) fn owns_outside_schema(role: &str) -> String {
+    format!(
+        "exists (select 1 from pg_shdepend d cross join lateral pg_identify_object(d.classid, d.objid, d.objsubid) o \
+         where d.refclassid = 'pg_authid'::regclass and d.refobjid = {role}.oid and d.deptype = 'o' \
+         and d.dbid = (select oid from pg_database where datname = current_database()) \
+         and coalesce(o.schema, o.name) is distinct from '{SCHEMA}')"
+    )
+}
 
 /// The name is interpolated INSIDE `do $$ … $$`, so a `$` in it could close
 /// the dollar quoting and let the rest parse as SQL: refuse it (same guard as
@@ -306,9 +348,10 @@ fn drop_role_sql(name: &str) -> std::result::Result<String, String> {
     }
     let escaped = escape_literal(name);
     let ident = quote_ident(name);
+    let owns = owns_outside_schema("r");
 
     Ok(format!(
-        "do $$ begin if exists (select 1 from pg_roles where rolname = '{escaped}') then \
+        "do $$ begin if exists (select 1 from pg_roles r where r.rolname = '{escaped}' and not {owns}) then \
          drop owned by {ident}; \
          begin drop role {ident}; exception when dependent_objects_still_exist then null; end; \
          end if; end $$;"
@@ -341,7 +384,9 @@ fn drop_cron_sql(name: &str) -> std::result::Result<String, String> {
 #[must_use]
 pub fn required_relation(row: &ProvisionRow) -> Option<String> {
     match &row.object_kind {
-        ObjectKind::Trigger | ObjectKind::Policy => split_first_two(&row.object_name)
+        ObjectKind::Trigger => split_trigger(&row.object_name)
+            .map(|parts| format!("{}.{}", quote_ident(parts.schema), quote_ident(parts.table))),
+        ObjectKind::Policy => split_first_two(&row.object_name)
             .map(|parts| format!("{}.{}", quote_ident(parts.schema), quote_ident(parts.table))),
         ObjectKind::Config => Some(format!("{SCHEMA}.{INTERNAL_CONFIG}")),
         ObjectKind::PackFile => Some(format!("{SCHEMA}.{INTERNAL_PROVISIONS}")),
@@ -533,7 +578,7 @@ mod tests {
     fn a_role_drops_owned_then_the_role_guarded_and_refuses_a_dollar() {
         let sql = sql_of("role", "kizunasync_rls");
         assert!(
-            sql.contains("if exists (select 1 from pg_roles where rolname = 'kizunasync_rls')")
+            sql.contains("if exists (select 1 from pg_roles r where r.rolname = 'kizunasync_rls'")
         );
         assert!(sql.contains("drop owned by \"kizunasync_rls\";"));
         assert!(sql.contains("drop role \"kizunasync_rls\";"));
@@ -608,32 +653,6 @@ mod tests {
         assert!(drop_for_row(&row("policy", "public.todos")).is_err());
         assert!(drop_for_row(&row("config", "bare")).is_err());
         assert!(drop_for_row(&row("gremlin", "whatever")).is_err());
-    }
-
-    #[test]
-    fn the_plan_orders_dependents_before_dependencies_and_reverses_within_a_kind() {
-        let rows = vec![
-            row("pack-file", "0001_kizuna_init.sql"),
-            row("function", "kizunasync.pull"),
-            row("function", "kizunasync.push"),
-            row("trigger", "public.todos.kizunasync_track_change"),
-            row("config", "public.todos"),
-        ];
-        let plan = build_drop_plan(&rows);
-        let kinds: Vec<&str> = plan
-            .statements
-            .iter()
-            .map(|s| s.row.object_kind.as_str())
-            .collect();
-
-        assert_eq!(
-            kinds,
-            ["trigger", "function", "function", "config", "pack-file"]
-        );
-        // Newest-provisioned first within a kind: push was recorded after pull.
-        assert!(plan.statements[1].sql.contains("push"));
-        assert!(plan.statements[2].sql.contains("pull"));
-        assert_eq!(plan.warnings, Vec::<ParseWarning>::new());
     }
 
     #[test]

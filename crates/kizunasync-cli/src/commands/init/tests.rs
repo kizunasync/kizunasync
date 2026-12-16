@@ -2540,7 +2540,7 @@ impl FakeManagementTransport {
             install_fails: false,
             policies: "[]",
             rls_disabled: "[]",
-            primary_keys: r#"[{"table_name":"todos","constraint_name":"todos_pkey","column_name":"id","data_type":"uuid","base_type":"uuid"}]"#,
+            primary_keys: r#"[{"table_name":"todos","constraint_name":"todos_pkey","deferrable":"f","column_name":"id","data_type":"uuid","base_type":"uuid"}]"#,
             reapply: ReapplyAnswer::Records,
         }
     }
@@ -6239,7 +6239,7 @@ fn project_ref_refuses_a_proposed_table_the_pack_cannot_key() {
     let (result, capture, transport) = provision_remotely_with(
         &remote_flags(true),
         FakeManagementTransport::new().with_todos_keyed_by(
-            r#"[{"table_name":"todos","constraint_name":"todos_pkey","column_name":"id","data_type":"numeric","base_type":"numeric"}]"#,
+            r#"[{"table_name":"todos","constraint_name":"todos_pkey","deferrable":"f","column_name":"id","data_type":"numeric","base_type":"numeric"}]"#,
         ),
         None,
         &pack_files,
@@ -6503,4 +6503,454 @@ fn the_remote_wizard_refuses_a_chosen_table_whose_row_level_security_is_disabled
         capture.stderr()
     );
     nothing_applied(&transport);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LedgerCase {
+    Empty,
+    Matching,
+    AnotherHash,
+    FileMissing,
+    Newer,
+}
+
+fn schemas_for_ledger(case: LedgerCase, history: &[&str]) -> FakeSchemaSource {
+    let source = FakeSchemaSource::ok(wizard_catalog()).with_history(history);
+    match case {
+        LedgerCase::Empty => source,
+        LedgerCase::Matching => source.with_ledger(current_pack_ledger()),
+        LedgerCase::AnotherHash => source.with_ledger(changed_pack_ledger()),
+        LedgerCase::FileMissing => source.with_ledger(vec![crate::provision::LedgerRow {
+            object_kind: "pack-file".to_owned(),
+            object_name: "0000_missing.sql".to_owned(),
+            content_hash: "missing".to_owned(),
+            pack_version: crate::VERSION.to_owned(),
+        }]),
+        LedgerCase::Newer => source.with_ledger(newer_ledger()),
+    }
+}
+
+fn remote_for_ledger(case: LedgerCase, pack_files: &[PackFile]) -> FakeManagementTransport {
+    let hash = hash_pack_file(&pack_files[0].sql);
+    match case {
+        LedgerCase::Empty => FakeManagementTransport::new(),
+        LedgerCase::Matching => FakeManagementTransport::new().with_ledger_rows(&[(
+            "pack-file",
+            pack_files[0].name.as_str(),
+            hash.as_str(),
+        )]),
+        LedgerCase::AnotherHash => FakeManagementTransport::new().with_ledger_rows(&[(
+            "pack-file",
+            pack_files[0].name.as_str(),
+            "a-stale-hash",
+        )]),
+        LedgerCase::FileMissing => FakeManagementTransport::new().with_ledger_rows(&[(
+            "pack-file",
+            "0000_missing.sql",
+            "missing",
+        )]),
+        LedgerCase::Newer => FakeManagementTransport::new()
+            .with_ledger_rows(&[("pack-file", pack_files[0].name.as_str(), hash.as_str())])
+            .with_pack_version(NEWER_PACK),
+    }
+}
+
+fn both_ok_or_unusable(dry: i32, real: i32) -> bool {
+    (dry == OK && real == OK) || (dry == UNUSABLE && real == UNUSABLE)
+}
+
+/// A dry run that reads the database refuses with the code the real run would,
+/// apart from the pack comparison sync documents as skipped.
+#[test]
+fn a_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
+    let pack_files = init_pack_files();
+    let ledgers = [
+        LedgerCase::Empty,
+        LedgerCase::Matching,
+        LedgerCase::AnotherHash,
+        LedgerCase::FileMissing,
+        LedgerCase::Newer,
+    ];
+    let histories: [&[&str]; 2] = [&[], &[REMOTE_ONLY]];
+
+    for ledger in ledgers {
+        for history in histories {
+            let dry_dir = wizard_project();
+            let real_dir = wizard_project();
+            let (dry, dry_capture) = run_with_cli(
+                dry_dir.path(),
+                &InitFlags {
+                    dry_run: true,
+                    yes: true,
+                    ..flag_url()
+                },
+                None,
+                &schemas_for_ledger(ledger, history),
+                &NoopCli,
+            );
+            let (real, real_capture) = run_with_cli(
+                real_dir.path(),
+                &InitFlags {
+                    yes: true,
+                    ..flag_url()
+                },
+                None,
+                &schemas_for_ledger(ledger, history),
+                &NoopCli,
+            );
+            // The one exception over a direct connection: the pack is compared
+            // before a run writes (@docs/cli/cli.md), so a dry run over a
+            // changed pack previews what the real run refuses.
+            let previewed = matches!(ledger, LedgerCase::AnotherHash) && history.is_empty();
+            assert!(
+                if previewed {
+                    dry == OK && real == UNUSABLE
+                } else {
+                    both_ok_or_unusable(dry, real)
+                },
+                "init --db-url {ledger:?} {history:?}: dry {dry} real {real}\ndry:\n{}\nreal:\n{}",
+                dry_capture.stderr(),
+                real_capture.stderr()
+            );
+
+            let (dry_remote, dry_remote_capture, previewing) = provision_remotely_with(
+                &InitFlags {
+                    dry_run: true,
+                    ..remote_flags(true)
+                },
+                remote_for_ledger(ledger, &pack_files),
+                None,
+                &pack_files,
+            );
+            let (real_remote, real_remote_capture, _) = provision_remotely_with(
+                &remote_flags(true),
+                remote_for_ledger(ledger, &pack_files),
+                None,
+                &pack_files,
+            );
+            let dry_remote = dry_remote.unwrap();
+            let real_remote = real_remote.unwrap();
+            assert!(
+                both_ok_or_unusable(dry_remote, real_remote),
+                "init --project-ref {ledger:?}: dry {dry_remote} real {real_remote}\ndry:\n{}\nreal:\n{}",
+                dry_remote_capture.stderr(),
+                real_remote_capture.stderr()
+            );
+            assert_eq!(
+                previewing.applied(),
+                Vec::<String>::new(),
+                "a dry run applied SQL"
+            );
+            nothing_applied(&previewing);
+        }
+    }
+}
+
+fn allowed_exit(code: i32) -> bool {
+    matches!(code, 0 | 1 | 2 | 130)
+}
+
+fn backs_after(prefix: &[Answer], extra: usize) -> ScriptedPrompter {
+    let mut answers = prefix.to_vec();
+    answers.extend(std::iter::repeat_n(Answer::Back, extra));
+    ScriptedPrompter::new(answers)
+}
+
+/// Backspace at any question never surfaces the internal code 3.
+#[test]
+fn backspace_at_every_question_never_ends_a_run_with_the_step_back_code() {
+    init_backspace_cuts();
+    remote_backspace_cuts();
+    sync_backspace_cuts();
+    panel_backspace_cuts();
+    bare_backspace_cuts();
+}
+
+/// A script that drifts from the questions a run asks ends it on an allowed
+/// code, so the drift fails on its own.
+fn assert_the_script_fits(stderr: &str) {
+    assert!(!stderr.contains("the script's next answer is"), "{stderr}");
+}
+
+/// A whole Customize walk over `tables`, given in the order the per-table
+/// questions come.
+fn customize_script(tables: &[TableProposal]) -> Vec<Answer> {
+    let selected = tables.iter().map(|table| table.table.clone()).collect();
+    let mut answers = vec![
+        Answer::Tables(selected),
+        Answer::Mode(WizardMode::Customize),
+    ];
+    answers.extend(tables.iter().cloned().map(Answer::Customize));
+    answers.extend([
+        Answer::Section(SectionChoice::Custom),
+        Answer::Maintenance(ProjectSettings::pack_defaults()),
+        Answer::Section(SectionChoice::Custom),
+        Answer::PushPolicy(ProjectSettings::pack_defaults()),
+        Answer::CronPolicy(false),
+        Answer::Confirm(true),
+    ]);
+
+    answers
+}
+
+fn init_backspace_cuts() {
+    let recommended = vec![
+        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
+        Answer::Mode(WizardMode::Recommended),
+        Answer::Confirm(true),
+    ];
+    let customize = customize_script(&[
+        TableProposal::derived("notes", None, "[auto] no owner"),
+        TableProposal::derived("todos", Some("user_id"), "[auto]"),
+    ]);
+    for init_answers in [recommended, customize] {
+        for cut in 0..=init_answers.len() {
+            let dir = wizard_project();
+            let (code, capture) = run_with_schemas(
+                dir.path(),
+                &InitFlags {
+                    db_url: Some(WIZARD_URL.to_owned()),
+                    ..base_flags()
+                },
+                Some(backs_after(&init_answers[..cut], 12)),
+                &FakeSchemaSource::ok(wizard_catalog()),
+            );
+            assert!(
+                allowed_exit(code),
+                "init cut {cut} returned {code}: {}",
+                capture.stderr()
+            );
+            assert_ne!(code, STEP_BACK);
+            assert_the_script_fits(&capture.stderr());
+        }
+    }
+}
+
+fn remote_backspace_cuts() {
+    let pack_files = init_pack_files();
+    let recommended = vec![
+        Answer::Tables(vec!["todos".to_owned()]),
+        Answer::Mode(WizardMode::Recommended),
+        Answer::Confirm(true),
+    ];
+    let customize = customize_script(&[TableProposal::derived("todos", Some("user_id"), "[auto]")]);
+    for remote_answers in [recommended, customize] {
+        for cut in 0..=remote_answers.len() {
+            let (result, capture, _) = provision_remotely_with(
+                &remote_flags(false),
+                FakeManagementTransport::new(),
+                Some(backs_after(&remote_answers[..cut], 12)),
+                &pack_files,
+            );
+            let (mut ui, _) = Ui::capture();
+            let code = settle_step_back(result.unwrap(), &mut ui);
+            assert!(
+                allowed_exit(code),
+                "init --project-ref cut {cut} returned {code}: {}",
+                capture.stderr()
+            );
+            assert_ne!(code, STEP_BACK);
+            assert_the_script_fits(&capture.stderr());
+        }
+    }
+}
+
+fn sync_backspace_cuts() {
+    let sync_answers = [
+        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
+        Answer::Mode(WizardMode::Recommended),
+        Answer::Confirm(true),
+    ];
+    for cut in 0..=sync_answers.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prompter = backs_after(&sync_answers[..cut], 12);
+        let (mut ui, capture) = Ui::capture();
+        let mut ports = crate::commands::sync::SyncPorts {
+            prompter: Some(&mut prompter),
+            schemas: &FakeSchemaSource::ok(wizard_catalog()),
+            supabase: &NoopCli,
+            now_unix: fixed_now(),
+            tokens: &crate::token::NoTokenStore,
+            linked: &|_, _| {
+                Err(crate::error::Error::Cli(
+                    "no linked project in this test".to_owned(),
+                ))
+            },
+        };
+        let code = crate::commands::sync::run(
+            &crate::commands::sync::SyncFlags {
+                db_url: Some(WIZARD_URL.to_owned()),
+                schema: "public".to_owned(),
+                ..crate::commands::sync::SyncFlags::default()
+            },
+            &crate::workdir::ProjectPaths::rooted_at(dir.path().to_path_buf()),
+            &test_env(),
+            &crate::env_file::load(dir.path()),
+            None,
+            &mut ports,
+            &mut ui,
+        );
+        assert!(
+            allowed_exit(code),
+            "sync cut {cut} returned {code}: {}",
+            capture.stderr()
+        );
+        assert_ne!(code, STEP_BACK);
+        assert_the_script_fits(&capture.stderr());
+    }
+}
+
+fn panel_backspace_cuts() {
+    let panel_answers = [
+        Answer::Candidate(ConnectionCandidate::Manual),
+        Answer::DbUrl(WIZARD_URL.to_owned()),
+        Answer::Action(crate::commands::panel::PanelAction::HealthCheck),
+        Answer::Action(crate::commands::panel::PanelAction::Exit),
+    ];
+    for cut in 0..=panel_answers.len() {
+        let mut prompter = backs_after(&panel_answers[..cut], 12);
+        let (code, capture) = smart_backspace(&mut prompter, false);
+        assert!(allowed_exit(code), "panel cut {cut} returned {code}");
+        assert_ne!(code, STEP_BACK);
+        assert_the_script_fits(&capture.stderr());
+        if cut == panel_answers.len() {
+            assert!(
+                prompter
+                    .asked()
+                    .iter()
+                    .any(|ask| matches!(ask, Ask::Action { .. })),
+                "the uncut script never reached the panel: {}",
+                capture.stderr()
+            );
+        }
+    }
+}
+
+fn bare_backspace_cuts() {
+    let bare_answers = [Answer::Action(crate::commands::panel::PanelAction::Exit)];
+    for cut in 0..=bare_answers.len() {
+        let mut prompter = backs_after(&bare_answers[..cut], 12);
+        let (code, capture) = smart_backspace(&mut prompter, true);
+        assert!(allowed_exit(code), "bare cut {cut} returned {code}");
+        assert_ne!(code, STEP_BACK);
+        assert_the_script_fits(&capture.stderr());
+    }
+}
+
+fn smart_backspace(prompter: &mut ScriptedPrompter, env_url: bool) -> (i32, crate::ui::Capture) {
+    let dir = wizard_project();
+    let paths = crate::workdir::ProjectPaths::rooted_at(dir.path().to_path_buf());
+    let pack = test_pack_dir().to_string_lossy().into_owned();
+    let env = if env_url {
+        Env::from_pairs(&[
+            ("KSYNC_PACK_DIR", pack.as_str()),
+            ("KSYNC_DB_URL", WIZARD_URL),
+        ])
+    } else {
+        Env::from_pairs(&[("KSYNC_PACK_DIR", pack.as_str())])
+    };
+    let env_files = crate::env_file::load(dir.path());
+    let database = std::rc::Rc::new(crate::commands::panel::fixtures::database(
+        crate::commands::panel::fixtures::Ledger::Current,
+        crate::commands::panel::fixtures::Synced::TodosAndNotes,
+    ));
+    let open = crate::commands::panel::fixtures::opener(&database);
+    let clock = || crate::commands::panel::fixtures::FIXED_NOW;
+    let (mut ui, capture) = Ui::capture();
+    let code = crate::commands::smart::run(
+        dir.path(),
+        &paths,
+        &env,
+        &env_files,
+        crate::commands::smart::SmartPorts {
+            init: InitPorts {
+                prompter: Some(prompter as &mut dyn Prompter),
+                schemas: &FakeSchemaSource::ok(wizard_catalog()),
+                supabase: &NoopCli,
+                now_unix: fixed_now(),
+                tokens: &crate::token::NoTokenStore,
+                list_projects: &unreachable_projects,
+                browser_login: &no_browser,
+                probe_remote: &remote_facts_ok,
+            },
+            ledger: &|_| {
+                Ok(crate::provision::LedgerState::Present(vec![
+                    crate::provision::LedgerStateEntry {
+                        object_kind: "function".to_owned(),
+                        count: 1,
+                    },
+                ]))
+            },
+            config: &|_| Ok(crate::config::KizunaSyncConfig::default()),
+            linked: &|_, _| {
+                Err(crate::error::Error::Cli(
+                    "no linked project in this test".to_owned(),
+                ))
+            },
+            panel: crate::commands::panel::PanelPorts {
+                open: &open,
+                doctor: crate::commands::doctor::DoctorPorts {
+                    env_files: &env_files,
+                    data_api: &crate::commands::panel::fixtures::NoDataApi,
+                    management: None,
+                },
+                clock: &clock,
+            },
+        },
+        &mut ui,
+    );
+
+    (code, capture)
+}
+
+/// Over the Management API, a re-run keeps the recorded bucket column and
+/// refuses a flag that names another one, before anything is written.
+#[test]
+fn project_ref_a_re_run_refuses_to_move_a_synced_table_to_another_bucket_column() {
+    let pack_files = init_pack_files();
+    let columns = [None, Some("team_id"), Some("owner_id")];
+    let naming = |column: Option<&str>| {
+        let mut flags = remote_flags(true);
+        flags.options.bucket_column = column.map(ToOwned::to_owned);
+        flags
+    };
+
+    for recorded in columns {
+        for proposed in columns {
+            let project = FakeManagementTransport {
+                policies: r#"[{"tablename":"todos","qual":"true"}]"#,
+                ..FakeManagementTransport::new()
+            };
+            let (installed, capture, _) =
+                provision_remotely_with(&naming(recorded), project.clone(), None, &pack_files);
+            assert_eq!(installed.unwrap(), OK, "{}", capture.stderr());
+            let written = project.applied();
+
+            let (rerun, capture, _) =
+                provision_remotely_with(&naming(proposed), project.clone(), None, &pack_files);
+
+            if proposed.is_none() || proposed == recorded {
+                assert_eq!(rerun.unwrap(), OK, "{recorded:?} {proposed:?}");
+                assert!(
+                    project
+                        .applied()
+                        .last()
+                        .is_some_and(|sql| sql.contains("insert into kizunasync._config ("))
+                );
+                assert_eq!(
+                    applied_config_rows(&project.applied()[written.len()..]),
+                    applied_config_rows(&written),
+                    "{recorded:?} {proposed:?}"
+                );
+                continue;
+            }
+            assert_eq!(rerun.unwrap(), UNUSABLE, "{recorded:?} {proposed:?}");
+            assert_eq!(project.applied(), written, "a refused move wrote");
+            let command = format!(
+                "kizunasync sync --add todos --bucket-column {} --min-schema-version 2",
+                proposed.unwrap_or_default()
+            );
+            assert!(capture.stderr().contains(&command), "{}", capture.stderr());
+        }
+    }
 }

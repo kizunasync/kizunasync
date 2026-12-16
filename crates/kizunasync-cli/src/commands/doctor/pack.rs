@@ -382,7 +382,7 @@ fn check_triggers(applier: &dyn Applier) -> Check {
 
 /// What the pack keys a row by, and the two ways out for a table keyed
 /// otherwise.
-const PRIMARY_KEY_HINT: &str = "the pack keys every change by the table's primary key: a key column is uuid, text, character varying, smallint, integer, or bigint, and a read-write table's key is not generated always as identity, since devices supply the key of every row they insert. Change the key in a migration you review first, or stop syncing the table with `kizunasync sync --remove <table> --yes`";
+const PRIMARY_KEY_HINT: &str = "the pack keys every change by the table's primary key: a key column is uuid, text, character varying, smallint, integer, or bigint, and a read-write table's key is not generated always as identity nor deferrable, since devices supply the key of every row they insert and a pushed insert uses on conflict, which Postgres refuses over a deferrable key. Change the key in a migration you review first, or stop syncing the table with `kizunasync sync --remove <table> --yes`";
 
 /// How a moved key is recorded again: always with a schema bump, since
 /// devices hold the table's rows under the recorded key whatever its mode.
@@ -401,7 +401,7 @@ fn read_synced_keys(
 
 /// Every synced table's primary key is one the pack can key its rows by:
 /// there is one, each column is of a key type, and on a read-write table no
-/// column is generated always as identity.
+/// column is generated always as identity and the key is not deferrable.
 fn check_table_primary_key(applier: &dyn Applier) -> Check {
     let id = "table-primary-key";
     let label = "every synced table has a primary key the pack can key its rows by".to_owned();
@@ -416,22 +416,32 @@ fn check_table_primary_key(applier: &dyn Applier) -> Check {
             if let Some(reason) = key_reason(key) {
                 return Some(format!("{table}: {reason}"));
             }
+            let key = key.filter(|_| config.sync == SyncMode::ReadWrite.as_str())?;
             let generated: Vec<String> = key
-                .filter(|_| config.sync == SyncMode::ReadWrite.as_str())?
                 .generated_always_columns()
                 .iter()
                 .map(|column| column.name.clone())
                 .collect();
             match generated.as_slice() {
-                [] => None,
-                [only] => Some(format!(
-                    "{table}: key column {only} is generated always as identity on a read-write table"
-                )),
-                _ => Some(format!(
-                    "{table}: key columns {} are generated always as identity on a read-write table",
-                    listed(&generated)
-                )),
+                [only] => {
+                    return Some(format!(
+                        "{table}: key column {only} is generated always as identity on a read-write table"
+                    ));
+                }
+                [] => {}
+                _ => {
+                    return Some(format!(
+                        "{table}: key columns {} are generated always as identity on a read-write table",
+                        listed(&generated)
+                    ));
+                }
             }
+            key.deferrable.then(|| {
+                format!(
+                    "{table}: key {} is deferrable on a read-write table",
+                    key.constraint
+                )
+            })
         })
         .collect();
     if unkeyed.is_empty() {

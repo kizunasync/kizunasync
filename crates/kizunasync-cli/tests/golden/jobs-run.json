@@ -1,0 +1,19 @@
+{
+  "ran": [
+    {
+      "count": 7,
+      "function": "kizunasync.reap_tombstones",
+      "job": "reap"
+    },
+    {
+      "count": 12,
+      "function": "kizunasync.compact_changelog",
+      "job": "compact"
+    },
+    {
+      "count": 0,
+      "function": "kizunasync.prune_clients",
+      "job": "prune"
+    }
+  ]
+}

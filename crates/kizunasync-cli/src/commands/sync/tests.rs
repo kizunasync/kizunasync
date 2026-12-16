@@ -23,7 +23,8 @@ use crate::proposals::{
 use crate::server_facts::ServerFacts;
 use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
-use crate::ui::Capture;
+use crate::ui::{Capture, Ui};
+use crate::workdir::ProjectPaths;
 
 use super::*;
 
@@ -5151,4 +5152,263 @@ fn an_update_that_makes_an_unbucketed_table_read_write_is_warned_about() {
         "{}",
         capture.stderr()
     );
+}
+
+const SHIPPED_FILE: &str = "0001_kizuna_init.sql";
+
+fn pack_ledger(name: &str, hash: &str, version: &str) -> Vec<crate::provision::LedgerRow> {
+    vec![crate::provision::LedgerRow {
+        object_kind: "pack-file".to_owned(),
+        object_name: name.to_owned(),
+        content_hash: hash.to_owned(),
+        pack_version: version.to_owned(),
+    }]
+}
+
+fn shipped_hash() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/supabase-pack");
+    let files = crate::pack::read_pack_files(&dir).unwrap();
+    crate::provision::hash_pack_file(&files[0].sql)
+}
+
+/// Dry-run and the real run share an exit, except the pack comparison sync
+/// documents as skipped.
+#[test]
+fn a_sync_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
+    let hash = shipped_hash();
+    let ledgers = [
+        Vec::new(),
+        pack_ledger(SHIPPED_FILE, &hash, crate::VERSION),
+        pack_ledger(SHIPPED_FILE, "a-stale-hash", crate::VERSION),
+        pack_ledger("0000_missing.sql", "missing", crate::VERSION),
+        pack_ledger(SHIPPED_FILE, &hash, "99.0.0"),
+    ];
+    let histories: [&[&str]; 2] = [&[], &["20260925201900"]];
+    for (index, ledger) in ledgers.into_iter().enumerate() {
+        for history in histories {
+            let dry_dir = project();
+            let real_dir = project();
+            let dry_schemas = FakeSchemas::ok()
+                .with_ledger(ledger.clone())
+                .with_history(history);
+            let real_schemas = FakeSchemas::ok()
+                .with_ledger(ledger.clone())
+                .with_history(history);
+            let (dry, dry_capture) = run_in(
+                dry_dir.path(),
+                &SyncFlags {
+                    add: vec!["widgets".to_owned()],
+                    dry_run: true,
+                    yes: true,
+                    db_url: Some(FAKE_DB_URL.to_owned()),
+                    ..flags()
+                },
+                &dry_schemas,
+                &NoopCli,
+                None,
+            );
+            let (real, real_capture) = run_in(
+                real_dir.path(),
+                &SyncFlags {
+                    add: vec!["widgets".to_owned()],
+                    yes: true,
+                    db_url: Some(FAKE_DB_URL.to_owned()),
+                    ..flags()
+                },
+                &real_schemas,
+                &NoopCli,
+                None,
+            );
+            // A dry run writes nothing, so it skips the comparison of a pack
+            // whose hash differs (@docs/cli/cli.md).
+            let skipped = index == 2 && history.is_empty();
+            assert!(
+                if skipped {
+                    dry == OK && real == UNUSABLE
+                } else {
+                    dry == real && (dry == OK || dry == UNUSABLE)
+                },
+                "sync ledger {index} {history:?}: dry {dry} real {real}\ndry:\n{}\nreal:\n{}",
+                dry_capture.stderr(),
+                real_capture.stderr()
+            );
+        }
+    }
+}
+
+struct RecordingTransport {
+    seen: RefCell<Vec<(String, String, Option<String>)>>,
+}
+
+impl crate::management::HttpTransport for RecordingTransport {
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        _token: &str,
+        body: Option<&str>,
+    ) -> crate::error::Result<crate::management::HttpResponse> {
+        self.seen.borrow_mut().push((
+            method.to_owned(),
+            url.to_owned(),
+            body.map(ToOwned::to_owned),
+        ));
+        if url.ends_with("/cli/login-role") {
+            return Ok(crate::management::HttpResponse {
+                status: 201,
+                body: r#"{"role":"cli_login_postgres","password":"minted","ttl_seconds":300}"#
+                    .to_owned(),
+            });
+        }
+        Ok(crate::management::HttpResponse {
+            status: 404,
+            body: String::new(),
+        })
+    }
+}
+
+fn linked_dry_run_answers(
+    change: &str,
+    candidate: ConnectionCandidate,
+    flags: &mut SyncFlags,
+) -> Vec<Answer> {
+    let mut answers = vec![Answer::Candidate(candidate)];
+    match change {
+        "add" => {
+            answers.push(Answer::Tables(vec![
+                "todos".to_owned(),
+                "notes".to_owned(),
+                "widgets".to_owned(),
+            ]));
+            answers.push(Answer::Mode(WizardMode::Recommended));
+        }
+        "remove" => answers.push(Answer::Tables(vec!["todos".to_owned()])),
+        _ => {
+            flags.settings.max_batch_size = Some(10);
+            answers.push(Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]));
+        }
+    }
+    answers
+}
+
+fn assert_linked_dry_run_calls(
+    change: &str,
+    password: Option<&str>,
+    calls: &[(String, String, Option<String>)],
+) {
+    let posts = calls
+        .iter()
+        .filter(|(method, _, _)| method == "POST")
+        .count();
+    assert!(posts <= 1, "{change}: {calls:?}");
+    if password.is_none() {
+        assert!(
+            calls.iter().any(|(method, url, body)| {
+                method == "POST"
+                    && url.ends_with("/cli/login-role")
+                    && body.as_deref() == Some(r#"{"read_only":true}"#)
+            }),
+            "{change}: {calls:?}"
+        );
+    } else {
+        assert!(
+            calls.iter().all(|(method, _, _)| method == "GET"),
+            "{change}: {calls:?}"
+        );
+    }
+    assert!(
+        calls
+            .iter()
+            .all(|(method, url, _)| method == "GET" || url.ends_with("/cli/login-role")),
+        "{change}: {calls:?}"
+    );
+}
+
+/// Every file under `root` with its bytes.
+fn files_under(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// The only request a linked dry run sends that is not a read is the one for
+/// a read-only login.
+#[test]
+fn a_linked_dry_run_mints_a_read_only_login_and_writes_nothing_else() {
+    for password in [None, Some("from-env")] {
+        for change in ["add", "remove", "setting"] {
+            let dir = project();
+            let linked_candidate = write_linked_ref(dir.path());
+            let transport = RecordingTransport {
+                seen: RefCell::new(Vec::new()),
+            };
+            let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packages/supabase-pack")
+                .to_string_lossy()
+                .into_owned();
+            let env = match password {
+                Some(value) => Env::from_pairs(&[
+                    ("SUPABASE_DB_PASSWORD", value),
+                    ("SUPABASE_ACCESS_TOKEN", LINKED_PAT),
+                    ("KSYNC_PACK_DIR", pack.as_str()),
+                ]),
+                None => Env::from_pairs(&[
+                    ("SUPABASE_ACCESS_TOKEN", LINKED_PAT),
+                    ("KSYNC_PACK_DIR", pack.as_str()),
+                ]),
+            };
+            let linked = |project_ref: &ProjectRef, token: Option<&str>| {
+                let reachable = |_: &str, _: u16| true;
+                let connect = |_: &str| Ok(());
+                let sleep = |_: std::time::Duration| {};
+                let ports = crate::login_role::LinkedPorts {
+                    transport: &transport,
+                    base_url: Some("https://api.test/"),
+                    reachable: &reachable,
+                    connect: &connect,
+                    sleep: &sleep,
+                };
+                crate::login_role::linked_connection(
+                    project_ref,
+                    token,
+                    &ProjectPaths::rooted_at(dir.path().to_path_buf()),
+                    &env,
+                    &crate::env_file::load(dir.path()),
+                    &ports,
+                )
+            };
+            let mut args_flags = SyncFlags {
+                dry_run: true,
+                yes: true,
+                local_only: true,
+                ..flags()
+            };
+            let answers = linked_dry_run_answers(change, linked_candidate, &mut args_flags);
+            let before = files_under(dir.path());
+            let mut prompter = ScriptedPrompter::new(answers);
+            let (code, capture) = run_with_linked(
+                dir.path(),
+                &args_flags,
+                &FakeSchemas::ok(),
+                Some(&mut prompter),
+                &HoldingStore,
+                &linked,
+            );
+            let calls = transport.seen.borrow().clone();
+            assert_eq!(code, OK, "{change} {password:?}: {}", capture.stderr());
+            assert_linked_dry_run_calls(change, password, &calls);
+            assert_eq!(files_under(dir.path()), before, "{change} {password:?}");
+        }
+    }
 }

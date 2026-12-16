@@ -22,6 +22,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fmt::Write as _;
 use std::io::copy;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -248,89 +249,17 @@ fn a_url_without_a_password_connects_with_the_one_pgpassword_carries() {
 /// Serializes every test that reads or writes `kizunasync._settings` or
 /// `cron.job` on the live stack, because they share one database and one set of
 /// three jobs: a test that reads a schedule while another is mid-restore sees a
-/// drift nobody caused.
+/// drift nobody caused. nextest runs this binary one test at a time and
+/// `cargo test` takes the mutex.
 static LIVE_STACK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The lock directory the same guard takes across processes. `cargo test` runs
-/// these as threads of one process and `cargo nextest` as one process each, so
-/// the mutex alone would leave the nextest lane racing. A directory is the
-/// atomic primitive every platform agrees on, and this workspace's MSRV
-/// predates `File::lock`.
-fn live_stack_lock_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("kizunasync-cli-live-stack.lock")
-}
-
-/// How long a lock may be held before the next run reads it as abandoned. The
-/// longest live test is a few seconds, so half a minute is a crash, not a
-/// queue.
-const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How long to wait for the lock before running without it. Under nextest's
-/// terminate-after this has to stay well inside the per-test budget.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Held for the whole body of every live-stack test.
-struct LiveStackGuard {
-    _process: std::sync::MutexGuard<'static, ()>,
-    held: Option<std::path::PathBuf>,
-}
-
-impl Drop for LiveStackGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.held.take() {
-            let _ = std::fs::remove_dir(&path);
-        }
-    }
-}
 
 /// Take the guard. Mutex poisoning is ignored: a panicking test leaves the
 /// stack restored by its own cleanup, and refusing the lock afterwards would
-/// turn one failure into every failure. A cross-process lock that cannot be
-/// taken degrades to the in-process mutex rather than failing the run, and says
-/// so.
-fn live_stack_guard() -> LiveStackGuard {
-    let process = LIVE_STACK
+/// turn one failure into every failure.
+fn live_stack_guard() -> std::sync::MutexGuard<'static, ()> {
+    LIVE_STACK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = live_stack_lock_path();
-    let deadline = std::time::Instant::now() + LOCK_WAIT;
-    loop {
-        if std::fs::create_dir(&path).is_ok() {
-            return LiveStackGuard {
-                _process: process,
-                held: Some(path),
-            };
-        }
-        // A lock nobody released is a crashed run, not a queue. A path that is
-        // not a directory at all is something older than this guard.
-        if !path.is_dir() || held_longer_than(&path, LOCK_STALE_AFTER) {
-            let _ = std::fs::remove_dir(&path);
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        if std::time::Instant::now() >= deadline {
-            eprintln!(
-                "[pg-it] {} is still held after {LOCK_WAIT:?}; this process is serialized by its own mutex only.",
-                path.display()
-            );
-
-            return LiveStackGuard {
-                _process: process,
-                held: None,
-            };
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-/// Whether the lock directory has existed longer than `limit`. A path whose
-/// metadata cannot be read is not stolen.
-fn held_longer_than(path: &std::path::Path, limit: std::time::Duration) -> bool {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age > limit)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The three job names `kizunasync._schedule_jobs()` owns.
@@ -1014,6 +943,11 @@ fn scratch_url() -> Option<String> {
     // drops it and provisions its own, so a database left behind by a purge or
     // by a half-finished run is all the same starting point.
     Some(url)
+}
+
+/// `url` with its password left to `PGPASSWORD`, the form the CLI prints.
+fn without_password(url: &str) -> String {
+    kizunasync_cli::db::split_db_url_password(url).0
 }
 
 /// Create `kizunasync_cli_scratch` from the maintenance connection when
@@ -2911,7 +2845,8 @@ fn the_control_panel_runs_the_health_check_and_a_re_apply_over_a_scratch_databas
     assert!(stderr.contains("re-applied 1 pack file(s)."), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            "Equivalent command:\n    PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url postgresql://postgres@127.0.0.1:55322/{SCRATCH_DATABASE}"
+            "Equivalent command:\n    PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url {}",
+            without_password(&url)
         )),
         "{stderr}"
     );
@@ -2997,9 +2932,10 @@ fn written_state(applier: &PgApplier) -> String {
 /// What a re-apply the database refused over [`earlier_install`] prints once
 /// the rollback is reported: the fresh install, over the scratch connection
 /// with its password left to `PGPASSWORD`.
-fn fresh_install_step() -> String {
+fn fresh_install_step(url: &str) -> String {
+    let shown = without_password(url);
     format!(
-        "the ledger is unchanged\n  the database holds kizunasync tables from an earlier build of the pack, which a re-apply does not reshape. Remove Kizuna with `PGPASSWORD=… kizunasync deprovision --purge --db-url postgresql://postgres@127.0.0.1:55322/{SCRATCH_DATABASE}` (your application tables and their data stay), then install it again with `PGPASSWORD=… kizunasync init --db-url postgresql://postgres@127.0.0.1:55322/{SCRATCH_DATABASE}`."
+        "the ledger is unchanged\n  the database holds kizunasync tables from an earlier build of the pack, which a re-apply does not reshape. Remove Kizuna with `PGPASSWORD=… kizunasync deprovision --purge --db-url {shown}` (your application tables and their data stay), then install it again with `PGPASSWORD=… kizunasync init --db-url {shown}`."
     )
 }
 
@@ -3108,7 +3044,8 @@ fn an_earlier_install_is_reported_refused_for_writes_and_left_as_it_is_by_a_reap
     );
     assert!(
         sync_err.contains(&format!(
-            "`PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url postgresql://postgres@127.0.0.1:55322/{SCRATCH_DATABASE}`"
+            "`PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url {}`",
+            without_password(&url)
         )),
         "{sync_err}"
     );
@@ -3124,7 +3061,10 @@ fn an_earlier_install_is_reported_refused_for_writes_and_left_as_it_is_by_a_reap
     let reapply_err = stderr(&reapplied);
     assert_eq!(code(&reapplied), 1, "upgrade --reapply:\n{reapply_err}");
     assert!(reapply_err.contains("42703"), "{reapply_err}");
-    assert!(reapply_err.contains(&fresh_install_step()), "{reapply_err}");
+    assert!(
+        reapply_err.contains(&fresh_install_step(&url)),
+        "{reapply_err}"
+    );
     assert!(!reapply_err.contains("postgres:postgres@"), "{reapply_err}");
     assert_eq!(after_reapply, before, "the failed re-apply applied nothing");
     assert!(!has_max_pull_scan(&applier));
@@ -3215,7 +3155,7 @@ fn the_panel_opens_on_remove_kizuna_once_a_reapply_fails_over_an_earlier_install
     assert_eq!(confirmed.unused(), 0, "{confirmed_err}");
     assert_eq!(confirm_questions(&confirmed), ["Re-apply the pack now?"]);
     assert!(
-        confirmed_err.contains(&fresh_install_step()),
+        confirmed_err.contains(&fresh_install_step(&url)),
         "{confirmed_err}"
     );
     assert_eq!(
@@ -3712,4 +3652,1135 @@ fn status_opens_one_connection_and_doctor_too() {
     );
     assert_eq!(status_connections, 1);
     assert_eq!(doctor_connections, 1);
+}
+
+// MARK: - properties over the scratch database
+
+const PROPERTY_OWNER: &str = "7c1e9a20-4b5d-4f8e-9c1b-2d3e4f5a6b7c";
+const PROPERTY_TABLE: &str = "kizunasync_property_items";
+
+fn property_env(pack_path: &str) -> [(&str, &str); 1] {
+    [("KSYNC_PACK_DIR", pack_path)]
+}
+
+fn walk_files(root: &Path, prefix: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let relative = path.strip_prefix(prefix).unwrap_or(&path);
+        if path.is_dir() {
+            walk_files(&path, prefix, out);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            out.push(format!("{}:{}", relative.display(), hex_bytes(&bytes)));
+        }
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+fn files_fingerprint(root: &Path) -> String {
+    let mut lines = Vec::new();
+    walk_files(root, root, &mut lines);
+    lines.join("\n")
+}
+
+fn catalog_fingerprint(applier: &PgApplier) -> String {
+    scalar(
+        applier,
+        "select coalesce(string_agg(line, E'\\n' order by line), '') as fingerprint from (\
+           select 'proc '||n.nspname||'.'||p.proname||' '||pg_get_function_identity_arguments(p.oid)||' '||md5(coalesce(p.prosrc, '')) as line \
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
+           where n.nspname in ('public', 'kizunasync') and p.prokind in ('f', 'p') \
+           union all \
+           select 'trigger '||n.nspname||'.'||c.relname||'.'||t.tgname||' '||md5(pg_get_triggerdef(t.oid)) \
+           from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace \
+           where not t.tgisinternal and n.nspname in ('public', 'kizunasync') \
+           union all \
+           select 'policy '||schemaname||'.'||tablename||'.'||policyname||' '||array_to_string(roles, ',')||' '||cmd||' '||md5(coalesce(qual, '')||coalesce(with_check, '')) \
+           from pg_policies where schemaname in ('public', 'kizunasync') \
+           union all \
+           select 'class '||n.nspname||'.'||c.relname||' '||c.relkind::text \
+           from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+           where n.nspname in ('public', 'kizunasync') \
+           union all \
+           select 'column '||n.nspname||'.'||c.relname||'.'||a.attname||' '||format_type(a.atttypid, a.atttypmod)||' '||a.attnotnull::text||' '||coalesce(pg_get_expr(d.adbin, d.adrelid), '') \
+           from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
+           left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
+           where n.nspname in ('public', 'kizunasync') and a.attnum > 0 and not a.attisdropped \
+           union all \
+           select 'role '||rolname from pg_roles\
+         ) lines;",
+        "fingerprint",
+    )
+}
+
+fn kizuna_rows_fingerprint(applier: &PgApplier) -> String {
+    scalar(
+        applier,
+        "select coalesce(string_agg(tablename||':'||query_to_xml(format('select to_jsonb(t)::text as line from kizunasync.%I t order by 1', tablename), false, true, '')::text, E'\\n' order by tablename), '') as dump from pg_tables where schemaname = 'kizunasync';",
+        "dump",
+    )
+}
+
+fn cron_fingerprint(applier: &PgApplier) -> String {
+    if scalar(
+        applier,
+        "select to_regclass('cron.job') is not null as present;",
+        "present",
+    ) != "t"
+    {
+        return String::new();
+    }
+    scalar(
+        applier,
+        "select coalesce(string_agg(jobname||':'||schedule||':'||command, E'\\n' order by jobname), '') as jobs from cron.job;",
+        "jobs",
+    )
+}
+
+fn database_fingerprint(applier: &PgApplier) -> String {
+    format!(
+        "{}\n{}",
+        catalog_fingerprint(applier),
+        kizuna_rows_fingerprint(applier)
+    )
+}
+
+fn fingerprint(applier: &PgApplier, project: &Path) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        catalog_fingerprint(applier),
+        kizuna_rows_fingerprint(applier),
+        cron_fingerprint(applier),
+        files_fingerprint(project)
+    )
+}
+
+fn reset_scratch(applier: &PgApplier, url: &str) {
+    assert!(
+        url.ends_with(&format!("/{SCRATCH_DATABASE}")),
+        "refusing to drop a schema on {url}: only {SCRATCH_DATABASE} is disposable"
+    );
+    applier
+        .run_script(
+            "drop table if exists public.kizunasync_property_items cascade;\n\
+             drop table if exists public.kizunasync_bucket_items cascade;\n\
+             drop table if exists public.kizunasync_defer_single cascade;\n\
+             drop table if exists public.kizunasync_defer_composite cascade;\n\
+             drop table if exists public.kizunasync_keep_owned cascade;\n\
+             drop table if exists public.kizunasync_keep_granted cascade;\n\
+             drop table if exists public.kizunasync_keep_app cascade;\n\
+             drop schema if exists kizunasync cascade;\n\
+             drop schema if exists supabase_migrations cascade;",
+        )
+        .unwrap();
+}
+
+fn create_property_table(applier: &PgApplier, rows: usize) {
+    let mut sql = format!(
+        "drop table if exists public.{PROPERTY_TABLE} cascade;\n\
+         create table public.{PROPERTY_TABLE} (\n\
+           id uuid primary key default gen_random_uuid(),\n\
+           user_id uuid not null,\n\
+           team_id text,\n\
+           deleted_at timestamptz,\n\
+           title text not null default ''\n\
+         );\n\
+         alter table public.{PROPERTY_TABLE} enable row level security;\n\
+         create policy \"{PROPERTY_TABLE} owner\" on public.{PROPERTY_TABLE} for all to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);\n\
+         grant select, insert, update, delete on public.{PROPERTY_TABLE} to authenticated;\n\
+         insert into auth.users (id, is_anonymous) values ('{PROPERTY_OWNER}', false) on conflict (id) do nothing;\n"
+    );
+    for index in 0..rows {
+        let _ = writeln!(
+            sql,
+            "insert into public.{PROPERTY_TABLE} (user_id, team_id, title) values ('{PROPERTY_OWNER}', 'team-{index}', 'row-{index}');"
+        );
+    }
+    applier.run_script(&sql).unwrap();
+}
+
+fn apply_init_sql(applier: &PgApplier, project: &Path) {
+    for suffix in ["_kizunasync_init.sql", "_kizunasync_config.sql"] {
+        if let Some((name, sql)) = migration_ending_in(project, suffix) {
+            applier
+                .run_script(&sql)
+                .unwrap_or_else(|cause| panic!("{name} should apply: {cause}"));
+        }
+    }
+}
+
+fn dry_run_commands(url: &str) -> Vec<Vec<String>> {
+    let db = url.to_owned();
+    vec![
+        vec![
+            "init".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--allow-no-cron".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "sync".into(),
+            "--add".into(),
+            PROPERTY_TABLE.into(),
+            "--allow-no-rls".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "sync".into(),
+            "--remove".into(),
+            PROPERTY_TABLE.into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "sync".into(),
+            "--max-batch-size".into(),
+            "10".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "upgrade".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "upgrade".into(),
+            "--reapply".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "deprovision".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--confirm".into(),
+            "local".into(),
+            "--db-url".into(),
+            db.clone(),
+        ],
+        vec![
+            "deprovision".into(),
+            "--purge".into(),
+            "--dry-run".into(),
+            "--yes".into(),
+            "--confirm".into(),
+            "local".into(),
+            "--db-url".into(),
+            db,
+        ],
+    ]
+}
+
+/// No `--dry-run` writes to the database or to the project directory.
+#[test]
+fn no_dry_run_changes_the_database_or_the_directory() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+
+    for state in ["empty", "installed", "another-hash", "synced"] {
+        reset_scratch(&applier, &url);
+        create_property_table(&applier, 1);
+        let project = empty_project();
+        if state != "empty" {
+            let installed = kizunasync(
+                project.path(),
+                &[
+                    "init",
+                    "--local-only",
+                    "--yes",
+                    "--allow-no-cron",
+                    "--db-url",
+                    &url,
+                ],
+                &env,
+            );
+            assert_eq!(code(&installed), 0, "{state}:\n{}", stderr(&installed));
+            apply_init_sql(&applier, project.path());
+        }
+        if state == "another-hash" {
+            record_the_earlier_hash(&applier);
+        }
+        if state == "synced" {
+            let (added, _) = sync_and_apply(
+                &applier,
+                &url,
+                &env,
+                &["--add", PROPERTY_TABLE, "--allow-no-rls"],
+            );
+            assert_eq!(code(&added), 0, "{}", stderr(&added));
+        }
+        let before = fingerprint(&applier, project.path());
+        for command in dry_run_commands(&url) {
+            let args: Vec<&str> = command.iter().map(String::as_str).collect();
+            let output = kizunasync(project.path(), &args, &env);
+            if matches!(state, "installed" | "synced") {
+                assert_eq!(code(&output), 0, "{state} {args:?}:\n{}", stderr(&output));
+            }
+            let after = fingerprint(&applier, project.path());
+            assert_eq!(after, before, "{state} {args:?} changed the fingerprint");
+        }
+    }
+}
+
+fn init_with_flags(project: &Path, url: &str, env: &[(&str, &str)], extra: &[&str]) -> Output {
+    let mut args = vec![
+        "init",
+        "--yes",
+        "--allow-no-cron",
+        "--allow-no-rls",
+        "--db-url",
+        url,
+    ];
+    args.extend_from_slice(extra);
+    kizunasync(project, &args, env)
+}
+
+/// Every flag set over a table of `rows` rows: the emitted SQL applied again
+/// and a second `init` leave the database as the first run did.
+fn assert_a_second_init_changes_nothing(rows: usize) {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+    let flag_sets: [&[&str]; 6] = [
+        &[],
+        &["--sync", "read-write"],
+        &["--bucket-column", "team_id"],
+        &["--soft-delete", "deleted_at"],
+        &["--min-schema-version", "3"],
+        &["--max-batch-size", "10"],
+    ];
+
+    for extra in flag_sets {
+        reset_scratch(&applier, &url);
+        create_property_table(&applier, rows);
+        let project = empty_project();
+        let first = init_with_flags(project.path(), &url, &env, extra);
+        assert_eq!(
+            code(&first),
+            0,
+            "first init {extra:?} rows {rows}:\n{}",
+            stderr(&first)
+        );
+        let after_first = database_fingerprint(&applier);
+        apply_init_sql(&applier, project.path());
+        assert_eq!(
+            database_fingerprint(&applier),
+            after_first,
+            "the emitted SQL {extra:?} rows {rows} applied again changed the fingerprint"
+        );
+        let second = init_with_flags(project.path(), &url, &env, extra);
+        assert_eq!(
+            code(&second),
+            0,
+            "second init {extra:?} rows {rows}:\n{}",
+            stderr(&second)
+        );
+        assert!(
+            stderr(&second).contains("skipped config migration (already emitted)"),
+            "second init {extra:?}:\n{}",
+            stderr(&second)
+        );
+        let preview = kizunasync(
+            project.path(),
+            &[
+                "init",
+                "--dry-run",
+                "--yes",
+                "--allow-no-cron",
+                "--allow-no-rls",
+                "--db-url",
+                &url,
+            ],
+            &env,
+        );
+        assert!(
+            stderr(&preview).contains("kizunasync._config already holds it: skipped"),
+            "second init dry-run {extra:?}:\n{}",
+            stderr(&preview)
+        );
+        assert_eq!(
+            database_fingerprint(&applier),
+            after_first,
+            "second init {extra:?} rows {rows} changed the fingerprint"
+        );
+    }
+}
+
+/// Applying the same init twice leaves the second state equal to the first.
+#[test]
+fn the_same_init_or_upgrade_twice_changes_nothing_the_second_time_over_no_rows() {
+    assert_a_second_init_changes_nothing(0);
+}
+
+/// Applying the same init twice leaves the second state equal to the first.
+#[test]
+fn the_same_init_or_upgrade_twice_changes_nothing_the_second_time_over_three_rows() {
+    assert_a_second_init_changes_nothing(3);
+}
+
+/// Applying the same upgrade twice leaves the second state equal to the first.
+#[test]
+fn the_same_init_or_upgrade_twice_changes_nothing_the_second_time_when_reapplied() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+
+    reset_scratch(&applier, &url);
+    create_property_table(&applier, 3);
+    let project = empty_project();
+    let installed = init_with_flags(project.path(), &url, &env, &[]);
+    assert_eq!(code(&installed), 0, "{}", stderr(&installed));
+    let first = reapply(project.path(), &url, &env);
+    assert_eq!(code(&first), 0, "{}", stderr(&first));
+    let after_first = database_fingerprint(&applier);
+    let second = reapply(project.path(), &url, &env);
+    assert_eq!(code(&second), 0, "{}", stderr(&second));
+    assert_eq!(
+        database_fingerprint(&applier),
+        after_first,
+        "the second re-apply changed the fingerprint"
+    );
+}
+
+/// The highest `min_schema_version` a table pulled here records. A pull below
+/// a table's minimum answers with a reset and no row.
+const RECORDED_MIN_SCHEMA_VERSION: &str = "4";
+
+fn pull_bucket(applier: &PgApplier, table: &str, column: Option<&str>, value: &str) -> Vec<String> {
+    let params = match column {
+        Some(column) => serde_json::json!({ column: value }),
+        None => serde_json::json!({}),
+    };
+    let buckets = serde_json::json!([{ "table": table, "params": params }]);
+    let claims = serde_json::json!({ "sub": PROPERTY_OWNER, "role": "authenticated" });
+    let rows = applier
+        .run_query(&format!(
+            "begin;\n\
+             select set_config('request.jwt.claims', '{claims}', true);\n\
+             set local role authenticated;\n\
+             select kizunasync.pull('{buckets}'::jsonb, '0', {RECORDED_MIN_SCHEMA_VERSION}, 500)::text as resp;\n\
+             commit;"
+        ))
+        .unwrap_or_else(|cause| panic!("the pull should answer: {cause}"));
+    let resp = rows
+        .iter()
+        .find_map(|row| require_string(row, "resp").ok())
+        .expect("the pull returns one response");
+    let page: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let mut pks: Vec<String> = page["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a pull page carries rows: {page}"))
+        .iter()
+        .map(|row| row["pk"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    pks.sort();
+    pks
+}
+
+fn config_rows(applier: &PgApplier) -> String {
+    scalar(
+        applier,
+        "select coalesce(jsonb_agg(to_jsonb(c) order by c.table_name), '[]')::text as config_rows from kizunasync._config c;",
+        "config_rows",
+    )
+}
+
+fn recorded_bucket(applier: &PgApplier, table: &str) -> String {
+    scalar(
+        applier,
+        &format!(
+            "select coalesce(bucket_column, '') as bucket from kizunasync._config where table_name = '{table}';"
+        ),
+        "bucket",
+    )
+}
+
+/// An init over an installed project never moves a table to another bucket column without relabeling its changelog.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arc over one database: each step is the next one's fixture"
+)]
+#[test]
+fn an_init_re_run_refuses_to_move_a_synced_table_to_another_bucket_column() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+    let columns = [None, Some("team_id"), Some("owner_id")];
+
+    for recorded in columns {
+        reset_scratch(&applier, &url);
+        let _project = install_scratch(&applier, &url, &env);
+        applier
+            .run_script(&format!(
+                "drop table if exists public.kizunasync_bucket_items cascade;\n\
+                 create table public.kizunasync_bucket_items (\n\
+                   id uuid primary key default gen_random_uuid(),\n\
+                   team_id text not null,\n\
+                   owner_id text not null,\n\
+                   title text not null default ''\n\
+                 );\n\
+                 insert into public.kizunasync_bucket_items (team_id, owner_id, title) values ('team-a', 'owner-1', 'one'), ('team-b', 'owner-2', 'two');\n\
+                 alter table public.kizunasync_bucket_items enable row level security;\n\
+                 create policy \"kizunasync_bucket_items open\" on public.kizunasync_bucket_items for all to authenticated using (true) with check (true);\n\
+                 grant select, insert, update, delete on public.kizunasync_bucket_items to authenticated;\n\
+                 insert into auth.users (id, is_anonymous) values ('{PROPERTY_OWNER}', false) on conflict (id) do nothing;"
+            ))
+            .unwrap();
+        let mut add = vec![
+            "--add",
+            "kizunasync_bucket_items",
+            "--allow-no-rls",
+            "--sync",
+            "read-write",
+            "--conflict",
+            "hlc",
+            "--conflict-journal",
+            "--tombstone-ttl-days",
+            "9",
+            "--min-schema-version",
+            RECORDED_MIN_SCHEMA_VERSION,
+        ];
+        if let Some(column) = recorded {
+            add.extend(["--bucket-column", column]);
+        }
+        let (added, _) = sync_and_apply(&applier, &url, &env, &add);
+        assert_eq!(code(&added), 0, "record {recorded:?}:\n{}", stderr(&added));
+        let expected_pks = {
+            let rows = applier
+                .run_query("select id::text as id from public.kizunasync_bucket_items order by id;")
+                .unwrap();
+            let mut pks: Vec<String> = rows
+                .iter()
+                .map(|row| require_string(row, "id").unwrap())
+                .collect();
+            pks.sort();
+            pks
+        };
+        let values = match recorded {
+            Some("team_id") => ["team-a", "team-b"],
+            Some("owner_id") => ["owner-1", "owner-2"],
+            _ => ["", ""],
+        };
+
+        let customised = config_rows(&applier);
+        let kept = empty_project();
+        let installed = init_with_flags(kept.path(), &url, &env, &[]);
+        assert_eq!(code(&installed), 0, "install:\n{}", stderr(&installed));
+        let rerun = init_with_flags(kept.path(), &url, &env, &[]);
+        assert_eq!(code(&rerun), 0, "no flag:\n{}", stderr(&rerun));
+        assert_eq!(config_rows(&applier), customised, "init changed _config");
+        assert_eq!(
+            recorded_bucket(&applier, "kizunasync_bucket_items"),
+            recorded.unwrap_or("")
+        );
+        if recorded.is_some() {
+            for value in values {
+                assert_eq!(
+                    pull_bucket(&applier, "kizunasync_bucket_items", recorded, value).len(),
+                    1,
+                    "no flag pull {value}"
+                );
+            }
+        } else {
+            assert_eq!(
+                pull_bucket(&applier, "kizunasync_bucket_items", None, "").len(),
+                2
+            );
+        }
+
+        for proposed in columns {
+            let before = database_fingerprint(&applier);
+            let extra: Vec<&str> = match proposed {
+                Some(column) => vec!["--bucket-column", column],
+                None => Vec::new(),
+            };
+            let output = init_with_flags(kept.path(), &url, &env, &extra);
+            if proposed.is_none() || proposed == recorded {
+                assert_eq!(
+                    code(&output),
+                    0,
+                    "keep {recorded:?} proposed {proposed:?}:\n{}",
+                    stderr(&output)
+                );
+                assert_eq!(
+                    database_fingerprint(&applier),
+                    before,
+                    "keep {recorded:?} proposed {proposed:?} wrote"
+                );
+                assert!(
+                    stderr(&output).contains("skipped config migration (already emitted)"),
+                    "keep {recorded:?} proposed {proposed:?}:\n{}",
+                    stderr(&output)
+                );
+            } else {
+                assert_eq!(
+                    code(&output),
+                    2,
+                    "move {recorded:?} -> {proposed:?}:\n{}",
+                    stderr(&output)
+                );
+                assert!(
+                    stderr(&output).contains("refusing to change the bucket column")
+                        || stderr(&output).contains("refusing to take the bucket column"),
+                    "{}",
+                    stderr(&output)
+                );
+                assert_eq!(
+                    database_fingerprint(&applier),
+                    before,
+                    "a refused move wrote"
+                );
+            }
+            if recorded.is_some() {
+                for value in values {
+                    assert_eq!(
+                        pull_bucket(&applier, "kizunasync_bucket_items", recorded, value).len(),
+                        1,
+                        "recorded pull {value}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    pull_bucket(&applier, "kizunasync_bucket_items", None, "").len(),
+                    expected_pks.len()
+                );
+            }
+        }
+        let moved = if recorded == Some("team_id") {
+            "owner_id"
+        } else {
+            "team_id"
+        };
+        let version = scalar(
+            &applier,
+            "select (min_schema_version + 1)::text as next from kizunasync._config where table_name = 'kizunasync_bucket_items';",
+            "next",
+        );
+        let refused = init_with_flags(kept.path(), &url, &env, &["--bucket-column", moved]);
+        let command = format!(
+            "kizunasync sync --add kizunasync_bucket_items --bucket-column {moved} --min-schema-version {version}"
+        );
+        assert!(stderr(&refused).contains(&command), "{}", stderr(&refused));
+        let (synced, _) = sync_and_apply(
+            &applier,
+            &url,
+            &env,
+            &[
+                "--add",
+                "kizunasync_bucket_items",
+                "--bucket-column",
+                moved,
+                "--min-schema-version",
+                &version,
+                "--allow-no-rls",
+            ],
+        );
+        assert_eq!(code(&synced), 0, "{command}:\n{}", stderr(&synced));
+        assert_eq!(recorded_bucket(&applier, "kizunasync_bucket_items"), moved);
+        unsync_and_drop(&applier, &["kizunasync_bucket_items"]);
+    }
+}
+
+fn push_insert(
+    applier: &PgApplier,
+    table: &str,
+    pk: &str,
+    columns: &serde_json::Value,
+    nonce: u64,
+) -> String {
+    let mutation_id = format!("00000000-0000-4000-8000-{nonce:012}");
+    let batch = serde_json::json!({
+        "mutations": [{
+            "mutation_id": mutation_id,
+            "table": table,
+            "pk": pk,
+            "op": "insert",
+            "columns": columns
+        }]
+    });
+    let claims = serde_json::json!({ "sub": PROPERTY_OWNER, "role": "authenticated" });
+    let rows = applier
+        .run_query(&format!(
+            "begin;\n\
+             select set_config('request.jwt.claims', '{claims}', true);\n\
+             set local role authenticated;\n\
+             select kizunasync.push('{batch}'::jsonb, '{mutation_id}', 1, null)::text as resp;\n\
+             commit;"
+        ))
+        .unwrap_or_else(|cause| panic!("the push should answer: {cause}"));
+    rows.iter()
+        .find_map(|row| require_string(row, "resp").ok())
+        .expect("the push returns one response")
+}
+
+/// A table whose primary key is deferrable is refused before it is synced read-write.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each shape's refusals, pull-only add and update run in order on one table"
+)]
+#[test]
+fn add_refuses_a_deferrable_primary_key_and_every_accepted_key_takes_a_pushed_insert() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+    let _project = install_scratch(&applier, &url, &env);
+    applier
+        .run_script(&format!(
+            "insert into auth.users (id, is_anonymous) values ('{PROPERTY_OWNER}', false) on conflict (id) do nothing;"
+        ))
+        .unwrap();
+
+    let shapes = [
+        (
+            "kizunasync_defer_single",
+            "id int",
+            "primary key (id)",
+            false,
+            "11",
+            serde_json::json!({"id": 11, "owner_id": PROPERTY_OWNER, "title": "one"}),
+        ),
+        (
+            "kizunasync_defer_single",
+            "id int",
+            "primary key (id) deferrable initially immediate",
+            true,
+            "12",
+            serde_json::json!({"id": 12, "owner_id": PROPERTY_OWNER, "title": "two"}),
+        ),
+        (
+            "kizunasync_defer_single",
+            "id int",
+            "primary key (id) deferrable initially deferred",
+            true,
+            "13",
+            serde_json::json!({"id": 13, "owner_id": PROPERTY_OWNER, "title": "three"}),
+        ),
+        (
+            "kizunasync_defer_composite",
+            "hall int, seat int",
+            "primary key (hall, seat)",
+            false,
+            "[\"1\", \"2\"]",
+            serde_json::json!({"hall": 1, "seat": 2, "owner_id": PROPERTY_OWNER, "title": "seat"}),
+        ),
+        (
+            "kizunasync_defer_composite",
+            "hall int, seat int",
+            "primary key (hall, seat) deferrable initially immediate",
+            true,
+            "[\"3\", \"4\"]",
+            serde_json::json!({"hall": 3, "seat": 4, "owner_id": PROPERTY_OWNER, "title": "seat"}),
+        ),
+        (
+            "kizunasync_defer_composite",
+            "hall int, seat int",
+            "primary key (hall, seat) deferrable initially deferred",
+            true,
+            "[\"5\", \"6\"]",
+            serde_json::json!({"hall": 5, "seat": 6, "owner_id": PROPERTY_OWNER, "title": "seat"}),
+        ),
+    ];
+
+    for (table, columns, key, deferrable, pk, insert) in shapes {
+        applier
+            .run_script(&format!(
+                "drop table if exists public.{table} cascade;\n\
+                 create table public.{table} ({columns}, owner_id uuid not null, title text, {key});\n\
+                 alter table public.{table} enable row level security;\n\
+                 create policy \"{table} owner\" on public.{table} for all to authenticated using ((select auth.uid()) = owner_id) with check ((select auth.uid()) = owner_id);\n\
+                 grant select, insert, update, delete on public.{table} to authenticated;"
+            ))
+            .unwrap();
+        let immediate = scalar(
+            &applier,
+            &format!(
+                "select i.indimmediate::text as immediate from pg_index i join pg_class t on t.oid = i.indrelid where t.relname = '{table}' and i.indisprimary;"
+            ),
+            "immediate",
+        );
+        assert_eq!(immediate == "false" || immediate == "f", deferrable);
+
+        if deferrable {
+            let refusal = format!(
+                "refusing to sync {table} read-write: its key {table}_pkey is deferrable, and a pushed insert needs a key Postgres checks at once. Replace it with a key that is not deferrable, or sync the table pull-only."
+            );
+            let before = written_state(&applier);
+            let (refused, sql) = sync_and_apply(
+                &applier,
+                &url,
+                &env,
+                &["--add", table, "--sync", "read-write", "--allow-no-rls"],
+            );
+            assert_eq!(code(&refused), 2, "{table} {key}:\n{}", stderr(&refused));
+            assert!(stderr(&refused).contains(&refusal), "{}", stderr(&refused));
+            assert!(sql.is_none());
+            assert_eq!(written_state(&applier), before);
+
+            let init_project = empty_project();
+            let init = init_with_flags(init_project.path(), &url, &env, &["--sync", "read-write"]);
+            assert_eq!(code(&init), 2, "init {table}:\n{}", stderr(&init));
+            assert!(stderr(&init).contains(&refusal), "{}", stderr(&init));
+
+            let (added, _) = sync_and_apply(
+                &applier,
+                &url,
+                &env,
+                &["--add", table, "--sync", "pull-only", "--allow-no-rls"],
+            );
+            assert_eq!(code(&added), 0, "pull-only {table}:\n{}", stderr(&added));
+            applier
+                .run_script(&format!(
+                    "insert into public.{table} ({}) values ({});",
+                    insert
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    insert
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|value| match value {
+                            serde_json::Value::String(text) => format!("'{text}'"),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+                .unwrap();
+            assert!(
+                !pull_bucket(&applier, table, Some("owner_id"), PROPERTY_OWNER).is_empty(),
+                "pull-only {table} returns its row"
+            );
+            let (upgrade, upgrade_sql) = sync_and_apply(
+                &applier,
+                &url,
+                &env,
+                &["--add", table, "--sync", "read-write"],
+            );
+            assert_eq!(
+                code(&upgrade),
+                2,
+                "read-write update {table}:\n{}",
+                stderr(&upgrade)
+            );
+            assert!(stderr(&upgrade).contains(&refusal), "{}", stderr(&upgrade));
+            assert!(upgrade_sql.is_none());
+            applier
+                .run_script(&format!(
+                    "update kizunasync._config set sync_mode = 'read-write' where table_name = '{table}';"
+                ))
+                .unwrap();
+            let report = doctor_report(init_project.path(), &url);
+            let (level, message) = report
+                .get("table-primary-key")
+                .cloned()
+                .unwrap_or_else(|| panic!("no table-primary-key in {report:?}"));
+            assert_eq!(level, "error", "{message}");
+            assert!(
+                message.contains("is deferrable on a read-write table"),
+                "{message}"
+            );
+            unsync_and_drop(&applier, &[table]);
+        } else {
+            let (added, _) = sync_and_apply(
+                &applier,
+                &url,
+                &env,
+                &[
+                    "--add",
+                    table,
+                    "--sync",
+                    "read-write",
+                    "--bucket-column",
+                    "owner_id",
+                    "--allow-no-rls",
+                ],
+            );
+            assert_eq!(code(&added), 0, "{table} {key}:\n{}", stderr(&added));
+            let nonce = if table.contains("composite") { 2 } else { 1 };
+            let resp = push_insert(&applier, table, pk, &insert, nonce);
+            assert!(
+                resp.contains("\"verdict\":\"applied\"")
+                    || resp.contains("\"verdict\": \"applied\""),
+                "{table}: {resp}"
+            );
+            unsync_and_drop(&applier, &[table]);
+        }
+    }
+}
+
+fn public_tables(applier: &PgApplier) -> String {
+    scalar(
+        applier,
+        "select coalesce(string_agg(c.relname||':'||c.relowner::regrole::text||':'||(xpath('/row/count/text()', query_to_xml(format('select count(*) as count from public.%I', c.relname), false, true, '')))[1]::text, ',' order by c.relname), '') as tables from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r';",
+        "tables",
+    )
+}
+
+fn role_exists(applier: &PgApplier, role: &str) -> bool {
+    scalar(
+        applier,
+        &format!(
+            "select exists (select 1 from pg_roles where rolname = '{role}')::text as present;"
+        ),
+        "present",
+    ) == "true"
+}
+
+fn drop_property_roles(applier: &PgApplier) {
+    let _ = applier.run_script(
+        "drop table if exists public.kizunasync_keep_owned cascade;\n\
+         drop table if exists public.kizunasync_keep_granted cascade;\n\
+         drop table if exists public.kizunasync_keep_app cascade;\n\
+         drop role if exists kizunasync_owner;\n\
+         drop role if exists kizunasync_idle;\n\
+         drop role if exists kizunasync_grant;\n\
+         drop role if exists app_owner;",
+    );
+}
+
+/// The extra roles one teardown meets: `roles` are those the setup creates,
+/// `owners` those that own a public table.
+struct RoleCase {
+    name: &'static str,
+    setup: &'static str,
+    roles: &'static [&'static str],
+    owners: &'static [&'static str],
+}
+
+const ROLE_CASES: [RoleCase; 6] = [
+    RoleCase {
+        name: "no extra role",
+        setup: "",
+        roles: &[],
+        owners: &[],
+    },
+    RoleCase {
+        name: "an app_ owner",
+        setup: "create role app_owner;\n\
+                create table public.kizunasync_keep_app (id int primary key);\n\
+                alter table public.kizunasync_keep_app owner to app_owner;",
+        roles: &["app_owner"],
+        owners: &["app_owner"],
+    },
+    RoleCase {
+        name: "an owner",
+        setup: "create role kizunasync_owner;\n\
+                create table public.kizunasync_keep_owned (id int primary key, title text);\n\
+                insert into public.kizunasync_keep_owned values (1, 'kept'), (2, 'kept');\n\
+                alter table public.kizunasync_keep_owned owner to kizunasync_owner;",
+        roles: &["kizunasync_owner"],
+        owners: &["kizunasync_owner"],
+    },
+    RoleCase {
+        name: "a grant and an idle role",
+        setup: "create role kizunasync_grant;\n\
+                create role kizunasync_idle;\n\
+                create table public.kizunasync_keep_granted (id int primary key, title text);\n\
+                insert into public.kizunasync_keep_granted values (1, 'kept');\n\
+                grant select on public.kizunasync_keep_granted to kizunasync_grant;",
+        roles: &["kizunasync_grant", "kizunasync_idle"],
+        owners: &[],
+    },
+    RoleCase {
+        name: "kizunasync_rls owns a table",
+        setup: "create table public.kizunasync_keep_owned (id int primary key, title text);\n\
+                insert into public.kizunasync_keep_owned values (1, 'kept');\n\
+                alter table public.kizunasync_keep_owned owner to kizunasync_rls;",
+        roles: &[],
+        owners: &["kizunasync_rls"],
+    },
+    RoleCase {
+        name: "every kind together",
+        setup: "create role kizunasync_owner;\n\
+                create role kizunasync_grant;\n\
+                create role kizunasync_idle;\n\
+                create role app_owner;\n\
+                create table public.kizunasync_keep_owned (id int primary key);\n\
+                insert into public.kizunasync_keep_owned values (1), (2), (3);\n\
+                alter table public.kizunasync_keep_owned owner to kizunasync_owner;\n\
+                create table public.kizunasync_keep_granted (id int primary key);\n\
+                grant select on public.kizunasync_keep_granted to kizunasync_grant;\n\
+                create table public.kizunasync_keep_app (id int primary key);\n\
+                insert into public.kizunasync_keep_app values (1);\n\
+                alter table public.kizunasync_keep_app owner to app_owner;",
+        roles: &[
+            "kizunasync_owner",
+            "kizunasync_grant",
+            "kizunasync_idle",
+            "app_owner",
+        ],
+        owners: &["kizunasync_owner", "app_owner"],
+    },
+];
+
+/// The roles the teardown said it kept for what they own here, each by its
+/// whole line. A purge means to drop every role named like the pack's, a plain
+/// teardown only the ledgered `kizunasync_rls`.
+fn assert_kept_role_lines(case: &RoleCase, purge: bool, output: &str) {
+    let meant: Vec<&str> = case
+        .owners
+        .iter()
+        .copied()
+        .filter(|role| {
+            if purge {
+                role.starts_with("kizunasync")
+            } else {
+                *role == "kizunasync_rls"
+            }
+        })
+        .collect();
+    for role in &meant {
+        let line = format!(
+            "kept the role {role}: it owns an object of this database outside the kizunasync schema. To drop it, run `reassign owned by {role} to <another role>;`, then `drop owned by {role};` and `drop role {role};`."
+        );
+        assert!(output.contains(&line), "{}: {output}", case.name);
+    }
+    let named: Vec<&str> = output
+        .lines()
+        .filter_map(|line| {
+            let (_, after) = line.split_once("kept the role ")?;
+
+            after
+                .split_once(": it owns an object")
+                .map(|(role, _)| role)
+        })
+        .collect();
+    assert_eq!(named, meant, "{} purge {purge}: {output}", case.name);
+}
+
+fn assert_teardown_keeps_application_objects(
+    applier: &PgApplier,
+    url: &str,
+    env: &[(&str, &str)],
+    case: &RoleCase,
+    purge: bool,
+) {
+    let name = case.name;
+    reset_scratch(applier, url);
+    drop_property_roles(applier);
+    let project = install_scratch(applier, url, env);
+    applier.run_script(case.setup).unwrap();
+    let before = public_tables(applier);
+    let mut args = vec![
+        "deprovision",
+        "--yes",
+        "--confirm",
+        "local",
+        "--db-url",
+        url,
+    ];
+    if purge {
+        args.insert(1, "--purge");
+    }
+    let output = kizunasync(project.path(), &args, env);
+    assert_eq!(code(&output), 0, "{name}:\n{}", stderr(&output));
+    assert_eq!(
+        public_tables(applier),
+        before,
+        "{name} changed public tables"
+    );
+    assert_kept_role_lines(case, purge, &stderr(&output));
+    for role in case.roles {
+        let stays = !purge || case.owners.contains(role) || !role.starts_with("kizunasync");
+        assert_eq!(
+            role_exists(applier, role),
+            stays,
+            "{name} purge {purge}: {role}:\n{}",
+            stderr(&output)
+        );
+    }
+    // Another database of the server may hold `kizunasync_rls` as well.
+    if case.owners.contains(&"kizunasync_rls") {
+        assert!(role_exists(applier, "kizunasync_rls"), "{name}");
+    }
+    if purge {
+        assert_eq!(
+            scalar(
+                applier,
+                "select to_regnamespace('kizunasync') is null as gone;",
+                "gone",
+            ),
+            "t"
+        );
+        let leftover = scalar(
+            applier,
+            "select coalesce(string_agg(rolname, ',' order by rolname), '') as roles from pg_roles where rolname like 'kizunasync%' and rolname <> 'kizunasync_rls';",
+            "roles",
+        );
+        let owning: Vec<&str> = case
+            .owners
+            .iter()
+            .copied()
+            .filter(|role| role.starts_with("kizunasync") && *role != "kizunasync_rls")
+            .collect();
+        assert_eq!(
+            leftover,
+            owning.join(","),
+            "{name}: the purge left {leftover}"
+        );
+    }
+    drop_property_roles(applier);
+}
+
+/// A purge drops the pack roles that own nothing else, a plain teardown leaves
+/// the roles the ledger does not record, and both leave each table outside the
+/// schema with its rows.
+#[test]
+fn a_purge_removes_the_pack_roles_and_no_application_object() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+    let env = property_env(&pack_path);
+
+    for case in &ROLE_CASES {
+        for purge in [true, false] {
+            assert_teardown_keeps_application_objects(&applier, &url, &env, case, purge);
+        }
+    }
 }

@@ -58,6 +58,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Recorded a message and a code for uploads that lose the network on Swift and Kotlin.
 - Kept canceled uploads from spending the attempt budget on Swift and Kotlin.
 - Left attachments that are synced, orphaned or evicted alone when `retry` or `cancel` names them, and kept a stopped one stopped after `cancel`.
+- Kept the recorded contract of every synced table when `kizunasync init` runs again.
+- Refused a bucket-column change in `kizunasync init` that would have left the changelog under the old labels.
+- Kept application tables owned by a `kizunasync` role when Kizuna Sync is removed.
+- Refused read-write sync for tables with a deferrable primary key.
+- Fixed the removal of triggers on tables with a dot in their name.
+- Fixed the removal of the config row of a table whose name ends in a dot.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

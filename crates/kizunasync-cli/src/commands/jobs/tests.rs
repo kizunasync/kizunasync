@@ -583,3 +583,122 @@ fn only_a_privilege_refusal_over_the_management_api_carries_the_hint() {
         );
     }
 }
+
+fn pretty_stdout(stdout: &str) -> String {
+    let value: Value = serde_json::from_str(stdout.trim()).unwrap();
+    serde_json::to_string_pretty(&value).unwrap()
+}
+
+fn assert_jobs_golden(actual: &str, golden_name: &str) {
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(golden_name);
+    if std::env::var("KSYNC_BLESS_GOLDEN").is_ok_and(|value| value == "1") {
+        std::fs::write(&golden, actual).unwrap();
+    }
+    let expected = std::fs::read_to_string(&golden).unwrap();
+    assert_eq!(
+        actual, expected,
+        "the jobs JSON drifted from tests/golden/{golden_name}"
+    );
+}
+
+/// The JSON of jobs list, run and schedule keeps its documented keys and types.
+#[test]
+fn each_jobs_json_document_keeps_its_golden_shape() {
+    let drifted = FakeApplier::new()
+        .answer(PG_CRON_PROBE, vec![text_row(&[("present", "t")])])
+        .answer(SETTINGS, settings_row())
+        .answer(
+            CRON_JOBS,
+            vec![text_row(&[
+                ("jobname", "kizunasync-reap-tombstones"),
+                ("schedule", "0 4 * * *"),
+                ("active", "t"),
+            ])],
+        );
+    let failed = FakeApplier::new()
+        .answer(PG_CRON_PROBE, vec![text_row(&[("present", "t")])])
+        .answer(SETTINGS, settings_row())
+        .answer(
+            CRON_JOBS,
+            vec![text_row(&[
+                ("jobname", "kizunasync-reap-tombstones"),
+                ("schedule", "16 3 * * *"),
+                ("active", "t"),
+                ("last_status", "failed"),
+                ("last_message", "permission denied"),
+            ])],
+        );
+    let never = FakeApplier::new()
+        .answer(PG_CRON_PROBE, vec![text_row(&[("present", "t")])])
+        .answer(SETTINGS, settings_row())
+        .answer(
+            CRON_JOBS,
+            vec![text_row(&[
+                ("jobname", "kizunasync-prune-clients"),
+                ("schedule", "31 3 * * *"),
+                ("active", "t"),
+            ])],
+        );
+    let run = FakeApplier::new()
+        .answer("reap_tombstones()", vec![text_row(&[("count", "7")])])
+        .answer("compact_changelog()", vec![text_row(&[("count", "12")])])
+        .answer("prune_clients()", vec![row(&[("count", Value::from(0))])]);
+    let schedule = FakeApplier::new().answer(
+        SCHEDULE_CALL,
+        vec![text_row(&[(
+            "schedules",
+            r#"{"jobs": {"kizunasync-compact-changelog": "47 3 * * *", "kizunasync-prune-clients": "31 3 * * *", "kizunasync-reap-tombstones": "16 3 * * *"}, "pg_cron": true}"#,
+        )])],
+    );
+    let schedule_off = FakeApplier::new().answer(
+        SCHEDULE_CALL,
+        vec![text_row(&[(
+            "schedules",
+            r#"{"jobs": {"kizunasync-reap-tombstones": "16 3 * * *"}, "pg_cron": false}"#,
+        )])],
+    );
+
+    let cases = [
+        (
+            "jobs-list-scheduled.json",
+            drive(JobsAction::List, &scheduled(), true).1.stdout(),
+        ),
+        (
+            "jobs-list-no-cron.json",
+            drive(JobsAction::List, &no_pg_cron(), true).1.stdout(),
+        ),
+        (
+            "jobs-list-drift.json",
+            drive(JobsAction::List, &drifted, true).1.stdout(),
+        ),
+        (
+            "jobs-list-failed.json",
+            drive(JobsAction::List, &failed, true).1.stdout(),
+        ),
+        (
+            "jobs-list-never.json",
+            drive(JobsAction::List, &never, true).1.stdout(),
+        ),
+        (
+            "jobs-run.json",
+            drive(JobsAction::RunAll, &run, true).1.stdout(),
+        ),
+        (
+            "jobs-schedule.json",
+            drive(JobsAction::Schedule, &schedule, true).1.stdout(),
+        ),
+        (
+            "jobs-schedule-no-cron.json",
+            drive(JobsAction::Schedule, &schedule_off, true).1.stdout(),
+        ),
+        (
+            "jobs-run-one.json",
+            drive(JobsAction::Run(Job::Reap), &run, true).1.stdout(),
+        ),
+    ];
+    for (golden, stdout) in cases {
+        assert_jobs_golden(&pretty_stdout(&stdout), golden);
+    }
+}
