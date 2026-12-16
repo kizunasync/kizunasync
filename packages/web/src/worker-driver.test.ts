@@ -431,6 +431,27 @@ describe('web worker driver', () => {
     })
   })
 
+  test('two memory transports request independent locks even from one driver', async () => {
+    const requests: string[] = []
+    const locks = {
+      request: (name: string, options: unknown, callback: () => unknown) => {
+        requests.push(name)
+
+        return grantAtOnce.request(name, options, callback)
+      },
+    }
+
+    await withScriptedWorker(async () => {
+      const driver = createWebWorkerDriver(':memory:')
+
+      for (let i = 0; i < 2; i += 1) {
+        driver.engineTransport('{}', driver.databasePath, noRemote, noRemote, () => {})
+      }
+      expect(new Set(requests).size).toBe(2)
+      expect(driver.databasePath).toBe(':memory:')
+    }, locks)
+  })
+
   test('with Web Locks a driver asked for :memory: logs nothing when the engine reports memory', async () => {
     await withScriptedWorker(async () => {
       const logged: TLogged[] = []

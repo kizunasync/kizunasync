@@ -19,6 +19,20 @@ const DATABASE = 'multi-tab'
 
 const HANDOVER_TIMEOUT_MS = 60_000
 
+test('private memory clients in separate tabs never share a worker or its pending writes', async ({ context }) => {
+  const [first, second] = await Promise.all([context.newPage(), context.newPage()])
+  const name = ':memory:'
+  const options = { name, databasePath: name, table: 'items' }
+
+  await Promise.all([first.goto(PAGE_PATH), second.goto(PAGE_PATH)])
+  await openEngine(first, options)
+  await insertRow(first, { name, table: 'items', columns: { id: 'private' } })
+  await openEngine(second, options)
+  expect(second.workers()).toHaveLength(1)
+  expect(await readRowIds(second, name, 'items')).toEqual([])
+  expect(await readRowIds(first, name, 'items')).toEqual(['private'])
+})
+
 test('a follower calls through the leader and takes over when it closes', async ({ context }) => {
   const leader = await context.newPage()
 

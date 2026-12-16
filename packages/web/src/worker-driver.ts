@@ -25,7 +25,7 @@ import { errorMessage } from './error-message'
 import { createFollowerTransport, LEADER_GONE } from './follower-transport'
 import type { IFollowerTransport } from './follower-transport'
 import { electLeader, hasWebLocks, type ILeaderFailure } from './leader'
-import { databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
+import { createTag, databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderRequest, TLeaderResponse } from './leader-protocol'
 import { CRASH_RECOVERY_METHOD } from './worker-protocol'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
@@ -924,7 +924,8 @@ export function createEngineTransport(options: IEngineTransportOptions): TRoleTr
   // eslint-disable-next-line max-params -- mirrors the N-API engine constructor argument for argument
   return (configJson, databasePath, pull, push, onEvent) =>
     createRoleTransport({
-      name: options.name,
+      // A private memory engine must never join another client's election or channel.
+      name: options.name === MEMORY || databasePath === null ? MEMORY + createTag() : options.name,
       onDurability: options.onDurability,
       closeTimeoutMs: options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS,
       wasmUrl: options.wasmUrl,

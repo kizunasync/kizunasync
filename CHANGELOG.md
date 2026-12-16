@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Gave each in-memory browser client its own worker and outbox.
 - Kept failed attachment deletions available for retry when Expo or the browser refused storage access.
 - Updated the WebAssembly declarations to explain which database a pending call flushes.
 - Waited for pending imports before reset and protected shared files from earlier browser and Expo versions.

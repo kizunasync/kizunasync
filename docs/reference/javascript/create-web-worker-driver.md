@@ -81,7 +81,7 @@ Close older tabs before switching. Tabs with the same requirement share a leader
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `options.existingReplica` | `{ origin: string, backend: 'opfs' \| 'indexeddb' }` | No | Opens only a previously committed Turso replica. Missing Web Locks or a mismatched origin raise `STORE_UNAVAILABLE` at construction. Omit this for first installs and legacy imports. |
-| `name` | `string` | Yes | The database the engine opens, such as `'todos.db'`. It names the lock and the channel as well, so two clients that pass the same name share one engine, and two names are two independent local stores. `':memory:'` opens a private in-memory store that dies with the tab. |
+| `name` | `string` | Yes | Choose a database name such as `'todos.db'`. With Web Locks, tabs that use the same persistent name share an engine. Each client opened with `':memory:'` gets a private worker and its own pending writes, even if another tab also uses `':memory:'`. |
 | `options.wasmUrl` | `string \| URL \| (() => string \| URL \| undefined)` | No | Where the worker fetches `kizunasync_wasm_bg.wasm`: the URL itself, or a function the driver calls when the worker starts, whose `undefined` answer keeps the worker's own reference. Unset under Vite, which rewrites the worker's own reference to the binary; `kizunasync/expo` passes its asset resolver here under Metro, which does not. |
 | `options.logger` | `ILogger` | No | Where the driver reports a degradation. A tab without Web Locks logs a `driver.memory_store` warning here, naming the database it could not share, and so does a tab whose browser refuses OPFS storage, as Safari Private Browsing does. Pass the logger you give `createKizunaSync`. |
 
