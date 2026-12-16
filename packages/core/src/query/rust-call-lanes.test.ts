@@ -302,21 +302,28 @@ describe('reset and seedCheckpoint wait for both lanes', () => {
     expect(fake.reached()).toEqual(['attachment_recover', 'reset', 'apply', 'push_once'])
   })
 
-  test('an import already holding a file completes before reset without queuing its write behind the wipe', async () => {
+  const importFixture = (held: string) => {
     const owner = '00000000-0000-4000-8000-000000000004'
     const config: TEngineConfig = {
       tables: { todos: { bucketColumn: 'owner_id', attachments: { photo: { storageBucket: 'photos', ownerColumn: 'owner_id' } } } },
       schemaVersion: 1,
     }
-    const fake = laneAddon(['attachment_put'], ({ method }) => method === 'read'
+    const fake = laneAddon([held], ({ method }) => method === 'read'
       ? JSON.stringify({ ok: true, value: { columns: { owner_id: owner } } }) : null)
-    const engine = engineOver(fake.addon, config, {
+    const deps = {
       fileStore: {
         importFromUri: async () => ({ path: 'sandbox/x', sha256: 'a'.repeat(64), size: 1, contentType: 'image/png' }),
         toUri: async () => 'local',
       } as unknown as IFileStore,
       transfer: {} as unknown as ITransfer,
-    })
+    }
+
+    return { fake, owner, open: () => engineOver(fake.addon, config, deps) }
+  }
+
+  test('an import already holding a file completes before reset without queuing its write behind the wipe', async () => {
+    const { fake, owner, open } = importFixture('attachment_put')
+    const engine = open()
     const pick = engine.attachments?.fromFile({ table: 'todos', column: 'photo', pk: owner, uri: 'source' })
 
     await settle()
@@ -327,6 +334,25 @@ describe('reset and seedCheckpoint wait for both lanes', () => {
     fake.release('attachment_put')
     await within(Promise.all([pick, reset, after]))
     expect(fake.reached().slice(-4)).toEqual(['attachment_put', 'apply', 'reset', 'apply'])
+  })
+
+  test('a pick queued behind a slow read reserves its turn before another tab can wipe the replica', async () => {
+    const { fake, owner, open } = importFixture('query')
+    const first = open()
+    const second = open()
+    const read = first.query('todos', EMPTY_QUERY_PLAN)
+
+    await settle()
+    const pick = first.attachments?.fromFile({ table: 'todos', column: 'photo', pk: owner, uri: 'source' })
+    const reset = second.reset()
+
+    await settle()
+    const wipedEarly = fake.reached().includes('reset')
+
+    fake.release('query')
+    await within(Promise.all([read, pick, reset]))
+    expect(wipedEarly).toBe(false)
+    expect(fake.reached().slice(-3)).toEqual(['attachment_put', 'apply', 'reset'])
   })
 
   test.each(barriers)('$name waits for both lanes, and every later call waits for it', async ({ method, run }) => {

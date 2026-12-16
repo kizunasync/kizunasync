@@ -275,7 +275,7 @@ type TLocalPorts = {
   apply: (mutation: TLocalMutation) => Promise<void>
 }
 
-type TRunLocal = <T>(run: (ports: TLocalPorts) => Promise<T>) => Promise<T>
+type TRunLocal = <T>(run: (ports: TLocalPorts) => Promise<T>, reserve: (start: () => Promise<T>) => Promise<T>) => Promise<T>
 
 type TAttachmentQueueDeps = {
   runLocal?: TRunLocal
@@ -427,7 +427,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     config,
     fileStore,
     transfer,
-    runLocal: deps.runLocal ?? ((run) => run({ store, apply })),
+    runLocal: deps.runLocal ?? ((run, reserve) => reserve(() => run({ store, apply }))),
     now,
     uuid,
     logger,
@@ -451,8 +451,10 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
   }
 
   return {
-    fromFile: (args) => state.runLocal((ports) =>
-      withPathAccess(importLock(state), 'shared', () => fromFile(state, args, ports))),
+    fromFile: (args) => state.runLocal(
+      (ports) => fromFile(state, args, ports),
+      (start) => withPathAccess(importLock(state), 'shared', start),
+    ),
     drive: () => drive(state),
     resolveDownload: (ref) => resolveDownload(state, ref),
     vacuum: () => vacuum(state),
@@ -1362,7 +1364,10 @@ function releasePath(state: TQueueState, path: string): Promise<void> {
   }
   const pending = withPathAccess(path, 'exclusive', () => path.startsWith('downloads/')
     ? removeFile(state.store)
-    : state.runLocal(({ store }) => withPathAccess(importLock(state), 'exclusive', () => removeFile(store))))
+    : state.runLocal(
+        ({ store }) => removeFile(store),
+        (start) => withPathAccess(importLock(state), 'exclusive', start),
+      ))
 
   return trackDeletion(state, pending.then(
     () => { state.failedDeletions.delete(path) },

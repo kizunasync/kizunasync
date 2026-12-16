@@ -432,11 +432,11 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
     subscribe: bus.subscribe,
     reset: async () => {
       // Reserve both lanes now. A later write must not pass the wipe while a different tab is importing.
-      const paths = await chain.schedule(ECallLane.both, async (send) => {
-        const wipe = async () => (await send('reset')) as string[]
-
-        return attachments ? attachments.fenceImports(wipe) : wipe()
-      })
+      const paths = await chain.schedule(
+        ECallLane.both,
+        async (send) => (await send('reset')) as string[],
+        attachments?.fenceImports,
+      )
 
       syncHealth.softBlockChanged(null)
 
@@ -788,7 +788,11 @@ interface ICallChain {
   network: Promise<void>
 
   call: TEngineCall
-  schedule<T>(lane: TCallLane, run: (send: TEngineCall) => Promise<T>): Promise<T>
+  schedule<T>(
+    lane: TCallLane,
+    run: (send: TEngineCall) => Promise<T>,
+    reserve?: (start: () => Promise<T>) => Promise<T>,
+  ): Promise<T>
 
   /** Closes the engine once both lanes drain, at once when no call is in flight. */
   close: (onFailure: (error: unknown) => void) => void
@@ -816,11 +820,13 @@ function createCallChain(native: INapiEngine, now: () => string): ICallChain {
     network: Promise.resolve(),
     call: (method, params) =>
       chain.schedule(CALL_LANES.get(method) ?? ECallLane.local, () => send(method, params)),
-    schedule: (lane, operation) => {
+    schedule: (lane, operation, reserve) => {
       const { local, network } = chain
       const ready = lane === ECallLane.local ? local : Promise.all([network, local])
-      const run = ready.then(() => operation(send))
-      const done = ignoreOutcome(run)
+      const start = () => ready.then(() => operation(send))
+      // Register the cross-tab request in issue order, even when this client's previous call is still running.
+      const run = reserve ? reserve(start) : start()
+      const done = reserve ? Promise.all([ignoreOutcome(ready), ignoreOutcome(run)]).then(() => undefined) : ignoreOutcome(run)
 
       inFlight += 1
       void done.then(() => {
@@ -1039,9 +1045,12 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
   return fileStore !== undefined && transfer !== undefined
     ? createAttachmentQueue({
         store: createNapiAttachmentStore(call),
-        // Reserve the lane before taking the import lock. An RPC queued behind a reset waiting for that lock would deadlock.
-        runLocal: (run) => chain.schedule(ECallLane.local, (send) =>
-          run({ store: createNapiAttachmentStore(send), apply: makeApply(options, send) })),
+        // Calls inside a reservation must not join the lane again behind a later reset.
+        runLocal: (run, reserve) => chain.schedule(
+          ECallLane.local,
+          (send) => run({ store: createNapiAttachmentStore(send), apply: makeApply(options, send) }),
+          reserve,
+        ),
         config: options.config,
         fileStore,
         transfer,
