@@ -10,7 +10,9 @@ audience: app-developer
 
 # JavaScript: Browser file store
 
-`createWebFileStore()` from `kizunasync/web` builds the [content-addressed](https://grokipedia.com/page/Content-addressable_storage) sandbox attachment bytes live in. It sits in its own [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) subtree, separate from the database file, so writing an image never contends with the exclusive handle [SQLite](https://grokipedia.com/page/SQLite) holds.
+`createWebFileStore()` from `kizunasync/web` builds the [content-addressed](https://grokipedia.com/page/Content-addressable_storage) sandbox attachment bytes live in. It sits in its own [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) subtree, separate from the database file, so writing an image never contends with the database handles Turso uses.
+
+When the browser client imports or downloads a file, it includes a hash of the database name in the new path. Two references with identical bytes in the same replica can share a file. Two named replicas on the same origin keep separate copies. An upgrade preserves old paths. See [Recovering attachments](../../operations/turso-migration.md#recovering-attachments) before clearing an older replica.
 
 [Initializing](./initializing.md#with-attachments) calls it once, in `src/kizunasync.ts`, when a table declares an attachment column; nothing else in the app calls it. Read this page to see where attachment bytes live on the device, or to understand the errors a browser without OPFS raises.
 

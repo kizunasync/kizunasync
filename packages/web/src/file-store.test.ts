@@ -466,6 +466,22 @@ describe('delete and list', () => {
 // MARK: - Imports
 
 describe('importFromUri', () => {
+  test('replicas isolate identical imports and check both scoped content and downloads', async () => {
+    const { store } = await openStore()
+    const uri = 'data:application/octet-stream;base64,AQIDBA=='
+    const first = await store.importFromUri(uri, 'a'.repeat(64))
+    const other = await store.importFromUri(uri, 'b'.repeat(64))
+
+    expect(first.sha256).toBe(other.sha256)
+    expect(first.path).not.toBe(other.path)
+
+    for (const path of [first.path, first.path.replace('content/', 'downloads/')]) {
+      await expect(store.writeAtomic(path, new ArrayBuffer(1))).rejects.toThrow()
+    }
+    await store.delete(first.path)
+    expect(await store.exists(other.path)).toBe(true)
+  })
+
   test('reimporting after damage replaces the stale preview only on commit', async () => {
     const { store, opfs } = await openStore()
     const picked = 'data:application/octet-stream;base64,AQIDBA=='

@@ -1034,6 +1034,7 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         config: options.config,
         fileStore,
         transfer,
+        replica: browserReplica(options),
         initialUploads: () => source.session.initialUploads,
         storageGeneration: () => source.session.storageSession?.generation ?? null,
         canTransfer: async (operation) => {
@@ -1051,6 +1052,14 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         logger: options.logger.child('attachments'),
       })
     : null
+}
+
+/** OPFS is shared by an origin, but each database counts only its own live attachments. */
+function browserReplica(options: IRustEngineOptions): string | undefined {
+  if (options.engineFactory === undefined) return undefined
+  const name = options.databasePath
+
+  return name === null || name === ':memory:' ? options.uuid() : name
 }
 
 // MARK: - Sync

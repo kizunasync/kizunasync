@@ -55,7 +55,7 @@ export interface IFileStore {
    * fetch, RN filesystem) kept behind the port so the queue stays
    * platform-free. Returns the sandbox path plus integrity metadata.
    */
-  importFromUri(uri: string): Promise<{
+  importFromUri(uri: string, replicaHash?: string): Promise<{
     path: string
     sha256: string
     size: number

@@ -47,7 +47,7 @@ The next user who signs in on this device starts from an empty local database, a
 
 ## Returns
 
-The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. In browsers with Web Locks, this check also covers downloads in other tabs. File deletion is best effort if the device refuses access. Keep the client open until the promise settles.
+The returned `Promise<void>` waits for the local wipe to commit and for sandbox cleanup to finish. If a download is writing to a file, cleanup waits for the transfer to settle, then checks whether another attachment still uses that file. The client also waits for pending local deletions. In browsers with Web Locks, downloads to the same path in other tabs participate in the same check. File deletion is best effort if the device refuses access. Keep the client open until the promise settles.
 
 | Name | Type | Required | Description |
 |---|---|---|---|

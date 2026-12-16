@@ -68,7 +68,7 @@ export function createWebFileStore(): IFileStore {
     delete: async (path) => deleteFile(await open(), path),
     list: async (prefix) => listPrefix(await open(), prefix),
     sha256: async (path) => hashFile(await open(), path),
-    importFromUri: async (uri) => importFromUri(await open(), uri),
+    importFromUri: async (uri, replicaHash) => importFromUri(await open(), uri, replicaHash),
     toUri: async (path) => toUri(await open(), path),
   }
 }
@@ -164,7 +164,7 @@ type TWrite = {
 
 async function writeAtomic(state: IWebFileStoreState, write: TWrite): Promise<void> {
   const path = write.path.split('/').filter(Boolean).join('/')
-  const expected = /^(?:content|downloads)\/([a-f0-9]{64})$/.exec(path)?.[1]
+  const expected = /^(?:content|downloads)\/(?:[a-f0-9]{64}-)?([a-f0-9]{64})$/.exec(path)?.[1]
 
   if (expected === undefined) return commitFile(state, write)
   // Keep the hashed bytes private while OPFS opens the writable.
@@ -266,7 +266,7 @@ async function hashFile(state: IWebFileStoreState, path: string): Promise<string
   return hasher.digest()
 }
 
-async function importFromUri(state: IWebFileStoreState, uri: string): ReturnType<IFileStore['importFromUri']> {
+async function importFromUri(state: IWebFileStoreState, uri: string, replicaHash?: string): ReturnType<IFileStore['importFromUri']> {
   const response = await fetch(uri)
 
   if (!response.ok) {
@@ -274,7 +274,11 @@ async function importFromUri(state: IWebFileStoreState, uri: string): ReturnType
   }
   const buffer = await response.arrayBuffer()
   const sha = await hashBuffer(buffer)
-  const path = contentKey(sha)
+
+  if (replicaHash !== undefined && !/^[a-f0-9]{64}$/.test(replicaHash)) {
+    throw new Error('Invalid replica hash')
+  }
+  const path = contentKey(replicaHash ? replicaHash + '-' + sha : sha)
 
   await commitFile(state, { path, data: buffer })
   const contentType = response.headers.get('content-type')
