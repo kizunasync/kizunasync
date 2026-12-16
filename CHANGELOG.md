@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Updated the WebAssembly declarations to explain which database a pending call flushes.
 - Waited for pending imports before reset and protected shared files from earlier browser and Expo versions.
 - Retried failed attachment cleanup without interrupting pulls or hiding verified downloads.
 - Required the worker to check attachment ownership before vacuum changed a queue entry.

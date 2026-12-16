@@ -2,7 +2,8 @@
 /* eslint-disable */
 
 /**
- * One live engine: one database, one remote, one event stream.
+ * One live engine: one database, one remote, one event stream, and the
+ * storage lease opened with that database.
  */
 export class KizunaSyncWasmEngine {
     free(): void;
@@ -18,9 +19,10 @@ export class KizunaSyncWasmEngine {
      * The call takes its own reference to the engine when it is made, so
      * `free()` or a garbage collection of the wrapper while it is in flight
      * drops one reference instead of the engine the call is still using.
-     * Nothing is borrowed across the await: a local call answers while a
-     * network call awaits the remote, and the engine runs the calls that pull
-     * or push one at a time.
+     * The copy includes that engine's storage lease, and the call flushes
+     * only that lease. Nothing is borrowed across the await: a local call
+     * answers while a network call awaits the remote, and the engine runs
+     * the calls that pull or push one at a time.
      */
     call(method: string, params: string): Promise<string>;
     /**
@@ -43,7 +45,7 @@ export class KizunaSyncWasmEngine {
      * call runs on the engine the handle already had, or answers
      * `ENGINE_UNAVAILABLE` when there is none, and never sees a half-built
      * one. Calls already running when it changes finish on the engine they
-     * started on.
+     * started on and flush that engine's storage lease.
      */
     create(config_json: string, pull: Function, push: Function): Promise<void>;
     /**
