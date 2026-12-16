@@ -17,9 +17,7 @@
 
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 /** Bounds every drain, so a regression fails instead of spinning. */
 const MAX_DRAIN_PAGES = 8
@@ -28,21 +26,7 @@ const MAX_DRAIN_PAGES = 8
 const BLOCK_POLLS = 400
 const BLOCK_POLL_MS = 10
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[pull-fencing-seq-inversion] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('pull-fencing-seq-inversion')
 
 // MARK: - Types
 

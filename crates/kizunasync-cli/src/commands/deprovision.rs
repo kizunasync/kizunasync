@@ -67,7 +67,9 @@ use crate::clock::migration_version;
 use crate::commands::history_gate::{gate_migration_history, is_recorded, push_written};
 use crate::commands::init::DirectConnection;
 use crate::commands::{FAILURE, OK, UNUSABLE, refuse_newer_ledger};
+use crate::config_sql::quote_ident;
 use crate::constants::{INTERNAL_PROVISIONS, SCHEMA};
+use crate::db::escape_literal;
 use crate::emit::next_migration_second;
 use crate::env::Env;
 use crate::error::Result;
@@ -601,10 +603,6 @@ fn drop_schema() -> String {
     format!("drop schema if exists {SCHEMA} cascade;")
 }
 
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
 /// The size of what a purge removes, as the plan reports it.
 #[must_use]
 pub fn describe_counts(counts: &SchemaCounts) -> String {
@@ -616,10 +614,6 @@ pub fn describe_counts(counts: &SchemaCounts) -> String {
         counts.functions,
         counts.policies.len()
     )
-}
-
-fn escape_literal(value: &str) -> String {
-    value.replace('\'', "''")
 }
 
 /// What `deprovision` was asked, as its flags or as the control panel's

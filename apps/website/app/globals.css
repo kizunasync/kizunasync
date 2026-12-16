@@ -193,6 +193,13 @@ body {
   font-display: swap;
 }
 
+@font-face {
+  font-family: 'Symbols Nerd Font';
+  src: url('/fonts/SymbolsNerdFont-Icons.woff2') format('woff2');
+  unicode-range: U+E634, U+E755, U+E781, U+E7BA, U+E8B6, U+EA85, U+EACE, U+F09B, U+F012C, U+F0163, U+F0164, U+F02F9, U+F048F, U+F04C5, U+F04E6, U+F0537, U+F05E8, U+F06E6, U+F0844, U+F099B, U+F099D, U+F0BA2, U+F0CFF, U+F140B, U+F1557;
+  font-display: swap;
+}
+
 .nf {
   font-family: 'Symbols Nerd Font', var(--font-mono);
   font-style: normal;

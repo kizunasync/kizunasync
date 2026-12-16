@@ -51,6 +51,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 nix = { version = "0.31", default-features = false, features = ["signal", "term"] }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = { workspace = true }
 
 [features]

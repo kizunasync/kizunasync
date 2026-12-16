@@ -9,6 +9,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import * as fc from 'fast-check'
 import { CURSOR_TOKEN, decodeCursor, encodeCursor, parseCursorToken } from './cursor-token'
 
 const vectors = JSON.parse(
@@ -87,5 +88,39 @@ describe('cursor codec', () => {
     ) as { $defs: { cursor: { pattern: string } } }
 
     expect(schema.$defs.cursor.pattern).toBe(CURSOR_TOKEN.source)
+  })
+
+  const position = fc.bigInt({ min: 0n, max: 2n ** 80n })
+  const holes = fc.uniqueArray(fc.bigInt({ min: 1n, max: 2n ** 64n }), { maxLength: 12 })
+
+  test('accepted encodings round-trip with sorted holes without mutating the input', () => {
+    fc.assert(
+      fc.property(fc.option(position), position, holes, (start, gap, input) => {
+        const sorted = [...input].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        const highWater = (sorted.at(-1) ?? 0n) + gap + 1n
+        const original = [...input]
+        const wire = encodeCursor({ start, highWater, holes: input })
+
+        expect(input).toEqual(original)
+        expect(decodeCursor(wire)).toEqual({ start, highWater, holes: sorted })
+        expect(encodeCursor(decodeCursor(wire))).toBe(wire)
+      }),
+    )
+  })
+
+  test('encode rejects negative positions and invalid or repeated holes', () => {
+    fc.assert(
+      fc.property(position, position, (a, b) => {
+        const start = a
+        const highWater = b + 3n
+        const token = { start, highWater, holes: [] }
+
+        expect(() => encodeCursor({ ...token, highWater: -a - 1n })).toThrow('highWater must be >= 0')
+        expect(() => encodeCursor({ ...token, start: -a - 1n })).toThrow('start')
+        expect(() => encodeCursor({ ...token, holes: [-a] })).toThrow('must be >= 1')
+        expect(() => encodeCursor({ ...token, holes: [highWater + a] })).toThrow('strictly less')
+        expect(() => encodeCursor({ ...token, holes: [b + 2n, 1n, b + 2n] })).toThrow('duplicate hole')
+      }),
+    )
   })
 })

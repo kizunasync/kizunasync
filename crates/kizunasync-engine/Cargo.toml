@@ -28,6 +28,7 @@ uuid = { workspace = true, features = ["js"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 # Fault injection: the atomicity tests install a SQLite trigger that aborts one
 # statement mid-reconcile, which needs raw SQL against the engine's database.
 kizunasync-db = { workspace = true }

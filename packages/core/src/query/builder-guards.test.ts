@@ -15,8 +15,9 @@
  */
 
 import { beforeEach, describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createKizunaSync } from './kizunasync'
-import { byOwner, defineConfig } from '../config/config'
+import { byOwner, defineConfig, type TDatabase } from '../config/config'
 import { createTempDatabase } from '../testing/temp-database'
 import { loadNapiAddon } from './napi-loader'
 import { EEngineErrorCode, EVerdictKind } from '../wire/types'
@@ -62,11 +63,19 @@ describe.skipIf(!hasAddon)('local query builder id integrity', () => {
     kizunasync = makeKizunaSync()
   })
 
-  test.each([1.5, true, null])('insert rejects an id of %p instead of minting a different one', async (id) => {
-    await expect(
-      kizunasync.from('items').insert({ id: id as unknown as string, title: 'x', user_id: 'u1' }),
-    ).rejects.toMatchObject({ code: EEngineErrorCode.LOCAL_CONSTRAINT })
-    expect((await kizunasync.from('items').select()).data).toEqual([])
+  test('an invalid id never falls back to a generated one', async () => {
+    const invalid = fc.oneof(fc.boolean(), fc.constant(null), fc.integer().map((n) => n + 0.5))
+
+    await fc.assert(
+      fc.asyncProperty(invalid, async (id) => {
+        await expect(
+          kizunasync.from('items').insert({ id: id as unknown as string, title: 'x', user_id: 'u1' }),
+        ).rejects.toMatchObject({ code: EEngineErrorCode.LOCAL_CONSTRAINT })
+        expect((await kizunasync.from('items').select()).data).toEqual([])
+        expect(await kizunasync.getOutboxDepth()).toBe(0)
+      }),
+      { numRuns: 24, examples: [[1.5], [true], [null]] },
+    )
   })
 
   test('insert without an id still mints a uuid (unchanged happy path)', async () => {
@@ -76,25 +85,55 @@ describe.skipIf(!hasAddon)('local query builder id integrity', () => {
     expect((await kizunasync.from('items').select()).data).toHaveLength(1)
   })
 
-  test('from() on a table absent from config throws UNKNOWN_TABLE', () => {
-    expect(() => kizunasync.from('ghosts')).toThrow()
-    expect(() => kizunasync.from('items')).not.toThrow() // configured table is fine
+  test('unconfigured table names always fail with UNKNOWN_TABLE', () => {
+    const missing = fc.string({ maxLength: 32 }).filter((name) => name !== 'items')
+
+    expect(() => kizunasync.from('items')).not.toThrow()
+    fc.assert(
+      fc.property(missing, (name) => {
+        expect(() => kizunasync.from(name)).toThrow(expect.objectContaining({ code: EEngineErrorCode.UNKNOWN_TABLE }))
+      }),
+      { examples: [['ghosts'], ['constructor'], ['toString'], ['__proto__']] },
+    )
+  })
+
+  test('configured tables can share a name with an Object property', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...Object.getOwnPropertyNames(Object.prototype)), async (name) => {
+        const config = defineConfig<TDatabase>({ tables: { [name]: { sync: 'read-write' } } })
+        const client = createKizunaSync(createTempDatabase().driver, acceptAll, config, {
+          uuid: makeUuid(),
+          pollIntervalMs: 0,
+          shouldSyncAutomatically: () => false,
+        })
+
+        try {
+          await client.from(name).insert({ id: 'a', title: 'saved' })
+          expect((await client.from(name).select()).data.map((r) => r.title)).toEqual(['saved'])
+        } finally {
+          client.dispose()
+        }
+      }),
+      { numRuns: 12, examples: [['constructor'], ['toString'], ['__proto__']] },
+    )
   })
 
   test('update cannot change the id (the primary key is immutable)', async () => {
     const id = '00000000-0000-4000-8000-0000000000aa'
 
     await kizunasync.from('items').insert({ id, title: 'a', user_id: 'u1' })
-    // The write builder is a thenable (not a Promise), so wrap it before awaiting.
-    await expect(
-      Promise.resolve(
-        kizunasync.from('items').update({ id: '00000000-0000-4000-8000-0000000000bb' }).eq('id', id),
-      ),
-    ).rejects.toMatchObject({ code: EEngineErrorCode.LOCAL_CONSTRAINT })
-    // The original row is untouched and still keyed by its own id.
-    const rows = await kizunasync.from('items').select()
+    await fc.assert(
+      fc.asyncProperty(fc.uuid(), async (replacement) => {
+        await expect(
+          Promise.resolve(kizunasync.from('items').update({ id: replacement }).eq('id', id)),
+        ).rejects.toMatchObject({ code: EEngineErrorCode.LOCAL_CONSTRAINT })
+        const rows = await kizunasync.from('items').select()
 
-    expect(rows.data.map((r) => r.id)).toEqual([id])
+        expect(rows.data.map((r) => r.id)).toEqual([id])
+        expect(await kizunasync.getOutboxDepth()).toBe(1)
+      }),
+      { numRuns: 24, examples: [['00000000-0000-4000-8000-0000000000bb']] },
+    )
   })
 })
 
@@ -107,9 +146,14 @@ describe.skipIf(!hasAddon)('local query builder refusals', () => {
 
   test('a negative limit is refused with LOCAL_UNSUPPORTED at execute', async () => {
     await kizunasync.from('items').insert({ id: '00000000-0000-4000-8000-0000000000a1', title: 'a', user_id: 'u1' })
-    await expect(
-      Promise.resolve(kizunasync.from('items').select().limit(-1)),
-    ).rejects.toMatchObject({ code: EEngineErrorCode.LOCAL_UNSUPPORTED })
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ max: -1 }), async (limit) => {
+        await expect(Promise.resolve(kizunasync.from('items').select().limit(limit))).rejects.toMatchObject({
+          code: EEngineErrorCode.LOCAL_UNSUPPORTED,
+        })
+      }),
+      { numRuns: 24, examples: [[-1]] },
+    )
   })
 
   test('a fractional limit is refused before a plan is built', () => {
@@ -132,12 +176,29 @@ describe.skipIf(!hasAddon)('local query builder refusals', () => {
   })
 
   test('a throwing on() listener does not reject an already-committed write', async () => {
-    kizunasync.on(() => {
-      throw new Error('boom')
-    })
-    const res = await kizunasync.from('items').insert({ id: '00000000-0000-4000-8000-0000000000a3', title: 'c', user_id: 'u1' })
+    await fc.assert(
+      fc.asyncProperty(fc.string(), async (message) => {
+        const client = makeKizunaSync()
 
-    expect(res.error).toBeNull()
+        try {
+          let notified = false
+
+          client.on(() => {
+            notified = true
+
+            throw new Error(message)
+          })
+          const res = await client.from('items').insert({ id: 'todo', title: 'c', user_id: 'u1' })
+
+          expect(res.error).toBeNull()
+          expect(await client.getOutboxDepth()).toBe(1)
+          expect(notified).toBe(true)
+        } finally {
+          client.dispose()
+        }
+      }),
+      { numRuns: 12, examples: [['boom']] },
+    )
   })
 })
 

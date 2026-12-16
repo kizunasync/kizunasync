@@ -792,3 +792,24 @@ mod tests {
         assert_eq!(parse_wire_member::<Op>("upsert"), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn cursor_hole_grammar() {
+        let mark: u64 = kani::any();
+        let holes: [u64; 4] = kani::any();
+        let length: usize = kani::any();
+        kani::assume(length <= holes.len());
+        let [a, b, c, d] = holes;
+        let valid = match length {
+            0 => true,
+            1 => 0 < a && a < mark,
+            2 => 0 < a && a < b && b < mark,
+            3 => 0 < a && a < b && b < c && c < mark,
+            _ => 0 < a && a < b && b < c && c < d && d < mark,
+        };
+        assert_eq!(super::validate_holes(mark, &holes[..length]), valid);
+    }
+}

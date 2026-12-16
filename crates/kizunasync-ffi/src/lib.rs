@@ -92,15 +92,8 @@ fn not_created() -> KizunaSyncFfiError {
 }
 
 fn parse_op(op: &str) -> Result<Op, KizunaSyncFfiError> {
-    match op {
-        "insert" => Ok(Op::Insert),
-        "update" => Ok(Op::Update),
-        "delete" => Ok(Op::Delete),
-        other => Err(KizunaSyncFfiError::engine(
-            UNKNOWN_OP,
-            unknown_op_message(other),
-        )),
-    }
+    op.parse()
+        .map_err(|_| KizunaSyncFfiError::engine(UNKNOWN_OP, unknown_op_message(op)))
 }
 
 fn parse_json_value(raw: &str) -> Result<Value, KizunaSyncFfiError> {

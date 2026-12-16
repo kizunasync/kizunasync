@@ -8,7 +8,7 @@ audience: contributor
 
 # CI and CD
 
-The repository has eight GitHub Actions workflows. A push to `develop` and every pull request, whatever its base branch, run the Linux lanes of `ci.yml` and `rust-ci.yml`; a push to any other branch runs nothing. A `v*` tag on `main` is the one production path: `release.yml` runs every lane, publishes the Swift package and the Maven artifacts, then the npm packages (the `kizunasync` CLI among them), then deploys the website and the public demo. Nothing else publishes or deploys, apart from a maintainer's manual dispatch of one of those workflows.
+The repository has nine GitHub Actions workflows. Every pull request and every push to `develop` runs the Linux jobs in `ci.yml` and `rust-ci.yml`. Pull requests that change Rust sources, dependencies, the toolchain or the proof workflow also run `proofs.yml`. A `v*` tag on `main` starts `release.yml`. After both CI workflows pass, it publishes the Swift package and Maven artifacts, then the npm packages including the `kizunasync` CLI. It deploys the website and demo last. Maintainers can also start the individual publishing and deployment workflows manually.
 
 [Workflows](#workflows) and [Toolchain recorded by the repository](#toolchain-recorded-by-the-repository) are the inventory: what runs, and on which versions. [Bun/Turbo quality job](#bunturbo-quality-job), [Live Supabase database job](#live-supabase-database-job), [Live SQL conformance gate](#live-sql-conformance-gate), and [Rust workflow](#rust-workflow) walk one job each, step by step. [Release workflows](#release-workflows), [Documentation gates](#documentation-gates), [Deployment state](#deployment-state), and [Service-role key rule](#service-role-key-rule) cover what a tag triggers and the rules every job obeys. [Local commands](#local-commands) reproduces the gates on your own machine.
 
@@ -19,6 +19,7 @@ The repository has eight GitHub Actions workflows. A push to `develop` and every
 | `release.yml` | `v*` tag push | `guard`, then `ci` and `rust-ci` with `full: true`, then `release-swift` and `release-kotlin`, then `release-npm`, then `deploy-demo` and `deploy-website` |
 | `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml`, manual dispatch from `main` | `quality`, `db-tests` |
 | `rust-ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml`, manual dispatch from `main` with a `full` boolean input | `changes`, `rust`, `msrv`, `wasm-build`, `browser-conformance`, `core-on-rust`, and ten path-filtered native jobs |
+| `proofs.yml` | Pull requests that change `crates/**`, `vendor/turso-core/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits and SQLite file lengths. |
 | `release-swift.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | XCFramework build and Swift package publish |
 | `release-kotlin.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | Android AAR builds and Maven Central publish |
 | `release-npm.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | Per-triple binary matrix and npm publish |

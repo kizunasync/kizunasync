@@ -398,3 +398,81 @@ fn verify_snapshot(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::{HEADER_LEN, sqlite_header_truncated, sqlite_page_size};
+
+    #[kani::proof]
+    fn sqlite_header_length() {
+        let header: [u8; HEADER_LEN] = kani::any();
+        let size: u64 = kani::any();
+        let raw = u16::from_be_bytes([header[16], header[17]]);
+        let page = match raw {
+            1 => 65_536,
+            512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 => u64::from(raw),
+            _ => {
+                assert!(sqlite_page_size(&header).is_none());
+                assert!(sqlite_header_truncated(&header, size));
+                return;
+            }
+        };
+        assert_eq!(sqlite_page_size(&header), Some(page));
+        let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+        let authoritative = header[24..28] == header[92..96];
+        let complete = size >= page
+            && size & (page - 1) == 0
+            && (!authoritative || size >= page * u64::from(pages));
+        assert_eq!(sqlite_header_truncated(&header, size), !complete);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::{HEADER_LEN, sqlite_header_truncated, temporary_stage_name};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn temporary_stage_name_requires_two_ascii_numbers(
+            stem in "[a-zA-Z0-9.+_-]{1,16}", pid in any::<u32>(), stamp in any::<u64>(),
+        ) {
+            let file = format!("[{stem}].db");
+            let stage = |body: &str| format!("{file}.kizunasync-pre-turso.{body}.tmp");
+            let valid = stage(&format!("{pid}.{stamp}"));
+            prop_assert!(temporary_stage_name(&valid, &file));
+            let other = format!("{file}x");
+            let extra = format!("{valid}x");
+            prop_assert!(!temporary_stage_name(&valid, &other));
+            prop_assert!(!temporary_stage_name(&extra, &file));
+            for bad in [format!(".{stamp}"), format!("{pid}."), format!("+{pid}.{stamp}"),
+                format!("{pid}.-{stamp}"), format!("１.{stamp}"), format!("{pid}.١")] {
+                prop_assert!(!temporary_stage_name(&stage(&bad), &file));
+            }
+        }
+
+        #[test]
+        fn only_matching_counters_make_a_page_count_authoritative(
+            exponent in 9u8..=16, counter in any::<u32>(), declared in any::<u32>(),
+            noise in prop::collection::vec(any::<u8>(), HEADER_LEN), size in any::<u64>()
+        ) {
+            let page = 1u64 << exponent;
+            let raw = if exponent == 16 { 1u16 } else { 1u16 << exponent };
+            let mut header = [0; HEADER_LEN];
+            header.copy_from_slice(&noise);
+            header[..16].copy_from_slice(b"SQLite format 3\0");
+            header[16..18].copy_from_slice(&raw.to_be_bytes());
+            header[24..28].copy_from_slice(&counter.to_be_bytes());
+            header[28..32].copy_from_slice(&declared.to_be_bytes());
+            for other in [counter, !counter] {
+                header[92..96].copy_from_slice(&other.to_be_bytes());
+                let end = page * u64::from(declared);
+                for len in [page - 1, page, end, end.saturating_sub(page), size] {
+                    let complete = len > 0 && len.is_multiple_of(page)
+                        && (counter != other || len / page >= u64::from(declared));
+                    prop_assert_eq!(sqlite_header_truncated(&header, len), !complete);
+                }
+            }
+        }
+    }
+}

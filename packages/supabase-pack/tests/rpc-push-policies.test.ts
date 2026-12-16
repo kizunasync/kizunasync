@@ -19,12 +19,10 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { connectOrSkip } from './support/pg'
 
 const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
@@ -32,21 +30,7 @@ const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001
 const SETTINGS_SEED =
   PACK_SQL.match(/insert into kizunasync\._settings \(id, max_batch_size, require_atomic\)[\s\S]*?on conflict \(id\) do nothing;/)?.[0] ?? ''
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[rpc-push-policies] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('rpc-push-policies')
 
 afterAll(async () => {
   if (db !== null) {

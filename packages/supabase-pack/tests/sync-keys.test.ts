@@ -21,9 +21,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const FEED = '_keys_feed'
 const COUNTER = '_keys_counter'
@@ -46,21 +44,7 @@ const NEWER_HLC = '2026-01-01T00:00:02.000Z|0|00000000-0000-4000-8000-c100000000
 const BLOCK_POLLS = 400
 const BLOCK_POLL_MS = 10
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[sync-keys] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('sync-keys')
 
 // MARK: - Types
 

@@ -16,6 +16,7 @@ kizunasync-protocol = { path = "../kizunasync-protocol" }
 kizunasync-db = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = { workspace = true }
 
 [lints]

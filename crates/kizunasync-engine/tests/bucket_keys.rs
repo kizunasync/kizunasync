@@ -14,14 +14,22 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/property.rs"]
+mod property;
+#[path = "support/pull.rs"]
+mod pull_fixture;
+
 use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
     ScriptedRemote, SyncEngine, SyncMode, TableConfig,
 };
-use kizunasync_protocol::{Op, PullResponse, RowChange};
+use kizunasync_protocol::{Op, RowChange};
 use kizunasync_store::{LocalMutation, LocalStore};
+use property::drive;
+use proptest::prelude::*;
+use pull_fixture::{page, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -118,26 +126,6 @@ fn set_owner(engine: &SyncEngine, owner: &str) {
         .expect("owner_id is configured");
 }
 
-fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse {
-    PullResponse {
-        cursor: cursor.into(),
-        has_more,
-        rows: rows
-            .iter()
-            .map(|(pk, owner)| RowChange {
-                table: "todos".into(),
-                pk: (*pk).into(),
-                seq: cursor.into(),
-                columns: params(&[("owner_id", owner)]),
-                deleted: false,
-            })
-            .collect(),
-        tombstones: vec![],
-        signal: None,
-        conflicts: None,
-    }
-}
-
 fn pulled_owner(remote: &ScriptedRemote) -> Value {
     remote
         .last_pull
@@ -168,14 +156,6 @@ fn local_pks(engine: &SyncEngine) -> Vec<String> {
         .into_iter()
         .map(|row| row.pk)
         .collect()
-}
-
-fn params(pairs: &[(&str, &str)]) -> Map<String, serde_json::Value> {
-    let mut params = Map::new();
-    for (key, value) in pairs {
-        params.insert((*key).to_string(), json!(value));
-    }
-    params
 }
 
 #[test]
@@ -751,4 +731,53 @@ async fn a_legacy_cursor_without_registration_history_bootstraps_only_once() {
     remote.enqueue_pull(page("93", false, &[]));
     engine.pull_once().await.unwrap();
     assert_eq!(pulled_cursor(&remote), "92");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn an_empty_bucket_value_is_refused_but_an_empty_map_is_global(
+        name in "table_[a-z]{1,8}", column in "key_[a-z]{1,8}"
+    ) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let scoped = table(&column, params(&[(&column, "")]));
+            let engine = engine_over(BTreeMap::from([(name.clone(), scoped)]), remote.clone());
+            let error = engine.pull_once().await.expect_err("unset bucket");
+            prop_assert_eq!(error.code(), error_catalog::BUCKET_UNSET);
+            prop_assert!(remote.last_pull.lock().expect("lock").is_none());
+
+            let global = engine_over(BTreeMap::from([(name.clone(), table("", Map::new()))]), remote.clone());
+            global.pull_once().await?;
+            let req = remote.last_pull.lock().expect("lock").take().expect("global pull");
+            prop_assert_eq!(req.buckets.len(), 1);
+            prop_assert_eq!(&req.buckets[0].table, &name);
+            prop_assert!(req.buckets[0].params.is_empty());
+            Ok(())
+        })?;
+    }
+
+    #[test]
+    fn one_sync_pull_commits_every_page_and_checkpoints_the_last(
+        pages in prop::collection::vec((any::<u64>(), 1u32..100), 1..=7)
+    ) {
+        drive(async {
+            let remote = Arc::new(ScriptedRemote::new());
+            let engine = todos_engine("u1", &remote);
+            let mut expected = Vec::new();
+            let mut seq = 0u32;
+            for (i, (salt, gap)) in pages.iter().enumerate() {
+                seq += gap;
+                let pk = format!("{salt}-{i}");
+                remote.enqueue_pull(page(&seq.to_string(), i + 1 < pages.len(), &[(&pk, "u1")]));
+                expected.push(pk);
+            }
+            engine.sync_pull().await?;
+            expected.sort();
+            prop_assert_eq!(local_pks(&engine), expected);
+            prop_assert_eq!(engine.get_checkpoint()?, seq.to_string());
+            Ok(())
+        })?;
+    }
 }

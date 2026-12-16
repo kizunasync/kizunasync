@@ -1,7 +1,6 @@
 //! Orchestration: `sync` and its push/pull halves, the dead-letter budget, and
 //! dead-lettering the slice that owns a permanent failure.
 
-use super::push::select_push_entries;
 use super::{DeadLetterBudget, SyncEngine};
 use crate::config::EngineEvent;
 use crate::error::EngineError;
@@ -310,16 +309,15 @@ impl SyncEngine {
     /// time the slice is one write, which owns its failure.
     async fn push_with_budget(&self) -> Result<(), EngineError> {
         loop {
-            let outbox = self.push_candidates()?;
-            let Some(head) = outbox.first() else {
+            let (run, atomic) = self.push_candidates()?;
+            let Some(head) = run.first() else {
                 self.with_budget(|budget| *budget = DeadLetterBudget::default());
                 return Ok(());
             };
             let head_seq = head.seq;
-            let (run, atomic) = select_push_entries(&outbox);
             let sent = self.with_budget(|budget| {
                 budget.follow(head_seq);
-                budget.limit(run, atomic)
+                budget.limit(&run, atomic)
             });
 
             let error = match self.push_entries(sent, atomic).await {
@@ -493,5 +491,54 @@ mod tests {
             engine.page_cursor().unwrap().as_deref(),
             Some(MAX_PULL_PAGES.to_string().as_str())
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{BATCH_TOO_LARGE, DeadLetterBudget, EngineError};
+
+    #[kani::proof]
+    fn budget_follows_only_the_current_head() {
+        let previous: Option<i64> = kani::any();
+        let next: i64 = kani::any();
+        let failures: u32 = kani::any();
+        let isolated: bool = kani::any();
+        let cap: Option<usize> = kani::any();
+        let mut budget = DeadLetterBudget {
+            consecutive_failures: failures,
+            head_seq: previous,
+            isolate_head: isolated,
+            slice_cap: cap,
+        };
+        budget.follow(next);
+        assert_eq!(budget.head_seq, Some(next));
+        assert_eq!(budget.slice_cap, cap);
+        if previous == Some(next) {
+            assert_eq!(budget.consecutive_failures, failures);
+            assert_eq!(budget.isolate_head, isolated);
+        } else {
+            assert_eq!(budget.consecutive_failures, 0);
+            assert!(!budget.isolate_head);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn budget_narrows_rejected_runs() {
+        let sent: usize = kani::any();
+        kani::assume(sent > 1);
+        let too_large: bool = kani::any();
+        let error = EngineError::permanent_remote(String::new())
+            .with_code(too_large.then(|| BATCH_TOO_LARGE.to_owned()));
+        let mut budget = DeadLetterBudget::default();
+        budget.narrow(sent, &error);
+        let remaining = if budget.isolate_head {
+            1
+        } else {
+            budget.slice_cap.unwrap_or(sent)
+        };
+        assert!(remaining > 0 && remaining < sent);
+        assert_eq!(budget.isolate_head, !too_large);
     }
 }

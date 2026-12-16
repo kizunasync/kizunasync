@@ -169,6 +169,65 @@ fn tus_location_must_share_the_endpoint_origin() {
     assert_eq!(err, TransferError::OriginMismatch);
 }
 
+proptest::proptest! {
+    #[test]
+    fn location_stays_on_the_upload_origin(project in "[a-z]{1,10}", path in "[a-z0-9]{1,32}", port in 1024u16..=65535) {
+        let origin = format!("https://{project}.example");
+        let endpoint = format!("{origin}/upload/resumable");
+        for location in [format!("/{path}"), path.clone(), format!("{origin}:443/{path}")] {
+            proptest::prop_assert_eq!(resolve_tus_location(&endpoint, &location)?, format!("{origin}/{path}"));
+        }
+        for location in [
+            format!("http://{project}.example/{path}"),
+            format!("{origin}:{port}/{path}"),
+            format!("//other.{project}.example/{path}"),
+        ] {
+            proptest::prop_assert_eq!(resolve_tus_location(&endpoint, &location), Err(TransferError::OriginMismatch));
+        }
+    }
+
+    #[test]
+    fn storage_keys_preserve_segment_boundaries(
+        parts in proptest::collection::vec("[a-zA-Z0-9 ._~%#?+é日-]{1,12}", 1..6)
+    ) {
+        let key = parts.join("/");
+        let encoded = encode_object_path(&key);
+        proptest::prop_assert_eq!(encoded.split('/').count(), parts.len());
+        for (segment, source) in encoded.split('/').zip(&parts) {
+            let mut decoded = Vec::new();
+            let mut bytes = segment.bytes();
+            while let Some(b) = bytes.next() {
+                if b == b'%' {
+                    let pair: Vec<_> = bytes.by_ref().take(2).collect();
+                    proptest::prop_assert_eq!(pair.len(), 2);
+                    decoded.push(u8::from_str_radix(std::str::from_utf8(&pair)?, 16)?);
+                } else {
+                    proptest::prop_assert!(b.is_ascii_alphanumeric() || b"-._~".contains(&b));
+                    decoded.push(b);
+                }
+            }
+            proptest::prop_assert_eq!(decoded.as_slice(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    fn head_never_guesses_the_resume_position(length in 1u64..u64::MAX, offset in proptest::num::u64::ANY) {
+        let probe = |value: Option<String>| {
+            let mut headers = vec![("Upload-Length".to_owned(), length.to_string())];
+            if let Some(s) = value {
+                headers.push(("Upload-Offset".to_owned(), s));
+            }
+            TusTransfer::head_outcome(&empty(200, headers), length)
+        };
+        let valid = offset.min(length);
+        proptest::prop_assert!(matches!(probe(Some(valid.to_string())), Ok(HeadOutcome::Offset(pos)) if pos == valid));
+        for invalid in [None, Some(format!("x{offset}")), Some((length+1).to_string())] {
+            let refused = matches!(probe(invalid), Err(TransferError::Protocol { .. }));
+            proptest::prop_assert!(refused);
+        }
+    }
+}
+
 #[test]
 fn slice_rejects_a_range_past_the_end_of_the_bytes() {
     let bytes = [0_u8; 10];

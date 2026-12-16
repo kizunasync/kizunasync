@@ -611,6 +611,23 @@ mod tests {
             .expect_err("pull should fail")
     }
 
+    proptest::proptest! {
+        #[test]
+        fn remote_budget_depends_on_the_sqlstate(message in ".{0,48}", status in 400u16..600) {
+            for (code, retry) in [
+                ("0A000", false), ("0A001", true), ("P0001", false), ("P0002", true),
+                ("KZP01", false), ("KZP02", false), ("KZP03", true), ("KZL01", false),
+                ("42501", true), ("42601", false), ("22P02", false), ("23505", false),
+                ("PGRST301", true), ("PGRST106", true),
+            ] {
+                let body = json!({"code":code,"message":message}).to_string();
+                let error = classify("push", &json_response(status, &body));
+                proptest::prop_assert_eq!(error.is_budget_exempt(), retry, "code {}", code);
+                proptest::prop_assert_eq!(remote_code(&error), Some(code.to_owned()));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_constraint_violation_is_permanent() {
         let error = push_error(400, r#"{"message":"duplicate key","code":"23505"}"#).await;

@@ -19,9 +19,7 @@ import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const TEAMS = '_seed_teams'
 const OPEN = '_seed_open'
@@ -31,21 +29,7 @@ const EXAMPLE = readFileSync(
   'utf8',
 )
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[seed-changelog] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('seed-changelog')
 
 // MARK: - Types
 

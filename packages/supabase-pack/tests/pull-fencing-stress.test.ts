@@ -16,9 +16,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const WRITERS = 6
 const PULLERS = 2
@@ -34,21 +32,7 @@ const MAX_DRAIN_PAGES = 1_000
 
 const TEST_TIMEOUT_MS = 180_000
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[pull-fencing-stress] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('pull-fencing-stress')
 
 afterAll(async () => {
   if (db !== null) {

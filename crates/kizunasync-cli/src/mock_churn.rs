@@ -12,6 +12,7 @@
 //! `mock seed --clean`: churn edits marker rows in place and the marker prefix
 //! (which leads every title) always survives a retitle.
 
+use crate::config_sql::{quote_ident, sql_string};
 use crate::mock_seed::{MOCK_MARKER, Rng};
 
 /// What a churn run should produce.
@@ -61,14 +62,6 @@ pub struct ChurnStep {
 /// reach.
 const MAX_ROW_OFFSET: u64 = 64;
 
-fn lit(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
 /// Build the deterministic churn plan. Pure: no clock, no global randomness.
 /// Each step addresses one marker row via a deterministic offset into the
 /// marker-scoped row set, so re-running the same spec against the same seeded
@@ -80,7 +73,7 @@ pub fn build_churn_plan(spec: &ChurnSpec) -> Vec<ChurnStep> {
     let row_selector = |offset: u64| {
         format!(
             "select id from {qualified} where title like {} order by id offset {offset} limit 1",
-            lit(&format!("{MOCK_MARKER}%"))
+            sql_string(&format!("{MOCK_MARKER}%"))
         )
     };
 

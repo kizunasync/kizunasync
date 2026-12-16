@@ -258,13 +258,8 @@ export const toRustConfig = (
   config: TEngineConfig,
   clientId: string,
 ): Record<string, unknown> => {
-  const tables: Record<string, unknown> = {}
-
-  for (const [name, table] of Object.entries(config.tables)) {
-    tables[name] = toRustTableConfig(table)
-  }
   const rustConfig: Record<string, unknown> = {
-    tables,
+    tables: Object.fromEntries(Object.entries(config.tables).map(([name, table]) => [name, toRustTableConfig(table)])),
     schema_version: config.schemaVersion,
     client_id: clientId,
   }
@@ -845,7 +840,7 @@ type TLocalWritesContext = {
 }
 
 function requireTable(config: TEngineConfig, table: string): void {
-  if (config.tables[table] === undefined) {
+  if (!Object.prototype.hasOwnProperty.call(config.tables, table) || config.tables[table] === undefined) {
     throw new TEngineError(
       EEngineErrorCode.UNKNOWN_TABLE,
       `table "${table}" is not in the engine config (fail loud)`,

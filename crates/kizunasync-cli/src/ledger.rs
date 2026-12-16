@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::config_sql::quote_ident;
 use crate::constants::{INTERNAL_CONFIG, INTERNAL_PROVISIONS, SCHEMA};
+use crate::db::escape_literal;
 
 /// The object kinds the ledger records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,16 +128,6 @@ fn kind_rank(kind: &ObjectKind) -> usize {
         .iter()
         .position(|entry| *entry == kind.as_str())
         .unwrap_or(KIND_DROP_ORDER.len())
-}
-
-/// Schema-qualify and double-quote an identifier so a reserved word or odd name
-/// survives.
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-fn escape_literal(value: &str) -> String {
-    value.replace('\'', "''")
 }
 
 /// A Postgres function argument signature (`p_x text, numeric(10,2), text[]`,

@@ -23,6 +23,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createSyncScheduler, MAX_BACKOFF_MS, STALLED_ATTEMPT_TICKS, WAKE_DEBOUNCE_MS, type ISyncSchedulerObserver, type ISyncSchedulerOptions } from './sync-scheduler'
 import { noopLogger, type ILogger } from '../util/logger'
 
@@ -325,12 +326,17 @@ describe('sync scheduler: liveness', () => {
 
   test('an attempt that never settles keeps the loop armed instead of unarming it', async () => {
     // The loop must keep ticking while an attempt hangs. It must NOT keep running syncs: only a request that can be cancelled could free the slot, and Promise.race cannot cancel one, so the honest guarantee is "armed and observant".
-    const run = harness((attempt) => (attempt === 1 ? 'hang' : 'ok'))
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 2, max: 600 }), async (ticks) => {
+        const run = harness((attempt) => (attempt === 1 ? 'hang' : 'ok'))
 
-    await run.clock.advance(60_000)
-    expect(run.attempts).toHaveLength(1)
-    expect(run.clock.armedCount()).toBe(1)
-    run.scheduler.dispose()
+        await run.clock.advance(INTERVAL_MS * ticks)
+        expect(run.attempts).toHaveLength(1)
+        expect(run.clock.armedCount()).toBe(1)
+        run.scheduler.dispose()
+      }),
+      { numRuns: 32, examples: [[60]] },
+    )
   })
 
   test('the stall is reported at STALLED_ATTEMPT_TICKS without freeing the slot', async () => {
@@ -924,5 +930,88 @@ describe('sync scheduler: soak', () => {
       expect(first.at - window * WINDOW_MS).toBeLessThanOrEqual(MAX_BACKOFF_MS)
     }
     scheduler.dispose()
+  })
+})
+
+// MARK: - Generated sequences
+
+describe('sync scheduler: generated sequences', () => {
+  const reasons = ['start', 'connectivity', 'wakeup', 'foreground', 'queue', 'promotion'] as const
+  const wake = fc.constantFrom(...reasons)
+  const failures = fc.integer({ min: 1, max: 9 })
+  const gap = (index: number) => Math.min(MAX_BACKOFF_MS, INTERVAL_MS * 2 ** (index + 1))
+  const options = { numRuns: 64 }
+
+  test('backoff doubles up to the cap and returns to the interval on recovery', async () => {
+    await fc.assert(
+      fc.asyncProperty(failures, fc.integer({ min: 1, max: 5 }), async (count, recovered) => {
+        const run = harness((attempt) => (attempt <= count ? 'fail' : 'ok'))
+        const gaps = Array.from({ length: count + recovered }, (_, i) => (i < count ? gap(i) : INTERVAL_MS))
+
+        await run.clock.advance(INTERVAL_MS + gaps.reduce((a, b) => a + b, 0))
+        expect(run.gaps()).toEqual(gaps)
+        run.scheduler.dispose()
+      }),
+      options,
+    )
+  })
+
+  test('a burst of wakes during backoff coalesces and resets the failure count', async () => {
+    const burst = fc.array(wake, { minLength: 2, maxLength: 6 })
+
+    await fc.assert(
+      fc.asyncProperty(failures, burst, async (count, events) => {
+        const run = harness(() => 'fail')
+
+        await run.clock.advance(INTERVAL_MS)
+
+        for (let i = 0; i < count - 1; i += 1) {
+          await run.clock.advance(gap(i))
+        }
+        expect(run.attempts).toHaveLength(count)
+
+        for (const reason of events) {
+          run.scheduler.wake(reason)
+          await run.clock.advance(1)
+        }
+        await run.clock.advance(WAKE_DEBOUNCE_MS - events.length - 1)
+        expect(run.attempts).toHaveLength(count)
+        await run.clock.advance(1 + gap(0))
+        expect(run.gaps().slice(count - 1)).toEqual([WAKE_DEBOUNCE_MS, gap(0)])
+        run.scheduler.dispose()
+      }),
+      options,
+    )
+  })
+
+  test('disposal prevents any later attempt when pending work settles', async () => {
+    const steps = fc.array(fc.tuple(wake, fc.integer({ min: 0, max: 8_000 })), { minLength: 1, maxLength: 5 })
+
+    await fc.assert(
+      fc.asyncProperty(steps, steps, async (before, after) => {
+        for (const outcome of ['ok', 'fail'] as const) {
+          const run = gatedHarness()
+          const play = async (sequence: typeof before) => {
+            for (const [reason, delay] of sequence) {
+              run.scheduler.wake(reason)
+              await run.clock.advance(delay)
+            }
+          }
+
+          await run.clock.advance(INTERVAL_MS)
+          await play(before)
+          expect(run.outstanding()).toBe(1)
+          run.scheduler.dispose()
+          expect(run.clock.armedCount()).toBe(0)
+          run.release(outcome)
+          await flushMicrotasks()
+          await play(after)
+          await run.clock.advance(10 * 60_000)
+          expect(run.started()).toBe(1)
+          expect(run.clock.armedCount()).toBe(0)
+        }
+      }),
+      options,
+    )
   })
 })

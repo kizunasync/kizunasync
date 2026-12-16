@@ -321,17 +321,13 @@ impl<'t> Replay<'t> {
     /// The write a `local` step describes, completed with the batch id,
     /// precondition, and origin HLC the push requests pin for its `mutation_id`.
     fn local_mutation(&self, step: &Value) -> Result<LocalMutation, ConformanceError> {
-        let op = match step.get("op").and_then(|o| o.as_str()).unwrap_or("insert") {
-            "insert" => Op::Insert,
-            "update" => Op::Update,
-            "delete" => Op::Delete,
-            other => {
-                return Err(ConformanceError::MalformedTranscript {
-                    path: self.transcript.case.clone(),
-                    detail: format!("unknown local op {other:?} (known: insert, update, delete)"),
-                });
-            }
-        };
+        let raw = step.get("op").and_then(Value::as_str).unwrap_or("insert");
+        let op = raw
+            .parse::<Op>()
+            .map_err(|_| ConformanceError::MalformedTranscript {
+                path: self.transcript.case.clone(),
+                detail: format!("unknown local op {raw:?} (known: insert, update, delete)"),
+            })?;
         let columns = step.get("columns").map(map_from_value).unwrap_or_default();
         let mutation_id = step
             .get("mutation_id")

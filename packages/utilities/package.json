@@ -9,7 +9,8 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./testing/sync-flow": "./src/testing/sync-flow.ts"
   },
   "scripts": {
     "test": "bun test",

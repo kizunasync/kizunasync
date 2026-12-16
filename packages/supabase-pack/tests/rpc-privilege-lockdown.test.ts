@@ -16,30 +16,14 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { connectOrSkip } from './support/pg'
 
 const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[rpc-privilege-lockdown] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('rpc-privilege-lockdown')
 
 afterAll(async () => {
   if (db !== null) {

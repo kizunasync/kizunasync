@@ -19,30 +19,27 @@ use std::collections::BTreeSet;
 const PUSH_SCAN_LIMIT: usize = 500;
 
 impl SyncEngine {
-    /// The entries one push may consume: never truncated inside an atomic batch.
-    ///
-    /// A batched head is re-read as its WHOLE consecutive run
-    /// ([`LocalStore::list_outbox_batch_run`]): the bounded scan would split a
-    /// group larger than [`PUSH_SCAN_LIMIT`] across two `atomic:true` requests,
-    /// which would not be all-or-nothing (P:verdict-completeness-transforms-and-conflict-rejection / D-atomic-batch-abort) and would dead-letter
-    /// only part of a doomed batch. An un-batched head keeps the bounded slice:
-    /// [`select_push_entries`] stops it at the first batched entry anyway, so a
-    /// following batch still rides its own push intact.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError::Store`] when the outbox cannot be read.
-    pub(crate) fn push_candidates(
+    /// Only a full page with one batch id can hide a continuation. Sending
+    /// that prefix on its own would split an atomic group.
+    pub(super) fn push_candidates(
         &self,
-    ) -> Result<Vec<kizunasync_store::OutboxEntry>, EngineError> {
-        let head_slice = self.store.list_outbox(PUSH_SCAN_LIMIT)?;
-        let Some(head) = head_slice.first() else {
-            return Ok(head_slice);
+    ) -> Result<(Vec<kizunasync_store::OutboxEntry>, bool), EngineError> {
+        let mut entries = self.store.list_outbox(PUSH_SCAN_LIMIT)?;
+        let Some(head) = entries.first() else {
+            return Ok((entries, false));
         };
-        let Some(batch_id) = head.batch_id.as_deref() else {
-            return Ok(head_slice);
-        };
-        Ok(self.store.list_outbox_batch_run(head.seq, batch_id)?)
+        let atomic = head.batch_id.is_some();
+        if let Some(end) = entries
+            .iter()
+            .position(|entry| entry.batch_id != head.batch_id)
+        {
+            entries.truncate(end);
+        } else if entries.len() == PUSH_SCAN_LIMIT
+            && let Some(id) = head.batch_id.as_deref()
+        {
+            return Ok((self.store.list_outbox_batch_run(head.seq, id)?, true));
+        }
+        Ok((entries, atomic))
     }
 
     /// One push request/response cycle: send the current batched head (or
@@ -67,13 +64,12 @@ impl SyncEngine {
             return Ok(());
         }
 
-        let outbox = self.push_candidates()?;
-        let (entries, atomic) = select_push_entries(&outbox);
-        self.push_entries(entries, atomic).await
+        let (entries, atomic) = self.push_candidates()?;
+        self.push_entries(&entries, atomic).await
     }
 
     /// Send exactly `entries` as one push and reconcile the reply. `atomic` is
-    /// what [`select_push_entries`] answered for the run `entries` comes from,
+    /// what [`Self::push_candidates`] answered for the run `entries` comes from,
     /// so only an atomic batch is ever reconciled as an abort.
     ///
     /// # Errors
@@ -436,25 +432,4 @@ fn check_verdicts(
         }
     }
     Ok(())
-}
-
-/// The outbox entries ONE `push_once` sends, plus whether they form an atomic
-/// batch.
-///
-/// When the FIFO head carries a `batch_id`, the push is exactly the maximal
-/// CONSECUTIVE run sharing it (one all-or-nothing group, P:verdict-completeness-transforms-and-conflict-rejection / D-atomic-batch-abort). When the
-/// head is un-batched, the push is the leading run of un-batched entries and
-/// STOPS at the first batched one, so a following atomic batch rides its own push
-/// intact. With no batch in the outbox this is the whole outbox, non-atomic.
-pub(super) fn select_push_entries(
-    entries: &[kizunasync_store::OutboxEntry],
-) -> (&[kizunasync_store::OutboxEntry], bool) {
-    let Some(head) = entries.first() else {
-        return (entries, false);
-    };
-    let end = entries
-        .iter()
-        .position(|entry| entry.batch_id != head.batch_id)
-        .unwrap_or(entries.len());
-    (&entries[..end], head.batch_id.is_some())
 }

@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Indexed long string lists in local `IN` queries and reused table matchers across migration files.
+- Avoided duplicate outbox reads for small atomic batches and skipped tombstone lookups for unchanged rows.
+- Reduced the website and demo icon font download to 3,932 bytes for the current glyph set.
 - Removed two unused Turso libraries per architecture from the Android engine package and reduced its size by 61%.
 - Updated `@noble/hashes` to 2.5.0 for faster attachment sync and removed a Metro import warning.
 - Switched opt-in JavaScript diagnostics to the existing console logger. Kept log levels local to each client and removed a deprecated dependency.
@@ -28,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed table lookup for names inherited from JavaScript objects, including `constructor`.
+- Rejected negative high-water marks and duplicate holes when encoding cursor tokens.
 - Excluded the Node loader from Hermes and browser bundles and shipped the missing Android ProGuard rules.
 - Documented the Android API 26 requirement and Expo configuration before the first native build.
 - Checked the pilot’s audit rules against its original dependency graph and kept the mainline audit strict.

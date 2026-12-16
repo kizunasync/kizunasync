@@ -311,7 +311,7 @@ pub fn delete_trigger_name(table: &str) -> String {
 /// A single-quoted SQL string literal with embedded quotes doubled.
 #[must_use]
 pub fn sql_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    format!("'{}'", crate::db::escape_literal(value))
 }
 
 /// How a provisioned table's changelog is filled with the rows it already

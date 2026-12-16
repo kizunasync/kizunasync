@@ -12,6 +12,9 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/pull.rs"]
+mod pull_fixture;
+
 mod attachment_fixtures;
 
 use async_trait::async_trait;
@@ -21,11 +24,12 @@ use kizunasync_engine::{
     EnqueueUpload, ProtocolRemote, SyncEngine, SyncMode, TableConfig, clock, rpc,
 };
 use kizunasync_protocol::{
-    Conflict, Op, PullRequest, PullResponse, PushRequest, PushResponse, RowChange, Verdict,
+    Conflict, Op, PullRequest, PullResponse, PushRequest, PushResponse, Verdict,
 };
 use kizunasync_store::{LocalMutation, LocalStore};
 use kizunasync_transfer::{FakeTransfer, sha256_hex};
-use serde_json::{Map, Value, json};
+use pull_fixture::{page, params};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -123,13 +127,6 @@ impl ProtocolRemote for HeldRemote {
 
 // MARK: - Engines, pages, and calls
 
-fn params(pairs: &[(&str, &str)]) -> Map<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), json!(value)))
-        .collect()
-}
-
 fn todos_config() -> EngineConfig {
     let mut tables = BTreeMap::new();
     tables.insert(
@@ -166,26 +163,6 @@ fn engine(remote: &Arc<HeldRemote>) -> SyncEngine {
             ..EngineDeps::default()
         },
     )
-}
-
-fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse {
-    PullResponse {
-        cursor: cursor.into(),
-        has_more,
-        rows: rows
-            .iter()
-            .map(|(pk, owner)| RowChange {
-                table: "todos".into(),
-                pk: (*pk).into(),
-                seq: cursor.into(),
-                columns: params(&[("owner_id", owner)]),
-                deleted: false,
-            })
-            .collect(),
-        tombstones: vec![],
-        signal: None,
-        conflicts: None,
-    }
 }
 
 fn insert(pk: &str) -> LocalMutation {

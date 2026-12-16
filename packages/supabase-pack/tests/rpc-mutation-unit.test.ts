@@ -18,9 +18,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL, connectOrSkip } from './support/pg'
 
 const FIXTURE_TABLE = '_mutation_unit_strict'
 const SEED = { title: 'start', done: false, likes: 0, stock: 2 }
@@ -29,21 +27,7 @@ const WINNING_HLC = '2024-01-01T00:00:00.000Z|0|00000000-0000-4000-8000-c1000000
 const NEWER_THAN_WINNING_HLC = '2025-01-01T00:00:00.000Z|0|00000000-0000-4000-8000-c10000000003'
 const NON_NUMERIC_INCREMENT = { title: { op: 'increment', by: 1 } }
 
-let db: SQL | null = null
-let reachable = false
-
-try {
-  const probe = new SQL(DB_URL)
-
-  await probe`select 1`
-  db = probe
-  reachable = true
-} catch (error) {
-  console.warn(
-    `[rpc-mutation-unit] SKIPPED: no Postgres at ${DB_URL}. Run \`bun run db:start\` or set ` +
-      `SUPABASE_DB_URL. (${error instanceof Error ? error.message : String(error)})`,
-  )
-}
+const { db, reachable } = await connectOrSkip('rpc-mutation-unit')
 
 afterAll(async () => {
   if (db !== null) {
