@@ -285,6 +285,50 @@ describe('reset and seedCheckpoint wait for both lanes', () => {
     { name: 'seedCheckpoint', method: 'seed_checkpoint', run: (engine) => engine.seedCheckpoint('7') },
   ]
 
+  test('reset reserves both lanes immediately even when the client has attachment ports', async () => {
+    const fake = laneAddon(['reset'])
+    const engine = engineOver(fake.addon, ownerConfig(), {
+      fileStore: {} as unknown as IFileStore,
+      transfer: {} as unknown as ITransfer,
+    })
+    const reset = engine.reset()
+    const write = engine.apply(INSERT)
+    const push = engine.pushOnce()
+
+    await settle()
+    expect(fake.reached()).toEqual(['attachment_recover', 'reset'])
+    fake.release('reset')
+    await within(Promise.all([reset, write, push]))
+    expect(fake.reached()).toEqual(['attachment_recover', 'reset', 'apply', 'push_once'])
+  })
+
+  test('an import already holding a file completes before reset without queuing its write behind the wipe', async () => {
+    const owner = '00000000-0000-4000-8000-000000000004'
+    const config: TEngineConfig = {
+      tables: { todos: { bucketColumn: 'owner_id', attachments: { photo: { storageBucket: 'photos', ownerColumn: 'owner_id' } } } },
+      schemaVersion: 1,
+    }
+    const fake = laneAddon(['attachment_put'], ({ method }) => method === 'read'
+      ? JSON.stringify({ ok: true, value: { columns: { owner_id: owner } } }) : null)
+    const engine = engineOver(fake.addon, config, {
+      fileStore: {
+        importFromUri: async () => ({ path: 'sandbox/x', sha256: 'a'.repeat(64), size: 1, contentType: 'image/png' }),
+        toUri: async () => 'local',
+      } as unknown as IFileStore,
+      transfer: {} as unknown as ITransfer,
+    })
+    const pick = engine.attachments?.fromFile({ table: 'todos', column: 'photo', pk: owner, uri: 'source' })
+
+    await settle()
+    expect(fake.reached().at(-1)).toBe('attachment_put')
+    const reset = engine.reset()
+    const after = engine.apply(INSERT)
+
+    fake.release('attachment_put')
+    await within(Promise.all([pick, reset, after]))
+    expect(fake.reached().slice(-4)).toEqual(['attachment_put', 'apply', 'reset', 'apply'])
+  })
+
   test.each(barriers)('$name waits for both lanes, and every later call waits for it', async ({ method, run }) => {
     const fake = laneAddon(['sync', 'apply', method])
     const engine = engineOver(fake.addon)

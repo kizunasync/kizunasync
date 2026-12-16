@@ -199,7 +199,9 @@ export interface IAttachmentQueue extends IAttachmentClient {
   drive(): Promise<void>
 
   /** Wait for pending imports before wiping rows, then release the paths the wipe detached. */
-  clearLocal(wipe: () => Promise<string[]>): Promise<void>
+  fenceImports(wipe: () => Promise<string[]>): Promise<string[]>
+
+  clearLocal(paths: string[]): Promise<void>
 }
 
 /** The upload id a synced repair must still match. A lost repair writes nothing. */
@@ -268,7 +270,15 @@ type TStorageGeneration = symbol | null
 /** Local `read` stays available offline. Every other operation reaches Storage. */
 type TTransferGate = (operation: 'metadata' | 'bytes' | 'confirm' | 'remove' | 'read') => Promise<boolean>
 
+type TLocalPorts = {
+  store: IAttachmentStore
+  apply: (mutation: TLocalMutation) => Promise<void>
+}
+
+type TRunLocal = <T>(run: (ports: TLocalPorts) => Promise<T>) => Promise<T>
+
 type TAttachmentQueueDeps = {
+  runLocal?: TRunLocal
   store: IAttachmentStore
   config: TEngineConfig
   fileStore: IFileStore
@@ -379,7 +389,7 @@ type TQueueState = {
   config: TEngineConfig
   fileStore: IFileStore
   transfer: ITransfer
-  apply: (mutation: TLocalMutation) => Promise<void>
+  runLocal: TRunLocal
   now: () => string
   uuid: () => string
   logger: ILogger
@@ -417,7 +427,7 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
     config,
     fileStore,
     transfer,
-    apply,
+    runLocal: deps.runLocal ?? ((run) => run({ store, apply })),
     now,
     uuid,
     logger,
@@ -441,7 +451,8 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
   }
 
   return {
-    fromFile: (args) => withPathAccess(importLock(state), 'shared', () => fromFile(state, args)),
+    fromFile: (args) => state.runLocal((ports) =>
+      withPathAccess(importLock(state), 'shared', () => fromFile(state, args, ports))),
     drive: () => drive(state),
     resolveDownload: (ref) => resolveDownload(state, ref),
     vacuum: () => vacuum(state),
@@ -468,7 +479,8 @@ export const createAttachmentQueue = (deps: TAttachmentQueueDeps): IAttachmentQu
         }
       }
     },
-    clearLocal: (wipe) => clearLocal(state, wipe),
+    fenceImports: (wipe) => withPathAccess(importLock(state), 'exclusive', wipe),
+    clearLocal: (paths) => clearLocal(state, paths),
     retry: (ref) => retry(state, ref),
     cancel: (ref) => cancel(state, ref),
     remove: (ref) => trackDeletion(state, remove(state, ref)),
@@ -542,8 +554,9 @@ function importLock(state: TQueueState): string {
   return 'imports:' + (state.fileScope ?? 'local')
 }
 
-async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromFileResult> {
-  const { store, fileStore, now, uuid, logger } = state
+async function fromFile(state: TQueueState, args: TFromFileArgs, ports: TLocalPorts): Promise<TFromFileResult> {
+  const { fileStore, now, uuid, logger } = state
+  const { store } = ports
   const spec = resolveSpec(state.config, args)
 
   await state.pendingWrite
@@ -593,7 +606,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
     createdAt: now(),
   })
   state.initialUploads()?.add(ref)
-  await writeReference(state, { args, ref })
+  await writeReference({ ...ports, now, logger }, { args, ref })
   const localUri = await fileStore.toUri(imported.path)
 
   notify(state, ref)
@@ -608,7 +621,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs): Promise<TFromF
  * which lets the vacuum delete its bytes without asking Storage, and the
  * caller sees the write's own failure.
  */
-async function writeReference(state: TQueueState, write: { args: TFromFileArgs; ref: string }): Promise<void> {
+async function writeReference(state: TLocalPorts & Pick<TQueueState, 'now' | 'logger'>, write: { args: TFromFileArgs; ref: string }): Promise<void> {
   const { args, ref } = write
 
   try {
@@ -947,11 +960,13 @@ async function commitDownload(
     state.now(),
   )
 
-  // The patch may have committed before sign-out. URI authorization runs after cleanup.
-  if (sessionStillOwns(state, generation)) {
-    state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
-    notify(state, entry.ref)
-  }
+  // A concurrent reset can make the patch a successful zero-row update.
+  const current = await state.store.getAttachment(entry.ref)
+
+  if (current?.uploadId !== entry.uploadId || current.state !== 'synced' || current.localPath !== file.sandboxPath ||
+    !sessionStillOwns(state, generation)) return null
+  state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
+  notify(state, entry.ref)
 
   return file.sandboxPath
 }
@@ -1294,12 +1309,8 @@ async function remove(state: TQueueState, ref: string): Promise<void> {
 
 // MARK: - clearLocal
 
-async function clearLocal(state: TQueueState, wipe: () => Promise<string[]>): Promise<void> {
-  const paths = await withPathAccess(importLock(state), 'exclusive', async () => {
-    await state.pendingWrite
-
-    return wipe()
-  })
+async function clearLocal(state: TQueueState, paths: string[]): Promise<void> {
+  await state.pendingWrite
   const pending = new Set([...paths, ...state.downloads.values()])
 
   for (const { localPath } of state.downloads.keys()) {
@@ -1340,8 +1351,8 @@ function releasePath(state: TQueueState, path: string): Promise<void> {
   // One replica cannot establish ownership of a legacy file shared across the origin or app.
   if (state.fileScope && /^(?:content|downloads)\/[a-f0-9]{64}$/.test(path)) return Promise.resolve()
 
-  const removeFile = async (): Promise<void> => {
-    if ((await state.store.countLiveAttachmentsAtLocalPath(path)) > 0) return
+  const removeFile = async (store: IAttachmentStore): Promise<void> => {
+    if ((await store.countLiveAttachmentsAtLocalPath(path)) > 0) return
 
     try {
       await state.fileStore.delete(path)
@@ -1350,8 +1361,8 @@ function releasePath(state: TQueueState, path: string): Promise<void> {
     }
   }
   const pending = withPathAccess(path, 'exclusive', () => path.startsWith('downloads/')
-    ? removeFile()
-    : withPathAccess(importLock(state), 'exclusive', removeFile))
+    ? removeFile(state.store)
+    : state.runLocal(({ store }) => withPathAccess(importLock(state), 'exclusive', () => removeFile(store))))
 
   return trackDeletion(state, pending.then(
     () => { state.failedDeletions.delete(path) },

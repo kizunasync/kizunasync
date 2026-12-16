@@ -43,7 +43,7 @@ import type { ILogger } from '../util/logger'
 import { verdictToMessage } from '../util/verdict-message'
 import type { IInspectorSnapshot } from './inspector'
 import type { IAppClientEngine } from './select-engine'
-import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectionKind, ESoftBlockReason, TEngineError, type TConflictMode, type TBucketParams, type TCheckpointState, type TColumnValues, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TEngineEventType, type TLocalMutation, type TOutboxEntry, type TOverwriteRecord, type TQueryResult, type TRejectReason, type TRejectionKind, type TRejectionRecord, type TSoftBlockReason, type TTableConfig, type TTransform } from '../wire/types'
+import { EConflictMode, EEngineErrorCode, EEngineEventType, ERejectionKind, ESoftBlockReason, TEngineError, type TConflictMode, type TBucketParams, type TCheckpointState, type TColumnValues, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TEngineEventType, type TOutboxEntry, type TOverwriteRecord, type TQueryResult, type TRejectReason, type TRejectionKind, type TRejectionRecord, type TSoftBlockReason, type TTableConfig, type TTransform } from '../wire/types'
 
 // MARK: - Rust payload shapes
 
@@ -382,7 +382,7 @@ function openNative(options: IRustEngineOptions, ports: INativePorts): INapiEngi
 }
 
 export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine => {
-  const { config, now, uuid } = options
+  const { config, now } = options
   // Connectivity-gated: an offline attempt leaves the write queued; it does not burn a failure.
   const connectivity = options.deps.connectivity ?? alwaysOnline
   // The sync-health diagnostics surface (see host/sync-health.ts), built here so a UI reads a consistent shape. Ahead of the engine, because the event bus feeds it the two server signals a resolved pull still carries.
@@ -397,9 +397,9 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
   const session: ISessionState = { storageSession: null, revision: 0, initialUploads: new Set() }
 
   issueOpeningCalls({ options, call, session, syncHealth })
-  const writes = createLocalWrites({ options, config, uuid, chain })
+  const writes = createLocalWrites({ options, config, chain })
   const storageGate = createStorageGate({ call, session, connectivity })
-  const attachments = createEngineAttachments({ options, call, apply: writes.apply, storageGate, session })
+  const attachments = createEngineAttachments({ options, chain, apply: writes.apply, storageGate, session })
   const network: TEngineSyncParts = {
     call,
     attachments,
@@ -431,16 +431,16 @@ export const createRustEngine = (options: IRustEngineOptions): IAppClientEngine 
     getOutboxDepth: reads.getOutboxDepth,
     subscribe: bus.subscribe,
     reset: async () => {
-      const wipe = async (): Promise<string[]> => {
-        const paths = (await call('reset')) as string[]
+      // Reserve both lanes now. A later write must not pass the wipe while a different tab is importing.
+      const paths = await chain.schedule(ECallLane.both, async (send) => {
+        const wipe = async () => (await send('reset')) as string[]
 
-        syncHealth.softBlockChanged(null)
+        return attachments ? attachments.fenceImports(wipe) : wipe()
+      })
 
-        return paths
-      }
+      syncHealth.softBlockChanged(null)
 
-      if (attachments === null) await wipe()
-      else await attachments.clearLocal(wipe)
+      if (attachments) await attachments.clearLocal(paths)
     },
     seedCheckpoint: async (cursor) => {
       await call('seed_checkpoint', { cursor })
@@ -788,6 +788,7 @@ interface ICallChain {
   network: Promise<void>
 
   call: TEngineCall
+  schedule<T>(lane: TCallLane, run: (send: TEngineCall) => Promise<T>): Promise<T>
 
   /** Closes the engine once both lanes drain, at once when no call is in flight. */
   close: (onFailure: (error: unknown) => void) => void
@@ -804,7 +805,7 @@ function ignoreOutcome(pending: Promise<unknown>): Promise<void> {
 function createCallChain(native: INapiEngine, now: () => string): ICallChain {
   let inFlight = 0
   // Every call carries the injected clock so Rust stamps rows, the outbox and the rejection journal with the app's (or the test's) time, not its own.
-  const send = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+  const send: TEngineCall = async (method, params = {}) => {
     const stamp = now()
     const raw = await native.call(method, JSON.stringify({ ...params, now: stamp, now_ms: Date.parse(stamp) }))
 
@@ -813,11 +814,12 @@ function createCallChain(native: INapiEngine, now: () => string): ICallChain {
   const chain: ICallChain = {
     local: Promise.resolve(),
     network: Promise.resolve(),
-    call: async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
-      const lane = CALL_LANES.get(method) ?? ECallLane.local
+    call: (method, params) =>
+      chain.schedule(CALL_LANES.get(method) ?? ECallLane.local, () => send(method, params)),
+    schedule: (lane, operation) => {
       const { local, network } = chain
       const ready = lane === ECallLane.local ? local : Promise.all([network, local])
-      const run = ready.then(async () => send(method, params))
+      const run = ready.then(() => operation(send))
       const done = ignoreOutcome(run)
 
       inFlight += 1
@@ -861,7 +863,6 @@ function createCallChain(native: INapiEngine, now: () => string): ICallChain {
 type TLocalWritesContext = {
   options: IRustEngineOptions
   config: TEngineConfig
-  uuid: () => string
   chain: ICallChain
 }
 
@@ -875,25 +876,29 @@ function requireTable(config: TEngineConfig, table: string): void {
   }
 }
 
+function makeApply({ config, uuid }: IRustEngineOptions, call: TEngineCall): IAppClientEngine['apply'] {
+  return async (mutation) => {
+    requireTable(config, mutation.table)
+    await call('apply', {
+      table: mutation.table,
+      pk: mutation.pk,
+      op: mutation.op,
+      columns: mutation.columns,
+      precondition: mutation.precondition ?? null,
+      batch_id: mutation.batchId ?? null,
+      hlc: mutation.hlc ?? null,
+      transforms: mutation.transforms ?? null,
+      mutation_id: uuid(),
+    })
+  }
+}
+
 function createLocalWrites(context: TLocalWritesContext): Pick<IAppClientEngine, 'apply' | 'applyWhere' | 'setBucket'> {
-  const { options, config, uuid, chain } = context
+  const { options, config, chain } = context
   const { call } = chain
 
   return {
-    apply: async (mutation: TLocalMutation): Promise<void> => {
-      requireTable(config, mutation.table)
-      await call('apply', {
-        table: mutation.table,
-        pk: mutation.pk,
-        op: mutation.op,
-        columns: mutation.columns,
-        precondition: mutation.precondition ?? null,
-        batch_id: mutation.batchId ?? null,
-        hlc: mutation.hlc ?? null,
-        transforms: mutation.transforms ?? null,
-        mutation_id: uuid(),
-      })
-    },
+    apply: makeApply(options, call),
     applyWhere: async (request): Promise<string[] | TColumnValues[]> =>
       (await call('apply_where', {
         table: request.table,
@@ -1013,7 +1018,7 @@ function createJournal(
 /** What the attachment queue is built from: the engine's calls and its local write. */
 type TEngineAttachmentsSource = {
   options: IRustEngineOptions
-  call: TEngineCall
+  chain: ICallChain
   apply: IAppClientEngine['apply']
   storageGate: TStorageGate
   session: ISessionState
@@ -1027,12 +1032,16 @@ type TEngineAttachmentsSource = {
  * FFI.
  */
 function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQueue | null {
-  const { options, call, apply } = source
+  const { options, chain, apply } = source
+  const { call } = chain
   const { fileStore, transfer } = options.deps
 
   return fileStore !== undefined && transfer !== undefined
     ? createAttachmentQueue({
         store: createNapiAttachmentStore(call),
+        // Reserve the lane before taking the import lock. An RPC queued behind a reset waiting for that lock would deadlock.
+        runLocal: (run) => chain.schedule(ECallLane.local, (send) =>
+          run({ store: createNapiAttachmentStore(send), apply: makeApply(options, send) })),
         config: options.config,
         fileStore,
         transfer,

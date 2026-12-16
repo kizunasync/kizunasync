@@ -47,7 +47,7 @@ The next user who signs in on this device starts from an empty local database, a
 
 ## Returns
 
-The returned `Promise<void>` waits for pending imports before wiping the rows. It then waits for sandbox cleanup, including local deletions already in progress. If a download is writing to a file, cleanup waits for the transfer to settle and checks whether another attachment still needs the file. In browsers with Web Locks, imports and writes to the same file in other tabs participate in these checks.
+When you call `reset()`, the client waits for pending imports before wiping the rows. Writes and pushes you start on that client after calling `reset()` wait for the wipe. The returned `Promise<void>` also waits for sandbox cleanup, including local deletions already in progress. If a download is writing to a file, cleanup waits for the transfer to settle and checks whether another attachment still needs the file. In browsers with Web Locks, imports and writes to the same file in other tabs participate in these checks.
 
 Keep the client open until the promise settles. If a file check or deletion fails, the client still visits the other paths and rejects the promise after the database wipe. Fix the storage problem and retry cleanup on the same client with [Vacuum attachments](./vacuum.md) when signed in and online, or retry the reset before adding new data.
 
