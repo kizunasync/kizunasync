@@ -107,7 +107,7 @@ export async function attachImage(todoId: string, pickedUri: string): Promise<st
 }
 ```
 
-`fromFile` copies the picked file into a local content-addressed sandbox, computes a SHA-256 digest, mints a per-upload key of the form `${owner}/${pk}/${uploadId}.${ext}`, enqueues the upload, and writes the key into `image_path` as an ordinary synced column update. Both writes commit locally, so neither needs the network. That is the same optimistic path every write takes, described in [Offline writes](../sync/offline-writes.md#1-write-locally).
+`fromFile` copies the picked file into a local content-addressed sandbox, computes a SHA-256 digest, mints a per-upload key of the form `${owner}/${pk}/${uploadId}.${ext}`, enqueues the upload, and writes the key into `image_path` as an ordinary synced column update. Swift and Kotlin never request a key with a `.` or `..` segment, because a URL parser would turn it into another key, and the transfer fails with `TRANSFER`. Both writes commit locally, so neither needs the network. That is the same optimistic path every write takes, described in [Offline writes](../sync/offline-writes.md#1-write-locally).
 
 The queue row comes first and the column update right after it, so each drive checks that the row still carries the reference before it uploads. A row that is gone, tombstoned, carries a different reference, or has not received this one yet is released back to `queued` instead of being orphaned, and a later run picks the upload back up once the row names it.
 

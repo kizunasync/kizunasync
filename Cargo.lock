@@ -1917,8 +1917,10 @@ name = "kizunasync-remote-http"
 version = "0.3.0-alpha.1"
 dependencies = [
  "async-trait",
+ "kizunasync-db",
  "kizunasync-engine",
  "kizunasync-protocol",
+ "kizunasync-store",
  "kizunasync-transfer",
  "proptest",
  "reqwest",
@@ -1949,6 +1951,7 @@ dependencies = [
  "async-trait",
  "hex",
  "kizunasync-transfer",
+ "proptest",
  "serde",
  "sha2",
  "tempfile",

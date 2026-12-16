@@ -138,15 +138,7 @@ fn claim_attachment_blocks_a_second_claim_and_synced_state_removes_it_from_pendi
     );
 
     store
-        .upsert_attachment_progress(
-            "u1/p1/id.bin",
-            40,
-            40,
-            Some("tus://x"),
-            AttachmentState::Uploading,
-            true,
-            now,
-        )
+        .record_upload_progress("u1/p1/id.bin", 40, Some("tus://x"), now)
         .expect("progress");
     let entry = store
         .get_attachment("u1/p1/id.bin")
@@ -1388,7 +1380,7 @@ fn every_vfs_kind_reports_its_own_durability_and_stable_name() {
 
 /// Every closed vocabulary survives `as_str` → `FromStr`, refuses a value
 /// outside the set, and spells each member exactly as the column and the wire
-/// do. The literals are written out rather than derived from `as_str` so a
+/// do. `missing` is written and never read back. The literals are written out rather than derived from `as_str` so a
 /// rename that silently changes stored text fails here.
 #[test]
 fn attachment_state_round_trips_every_member_and_rejects_an_unknown_one() {
@@ -1404,12 +1396,12 @@ fn attachment_state_round_trips_every_member_and_rejects_an_unknown_one() {
     ];
     for (state, text) in members {
         assert_eq!(state.as_str(), text);
-        assert_eq!(text.parse::<AttachmentState>().expect("round trip"), state);
         assert_eq!(serde_json::to_value(state).expect("encode"), json!(text));
-        assert_eq!(
-            serde_json::from_value::<AttachmentState>(json!(text)).expect("decode"),
-            state
-        );
+        let parsed = text.parse::<AttachmentState>().ok();
+        let decoded = serde_json::from_value::<AttachmentState>(json!(text)).ok();
+        let readable = (state != AttachmentState::Missing).then_some(state);
+        assert_eq!(parsed, readable, "{text}");
+        assert_eq!(decoded, readable, "{text}");
     }
 
     let rejected = "uploaded".parse::<AttachmentState>().expect_err("unknown");

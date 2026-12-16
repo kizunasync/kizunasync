@@ -114,21 +114,18 @@ async fn storage_upload_takes_both_paths() {
         content_type: "application/octet-stream".into(),
     };
     let bytes = vec![2_u8; usize::try_from(kizunasync_transfer::TUS_CHUNK_SIZE).unwrap_or(0) + 1];
-    let progress = transfer
-        .upload_resumable(&large, &bytes, 0, None)
+    let url = transfer
+        .create_session(&large, bytes.len() as u64)
+        .await
+        .expect("tus create");
+    transfer
+        .upload_resumable(&large, &bytes, &url, Some(0))
         .await
         .expect("tus upload");
 
-    assert_eq!(progress.bytes_uploaded, bytes.len() as u64);
-    assert!(
-        progress.tus_url.is_some(),
-        "tus upload must yield a session URL"
-    );
-
     // The first session can finish before its acknowledgement reaches the queue.
-    let replay = transfer
-        .upload_resumable(&large, &bytes, 0, None)
+    transfer
+        .upload_resumable(&large, &bytes, &url, None)
         .await
-        .expect("retry the same path after a lost response");
-    assert_eq!(replay.bytes_uploaded, bytes.len() as u64);
+        .expect("retry the same session after a lost response");
 }

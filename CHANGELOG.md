@@ -50,6 +50,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed stale rows after a table was removed from sync and added again.
 - Fixed a delete missed by a pull that ran while old tombstones were being removed.
 - Fixed a delete missed when it followed a device's first insert into a table.
+- Refused attachment keys with a `.` or `..` segment on Swift and Kotlin, which reached another object of the project.
+- Stored the session of a large upload before its first chunk on Swift and Kotlin, so an app that is killed resumes it.
+- Started a large upload again on Swift and Kotlin when the server drops its session between two chunks.
+- Ended a resumable upload whose server offset moves back and forth instead of repeating it for ever.
+- Recorded a message and a code for uploads that lose the network on Swift and Kotlin.
+- Kept canceled uploads from spending the attempt budget on Swift and Kotlin.
+- Left attachments that are synced, orphaned or evicted alone when `retry` or `cancel` names them, and kept a stopped one stopped after `cancel`.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

@@ -24,7 +24,7 @@ use kizunasync_engine::{DEFAULT_ATTACHMENT_ATTEMPTS, EnqueueUpload, ScriptedRemo
 use kizunasync_protocol::{Op, PushResponse, Verdict};
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget,
+    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
 };
 use serde_json::{Map, json};
 use std::path::{Path, PathBuf};
@@ -301,18 +301,6 @@ impl Transfer for RefusingRemoval {
         bytes: &[u8],
     ) -> Result<(), TransferError> {
         self.inner.upload_single_shot(target, bytes).await
-    }
-
-    async fn upload_resumable(
-        &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-        start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        self.inner
-            .upload_resumable(target, bytes, start_offset, existing_tus_url)
-            .await
     }
 
     async fn confirm(

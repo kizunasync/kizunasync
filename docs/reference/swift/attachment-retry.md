@@ -54,7 +54,7 @@ if let status = try await kizunasync.getStatus(reference), status.permanent {
 
 ## Notes
 
-Retrying clears every trace of the spent budget: `state` returns to `queued`, `permanent` to `false`, and the attempt count to zero, so the row reads exactly like one that has never been driven. It does nothing to a row that is merely `failed` and still retryable; the next scheduled drive already claims that one on its own. Reach for this only after the budget is spent, which [Get attachment status](./get-status.md#returns) reports as `permanent: true`; that budget is `attachmentAttempts` in [Initializing](./initializing.md#parameters), five attempts by default.
+Retrying clears every trace of the spent budget: `state` returns to `queued`, `permanent` to `false`, and the attempt count to zero, so the row reads exactly like one that has never been driven. A row that is merely `failed` and still retryable is reset the same way, although the next scheduled drive already claims that one on its own. A reference that is `synced`, `orphaned` or `evicted` has no transfer to retry and stays as it is. Reach for this only after the budget is spent, which [Get attachment status](./get-status.md#returns) reports as `permanent: true`; that budget is `attachmentAttempts` in [Initializing](./initializing.md#parameters), five attempts by default.
 
 This method reaches the kernel through the same JSON-RPC `call` every typed method uses underneath; it behaves like any other client method and raises the same `KizunaSyncError.engine`.
 

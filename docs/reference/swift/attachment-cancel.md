@@ -10,7 +10,7 @@ audience: app-developer
 
 # Swift: Cancel an attachment
 
-`attachmentCancel(_:)` stops one attachment's transfer at the app's request. The row lands `failed` but not `permanent`, so the next drive may take it again; canceling is not a budget charge.
+`attachmentCancel(_:)` stops one attachment's transfer at the app's request. The row lands `failed` and keeps its `permanent` flag, so the next drive may take a retryable row again, and a stopped one (`permanent`) stays stopped until [`retry`](./attachment-retry.md); canceling is not a budget charge. A reference that is `synced`, `orphaned` or `evicted` has no transfer to stop and stays as it is.
 
 ## Examples
 

@@ -93,6 +93,25 @@ impl SyncEngine {
         Ok(false)
     }
 
+    /// Store the URL of a session the upload just opened, before a byte is sent to
+    /// it: a process killed at any point resumes that session.
+    ///
+    /// # Errors
+    /// A [`TransferError`] when the row lost its claim or cannot be written, so
+    /// nothing is sent for it.
+    fn keep_upload_session(&self, entry: &AttachmentEntry, url: &str) -> Result<(), TransferError> {
+        let local_failure = |detail: String| TransferError::LocalIo { detail };
+        if !self
+            .holds_transfer_claim(entry, AttachmentState::Uploading)
+            .map_err(|error| local_failure(error.to_string()))?
+        {
+            return Err(TransferError::Failed("the upload lost its claim".into()));
+        }
+        self.store
+            .record_upload_progress(&entry.reference, 0, Some(url), &(self.deps.now)())
+            .map_err(|error| local_failure(error.to_string()))
+    }
+
     // One claimed upload is one linear transaction: read the bytes, send them,
     // confirm them, and record what each step left durable. Splitting it would
     // hand the pieces the same locals back as arguments.
@@ -174,97 +193,67 @@ impl SyncEngine {
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".into()),
         };
-        let start = u64::try_from(entry.chunk_offset).unwrap_or(0);
-        let tus = entry.tus_url.clone();
-
-        let uploaded = upload_with_policy(transfer, &target, &payload, start, tus).await;
+        let uploaded =
+            upload_with_policy(transfer, &target, &payload, entry.tus_url.clone(), |url| {
+                self.keep_upload_session(entry, url)
+            })
+            .await;
         if !self.holds_transfer_claim(entry, AttachmentState::Uploading)? {
             return Ok(false);
         }
-        match uploaded {
-            Ok(progress) => {
-                let done_now = (self.deps.now)();
-                let uploaded = i64::try_from(progress.bytes_uploaded).unwrap_or(i64::MAX);
-                // The claim survives this write: the bytes are up but nothing is
-                // durable until `confirm` settles, so a kill in that window must
-                // still be a row crash recovery can see.
-                self.store.upsert_attachment_progress(
-                    &entry.reference,
-                    uploaded,
-                    uploaded,
-                    progress.tus_url.as_deref(),
-                    AttachmentState::Uploading,
-                    true,
-                    &done_now,
-                )?;
-
-                let sha256 = entry.sha256.clone().unwrap_or_else(|| sha256_hex(&payload));
-                let content_type = entry
-                    .content_type
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".into());
-                // A row that never recorded a positive size confirms the length
-                // of the bytes actually sent, never 0.
-                let size = entry
-                    .size
-                    .filter(|declared| *declared > 0)
-                    .and_then(|declared| u64::try_from(declared).ok())
-                    .unwrap_or(payload.len() as u64);
-                let object = ObjectTarget {
-                    bucket: entry.bucket.clone(),
-                    path: entry.reference.clone(),
-                };
-                let meta = ConfirmMeta {
-                    sha256,
-                    size,
-                    content_type,
-                };
-
-                let confirmed = transfer.confirm(&object, &meta, &entry.table).await;
-                if !self.holds_transfer_claim(entry, AttachmentState::Uploading)? {
-                    return Ok(false);
-                }
-                match confirmed {
-                    Ok(()) => {
-                        self.store.upsert_attachment_progress(
-                            &entry.reference,
-                            uploaded,
-                            uploaded,
-                            progress.tus_url.as_deref(),
-                            AttachmentState::Synced,
-                            false,
-                            &done_now,
-                        )?;
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        self.record_transfer_failure(entry, &e, &done_now)?;
-                        Ok(false)
-                    }
-                }
-            }
-            Err(e) => {
-                let fail_now = (self.deps.now)();
-                // Persist the interrupted transfer's own resume state: the offset
-                // the server confirmed and its live session URL. A `None` URL
-                // leaves the stored one in place (the SQL COALESCE), so a fresh
-                // session is never invented for a row that already has one.
-                if let kizunasync_transfer::TransferError::Interrupted { offset, tus_url } = &e {
-                    let at = i64::try_from(*offset).unwrap_or(i64::MAX);
-                    self.store.upsert_attachment_progress(
-                        &entry.reference,
-                        at,
-                        at,
-                        tus_url.as_deref(),
-                        AttachmentState::Failed,
-                        false,
-                        &fail_now,
-                    )?;
-                } else {
-                    self.record_transfer_failure(entry, &e, &fail_now)?;
-                }
-                Ok(false)
-            }
+        if let Err(error) = uploaded {
+            self.record_transfer_failure(entry, &error, &(self.deps.now)())?;
+            return Ok(false);
         }
+
+        let done_now = (self.deps.now)();
+        // The claim survives this write: the bytes are up but nothing is durable
+        // until `confirm` settles, so a kill in that window must still be a row
+        // crash recovery can see.
+        self.store.record_upload_progress(
+            &entry.reference,
+            i64::try_from(payload.len()).unwrap_or(i64::MAX),
+            None,
+            &done_now,
+        )?;
+
+        let sha256 = entry.sha256.clone().unwrap_or_else(|| sha256_hex(&payload));
+        let content_type = entry
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".into());
+        // A row that never recorded a positive size confirms the length of the
+        // bytes actually sent, never 0.
+        let size = entry
+            .size
+            .filter(|declared| *declared > 0)
+            .and_then(|declared| u64::try_from(declared).ok())
+            .unwrap_or(payload.len() as u64);
+        let object = ObjectTarget {
+            bucket: entry.bucket.clone(),
+            path: entry.reference.clone(),
+        };
+        let meta = ConfirmMeta {
+            sha256,
+            size,
+            content_type,
+        };
+
+        let confirmed = transfer.confirm(&object, &meta, &entry.table).await;
+        if !self.holds_transfer_claim(entry, AttachmentState::Uploading)? {
+            return Ok(false);
+        }
+        if let Err(error) = confirmed {
+            self.record_transfer_failure(entry, &error, &done_now)?;
+            return Ok(false);
+        }
+        self.store.update_attachment_state(
+            &entry.reference,
+            AttachmentState::Synced,
+            false,
+            None,
+            &done_now,
+        )?;
+        Ok(true)
     }
 }

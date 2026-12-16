@@ -13,17 +13,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::attachment_fixtures::{self, Setup, page, sign_in};
+use async_trait::async_trait;
 use kizunasync_engine::{
     DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EnqueueUpload, MapAttachmentBytes,
     ScriptedRemote, SyncEngine, rpc,
 };
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
-use kizunasync_transfer::{FakeTransfer, sha256_hex};
+use kizunasync_transfer::{
+    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
+};
+use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 
 const REFERENCE: &str = "u1/p1/photo.png";
 const LOCAL_PATH: &str = "/sandbox/photo.png";
@@ -447,4 +453,181 @@ async fn resetting_a_store_discards_any_stalled_upload_position() {
     batch.add(99);
     batch.wake("4").await;
     assert_eq!(batch.confirmed(), [photo(1), photo(99)]);
+}
+
+// MARK: - The native queue's budget
+
+/// Answers every upload with a 503 while `refusing`, and otherwise suspends once
+/// before it succeeds, so a test can cancel while the upload is pending.
+#[derive(Default)]
+struct SlowOrRefusing {
+    refusing: AtomicBool,
+    uploads: AtomicUsize,
+    confirms: AtomicUsize,
+}
+
+#[async_trait]
+impl Transfer for SlowOrRefusing {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        self.uploads.fetch_add(1, Ordering::SeqCst);
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(TransferError::Http {
+                status: 503,
+                detail: "unavailable".into(),
+            });
+        }
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    async fn confirm(
+        &self,
+        _target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        self.confirms.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        _to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed("this queue never downloads".into()))
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Err(TransferError::Failed("this queue never removes".into()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QueueCall {
+    FailedDrive,
+    CanceledDrive,
+    Retry,
+}
+
+/// An engine with its own transfer port and one queued upload.
+fn native_queue(budget: i64, transfer: Arc<SlowOrRefusing>) -> SyncEngine {
+    let engine = attachment_fixtures::engine(Setup {
+        remote: Arc::new(ScriptedRemote::new()),
+        transfer,
+        root: None,
+        attachment_attempts: budget,
+    });
+    sign_in(&engine, "u1");
+    let mut columns = Map::new();
+    columns.insert("owner_id".into(), json!("u1"));
+    columns.insert("photo".into(), json!(REFERENCE));
+    engine
+        .apply(LocalMutation {
+            table: "todos".into(),
+            pk: "p1".into(),
+            op: Op::Insert,
+            columns,
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: Some("m1".into()),
+        })
+        .expect("apply");
+    engine
+        .enqueue_upload(EnqueueUpload {
+            reference: REFERENCE.into(),
+            upload_id: "photo".into(),
+            table: "todos".into(),
+            pk: "p1".into(),
+            column: "photo".into(),
+            bucket: "media".into(),
+            owner: "u1".into(),
+            local_path: LOCAL_PATH.into(),
+            size: 9,
+            sha256: None,
+            content_type: None,
+        })
+        .expect("enqueue");
+    engine
+}
+
+async fn call(engine: &SyncEngine, transfer: &SlowOrRefusing, queue_call: QueueCall) {
+    let bytes = Arc::new(MapAttachmentBytes::new());
+    bytes.insert(LOCAL_PATH, b"png-bytes".to_vec());
+    transfer.refusing.store(
+        matches!(queue_call, QueueCall::FailedDrive),
+        Ordering::SeqCst,
+    );
+    match queue_call {
+        QueueCall::FailedDrive => {
+            engine
+                .drive_attachment_queue(bytes, 10)
+                .await
+                .expect("drive");
+        }
+        QueueCall::CanceledDrive => {
+            let mut drive = std::pin::pin!(engine.drive_attachment_queue(bytes, 10));
+            let first =
+                std::future::poll_fn(|context| Poll::Ready(drive.as_mut().poll(context))).await;
+            engine.cancel_attachment(REFERENCE).expect("cancel");
+            if first.is_pending() {
+                drive.await.expect("drive");
+            }
+        }
+        QueueCall::Retry => {
+            engine.retry_attachment(REFERENCE).expect("retry");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn only_failed_transfers_spend_the_attempt_budget(
+        budget in 1_i64..=6,
+        calls in prop::collection::vec(
+            prop::sample::select(vec![
+                QueueCall::FailedDrive,
+                QueueCall::CanceledDrive,
+                QueueCall::Retry,
+            ]),
+            1..=20,
+        ),
+    ) {
+        let transfer = Arc::new(SlowOrRefusing::default());
+        let engine = native_queue(budget, transfer.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (mut failures, mut stopped, mut uploads) = (0_i64, false, 0_usize);
+
+        for queue_call in calls {
+            runtime.block_on(call(&engine, &transfer, queue_call));
+            match queue_call {
+                QueueCall::Retry => (failures, stopped) = (0, false),
+                _ if stopped => {}
+                _ if failures >= budget => stopped = true,
+                QueueCall::FailedDrive => (failures, uploads) = (failures + 1, uploads + 1),
+                QueueCall::CanceledDrive => uploads += 1,
+            }
+
+            let row = engine.get_attachment(REFERENCE)?.ok_or_else(|| TestCaseError::fail("no row"))?;
+            prop_assert_eq!(row.attempts, failures, "{:?}", queue_call);
+            prop_assert!(row.attempts <= budget);
+            prop_assert_eq!(row.permanent, stopped, "{:?}", queue_call);
+            prop_assert_ne!(row.state, AttachmentState::Synced);
+            prop_assert_eq!(transfer.uploads.load(Ordering::SeqCst), uploads, "{:?}", queue_call);
+            prop_assert_eq!(transfer.confirms.load(Ordering::SeqCst), 0);
+        }
+    }
 }

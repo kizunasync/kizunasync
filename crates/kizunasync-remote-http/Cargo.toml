@@ -21,6 +21,9 @@ kizunasync-transfer = { path = "../kizunasync-transfer" }
 proptest.workspace = true
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+# The durable upload test opens the engine store on a file and reads it through a second connection.
+kizunasync-store = { path = "../kizunasync-store" }
+kizunasync-db = { path = "../kizunasync-db" }
 
 [lints]
 workspace = true
