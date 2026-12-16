@@ -92,7 +92,7 @@
   "D-tombstone-delivery": {
     "file": "decisions/D-tombstone-delivery.md",
     "status": "decided",
-    "title": "A tombstone reaches only a caller who received a live row of its bucket"
+    "title": "A tombstone reaches only a caller who received a live row of its bucket or inserted one"
   },
   "D-transport-error-codes": {
     "file": "decisions/D-transport-error-codes.md",

@@ -56,7 +56,7 @@ const stampArb = fc.record({
 
 describe.skipIf(!reachable)('the server orders stamps as (instant, counter, node) and the greatest one wins in any arrival order', () => {
   test('the server orders stamps as (instant, counter, node) and the greatest one wins in any arrival order', async () => {
-    const stamps = fc.sample(fc.uniqueArray(stampArb, { minLength: 40, maxLength: 40, selector: (stamp) => stamp.wire }), { numRuns: 1, seed: 421 })[0]
+    const [stamps] = await fc.sample(fc.uniqueArray(stampArb, { minLength: 40, maxLength: 40, selector: (stamp) => stamp.wire }), { numRuns: 1, seed: 421 })
 
     if (stamps === undefined || stamps.length !== 40) {
       throw new Error('hlc-order: expected 40 distinct stamps')

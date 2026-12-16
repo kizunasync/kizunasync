@@ -171,7 +171,7 @@ The Postgres schema name and object names [`kizunasync init`](../../cli/cli.md#k
 |---|---|---|---|
 | `SCHEMA` | `const` | — | `'kizunasync'`, the Postgres schema every server-side Kizuna object lives under. [`createRpcRemote`](./create-rpc-remote.md) and [`createSupabaseTransfer`](./create-supabase-transfer.md) pass it to `client.schema(...)` to reach that schema through [PostgREST](https://postgrest.org/). |
 | `INTERNAL_TABLES` | `const` | — | `{ config: '_config', provisions: '_provisions', settings: '_settings' }`, the bookkeeping table names, unqualified. Schema-qualify with `SCHEMA`. |
-| `TRACKERS` | `const` | — | `{ change: 'track_change', delete: 'track_delete' }`, the change-capture routine base names: the SQL function is `` `${SCHEMA}.<name>()` `` and the per-table trigger is `` `${SCHEMA}_<name>` ``. |
+| `TRACKERS` | `const` | — | `{ change: 'track_change', delete: 'track_delete', truncate: 'track_truncate' }`, the change-capture routine base names: the SQL function is `` `${SCHEMA}.<name>()` `` and the per-table trigger is `` `${SCHEMA}_<name>` ``. |
 | `SIGNED_URL_TTL_SECONDS` | `const` | — | `60`, the TTL in seconds `createSignedUrlDownload` requests for every signed download URL it mints. |
 
 ## Notes

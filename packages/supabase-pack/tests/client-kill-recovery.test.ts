@@ -20,6 +20,7 @@ import { loadNapiAddon } from '@kizunasync/core/conformance'
 import { readKillLog } from './support/kill-log'
 import { connectOrSkip, DB_URL } from './support/pg'
 import { sqlRemote } from './support/sql-remote'
+import { captureTriggersSql } from './support/triggers'
 
 const ROUNDS = Number(process.env.KZ_KILL_ROUNDS ?? 15)
 const DEVICES = ['one', 'two']
@@ -71,10 +72,7 @@ describe.skipIf(!reachable || addon === null)('a client killed while syncing', (
         grant select, insert, update, delete on public.${TABLE} to authenticated;
         create policy own_rows on public.${TABLE} for all to authenticated
           using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-        create trigger kizunasync_track_change after insert or update on public.${TABLE}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${TABLE}
-          for each row execute function kizunasync.track_delete();
+        ${captureTriggersSql(TABLE)}
       `)
       await sql`
         insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)

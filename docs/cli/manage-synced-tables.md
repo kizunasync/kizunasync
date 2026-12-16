@@ -84,7 +84,7 @@ Both flags repeat, and both accept `--add comments` or `--add=comments`. This pa
 
 Eight per-table options answer for every table this invocation adds: `--sync <pull-only|read-write>`, `--bucket-column <column>`, `--soft-delete <column>`, `--conflict <arrival|hlc>`, `--conflict-journal`, `--register-clients` / `--no-register-clients`, `--min-schema-version <n>`, and `--tombstone-ttl-days <days>`. Each option answers for the whole invocation rather than for one name, so tables that need different contracts go through the wizard or through one run per table. Passing all eight leaves the wizard nothing to ask about an added table, and passing fewer pre-fills the questions it asks.
 
-Name a table `sync` already has in `--add`, together with at least one of those eight flags, and the run is not an error. It updates that table's `_config` row to the columns the named flags cover, and leaves both its change-capture triggers and its ledger rows untouched. The run says so on stderr before the plan: `<table> is already synced: updating the options this run named.` Naming an already-synced table with no per-table flag stays the earlier no-op, and prints `<table> is already synced, nothing to add.`
+Name a table `sync` already has in `--add`, together with at least one of those eight flags, and the run is not an error. It updates that table's `_config` row to the columns the named flags cover, and leaves its three change-capture triggers and its ledger rows untouched. The run says so on stderr before the plan: `<table> is already synced: updating the options this run named.` Naming an already-synced table with no per-table flag stays the earlier no-op, and prints `<table> is already synced, nothing to add.`
 
 ### Record a changed primary key
 

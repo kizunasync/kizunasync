@@ -137,6 +137,9 @@ describe.skipIf(!reachable)('a transaction rings each topic once', () => {
       await tx.unsafe(`
         create trigger kizunasync_track_delete after delete on public.${PROBE_TABLE}
         for each row execute function kizunasync.track_delete()`)
+      await tx.unsafe(`
+        create trigger kizunasync_track_truncate before truncate on public.${PROBE_TABLE}
+        for each statement execute function kizunasync.track_truncate()`)
       const todosBefore = await countDoorbells(tx, 'kizunasync:todos')
       const probeBefore = await countDoorbells(tx, `kizunasync:${PROBE_TABLE}`)
       const [first, second] = await tx`

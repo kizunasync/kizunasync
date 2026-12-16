@@ -96,15 +96,15 @@ describe('pack pinning', () => {
   test('function inventory matches sql-pack spelled counts', () => {
     const functions = [...SQL.matchAll(/create or replace function kizunasync\./g)]
 
-    expect(functions).toHaveLength(76)
+    expect(functions).toHaveLength(77)
     const tables = [...SQL.matchAll(/create (?:unlogged )?table if not exists kizunasync\./g)]
 
     expect(tables).toHaveLength(14)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
-    expect(sqlPack).toMatch(/seventy-six functions/)
+    expect(sqlPack).toMatch(/seventy-seven functions/)
     expect(sqlPack).toMatch(/fourteen tables/)
-    expect(sqlPack).toMatch(/Sixty-six further functions/)
+    expect(sqlPack).toMatch(/Sixty-seven further functions/)
     const whats = readFileSync(join(ROOT, 'docs/cli/whats-installed.md'), 'utf8')
 
     expect(whats).toMatch(/five families/)
@@ -177,8 +177,8 @@ describe('provisions ledger seed pinning', () => {
     const rows = [...seed.matchAll(/^\s*\('([a-z]+)',/gm)].map((match) => match[1])
     const functions = rows.filter((kind) => kind === 'function')
 
-    expect(rows).toHaveLength(81)
-    expect(functions).toHaveLength(76)
+    expect(rows).toHaveLength(82)
+    expect(functions).toHaveLength(77)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
     expect(sqlPack).toContain(`The migration seeds ${rows.length} rows: ${functions.length} functions,`)

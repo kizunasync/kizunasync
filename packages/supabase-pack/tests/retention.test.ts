@@ -12,9 +12,11 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import type { SQL } from 'bun'
-import { connectOrSkip } from './support/pg'
+import { SQL } from 'bun'
+import * as fc from 'fast-check'
+import { DB_URL, connectOrSkip } from './support/pg'
 import { closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
+import { attachCaptureTriggers } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('retention')
 
@@ -458,4 +460,173 @@ describe.skipIf(!reachable)('kizunasync.prune_clients', () => {
 
     expect(result.left).toEqual([result.kept])
   })
+})
+
+const REAP_PROBE = '_reap_overlap'
+const REAP_SEED = 44011
+
+describe.skipIf(!reachable)('a pull overlapping a reap misses no tombstone in silence', () => {
+  test('a pull overlapping a reap misses no tombstone in silence', async () => {
+    await db!.unsafe(`
+      drop table if exists public.${REAP_PROBE} cascade;
+      create table public.${REAP_PROBE} (id text primary key, title text not null);
+      alter table public.${REAP_PROBE} enable row level security;
+      grant select, insert, update, delete on public.${REAP_PROBE} to authenticated;
+      create policy reap_all on public.${REAP_PROBE} for all to authenticated using (true) with check (true);
+    `)
+    await attachCaptureTriggers(db!, REAP_PROBE)
+    await db!`
+      insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients, tombstone_ttl_days)
+      values (${REAP_PROBE}, 'read-write', null, 1, false, 1)
+      on conflict (table_name) do update set tombstone_ttl_days = 1`
+
+    try {
+      const runReapCase = async (aged: boolean[], schedule: string, checkpointKind: string): Promise<void> => {
+        await db!.unsafe(`delete from public.${REAP_PROBE}`)
+        await db!`delete from kizunasync._changelog where table_name = ${REAP_PROBE}`
+        await db!`delete from kizunasync._tombstones where table_name = ${REAP_PROBE}`
+        await db!`delete from kizunasync._bucket_grants where table_name = ${REAP_PROBE}`
+        const [minted] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id::text as id`
+        const user = minted.id as string
+        const pks: string[] = []
+
+        for (let i = 0; i < aged.length; i++) {
+          const pk = `p${i}`
+
+          pks.push(pk)
+          await db!.unsafe(`insert into public.${REAP_PROBE} (id, title) values ($1, 'live')`, [pk])
+        }
+        const pullAs = async (cursor: string) => {
+          const pool = new SQL(DB_URL, { max: 1 })
+          const w = await pool.reserve()
+
+          try {
+            await w`begin`
+            await w`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
+            await w`set local role authenticated`
+            const buckets = [{ table: REAP_PROBE, params: {} }]
+            const [r] = await w<{ resp: { cursor: string; tombstones: Array<{ pk: string }>; signal: { type?: string } | null } }[]>`
+              select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
+
+            await w`commit`
+
+            return r.resp
+          } finally {
+            w.release()
+            await pool.end()
+          }
+        }
+
+        const first = await pullAs('0')
+        const checkpoint = first.cursor
+
+        for (const pk of pks) {
+          await db!.unsafe(`delete from public.${REAP_PROBE} where id = $1`, [pk])
+        }
+        for (const [index, pk] of pks.entries()) {
+          if (aged[index] === true) {
+            await db!`update kizunasync._tombstones set deleted_at = now() - interval '3 days' where table_name = ${REAP_PROBE} and pk = ${pk}`
+          }
+        }
+        const tombstoneSeqs = await db!<{ pk: string; seq: string }[]>`
+          select pk, seq::text as seq from kizunasync._tombstones where table_name = ${REAP_PROBE}`
+        const seqByPk = new Map(tombstoneSeqs.map((tombstone) => [tombstone.pk, Number(tombstone.seq)]))
+        const agedSeqs = pks.filter((_, index) => aged[index] === true).map((pk) => seqByPk.get(pk)!)
+        const reapedMax = agedSeqs.length > 0 ? Math.max(...agedSeqs) : Number(checkpoint)
+        const cursor =
+          checkpointKind === 'below'
+            ? checkpoint
+            : checkpointKind === 'at'
+              ? String(reapedMax)
+              : String(reapedMax + 1)
+        const deletedAfter = pks.filter((pk) => seqByPk.get(pk)! > Number(cursor))
+
+        if (schedule === 'during') {
+          const reaperPool = new SQL(DB_URL, { max: 1 })
+          const reaper = await reaperPool.reserve()
+          const pullPool = new SQL(DB_URL, { max: 1 })
+          const puller = await pullPool.reserve()
+
+          try {
+            await reaper`begin`
+            await reaper`lock table kizunasync._tombstones in access exclusive mode`
+            const [reaperPid] = await reaper<{ pid: number }[]>`select pg_backend_pid()::int as pid`
+
+            await puller`begin`
+            await puller`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
+            await puller`set local role authenticated`
+            const [pullerPid] = await puller<{ pid: number }[]>`select pg_backend_pid()::int as pid`
+            const buckets = [{ table: REAP_PROBE, params: {} }]
+            const pending = puller<{ resp: { tombstones: Array<{ pk: string }>; signal: { type?: string } | null } }[]>`
+              select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
+
+            void pending.then(() => undefined, () => undefined)
+            let blocked = false
+
+            for (let attempt = 0; attempt < 200; attempt++) {
+              const [row] = await db!<{ blocked: boolean }[]>`
+                select ${reaperPid!.pid}::int = any(pg_blocking_pids(${pullerPid!.pid})) as blocked`
+
+              if (row?.blocked === true) {
+                blocked = true
+                break
+              }
+              await Bun.sleep(20)
+            }
+            expect(blocked).toBe(true)
+            await reaper`select kizunasync.reap_tombstones()`
+            await reaper`commit`
+            const [pulled] = await pending
+
+            await puller`commit`
+            const answer = pulled!.resp
+            const expired = answer.signal?.type === 'CHECKPOINT_EXPIRED'
+            const got = new Set(answer.tombstones.map((tombstone) => tombstone.pk))
+
+            expect(expired || deletedAfter.every((pk) => got.has(pk))).toBe(true)
+          } finally {
+            await reaper`rollback`.catch(() => undefined)
+            reaper.release()
+            await reaperPool.end()
+            await puller`rollback`.catch(() => undefined)
+            puller.release()
+            await pullPool.end()
+          }
+
+          return
+        }
+        if (schedule === 'before') {
+          await db!`select kizunasync.reap_tombstones()`
+        }
+        const answer = await pullAs(cursor)
+
+        if (schedule === 'after') {
+          await db!`select kizunasync.reap_tombstones()`
+        }
+        const expired = answer.signal?.type === 'CHECKPOINT_EXPIRED'
+        const got = new Set(answer.tombstones.map((tombstone) => tombstone.pk))
+
+        expect(expired || deletedAfter.every((pk) => got.has(pk))).toBe(true)
+      }
+
+      await runReapCase([true], 'during', 'below')
+      await runReapCase([true, false], 'before', 'at')
+      await runReapCase([true, false], 'during', 'at')
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(fc.boolean(), { minLength: 1, maxLength: 5 }),
+          fc.constantFrom('before', 'during', 'after'),
+          fc.constantFrom('below', 'at', 'above'),
+          runReapCase,
+        ),
+        { seed: REAP_SEED, numRuns: 24 },
+      )
+    } finally {
+      await db!.unsafe(`drop table if exists public.${REAP_PROBE} cascade`)
+      await db!`delete from kizunasync._changelog where table_name = ${REAP_PROBE}`
+      await db!`delete from kizunasync._tombstones where table_name = ${REAP_PROBE}`
+      await db!`delete from kizunasync._bucket_grants where table_name = ${REAP_PROBE}`
+      await db!`delete from kizunasync._config where table_name = ${REAP_PROBE}`
+    }
+  }, 180_000)
 })

@@ -296,7 +296,7 @@ The [`reason`](../reference/protocol.md#rejection-reasons) field is a closed str
 | `COLUMN_DENIED` | The write named a column your role may not update. The local row reverts to the server row, narrowed to the columns you may read. |
 | `PRECONDITION` | The optimistic check failed against the current server state. The local row reverts to the current server row. |
 | `CONSTRAINT` | A database integrity constraint, a value your column type refused, or an app trigger's bare `RAISE EXCEPTION` failed when the server applied the write. Unique, not-null, foreign key, check, and exclusion violations all arrive under this reason. |
-| `DELETE_WINS` | A peer deleted the row and left a [tombstone](../resources/glossary.md#tombstone) of a [bucket](../resources/glossary.md#bucket) you already synced a live copy from, so editing it is refused. The local row is deleted. |
+| `DELETE_WINS` | A peer deleted the row and left a [tombstone](../resources/glossary.md#tombstone) of a [bucket](../resources/glossary.md#bucket) you pulled a live row of, or had an insert of a readable row accepted into, so editing it is refused. The local row is deleted. |
 | `SUPERSEDED` | In `hlc` conflict mode, every masked column lost the per-column [HLC](../resources/glossary.md#hybrid-logical-clock-hlc) compare. The whole mutation reverts to the winning server row. |
 
 > **Caution**: a client that has drifted from the server schema pack loses sync progress rather than a row. A `reason` value the engine does not recognize throws `TEngineError(UNKNOWN_VERDICT_REASON)` instead of reverting on a guess, so the write stays queued until a matching client ships. Keep the two in lockstep.

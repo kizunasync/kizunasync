@@ -218,8 +218,10 @@ create index if not exists _tombstones_bucket_idx on kizunasync._tombstones (tab
 
 -- MARK: - Bucket grants
 --
--- One row per (user, table, bucket value) a pull page delivered a live row
--- from, '' on an unbucketed table, written by _record_bucket_grants. A tombstone
+-- One row per (user, table, bucket value) the user holds, because an earlier
+-- pull delivered that caller a live row of the pair or the server accepted the
+-- caller's insert of one the caller can read, '' on an unbucketed table, written
+-- by _record_bucket_grants. A tombstone
 -- reaches a caller only for a pair that caller holds, and a committed tombstone
 -- answers DELETE_WINS only to such a caller (D-tombstone-delivery). Grants never
 -- expire by age: one older than the tombstone TTL cannot be proven unneeded,
@@ -757,9 +759,9 @@ end $$;
 --
 -- SECURITY DEFINER so triggers can write bookkeeping tables without granting
 -- INSERT on them to `authenticated` (clients must never write those tables
--- directly via the Data API). track_change and track_delete queue each change in
--- _change_pending instead of numbering it, and emit a contentless realtime
--- doorbell (table name only, never row data) once per table per transaction: the
+-- directly via the Data API). track_change, track_delete, and track_truncate queue
+-- each change in _change_pending instead of numbering it, and emit a contentless
+-- realtime doorbell (table name only, never row data) once per table per transaction: the
 -- first write of a table sets a transaction-local flag, and later writes of that
 -- table in the same transaction find it and send nothing, so a batch of N rows is
 -- one realtime message, not N. The flag is named by the table's oid because a
@@ -780,6 +782,8 @@ declare
   v_old  jsonb;
   v_col  text;
   v_keys text[];
+  v_pk   text;
+  v_prev text;
 begin
   -- An update that changes no column is not a change to replicate. Without this
   -- guard an idempotent upsert on every app boot fans out a changelog row, a
@@ -800,15 +804,26 @@ begin
     return new;
   end if;
 
+  v_pk := kizunasync._pk_text(v_keys, v_new);
+  v_prev := coalesce(kizunasync._pk_text(v_keys, v_old), v_pk);
+
   -- MARK: - bucket-move-out
-  -- A write that moves the row to another bucket value leaves the old value a
-  -- tombstone, queued first so it takes the lower seq in the same commit.
-  if v_col is not null and v_old is not null and (v_new ->> v_col) is distinct from (v_old ->> v_col) then
+  -- A write that moves the row to another bucket value, or a direct SQL write
+  -- that gives it another key, leaves the old value or the old key a tombstone,
+  -- queued first so it takes the lower seq in the same commit.
+  if v_prev <> v_pk or (v_col is not null and v_old is not null and (v_new ->> v_col) is distinct from (v_old ->> v_col)) then
     insert into kizunasync._change_pending (table_name, pk, op, bucket_snapshot, bucket_value)
-    values (tg_table_name, kizunasync._pk_text(v_keys, v_old), 'delete', jsonb_build_object(v_col, v_old -> v_col), v_old ->> v_col);
+    values (
+      tg_table_name, v_prev, 'delete',
+      case when v_col is null then '{}'::jsonb else jsonb_build_object(v_col, v_old -> v_col) end,
+      v_old ->> v_col
+    );
+  end if;
+  if v_prev <> v_pk then
+    delete from kizunasync._row_hlc where table_name = tg_table_name and pk = v_prev;
   end if;
   insert into kizunasync._change_pending (table_name, pk, op, bucket_value)
-  values (tg_table_name, kizunasync._pk_text(v_keys, v_new), 'upsert', v_new ->> v_col);
+  values (tg_table_name, v_pk, 'upsert', v_new ->> v_col);
   if current_setting('kizunasync.doorbell_' || tg_relid, true) is distinct from '1' then
     perform set_config('kizunasync.doorbell_' || tg_relid, '1', true);
     perform realtime.send(jsonb_build_object('t', tg_table_name), 'changed', 'kizunasync:' || tg_table_name, true);
@@ -847,6 +862,35 @@ begin
   end if;
   return old;
 end $$;
+
+-- MARK: - truncate-trigger
+-- TRUNCATE fires no row trigger. Before it runs, every row the table still
+-- holds is queued as a delete, labeled the way track_delete labels one.
+create or replace function kizunasync.track_truncate() returns trigger
+language plpgsql security definer set search_path to '' set timezone to 'UTC' as $_$
+declare
+  v_col  text;
+  v_keys text[];
+begin
+  select c.bucket_column, c.key_columns into v_col, v_keys
+  from kizunasync._config c
+  where c.table_name = tg_table_name;
+  if not found then
+    return null;
+  end if;
+  execute format(
+    'insert into kizunasync._change_pending (table_name, pk, op, bucket_snapshot, bucket_value) '
+    || 'select $1, %s, ''delete'', case when $2 is null then ''{}''::jsonb else jsonb_build_object($2, d.doc -> $2) end, d.doc ->> $2 '
+    || 'from %I.%I t cross join lateral (select to_jsonb(t) as doc) d',
+    kizunasync._pk_text_sql(v_keys, 'd.doc'), 'public', tg_table_name
+  ) using tg_table_name, v_col;
+  delete from kizunasync._row_hlc where table_name = tg_table_name;
+  if current_setting('kizunasync.doorbell_' || tg_relid, true) is distinct from '1' then
+    perform set_config('kizunasync.doorbell_' || tg_relid, '1', true);
+    perform realtime.send(jsonb_build_object('t', tg_table_name), 'changed', 'kizunasync:' || tg_table_name, true);
+  end if;
+  return null;
+end $_$;
 
 -- The commit-time stamp, once per transaction. Only this function and
 -- _seed_changelog draw from kizunasync._change_seq, and only while they hold
@@ -938,7 +982,12 @@ begin
   buried as (
     insert into kizunasync._tombstones (seq, table_name, pk, bucket_snapshot, bucket_value)
     select distinct on (n.table_name, n.pk, coalesce(n.bucket_value, ''))
-           n.seq, n.table_name, n.pk, n.bucket_snapshot, coalesce(n.bucket_value, '')
+           n.seq, n.table_name, n.pk,
+           first_value(n.bucket_snapshot) over (
+             partition by n.table_name, n.pk, coalesce(n.bucket_value, '')
+             order by (n.bucket_value is null), n.seq desc
+           ),
+           coalesce(n.bucket_value, '')
       from numbered n
      where n.op = 'delete'
      order by n.table_name, n.pk, coalesce(n.bucket_value, ''), n.seq desc
@@ -946,7 +995,13 @@ begin
       set seq = excluded.seq,
           deleted_at = now(),
           xid = pg_current_xact_id(),
-          bucket_snapshot = excluded.bucket_snapshot
+          -- No pull ever delivers a row whose bucket value is null, so a null never
+          -- replaces the '' a device did pull the row from.
+          bucket_snapshot = case
+            when excluded.bucket_snapshot <> '{}'::jsonb and jsonb_strip_nulls(excluded.bucket_snapshot) = '{}'::jsonb
+              then _tombstones.bucket_snapshot
+            else excluded.bucket_snapshot
+          end
   ),
   journaled as (
     update kizunasync._conflict_journal j
@@ -1001,9 +1056,11 @@ create constraint trigger kizunasync_stamp_transaction
 create or replace function kizunasync._seed_changelog(p_table text) returns bigint
 language plpgsql security definer set search_path to '' set timezone to 'UTC' as $_$
 declare
-  v_col    text;
-  v_keys   text[];
-  v_logged bigint;
+  v_col     text;
+  v_keys    text[];
+  v_created timestamptz;
+  v_logged  bigint;
+  v_seq     bigint;
 begin
   if nullif(current_setting('request.jwt.claims', true), '') is not null
      and current_setting('kizunasync.rpc', true) is distinct from '1' then
@@ -1011,7 +1068,7 @@ begin
       using errcode = '42501';
   end if;
 
-  select c.bucket_column, c.key_columns into v_col, v_keys
+  select c.bucket_column, c.key_columns, c.created_at into v_col, v_keys, v_created
     from kizunasync._config c
    where c.table_name = p_table;
   if not found then
@@ -1020,6 +1077,22 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(1264210777, 1);
+  -- A table synced again after it was removed carries history older than its
+  -- _config row, and no trigger captured what was written in between. That
+  -- history goes with the grants recorded before that row, every row is logged
+  -- again, and every checkpoint taken before now expires, so a device that held
+  -- the table rehydrates.
+  delete from kizunasync._changelog cl
+   where cl.table_name = p_table and cl.arrived_at < v_created;
+  if found or exists (
+    select 1 from kizunasync._bucket_grants g where g.table_name = p_table and g.granted_at < v_created
+  ) then
+    delete from kizunasync._bucket_grants g where g.table_name = p_table and g.granted_at < v_created;
+    v_seq := nextval('kizunasync._change_seq');
+    update kizunasync._reap_state
+       set reaped_seq = greatest(reaped_seq, v_seq)
+     where id;
+  end if;
   execute format(
     'insert into kizunasync._changelog (seq, table_name, pk, op, bucket_value) '
     || 'select nextval(''kizunasync._change_seq''), $1, k.pk, ''upsert'', d.doc ->> $2 from %I.%I t '
@@ -1618,8 +1691,9 @@ end;
 $$;
 
 -- Records the caller's grant for each (table, bucket value) pair a pull page
--- delivered a live row from; a pair already granted keeps its first time. A
--- caller with no auth.uid() holds no grant, so it receives no tombstone.
+-- delivered a live row from, or of an accepted insert the caller can read; a
+-- pair already granted keeps its first time. A caller with no auth.uid() holds
+-- no grant, so it receives no tombstone.
 create or replace function kizunasync._record_bucket_grants(p_tables text[], p_bucket_values text[])
 returns void
 language plpgsql
@@ -2249,7 +2323,7 @@ begin
   -- row is decided like any other. A committed removal answers DELETE_WINS only to
   -- a caller who holds a grant for the bucket value it removed the row from
   -- (D-tombstone-delivery); to anyone else the pk is RLS_DENIED, so a verdict
-  -- never confirms a deleted pk the caller never received.
+  -- never confirms a deleted pk to a caller without that grant.
   select p.op = 'delete' into v_queued_delete
     from kizunasync._change_pending p
    where p.table_name = v_table and p.pk = v_pk
@@ -2443,6 +2517,8 @@ declare
   v_recorded    record;
   v_row         jsonb;
   v_verdict     jsonb;
+  v_label       text;
+  v_zone        text := current_setting('TimeZone');
 begin
   perform kizunasync._require_rpc_context();
   select * into v_recorded from kizunasync._lookup_verdict(v_mutation_id);
@@ -2465,6 +2541,26 @@ begin
   end if;
 
   v_verdict := kizunasync._decide_mutation(p_mutation);
+
+  -- The device keeps the row it pushed, so it must hear of its delete before a
+  -- pull ever delivered it: a row the caller can read grants its bucket value.
+  if v_verdict ->> 'verdict' = 'applied' and p_mutation ->> 'op' = 'insert' then
+    v_row := kizunasync._render_user_row(p_mutation ->> 'table', p_mutation ->> 'pk');
+    if v_row is not null then
+      perform set_config('TimeZone', 'UTC', true);
+      select case
+          when c.bucket_column is null then ''
+          else kizunasync._normalize_cell(c.table_name, c.bucket_column, v_row -> c.bucket_column) #>> '{}'
+        end
+        into v_label
+        from kizunasync._config c
+       where c.table_name = p_mutation ->> 'table';
+      if v_label is not null then
+        perform kizunasync._record_bucket_grants(array[p_mutation ->> 'table'], array[v_label]);
+      end if;
+      perform set_config('TimeZone', v_zone, true);
+    end if;
+  end if;
 
   perform kizunasync._record_verdict(v_mutation_id, p_mutation ->> 'table', p_mutation ->> 'pk', v_verdict);
 
@@ -3000,6 +3096,7 @@ declare
   v_bucket_tables   text[];
   v_buckets         jsonb;
   v_new_high_water  bigint;
+  v_page            jsonb;
 begin
   perform kizunasync._require_rpc_context();
   -- The request schema requires limit >= 1: a page that holds no entry
@@ -3039,7 +3136,7 @@ begin
 
   v_new_high_water := kizunasync._pull_horizon(v_high_water, v_snap);
 
-  return kizunasync._pull_page(
+  v_page := kizunasync._pull_page(
     p_buckets => v_buckets,
     p_bucket_tables => v_bucket_tables,
     p_snap => v_snap,
@@ -3047,6 +3144,14 @@ begin
     p_new_high_water => v_new_high_water,
     p_limit => v_limit
   );
+
+  -- A reap that committed after the gate read the horizon can have removed a
+  -- tombstone before the page read it, so the gate answers once more: it sees
+  -- the horizon of every reap the page could have seen.
+  select g.envelope into v_signal
+  from kizunasync._pull_gate(buckets, cursor, schema_version) as g;
+
+  return coalesce(v_signal, v_page);
 end $$;
 
 -- MARK: - Push engine
@@ -3972,6 +4077,7 @@ values
   ('function', 'kizunasync._is_cron_schedule',     md5('_is_cron_schedule'),     '0.3.0-alpha.1', 'p_schedule text'),
   ('function', 'kizunasync.track_change',          md5('track_change'),          '0.3.0-alpha.1', null),
   ('function', 'kizunasync.track_delete',          md5('track_delete'),          '0.3.0-alpha.1', null),
+  ('function', 'kizunasync.track_truncate',        md5('track_truncate'),        '0.3.0-alpha.1', null),
   ('function', 'kizunasync._arm_stamp',            md5('_arm_stamp'),            '0.3.0-alpha.1', null),
   ('function', 'kizunasync._stamp_transaction',    md5('_stamp_transaction'),    '0.3.0-alpha.1', null),
   ('function', 'kizunasync._pk_text',              md5('_pk_text'),              '0.3.0-alpha.1', 'p_key_columns text[], p_row jsonb'),
@@ -4058,3 +4164,52 @@ values
 on conflict (object_kind, object_name) do update
   set object_args = excluded.object_args,
       pack_version = excluded.pack_version;
+
+-- MARK: - truncate-upgrade
+-- An installed table that already carries the delete trigger receives the truncate trigger here, so a project that upgrades captures TRUNCATE without waiting for its next config migration.
+do $$
+declare
+  v_table text;
+begin
+  for v_table in
+    select c.table_name
+      from kizunasync._config c
+  loop
+    if to_regclass(format('%I.%I', 'public', v_table)) is null then
+      continue;
+    end if;
+    if exists (
+      select 1
+        from pg_trigger t
+        join pg_class r on r.oid = t.tgrelid
+        join pg_namespace n on n.oid = r.relnamespace
+       where n.nspname = 'public'
+         and r.relname = v_table
+         and t.tgname = 'kizunasync_track_delete'
+         and not t.tgisinternal
+    ) and not exists (
+      select 1
+        from pg_trigger t
+        join pg_class r on r.oid = t.tgrelid
+        join pg_namespace n on n.oid = r.relnamespace
+       where n.nspname = 'public'
+         and r.relname = v_table
+         and t.tgname = 'kizunasync_track_truncate'
+         and not t.tgisinternal
+    ) then
+      execute format(
+        'create trigger kizunasync_track_truncate before truncate on %I.%I for each statement execute function kizunasync.track_truncate()',
+        'public',
+        v_table
+      );
+      insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
+      values (
+        'trigger',
+        format('public.%s.kizunasync_track_truncate', v_table),
+        md5('track_truncate'),
+        '0.3.0-alpha.1'
+      )
+      on conflict (object_kind, object_name) do nothing;
+    end if;
+  end loop;
+end $$;

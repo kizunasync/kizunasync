@@ -52,7 +52,7 @@ const FIGURES: Array<{
   {
     file: 'pack-annex.svg',
     embed: 'docs/cli/whats-installed.md',
-    labels: ['One schema', 'beside', 'your database', 'public', 'todos', 'profiles', 'track_change', 'track_delete', 'insert', 'Realtime', 'kizunasync:todos', 'kizunasync_rls · NOBYPASSRLS', '_change_pending', '_stamp_transaction', 'at commit', '_changelog', 'upsert · todos', 'seq 4 · todos', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum', '_provisions', '_config', '_clients', '_settings', '_tombstones', '_bucket_grants', '_verdicts', '_row_hlc', '_conflict_journal', '_reap_state', 'attachments', '_stamp_marker', 'kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients', 'deprovision --purge'],
+    labels: ['One schema', 'beside', 'your database', 'public', 'todos', 'profiles', 'track_change', 'track_delete', 'track_truncate', 'insert', 'Realtime', 'kizunasync:todos', 'kizunasync_rls · NOBYPASSRLS', '_change_pending', '_stamp_transaction', 'at commit', '_changelog', 'upsert · todos', 'seq 4 · todos', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum', '_provisions', '_config', '_clients', '_settings', '_tombstones', '_bucket_grants', '_verdicts', '_row_hlc', '_conflict_journal', '_reap_state', 'attachments', '_stamp_marker', 'kizunasync-reap-tombstones', 'kizunasync-compact-changelog', 'kizunasync-prune-clients', 'deprovision --purge'],
   },
 ]
 

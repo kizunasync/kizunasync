@@ -23,6 +23,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { attachCaptureTriggers } from './support/triggers'
 
 const TEAMS = '_label_teams'
 const MEMBERS = '_label_members'
@@ -56,7 +57,7 @@ type TTombstone = { deleted_at: string; pk: string; seq: string; table: string }
 type TPullResp = { cursor: string; has_more: boolean; rows: TRow[]; signal: unknown; tombstones: TTombstone[] }
 type TVerdict = { mutation_id: string; verdict: string; reason?: string; server_row?: Record<string, unknown> | null }
 type TPushResp = { verdicts: TVerdict[] }
-type TMutation = { op: 'insert' | 'update' | 'delete'; pk: string; columns?: Record<string, unknown> }
+type TMutation = { op: 'insert' | 'update' | 'delete'; pk: string; columns?: Record<string, unknown>; table?: string }
 type TLabel = { seq: string; bucket_value: string | null }
 type TStoredTombstone = { seq: string; bucket_value: string; bucket_snapshot: Record<string, string>; xid: string }
 
@@ -120,12 +121,7 @@ async function provision(): Promise<void> {
   `)
 
   for (const table of TABLES) {
-    await conn.unsafe(`
-      create trigger kizunasync_track_change after insert or update on public.${table}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${table}
-        for each row execute function kizunasync.track_delete();
-    `)
+    await attachCaptureTriggers(conn, table)
   }
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
@@ -303,8 +299,8 @@ async function pullRefusal(sub: string, buckets: TBucket[]): Promise<{ sqlstate:
   throw new Error('the pull should have been refused')
 }
 
-/** A committed push: its verdicts are what a device would keep. */
-async function pushAs(sub: string, mutations: TMutation[]): Promise<TVerdict[]> {
+/** A committed push, under the session TimeZone `zone` when one is named: its verdicts are what a device would keep. */
+async function pushAs(sub: string, mutations: TMutation[], zone?: string): Promise<TVerdict[]> {
   const batch = {
     atomic: false,
     mutations: mutations.map((mutation) => ({ mutation_id: uid(), table: TEAMS, columns: {}, ...mutation })),
@@ -316,6 +312,10 @@ async function pushAs(sub: string, mutations: TMutation[]): Promise<TVerdict[]> 
     await w`begin`
     await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
     await w`set local role authenticated`
+
+    if (zone !== undefined) {
+      await w`select set_config('timezone', ${zone}, true)`
+    }
     const [r] = await w<{ resp: TPushResp }[]>`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
     await w`commit`
@@ -664,3 +664,20 @@ async function indexScansAfter(index: string, before: number): Promise<number> {
 
   return indexScans(index)
 }
+
+describe.skipIf(!reachable)('the grant of an accepted insert leaves the session TimeZone as it was', () => {
+  test('two zone-less timestamps of one batch are stored as one instant, and the grant carries the UTC label', async () => {
+    const alice = await mintMember()
+    const pks = [uid(), uid()]
+    const columns = { due: '2026-01-01 10:00:00', title: 'zone-less' }
+    const verdicts = await pushAs(alice, pks.map((pk): TMutation => ({ table: STAMPED, op: 'insert', pk, columns })), PULLER_ZONE)
+    const stored = (await db!.unsafe(`select to_jsonb(due at time zone 'UTC') #>> '{}' as due from public.${STAMPED} where id in ($1, $2)`, pks)) as Array<{ due: string }>
+    const [label] = await labelsOf(STAMPED, pks[0]!)
+    const grants = await db!`select bucket_value from kizunasync._bucket_grants where user_id = ${alice}::uuid and table_name = ${STAMPED}`
+
+    expect(verdicts.map((verdict) => verdict.verdict)).toEqual(['applied', 'applied'])
+    expect(stored.map((row) => row.due)).toEqual(['2026-01-01T15:00:00', '2026-01-01T15:00:00'])
+    expect(label!.bucket_value).toBe('2026-01-01T15:00:00+00:00')
+    expect([...grants]).toEqual([{ bucket_value: '2026-01-01T15:00:00+00:00' }])
+  })
+})

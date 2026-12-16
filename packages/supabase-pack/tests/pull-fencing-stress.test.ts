@@ -17,6 +17,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const WRITERS = 6
 const PULLERS = 2
@@ -66,7 +67,7 @@ const uuidArray = (ids: Iterable<string>): string => `{${[...ids].join(',')}}`
 
 /**
  * The fixture table with every column the push path writes, readable by every
- * signed-in session and insertable as yourself, plus the two capture triggers
+ * signed-in session and insertable as yourself, plus the three capture triggers
  * exactly as `kizunasync init` attaches them. A table a crashed run left behind is
  * dropped first, so its rows never reach this run's counts.
  */
@@ -82,14 +83,7 @@ async function provisionFixture(conn: SQL): Promise<void> {
     grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
     create policy pfs_all on public.${FIXTURE_TABLE} for all to authenticated
       using (true) with check (user_id = (select auth.uid()));
-    drop trigger if exists kizunasync_track_change on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_change
-      after insert or update on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_delete
-      after delete on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(FIXTURE_TABLE)}
   `)
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)

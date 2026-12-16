@@ -26,6 +26,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { commitWithin } from './commit-watchdog'
 import { resolveDbContainer } from './db-container'
+import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const DB_URL =
   process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
@@ -177,12 +178,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
       await conn`
         insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
         values (${SEEDED}, 'pull-only', 'owner_id', '{id}', 1, false)`
-      await conn.unsafe(`
-        create trigger kizunasync_track_change after insert or update on public.${SEEDED}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${SEEDED}
-          for each row execute function kizunasync.track_delete();
-      `)
+      await attachCaptureTriggers(conn, SEEDED)
       const [row] = await conn`select kizunasync._seed_changelog(${SEEDED})::text as queued`
 
       queued = row.queued as string
@@ -204,10 +200,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
     await dropTable(WRITTEN)
     await db!.unsafe(`
       create table public.${WRITTEN} (id bigint primary key, title text not null);
-      create trigger kizunasync_track_change after insert or update on public.${WRITTEN}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${WRITTEN}
-        for each row execute function kizunasync.track_delete();
+      ${captureTriggersSql(WRITTEN)}
     `)
     await db!`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
@@ -215,10 +208,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
     await dropTable(WARM)
     await db!.unsafe(`
       create table public.${WARM} (id bigint primary key, title text not null);
-      create trigger kizunasync_track_change after insert or update on public.${WARM}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${WARM}
-        for each row execute function kizunasync.track_delete();
+      ${captureTriggersSql(WARM)}
     `)
     await db!`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)

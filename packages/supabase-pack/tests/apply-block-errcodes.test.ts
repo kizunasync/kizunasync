@@ -15,8 +15,8 @@ import { fileURLToPath } from 'node:url'
 const PACK = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PACK_SQL = readFileSync(join(PACK, 'supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
-/** The decision entry point plus the triggers that fire on the application row while a mutation applies. */
-const ROOTS = ['_decide_mutation', 'track_change', 'track_delete'] as const
+/** The decision entry point, the row triggers that fire while a mutation applies, and the statement trigger of a TRUNCATE. */
+const ROOTS = ['_decide_mutation', 'track_change', 'track_delete', 'track_truncate'] as const
 
 /** Levels that report without raising; every other `raise` aborts the statement. */
 const REPORTING_LEVELS = new Set(['debug', 'log', 'info', 'notice', 'warning'])

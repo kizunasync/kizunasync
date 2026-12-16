@@ -24,6 +24,7 @@ import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDbContainer } from './db-container'
+import { captureTriggersSql } from './support/triggers'
 
 const DB_URL =
   process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
@@ -215,18 +216,14 @@ function provisionSql(table: ISyncedTable): string {
   return `
     insert into kizunasync._config (table_name, sync_mode, bucket_column, register_clients, min_schema_version)
     values ('${table.name}', 'read-write', ${bucket}, ${table.registerClients}, 1);
-    drop trigger if exists kizunasync_track_change on public.${table.name};
-    create trigger kizunasync_track_change after insert or update on public.${table.name}
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public.${table.name};
-    create trigger kizunasync_track_delete after delete on public.${table.name}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(table.name)}
     select kizunasync._seed_changelog('${table.name}');
     insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
     values
       ('config', 'public.${table.name}', md5('${table.name}:read-write:${table.bucketColumn ?? ''}'), '${PACK_VERSION}'),
       ('trigger', 'public.${table.name}.kizunasync_track_change', md5('track_change'), '${PACK_VERSION}'),
-      ('trigger', 'public.${table.name}.kizunasync_track_delete', md5('track_delete'), '${PACK_VERSION}')
+      ('trigger', 'public.${table.name}.kizunasync_track_delete', md5('track_delete'), '${PACK_VERSION}'),
+      ('trigger', 'public.${table.name}.kizunasync_track_truncate', md5('track_truncate'), '${PACK_VERSION}')
     on conflict (object_kind, object_name) do nothing;
   `
 }

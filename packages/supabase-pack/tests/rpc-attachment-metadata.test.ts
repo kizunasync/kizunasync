@@ -15,6 +15,7 @@ import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
 import { becomeUser, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
+import { captureTriggersSql } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('rpc-attachment-metadata')
 
@@ -75,10 +76,7 @@ async function provisionStrictTable(tx: SQL): Promise<void> {
     grant select, insert, update, delete on public.${STRICT_TABLE} to authenticated;
     create policy as_all on public.${STRICT_TABLE} for all to authenticated
       using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-    create trigger kizunasync_track_change after insert or update on public.${STRICT_TABLE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${STRICT_TABLE}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(STRICT_TABLE)}
   `)
   await tx`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)

@@ -30,6 +30,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { attachCaptureTriggers } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('rpc-authz-rls')
 
@@ -182,14 +183,7 @@ async function provision(): Promise<void> {
   `)
 
   for (const t of TABLES) {
-    await conn.unsafe(`
-      drop trigger if exists kizunasync_track_change on public.${t};
-      drop trigger if exists kizunasync_track_delete on public.${t};
-      create trigger kizunasync_track_change after insert or update on public.${t}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${t}
-        for each row execute function kizunasync.track_delete();
-    `)
+    await attachCaptureTriggers(conn, t)
     const bucketCol = BUCKET_COLUMNS[t] ?? null
 
     await conn`

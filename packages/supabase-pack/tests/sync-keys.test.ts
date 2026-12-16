@@ -22,6 +22,7 @@ import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const FEED = '_keys_feed'
 const COUNTER = '_keys_counter'
@@ -111,10 +112,7 @@ const CREATE_TABLES = `
   create table public.${CARD} (id uuid primary key, title text not null);
   create table public.${MINTED} (id bigint generated always as identity primary key, title text not null);
   create table public.${UNSYNCED} (code text primary key, title text not null);
-  create trigger kizunasync_track_change after insert or update on public.${UNSYNCED}
-    for each row execute function kizunasync.track_change();
-  create trigger kizunasync_track_delete after delete on public.${UNSYNCED}
-    for each row execute function kizunasync.track_delete();
+  ${captureTriggersSql(UNSYNCED)}
 `
 
 async function createTables(): Promise<void> {
@@ -159,12 +157,7 @@ async function provision(): Promise<void> {
     `)
 
     for (const table of TABLES) {
-      await tx.unsafe(`
-        create trigger kizunasync_track_change after insert or update on public.${table}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${table}
-          for each row execute function kizunasync.track_delete();
-      `)
+      await attachCaptureTriggers(tx as unknown as SQL, table)
       const [queued] = await tx`select kizunasync._seed_changelog(${table})::text as queued`
 
       seeded[table] = queued.queued as string

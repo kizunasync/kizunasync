@@ -1035,6 +1035,35 @@ describe('tombstone delivery (D-tombstone-delivery)', () => {
     expect(recreate(USER_A)).toEqual({ rows: [`${ROW_E1}@3`], tombstones: [] })
     expect(recreate(USER_B)).toEqual({ rows: [], tombstones: [`${ROW_E1}@2`] })
   })
+
+  test('an accepted insert the subject can read brings its tombstone before any pull delivered the row', () => {
+    const server = seededServer()
+
+    server.setStep(1)
+    const verdict = pushOne(server, { columns: { done: false, owner_id: USER_A, title: 'mine' }, mutation_id: MUT_1, op: 'insert', pk: ROW_E1, table: 'todos' })
+
+    server.setStep(2)
+    server.applyServerChange({ actor: ACTOR, op: 'delete', table: 'todos', pk: ROW_E1 })
+
+    expect(verdict.verdict).toBe('applied')
+    expect(summarize(server.pull(pullRequest('0'))).tombstones).toEqual([`${ROW_E1}@2`])
+  })
+
+  test('an insert of a row the subject cannot read brings no tombstone', () => {
+    const server = seededServer()
+    const foreignBucket = [{ params: { owner_id: USER_B }, table: 'todos' }]
+
+    server.setStep(1)
+    const verdict = pushOne(server, { columns: { done: false, owner_id: USER_B, title: 'theirs' }, mutation_id: MUT_1, op: 'insert', pk: ROW_E1, table: 'todos' })
+
+    server.setStep(2)
+    upsert(server, ROW_E1, { done: false, owner_id: USER_B, title: 'theirs' })
+    server.setStep(3)
+    server.applyServerChange({ actor: ACTOR, op: 'delete', table: 'todos', pk: ROW_E1 })
+
+    expect(verdict.verdict).toBe('rejected')
+    expect(summarize(server.pull(pullRequest('0', { buckets: foreignBucket }))).tombstones).toEqual([])
+  })
 })
 
 // MARK: - Scan cap
@@ -1269,6 +1298,97 @@ describe('hlc writes of one device in one push', () => {
         numRuns: 300,
         seed: 409,
       },
+    )
+  })
+})
+
+// MARK: - Page order
+
+const PAGE_ORDER_SEED = 66011
+const PAGE_KEYS = [ROW_E1, ROW_E2, '00000000-0000-4000-8000-e10000000003'] as const
+
+describe('applying the rows of a page before its tombstones equals applying it in sequence order', () => {
+  test('applying the rows of a page before its tombstones equals applying it in sequence order', async () => {
+    await fc.assert(
+      fc.property(
+        fc.array(
+          fc.oneof(
+            fc.record({ kind: fc.constant('insert' as const), pk: fc.constantFrom(...PAGE_KEYS), owner: fc.constantFrom(USER_A, USER_B) }),
+            fc.record({ kind: fc.constant('update' as const), pk: fc.constantFrom(...PAGE_KEYS) }),
+            fc.record({ kind: fc.constant('move' as const), pk: fc.constantFrom(...PAGE_KEYS), owner: fc.constantFrom(USER_A, USER_B) }),
+            fc.record({ kind: fc.constant('delete' as const), pk: fc.constantFrom(...PAGE_KEYS) }),
+            fc.record({ kind: fc.constant('pull' as const), limit: fc.constantFrom(1, 2, 3, 50) }),
+          ),
+          { minLength: 1, maxLength: 25 },
+        ),
+        (steps) => {
+          const server = seededServer()
+          let step = 1
+          const live = new Map<string, { owner_id: string; title: string }>()
+
+          for (const item of steps) {
+            server.setStep(step)
+            step += 1
+
+            if (item.kind === 'insert' || item.kind === 'move') {
+              server.applyServerChange({
+                actor: ACTOR,
+                columns: { owner_id: item.owner, title: item.kind },
+                op: 'upsert',
+                pk: item.pk,
+                table: 'todos',
+              })
+              live.set(item.pk, { owner_id: item.owner, title: item.kind })
+              continue
+            }
+            if (item.kind === 'update') {
+              if (live.has(item.pk)) {
+                const row = live.get(item.pk)!
+
+                server.applyServerChange({ actor: ACTOR, columns: { title: 'upd' }, op: 'upsert', pk: item.pk, table: 'todos' })
+                row.title = 'upd'
+              }
+              continue
+            }
+            if (item.kind === 'delete') {
+              if (live.has(item.pk)) {
+                server.applyServerChange({ actor: ACTOR, op: 'delete', pk: item.pk, table: 'todos' })
+                live.delete(item.pk)
+              }
+              continue
+            }
+            const page = server.pull(pullRequest('0', { buckets: [{ params: { owner_id: USER_A }, table: 'todos' }], limit: item.limit }))
+            const rowPks = new Set(page.rows.map((row) => row.pk))
+            const tombPks = new Set(page.tombstones.map((tombstone) => tombstone.pk))
+
+            for (const pk of rowPks) {
+              expect(tombPks.has(pk)).toBe(false)
+            }
+            const rowsFirst = new Map<string, true>()
+            const bySeq = new Map<string, true>()
+            const entries = [
+              ...page.rows.map((row) => ({ seq: row.seq, pk: row.pk, kind: 'row' as const })),
+              ...page.tombstones.map((tombstone) => ({ seq: tombstone.seq, pk: tombstone.pk, kind: 'tombstone' as const })),
+            ]
+
+            for (const row of page.rows) {
+              rowsFirst.set(row.pk, true)
+            }
+            for (const tombstone of page.tombstones) {
+              rowsFirst.delete(tombstone.pk)
+            }
+            for (const entry of [...entries].sort((left, right) => Number(left.seq) - Number(right.seq))) {
+              if (entry.kind === 'row') {
+                bySeq.set(entry.pk, true)
+              } else {
+                bySeq.delete(entry.pk)
+              }
+            }
+            expect([...rowsFirst.keys()].sort()).toEqual([...bySeq.keys()].sort())
+          }
+        },
+      ),
+      { seed: PAGE_ORDER_SEED, numRuns: 500 },
     )
   })
 })

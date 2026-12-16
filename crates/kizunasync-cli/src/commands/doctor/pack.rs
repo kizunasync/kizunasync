@@ -24,7 +24,9 @@ use crate::commands::jobs::{Job, JobsReport, has_pg_cron, read_jobs};
 use crate::commands::reconcile::describe_offenders;
 use crate::commands::table_checks::key_reason;
 use crate::config::{TableConfig, config_query, load_config_from_db, settings_query};
-use crate::config_sql::{SYNCED_TABLE_SCHEMA, change_trigger_name, delete_trigger_name};
+use crate::config_sql::{
+    SYNCED_TABLE_SCHEMA, change_trigger_name, delete_trigger_name, truncate_trigger_name,
+};
 use crate::constants::{INTERNAL_CONFIG, SCHEMA};
 use crate::error::{Error, Result};
 use crate::ledger::{ObjectKind, ProvisionRow};
@@ -347,7 +349,13 @@ fn check_triggers(applier: &dyn Applier) -> Check {
     };
     let missing: Vec<String> = tables
         .iter()
-        .flat_map(|table| [change_trigger_name(table), delete_trigger_name(table)])
+        .flat_map(|table| {
+            [
+                change_trigger_name(table),
+                delete_trigger_name(table),
+                truncate_trigger_name(table),
+            ]
+        })
         .filter(|expected| !live.contains(expected))
         .collect();
     if missing.is_empty() {
@@ -1300,7 +1308,7 @@ fn push_missing_functions(
     }
 }
 
-/// Each synced table's config row, then its two change-capture triggers when
+/// Each synced table's config row, then its three change-capture triggers when
 /// the pack actually creates them (a pull-only table has no delete trigger).
 fn push_missing_configs(
     objects: &Objects,
@@ -1313,7 +1321,11 @@ fn push_missing_configs(
         if !configs.contains(qualified.as_str()) {
             missing.push(qualified);
         }
-        for trigger in [change_trigger_name(table), delete_trigger_name(table)] {
+        for trigger in [
+            change_trigger_name(table),
+            delete_trigger_name(table),
+            truncate_trigger_name(table),
+        ] {
             if objects.triggers.contains(&trigger) && !triggers.contains(trigger.as_str()) {
                 missing.push(trigger);
             }
