@@ -75,7 +75,7 @@ export function openExpoFileStore(): IFileStore {
 
       return hasher.digest()
     },
-    importFromUri: async (uri) => importFromUri(await open(), uri),
+    importFromUri: async (uri, replicaHash) => importFromUri(await open(), uri, replicaHash),
     toUri: async (path) => fullPath(await open(), path),
   }
 }
@@ -152,7 +152,7 @@ type TWrite = {
 async function writeAtomic(state: IExpoFileStoreState, write: TWrite): Promise<void> {
   const path = write.path.split('/').filter(Boolean).join('/')
   const bytes = new Uint8Array(write.data)
-  const expected = /^(?:content|downloads)\/([a-f0-9]{64})$/.exec(path)?.[1]
+  const expected = /^(?:content|downloads)\/(?:[a-f0-9]{64}-)?([a-f0-9]{64})$/.exec(path)?.[1]
 
   if (expected !== undefined && sha256Hex(bytes) !== expected) {
     throw new TEngineError(EEngineErrorCode.ATTACHMENT_HASH_MISMATCH, 'attachment bytes do not match the storage key')
@@ -219,13 +219,13 @@ async function listPrefix(state: IExpoFileStoreState, prefix: string): Promise<s
   return entries.map((name) => `${base}${name}`)
 }
 
-async function importFromUri(state: IExpoFileStoreState, uri: string): ReturnType<IFileStore['importFromUri']> {
+async function importFromUri(state: IExpoFileStoreState, uri: string, replicaHash?: string): ReturnType<IFileStore['importFromUri']> {
   const base64 = await FileSystem.readAsStringAsync(uri, {
     encoding: FileSystem.EncodingType.Base64,
   })
   const bytes = base64ToBytes(base64)
   const sha = sha256Hex(bytes)
-  const path = contentKey(sha)
+  const path = contentKey(sha, replicaHash)
   const ext = uri.split('.').pop()?.toLowerCase() ?? ''
   const result = { path, sha256: sha, size: bytes.length, contentType: mimeForExt(ext) }
 

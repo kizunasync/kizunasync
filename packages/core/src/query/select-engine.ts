@@ -176,7 +176,6 @@ export const selectEngine = (options: IEngineSelectionOptions): ISelectedEngine 
     return {
       engine: createRustEngine({
         engineFactory: engineTransport,
-        browserStorage: true,
         databasePath,
         remote,
         config,

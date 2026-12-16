@@ -96,7 +96,7 @@ Two pure functions behind the attachment pipeline's file naming.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `contentKey(sha)` | `(sha: string) => string` | — | The content-addressed sandbox path for a payload hashed to `sha`: `` `content/${sha}` ``. Every [`IFileStore`](./types.md#ports) implementation in this tree keys a downloaded or attached file by this path. |
+| `contentKey(sha, replicaHash?)` | `(sha: string, replicaHash?: string) => string` | — | Returns `content/<sha>` for a direct import. The web and Expo clients supply a database hash to get `content/<replicaHash>-<sha>`. The hash must contain 64 lowercase hexadecimal digits. |
 | `mimeForExt(ext)` | `(ext: string) => string \| null` | — | The MIME type for a file extension such as `'png'` or `'pdf'`, `null` for an extension the table does not carry. The reverse mapping, which names an upload from its content type, stays internal to the attachment queue. |
 
 ## Field transform guards

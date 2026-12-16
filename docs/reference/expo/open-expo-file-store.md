@@ -90,7 +90,7 @@ The `transfer` option spreads `createSupabaseTransfer` and replaces its `downloa
 | `delete` | `(path: string) => Promise<void>` | — | Removes the file. Deleting an absent file is not an error. |
 | `list` | `(prefix: string) => Promise<string[]>` | — | The entries under a sandbox prefix, each returned as a full path. An unreadable directory yields an empty list. |
 | `sha256` | `(path: string) => Promise<string>` | — | Hashes the file with the JavaScript implementation in `kizunasync`, which keeps hashing free of a native crypto dependency. |
-| `importFromUri` | `(uri: string) => Promise<{ path: string; sha256: string; size: number; contentType: string \| null }>` | — | Copies an externally picked `file:` or content URI into the sandbox at its content-addressed path, and reports the hash, the size, and the media type inferred from the extension. |
+| `importFromUri` | `(uri: string, replicaHash?: string) => Promise<{ path: string; sha256: string; size: number; contentType: string \| null }>` | — | Copies an externally picked `file:` or content URI into the sandbox at its content-addressed path, and reports the hash, the size, and the media type inferred from the extension. |
 | `toUri` | `(path: string) => Promise<string>` | — | The `file:` URI for a sandbox path. Do not assume the URI outlives the file. |
 
 ## Errors
@@ -103,7 +103,7 @@ Building a client whose config declares an attachment column without both this s
 
 Bytes live under the document directory rather than the cache directory. The operating system evicts a cache, and evicting a file that is waiting to upload would lose it.
 
-The store is content addressed: two rows that point at identical bytes share one sandbox file, and a second write of the same content is skipped rather than repeated. That is also why a lost race on the move is not an error when the destination exists, since the destination holds the same bytes.
+The Expo client includes a hash of the database path when it imports or downloads a file. Two rows with identical bytes in one database can share a file. Two databases in the same app keep separate copies. The store checks each download against the content hash before replacing a file. See [Recovering attachments](../../operations/turso-migration.md#recovering-attachments) for files shared by older versions.
 
 The bytes leave this sandbox through the transfer port, which uploads them to Supabase Storage as an [ordinary upload request](https://supabase.com/docs/guides/storage/uploads/standard-uploads#uploading) below 6 MiB and a resumable one above it. Kizuna adds the ordering: the ref reaches the server with the row, and [`sync()`](../javascript/sync.md) drives the upload only after the outbox drains.
 

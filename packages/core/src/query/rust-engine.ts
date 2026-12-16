@@ -331,8 +331,6 @@ export interface IRustEngineOptions {
    */
   engineFactory?: TEngineTransportFactory
 
-  browserStorage?: boolean
-
   /** The database file the Rust engine opens. `null` ⇒ a private in-memory store. */
   databasePath: string | null
 
@@ -1036,7 +1034,7 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         config: options.config,
         fileStore,
         transfer,
-        replica: browserReplica(options),
+        replica: attachmentReplica(options),
         initialUploads: () => source.session.initialUploads,
         storageGeneration: () => source.session.storageSession?.generation ?? null,
         canTransfer: async (operation) => {
@@ -1056,9 +1054,9 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
     : null
 }
 
-/** OPFS is shared by an origin, but each database counts only its own live attachments. */
-function browserReplica(options: IRustEngineOptions): string | undefined {
-  if (!options.browserStorage) return undefined
+/** OPFS and Expo document storage each serve multiple databases with independent reference counts. */
+function attachmentReplica(options: IRustEngineOptions): string | undefined {
+  if (!options.engineFactory && !options.native) return undefined
   const name = options.databasePath
 
   return name === null || name === ':memory:' ? options.uuid() : name

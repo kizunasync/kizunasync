@@ -178,6 +178,31 @@ describe('expo file-store (real module)', () => {
     expect(await readBack(store, path)).toEqual([5, 6, 7])
   })
 
+  test('named replicas keep independent imports and validate each scoped download before writing', async () => {
+    files.set(EXTERNAL_URI, EXTERNAL_B64)
+    const store = openExpoFileStore()
+    const first = 'a'.repeat(64)
+    const second = 'b'.repeat(64)
+    const a = await store.importFromUri(EXTERNAL_URI, first)
+    const b = await store.importFromUri(EXTERNAL_URI, second)
+
+    expect(a.sha256).toBe(b.sha256)
+    expect(a.path).not.toBe(b.path)
+    await store.delete(a.path)
+    expect(await readBack(store, b.path)).toEqual([9, 8, 7, 6])
+
+    for (const prefix of ['content', 'downloads']) {
+      const path = prefix + '/' + second + '-' + b.sha256
+
+      await store.writeAtomic(path, bytes([9, 8, 7, 6]))
+      await expect(store.writeAtomic(path, bytes([1, 2, 3, 4]))).rejects.toMatchObject({
+        code: EEngineErrorCode.ATTACHMENT_HASH_MISMATCH,
+      })
+      expect(await readBack(store, path)).toEqual([9, 8, 7, 6])
+    }
+    await expect(store.importFromUri(EXTERNAL_URI, '../invalid')).rejects.toThrow('Invalid replica hash')
+  })
+
   test('reimporting the original repairs a damaged upload even when the path still exists', async () => {
     const store = openExpoFileStore()
 

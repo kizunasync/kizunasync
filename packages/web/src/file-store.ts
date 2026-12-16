@@ -275,10 +275,7 @@ async function importFromUri(state: IWebFileStoreState, uri: string, replicaHash
   const buffer = await response.arrayBuffer()
   const sha = await hashBuffer(buffer)
 
-  if (replicaHash !== undefined && !/^[a-f0-9]{64}$/.test(replicaHash)) {
-    throw new Error('Invalid replica hash')
-  }
-  const path = contentKey(replicaHash ? replicaHash + '-' + sha : sha)
+  const path = contentKey(sha, replicaHash)
 
   await commitFile(state, { path, data: buffer })
   const contentType = response.headers.get('content-type')

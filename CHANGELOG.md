@@ -34,7 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Protected pending uploads during repair, retried failed cleanup and preserved restored attachments during vacuum.
-- Limited browser attachment naming to the web driver so native Expo downloads kept their integrity checks.
+- Isolated Expo imports and downloads by database and checked the content hash before replacing a file.
 - Honored the SQLite header’s logical page count when verifying padded databases after a checkpoint.
 - Separated new browser attachment files by replica and protected restored references during vacuum and reset.
 - Coordinated attachment cleanup across tabs and made reset wait for pending downloads to release shared files.
