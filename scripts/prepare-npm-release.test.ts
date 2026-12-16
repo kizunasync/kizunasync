@@ -402,6 +402,9 @@ describe('published layout', () => {
 describe('packed third-party notice', () => {
   const NOTICE = 'THIRD_PARTY_NOTICES.md'
 
+  // Each test starts npm, which takes seconds on a busy machine.
+  const NPM_TIMEOUT_MS = 30_000
+
   const packedPaths = (packageDir: string): string[] => {
     const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
       cwd: packageDir,
@@ -440,7 +443,7 @@ describe('packed third-party notice', () => {
 
     expect(listing).toContain(NOTICE)
     expect(() => validatePackedNotice(listing)).not.toThrow()
-  })
+  }, NPM_TIMEOUT_MS)
 
   test('a packed listing that omits the third-party notice stops the run', () => {
     const packageDir = stagePlatform()
@@ -455,5 +458,5 @@ describe('packed third-party notice', () => {
     expect(existsSync(join(packageDir, NOTICE))).toBe(true)
     expect(listing).not.toContain(NOTICE)
     expect(() => validatePackedNotice(listing)).toThrow(NOTICE)
-  })
+  }, NPM_TIMEOUT_MS)
 })

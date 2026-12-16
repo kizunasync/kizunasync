@@ -47,8 +47,8 @@ describe.skipIf(!reachable)('re-applying the pack attaches the truncate trigger 
     await db!`
       insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
       values
-        ('trigger', ${`public.${PROBE}.kizunasync_track_change`}, md5('track_change'), '0.3.0-alpha.1'),
-        ('trigger', ${`public.${PROBE}.kizunasync_track_delete`}, md5('track_delete'), '0.3.0-alpha.1')
+        ('trigger', ${`public.${PROBE}.kizunasync_track_change`}, md5('track_change'), '0.0.0'),
+        ('trigger', ${`public.${PROBE}.kizunasync_track_delete`}, md5('track_delete'), '0.0.0')
       on conflict (object_kind, object_name) do nothing`
 
     await db!.unsafe(PACK)
