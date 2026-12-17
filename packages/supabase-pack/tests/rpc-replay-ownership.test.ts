@@ -20,10 +20,10 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
 import * as fc from 'fast-check'
-import { DB_URL, connectOrSkip } from './support/pg'
-import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
+import { connectOrSkip } from './support/pg'
+import { beginAs, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_replay_ownership'
@@ -104,12 +104,8 @@ const provisionFixture = async (session: TConn): Promise<void> => {
 const dropFixture = async (session: TConn, actorIds: string[]): Promise<void> => {
   await session`rollback`.catch(() => undefined)
   await session.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
-  await session`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._row_hlc where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(session, [FIXTURE_TABLE])
   await session`delete from kizunasync._verdicts where mutation_id = any(${`{${[...pushedMutationIds].join(',')}}`}::uuid[])`
   pushedMutationIds.clear()
   await session`delete from auth.users where id = any(${`{${actorIds.join(',')}}`}::uuid[])`
@@ -117,25 +113,23 @@ const dropFixture = async (session: TConn, actorIds: string[]): Promise<void> =>
 
 /** One session: the committed fixture table, two fresh users, then `body`, then the cleanup. */
 async function inCommittedFixture<T>(body: (session: TConn, actors: IActors) => Promise<T>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const session = await pool.reserve()
-  const actorIds: string[] = []
+  return withSession(async (session) => {
+    const actorIds: string[] = []
 
-  try {
-    await provisionFixture(session)
-    const [owner] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
+    try {
+      await provisionFixture(session)
+      const [owner] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
 
-    actorIds.push(owner.id as string)
-    const [reader] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
+      actorIds.push(owner.id as string)
+      const [reader] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
 
-    actorIds.push(reader.id as string)
+      actorIds.push(reader.id as string)
 
-    return await body(session, { owner: owner.id as string, reader: reader.id as string })
-  } finally {
-    await dropFixture(session, actorIds)
-    session.release()
-    await pool.end()
-  }
+      return await body(session, { owner: owner.id as string, reader: reader.id as string })
+    } finally {
+      await dropFixture(session, actorIds)
+    }
+  })
 }
 
 /** Inserts a row owned by `ownerId` as the table owner, so the write bypasses RLS like a peer's committed change. */
@@ -154,12 +148,6 @@ const mutation = (fields: Omit<IMutation, 'mutation_id' | 'table'>): IMutation =
   table: FIXTURE_TABLE,
   ...fields,
 })
-
-/** Opens a transaction under the user's JWT and the authenticated role; the caller commits it. */
-const beginAs = async (session: TConn, userId: string): Promise<void> => {
-  await session`begin`
-  await actAs(session, userId)
-}
 
 /** Pushes one mutation as the user in its own committed transaction and returns its verdict. */
 const pushAs = async (session: TConn, userId: string, pushed: IMutation): Promise<IVerdict> => {

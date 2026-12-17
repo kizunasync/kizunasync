@@ -17,11 +17,13 @@
  * they produced. Skips loudly when Postgres is unreachable.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { asUser, beginAs, createSessionPool, purgeBookkeeping, sequenceTop } from './support/session'
+import { actAs, closeAfterAll, sqlstateOf, type TConn } from './support/transaction'
 import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const FEED = '_keys_feed'
@@ -57,7 +59,6 @@ type TTombstone = { deleted_at: string; pk: string; seq: string; table: string }
 type TConflict = { column_name: string; pk: string; table: string; loser_value: unknown }
 type TPullResp = { conflicts?: TConflict[]; cursor: string; has_more: boolean; rows: TRow[]; signal: unknown; tombstones: TTombstone[] }
 type TVerdict = { mutation_id: string; verdict: string; reason?: string; server_row?: TColumns | null }
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 interface IMutation {
   table: TTable
@@ -75,7 +76,6 @@ type TOutcome = { raised: false; verdicts: TVerdict[] } | { raised: true; sqlsta
 // MARK: - Fixture
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 
 /** The R2 pk text of a composite key: the JSON array of its component texts, comma and space between them. */
 const compositePk = (...components: string[]): string => `[${components.map((component) => JSON.stringify(component)).join(', ')}]`
@@ -87,7 +87,7 @@ const ESCAPED_LABEL = 'say "hi"\\now\nthen'
 const OWNER_A = uid()
 const OWNER_B = uid()
 const minted = { users: new Set<string>(), mutationIds: new Set<string>() }
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 const seeded: Record<TTable, string> = { [FEED]: '', [COUNTER]: '', [SLUG]: '', [PAIR]: '', [LABEL]: '', [CARD]: '', [MINTED]: '' }
 let seedBase = '0'
 
@@ -142,7 +142,7 @@ async function insertUnsynced(): Promise<void> {
 
 /** One transaction, as a provisioning migration runs: config rows with their key columns, triggers, then the seed. */
 async function provision(): Promise<void> {
-  seedBase = await sequenceTop()
+  seedBase = await sequenceTop(db!)
   await db!.begin(async (tx) => {
     await tx.unsafe(`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
@@ -170,22 +170,14 @@ async function cleanup(): Promise<void> {
 
   await db!.unsafe(`drop table if exists ${[...TABLES, UNSYNCED].map((table) => `public.${table}`).join(', ')} cascade`)
 
-  for (const ledger of ['_changelog', '_tombstones', '_bucket_grants', '_row_hlc', '_conflict_journal', '_config']) {
-    await db!.unsafe(`delete from kizunasync.${ledger} where table_name = any($1::text[])`, [tables])
-  }
+  await db!.unsafe('delete from kizunasync._conflict_journal where table_name = any($1::text[])', [tables])
+  await purgeBookkeeping(db!, TABLES)
+
   if (minted.mutationIds.size > 0) {
     await db!.unsafe('delete from kizunasync._verdicts where mutation_id = any($1::uuid[])', [textArray([...minted.mutationIds])])
   }
   if (minted.users.size > 0) {
     await db!.unsafe('delete from auth.users where id = any($1::uuid[])', [textArray([...minted.users])])
-  }
-}
-
-async function closeSessions(): Promise<void> {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
   }
 }
 
@@ -199,36 +191,11 @@ beforeAll(async () => {
   await provision()
 })
 
-afterEach(async () => {
-  await closeSessions()
-})
+afterEach(closeAll)
 
-afterAll(async () => {
-  if (db !== null) {
-    if (reachable) {
-      await cleanup()
-    }
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
-
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`. */
-const sqlstateOf = (error: unknown): string | null => {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  return typeof error.errno === 'string' ? error.errno : null
-}
-
-async function sequenceTop(): Promise<string> {
-  const [top] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return top.seq as string
-}
 
 async function newUser(): Promise<string> {
   const [row] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id::text as id`
@@ -237,33 +204,6 @@ async function newUser(): Promise<string> {
   minted.users.add(id)
 
   return id
-}
-
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
-
-async function beginAs(conn: TConn, sub: string): Promise<void> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-  await conn`set local role authenticated`
-}
-
-/** Runs `fn` under the caller's JWT and role in a transaction of its own, which it commits. */
-async function asUser<T>(sub: string, fn: (conn: TConn) => Promise<T>): Promise<T> {
-  const conn = await connect()
-
-  await beginAs(conn, sub)
-  const out = await fn(conn)
-
-  await conn`commit`
-
-  return out
 }
 
 /** Runs `fn` as the table owner in a transaction it always rolls back. */
@@ -633,7 +573,7 @@ describe.skipIf(!reachable)('a delete leaves a tombstone keyed by the pk text', 
     const owner = await newUser()
 
     await db!.unsafe(`insert into public.${PAIR} (a, b, owner_id, title) values (20, 1, $1, 'doomed')`, [owner])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await pullAs(owner, [{ table: PAIR, params: { owner_id: owner } }], seedBase)
     const deleted = await pushAs(owner, [{ table: PAIR, op: 'delete', pk: compositePk('20', '1') }])
@@ -653,7 +593,7 @@ describe.skipIf(!reachable)('a delete leaves a tombstone keyed by the pk text', 
 
     await db!.unsafe(`insert into public.${SLUG} (slug, title) values ('ephemeral', 'short-lived')`)
     await pullAs(reader, [{ table: FEED, params: {} }, { table: SLUG, params: {} }])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(`delete from public.${FEED} where id = $1`, [fed.id])
     await db!.unsafe(`delete from public.${SLUG} where slug = 'ephemeral'`)
@@ -673,7 +613,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
   test('an insert, an update, and a delete as authenticated reach a pull as a row, then a tombstone', async () => {
     const writer = await newUser()
     const reader = await newUser()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await asUser(writer, async (conn) => {
       await conn.unsafe(`insert into public.${PAIR} (a, b, owner_id, title) values (30, 3, $1, 'direct')`, [OWNER_B])
@@ -681,7 +621,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
       await conn.unsafe(`update public.${PAIR} set title = 'direct edit' where a = 30 and b = 3`)
     })
     const first = await pullAs(reader, [{ table: PAIR, params: { owner_id: OWNER_B } }, { table: COUNTER, params: { owner_id: OWNER_B } }], base)
-    const middle = await sequenceTop()
+    const middle = await sequenceTop(db!)
 
     await asUser(writer, (conn) => conn.unsafe(`delete from public.${PAIR} where a = 30 and b = 3`))
     const second = await pullAs(reader, [{ table: PAIR, params: { owner_id: OWNER_B } }], middle)
@@ -700,7 +640,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
 
     await db!.unsafe(`insert into public.${LABEL} (label, n, title) values ($1, 9, 'escaped')`, [label])
     const received = await pullAs(reader, [{ table: LABEL, params: {} }])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(`delete from public.${LABEL} where label = $1 and n = 9`, [label])
     const removed = await pullAs(reader, [{ table: LABEL, params: {} }], base)
@@ -751,7 +691,7 @@ describe.skipIf(!reachable)('the conflict journal on the composite table', () =>
 
     try {
       await pushAs(writer, [{ table: PAIR, op: 'insert', pk, columns: { owner_id: writer, title: 'before' } }])
-      const base = await sequenceTop()
+      const base = await sequenceTop(db!)
 
       await pushAs(writer, [{ table: PAIR, op: 'update', pk, columns: { title: 'after' } }])
       const page = await pullAs(writer, [{ table: PAIR, params: { owner_id: writer } }], base)
@@ -815,8 +755,7 @@ describe.skipIf(!reachable)('every key column must be readable', () => {
     const refusal = await rolledBack(async (conn) => {
       await conn.unsafe(`revoke select on public.${PAIR} from authenticated`)
       await conn.unsafe(`grant select (a, owner_id, title, likes) on public.${PAIR} to authenticated`)
-      await conn`select set_config('request.jwt.claims', ${claims(reader)}, true)`
-      await conn`set local role authenticated`
+      await actAs(conn, reader)
 
       try {
         await conn`select kizunasync.pull(${[{ table: PAIR, params: { owner_id: OWNER_A } }]}::jsonb, '0', 1, 500)`

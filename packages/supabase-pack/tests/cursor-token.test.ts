@@ -3,10 +3,11 @@
  * token form the pack decodes: checkpoints with and without holes, and
  * continuations, which carry the start of their transfer, with and without holes.
  */
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll } from './support/transaction'
 
 const vectors = JSON.parse(
   readFileSync(join(import.meta.dir, '../../protocol/spec/cursor-token-vectors.json'), 'utf8'),
@@ -51,11 +52,7 @@ const MALFORMED: (string | null)[] = [
 
 const { db, reachable } = await connectOrSkip('cursor-token')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 /** The token re-encoded from what the three decoders return: a continuation keeps its start in front of the checkpoint form. */
 async function reencode(token: string): Promise<string> {

@@ -13,10 +13,11 @@
  * is reachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
-import { captureTriggersSql } from './support/triggers'
+import { connectOrSkip } from './support/pg'
+import { asUser, provisionOwnedTable, purgeBookkeeping } from './support/session'
+import { closeAfterAll } from './support/transaction'
 
 const FIXTURE_TABLE = '_pull_continuation_start'
 
@@ -45,19 +46,7 @@ const registeredClients: string[] = []
  * `kizunasync init` attaches them. A table a crashed run left behind is dropped first.
  */
 async function provisionFixture(conn: SQL): Promise<void> {
-  await conn.unsafe(`
-    drop table if exists public.${FIXTURE_TABLE} cascade;
-    create table public.${FIXTURE_TABLE} (
-      id uuid primary key,
-      user_id uuid not null,
-      title text not null
-    );
-    alter table public.${FIXTURE_TABLE} enable row level security;
-    grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
-    create policy pcs_all on public.${FIXTURE_TABLE} for all to authenticated
-      using (true) with check (true);
-    ${captureTriggersSql(FIXTURE_TABLE)}
-  `)
+  await provisionOwnedTable(conn, { table: FIXTURE_TABLE, policy: 'pcs_all' })
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
     values (${FIXTURE_TABLE}, 'read-write', 'user_id', 1, true)
@@ -66,10 +55,7 @@ async function provisionFixture(conn: SQL): Promise<void> {
 
 async function dropFixture(conn: SQL): Promise<void> {
   await conn.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
-  await conn`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(conn, [FIXTURE_TABLE])
 
   if (registeredClients.length > 0) {
     await conn`delete from kizunasync._clients where client_id::text in ${conn(registeredClients)}`
@@ -86,19 +72,15 @@ beforeAll(async () => {
   await provisionFixture(db)
 })
 
-afterAll(async () => {
-  if (db === null) {
-    return
-  }
-  await dropFixture(db)
+closeAfterAll(db, async () => {
+  await dropFixture(db!)
 
   if (reapStateBefore !== null) {
-    await db`
+    await db!`
       update kizunasync._reap_state
          set reaped_seq = ${reapStateBefore.reaped_seq}::bigint, reaped_at = ${reapStateBefore.reaped_at}
        where id`
   }
-  await db.end()
 })
 
 /** Inserts one row per title, each in its own transaction, so the seqs ascend in title order. */
@@ -137,25 +119,15 @@ async function deleteAndReap(id: string): Promise<string> {
 }
 
 async function pullAs(owner: string, input: { cursor: string; limit: number; clientId?: string }): Promise<IPullPage> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
   const buckets = [{ table: FIXTURE_TABLE, params: { user_id: owner } }]
 
-  try {
-    await conn`begin`
-    await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: owner, role: 'authenticated' })}, true)`
-    await conn`set local role authenticated`
+  return asUser(owner, async (conn) => {
     const [row] = input.clientId === undefined
       ? await conn`select kizunasync.pull(${buckets}::jsonb, ${input.cursor}, 1, ${input.limit}) as resp`
       : await conn`select kizunasync.pull(${buckets}::jsonb, ${input.cursor}, 1, ${input.limit}, ${input.clientId}::uuid) as resp`
 
-    await conn`commit`
-
     return row.resp as IPullPage
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 describe.skipIf(!reachable)('continuation cursors carry the checkpoint their transfer started from', () => {

@@ -14,13 +14,15 @@
  * is unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as fc from 'fast-check'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { asUser, purgeBookkeeping } from './support/session'
+import { closeAfterAll } from './support/transaction'
 import { attachCaptureTriggers } from './support/triggers'
 
 const TEAMS = '_seed_teams'
@@ -116,13 +118,7 @@ async function provision(): Promise<void> {
 async function cleanup(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${TEAMS} cascade`)
   await db!.unsafe(`drop table if exists public.${OPEN} cascade`)
-
-  for (const table of TABLES) {
-    await db!`delete from kizunasync._changelog where table_name = ${table}`
-    await db!`delete from kizunasync._tombstones where table_name = ${table}`
-    await db!`delete from kizunasync._bucket_grants where table_name = ${table}`
-    await db!`delete from kizunasync._config where table_name = ${table}`
-  }
+  await purgeBookkeeping(db!, TABLES)
 }
 
 beforeAll(async () => {
@@ -133,12 +129,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
 
@@ -150,22 +141,11 @@ async function entriesOf(table: string): Promise<TEntry[]> {
 
 /** A bootstrap pull under a fresh caller's JWT, rolled back so it leaves no grant behind. */
 async function bootstrap(buckets: TBucket[]): Promise<TPullResp> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims(uid())}, true)`
-    await w`set local role authenticated`
+  return asUser(uid(), async (w) => {
     const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as resp`
 
-    await w`rollback`
-
     return r.resp
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  }, { end: 'rollback' })
 }
 
 const pksOf = (page: TPullResp, table: string): string[] =>
@@ -337,23 +317,12 @@ describe.skipIf(!reachable)('a table synced again expires the checkpoints taken 
               await db!.unsafe(`insert into public.${READD} (id, team_id, title) values ($1, 'A', 'v0')`, [`r${i}`])
             }
             const user = uid()
-            const pool = new SQL(DB_URL, { max: 1 })
-            const w = await pool.reserve()
-            let first: TPullResp
-
-            try {
-              await w`begin`
-              await w`select set_config('request.jwt.claims', ${claims(user)}, true)`
-              await w`set local role authenticated`
+            const first = await asUser(user, async (w) => {
               const buckets = [{ table: READD, params: { team_id: 'A' } }]
               const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as resp`
 
-              await w`commit`
-              first = r.resp
-            } finally {
-              w.release()
-              await pool.end()
-            }
+              return r.resp
+            })
             const checkpoint = first.cursor
 
             await removeReadd()
@@ -383,23 +352,13 @@ describe.skipIf(!reachable)('a table synced again expires the checkpoints taken 
             for (let i = 0; i < after; i++) {
               await db!.unsafe(`update public.${READD} set title = 'after' where id = 'r0'`)
             }
-            const expiredPool = new SQL(DB_URL, { max: 1 })
-            const expiredConn = await expiredPool.reserve()
-            let expired: TPullResp
-
-            try {
-              await expiredConn`begin`
-              await expiredConn`select set_config('request.jwt.claims', ${claims(user)}, true)`
-              await expiredConn`set local role authenticated`
+            const expired = await asUser(user, async (w) => {
               const buckets = [{ table: READD, params: otherBucket ? { title: 'v0' } : { team_id: 'A' } }]
-              const [r] = await expiredConn<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, ${checkpoint}, 1, 500) as resp`
+              const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, ${checkpoint}, 1, 500) as resp`
 
-              await expiredConn`rollback`
-              expired = r.resp
-            } finally {
-              expiredConn.release()
-              await expiredPool.end()
-            }
+              return r.resp
+            }, { end: 'rollback' })
+
             if (BigInt(checkpoint) > 0n) {
               expect(expired.signal).toEqual({ type: 'CHECKPOINT_EXPIRED' })
             }
@@ -416,10 +375,7 @@ describe.skipIf(!reachable)('a table synced again expires the checkpoints taken 
       )
     } finally {
       await db!.unsafe(`drop table if exists public.${READD} cascade`)
-      await db!`delete from kizunasync._changelog where table_name = ${READD}`
-      await db!`delete from kizunasync._tombstones where table_name = ${READD}`
-      await db!`delete from kizunasync._bucket_grants where table_name = ${READD}`
-      await db!`delete from kizunasync._config where table_name = ${READD}`
+      await purgeBookkeeping(db!, [READD])
     }
   }, 180_000)
 })

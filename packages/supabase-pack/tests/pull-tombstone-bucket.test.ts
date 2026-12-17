@@ -12,10 +12,12 @@
  * when Postgres is unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import * as fc from 'fast-check'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { asUser, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, sqlstateOf } from './support/transaction'
 import { attachCaptureTriggers } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('pull-tombstone-bucket')
@@ -35,7 +37,6 @@ type TPullResp = {
 }
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 
 const mintedUsers: string[] = []
 
@@ -45,32 +46,6 @@ async function mintUser(): Promise<string> {
   mintedUsers.push(u.id as string)
 
   return u.id as string
-}
-
-async function asUser<T>(sub: string, fn: (w: SQL) => Promise<T>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-
-    try {
-      await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-      await w`set local role authenticated`
-      const out = await fn(w as unknown as SQL)
-
-      await w`commit`
-
-      return out
-    } catch (error) {
-      await w`rollback`.catch(() => {})
-
-      throw error
-    }
-  } finally {
-    w.release()
-    await pool.end()
-  }
 }
 
 async function pullAs(
@@ -86,16 +61,6 @@ async function pullAs(
 
     return r.resp
   })
-}
-
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`; `code` is its own transport tag. */
-function sqlstateOf(error: unknown): string | null {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  const { errno } = error
-
-  return typeof errno === 'string' ? errno : null
 }
 
 /** The SQLSTATE of a pull the pack refuses; fails loud when the pull is answered instead. */
@@ -174,12 +139,8 @@ async function cleanup(): Promise<void> {
   await conn.unsafe(`drop table if exists public.${MEMBERS} cascade`)
   await conn.unsafe(`drop function if exists public._tomb_is_member(uuid)`)
 
-  for (const table of TABLES) {
-    await conn`delete from kizunasync._changelog where table_name = ${table}`
-    await conn`delete from kizunasync._tombstones where table_name = ${table}`
-    await conn`delete from kizunasync._bucket_grants where table_name = ${table}`
-    await conn`delete from kizunasync._config where table_name = ${table}`
-  }
+  await purgeBookkeeping(conn, TABLES)
+
   if (mintedUsers.length > 0) {
     await conn`delete from auth.users where id::text in ${conn(mintedUsers)}`
   }
@@ -191,12 +152,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 function tombPks(page: TPullResp, table: string): string[] {
   return page.tombstones.filter((t) => t.table === table).map((t) => t.pk)
@@ -376,11 +332,7 @@ async function provisionProp(bucketed: boolean): Promise<void> {
 
 async function cleanupProp(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${PROP} cascade`)
-  await db!`delete from kizunasync._changelog where table_name = ${PROP}`
-  await db!`delete from kizunasync._tombstones where table_name = ${PROP}`
-  await db!`delete from kizunasync._bucket_grants where table_name = ${PROP}`
-  await db!`delete from kizunasync._row_hlc where table_name = ${PROP}`
-  await db!`delete from kizunasync._config where table_name = ${PROP}`
+  await purgeBookkeeping(db!, [PROP])
 }
 
 async function pullProp(user: TPropUser, limit: number): Promise<TPullPage> {
@@ -535,10 +487,7 @@ async function commitWrites(
   ops: THistWrite[],
   track?: { held: Map<string, Set<string>>; users: TPropUser[] },
 ): Promise<void> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
+  await withSession(async (conn) => {
     await conn`begin`
     const writer = conn as unknown as SQL
     const remember =
@@ -552,10 +501,7 @@ async function commitWrites(
       await runWrite(writer, op, remember)
     }
     await conn`commit`
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 const writeLeaf = (allowNull: boolean, ids: readonly string[] = PROP_KEYS) =>

@@ -10,16 +10,13 @@
  * loudly when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('default-privileges')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 describe.skipIf(!reachable)('kizunasync default privileges (no auto EXECUTE for authenticated)', () => {
   // Regression guard: no default-ACL mechanism is used at all (see the file docblock), so this should always find zero rows. A change that adds a default-privileges grant to authenticated fails here directly.

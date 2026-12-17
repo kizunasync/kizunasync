@@ -11,7 +11,7 @@
  * KZ_KILL_ROUNDS sets the kills per device.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,7 +19,9 @@ import { createKizunaSync, defineConfig, type IKizunaSync } from '@kizunasync/co
 import { loadNapiAddon } from '@kizunasync/core/conformance'
 import { readKillLog } from './support/kill-log'
 import { connectOrSkip, DB_URL } from './support/pg'
+import { purgeBookkeeping } from './support/session'
 import { sqlRemote } from './support/sql-remote'
+import { closeAfterAll } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const ROUNDS = Number(process.env.KZ_KILL_ROUNDS ?? 15)
@@ -34,9 +36,7 @@ if (reachable && addon === null) {
   console.warn('[client-kill-recovery] SKIPPED: no native addon. Run `bun run cargo:napi`.')
 }
 
-afterAll(async () => {
-  await db?.end()
-})
+closeAfterAll(db)
 
 /** Starts a device, lets it work for a random moment, kills it. */
 async function killOnce(args: string[]): Promise<NodeJS.Signals | number | null> {
@@ -182,10 +182,7 @@ describe.skipIf(!reachable || addon === null)('a client killed while syncing', (
           await remote.close()
         }
         await sql.unsafe(`drop table if exists public.${TABLE} cascade`)
-        await sql`delete from kizunasync._changelog where table_name = ${TABLE}`
-        await sql`delete from kizunasync._tombstones where table_name = ${TABLE}`
-        await sql`delete from kizunasync._bucket_grants where table_name = ${TABLE}`
-        await sql`delete from kizunasync._config where table_name = ${TABLE}`
+        await purgeBookkeeping(sql, [TABLE])
         await sql`delete from kizunasync._verdicts where user_id = ${user}::uuid`
         await sql`delete from auth.users where id = ${user}::uuid`
         rmSync(dir, { recursive: true, force: true })
