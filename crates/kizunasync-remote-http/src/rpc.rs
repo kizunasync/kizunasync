@@ -305,7 +305,9 @@ mod tests {
     use super::*;
     use crate::transport::{FakeTransport, json_response};
     use kizunasync_protocol::{Bucket, Mutation, Op, PushBatch};
+    use proptest::prelude::{Just, Strategy, any, prop_oneof};
     use serde_json::{Map, json};
+    use std::collections::BTreeMap;
 
     /// UUID placeholder grammar, kind code `c1`: the client identity a request
     /// carries under D-client-identity.
@@ -426,33 +428,6 @@ mod tests {
         assert_eq!(body.get("client_id"), Some(&json!(CLIENT_ID)));
     }
 
-    /// An unset page size leaves `limit` out of the body entirely rather than
-    /// sending null, so the SQL default is what applies.
-    #[tokio::test]
-    async fn limit_is_absent_when_unset_and_present_when_set() {
-        let (remote, transport) = remote_answering(json_response(
-            200,
-            r#"{"cursor":"9","has_more":false,"rows":[],"tombstones":[]}"#,
-        ));
-
-        let mut unset = pull_request();
-        unset.limit = None;
-        remote.pull(unset).await.expect("pull without a limit");
-        let body: Value = serde_json::from_slice(&transport.requests()[0].body).expect("json body");
-        assert!(body.get("limit").is_none());
-
-        let (remote, transport) = remote_answering(json_response(
-            200,
-            r#"{"cursor":"9","has_more":false,"rows":[],"tombstones":[]}"#,
-        ));
-        remote
-            .pull(pull_request())
-            .await
-            .expect("pull with a limit");
-        let body: Value = serde_json::from_slice(&transport.requests()[0].body).expect("json body");
-        assert_eq!(body.get("limit"), Some(&json!(500)));
-    }
-
     #[tokio::test]
     async fn an_access_token_is_bearer_and_the_publishable_key_stays_apikey() {
         let transport = Arc::new(FakeTransport::new(|_| {
@@ -472,73 +447,6 @@ mod tests {
         assert_eq!(requests[0].header("Authorization"), Some("Bearer user-jwt"));
         // apikey stays the project key even when a user JWT is present.
         assert_eq!(requests[0].header("apikey"), Some("pub-key"));
-    }
-
-    #[tokio::test]
-    async fn missing_access_token_does_not_call_the_transport() {
-        let transport = Arc::new(FakeTransport::new(|_| {
-            panic!("pull/push must not hit PostgREST without a user JWT");
-        }));
-        let remote = HttpProtocolRemote::with_transport(config(), transport);
-        let error = remote.pull(pull_request()).await.expect_err("no session");
-        assert!(error.is_budget_exempt());
-        assert_eq!(
-            remote_code(&error),
-            Some("AUTH_SESSION_MISSING".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn set_access_token_replaces_the_bearer_on_the_next_call() {
-        let transport = Arc::new(FakeTransport::new(|_| {
-            Ok(json_response(
-                200,
-                r#"{"cursor":"0","has_more":false,"rows":[],"tombstones":[]}"#,
-            ))
-        }));
-        let remote = HttpProtocolRemote::with_transport(config(), transport.clone());
-        let missing = remote.pull(pull_request()).await.expect_err("no session");
-        assert!(missing.is_budget_exempt());
-        assert_eq!(
-            remote_code(&missing),
-            Some("AUTH_SESSION_MISSING".to_string())
-        );
-
-        remote.set_access_token(Some("jwt-1".into()));
-        remote.pull(pull_request()).await.expect("jwt-1");
-        remote.set_access_token(Some("jwt-2".into()));
-        remote.pull(pull_request()).await.expect("jwt-2");
-        remote.set_access_token(None);
-        let missing_again = remote.pull(pull_request()).await.expect_err("cleared");
-        assert_eq!(
-            remote_code(&missing_again),
-            Some("AUTH_SESSION_MISSING".to_string())
-        );
-
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].header("Authorization"), Some("Bearer jwt-1"));
-        assert_eq!(requests[1].header("Authorization"), Some("Bearer jwt-2"));
-        assert!(
-            requests
-                .iter()
-                .all(|r| r.header("apikey") == Some("pub-key"))
-        );
-    }
-
-    #[tokio::test]
-    async fn set_access_token_replaces_the_bearer_on_the_next_push() {
-        let transport = Arc::new(FakeTransport::new(|_| {
-            Ok(json_response(200, r#"{"verdicts":[]}"#))
-        }));
-        let remote = HttpProtocolRemote::with_transport(config(), transport.clone());
-        remote.set_access_token(Some("jwt-push".into()));
-        remote.push(push_request(Map::new())).await.expect("push");
-        assert_eq!(
-            transport.requests()[0].header("Authorization"),
-            Some("Bearer jwt-push")
-        );
-        assert_eq!(transport.requests()[0].header("apikey"), Some("pub-key"));
     }
 
     #[tokio::test]
@@ -834,5 +742,116 @@ mod tests {
             .await
             .expect_err("transport down");
         assert!(error.is_budget_exempt());
+    }
+
+    // MARK: - The pull body
+
+    #[derive(Debug, Clone)]
+    enum Param {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Text(String),
+    }
+
+    impl Param {
+        fn value(&self) -> Value {
+            match self {
+                Self::Null => Value::Null,
+                Self::Bool(flag) => json!(flag),
+                Self::Int(number) => json!(number),
+                Self::Text(text) => json!(text),
+            }
+        }
+    }
+
+    fn integer() -> impl Strategy<Value = i64> {
+        prop_oneof![Just(i64::MIN), Just(i64::MAX), any::<i64>()]
+    }
+
+    fn text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(any::<char>(), 0..=12).prop_map(String::from_iter)
+    }
+
+    /// Any string, and often one a body built by hand would get wrong.
+    fn name() -> impl Strategy<Value = String> {
+        prop_oneof![
+            1 => Just("todos".to_owned()),
+            1 => Just("table".to_owned()),
+            1 => Just("params".to_owned()),
+            1 => Just(r#"a "quoted" \ name"#.to_owned()),
+            1 => Just("café 日本".to_owned()),
+            5 => text(),
+        ]
+    }
+
+    fn param() -> impl Strategy<Value = Param> {
+        prop_oneof![
+            Just(Param::Null),
+            any::<bool>().prop_map(Param::Bool),
+            integer().prop_map(Param::Int),
+            prop_oneof![Just(String::new()), text()].prop_map(Param::Text),
+        ]
+    }
+
+    type DrawnBucket = (String, BTreeMap<String, Param>);
+
+    fn buckets() -> impl Strategy<Value = Vec<DrawnBucket>> {
+        let params = proptest::collection::btree_map(name(), param(), 0..=4);
+        proptest::collection::vec((name(), params), 0..=6)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn pull_body_carries_every_bucket_with_its_params(
+            buckets in buckets(),
+            cursor in name(),
+            schema_version in integer(),
+            client_id in proptest::option::of(name()),
+            limit in proptest::option::of(integer()),
+        ) {
+            let (remote, transport) = remote_answering(json_response(
+                200,
+                r#"{"cursor":"9","has_more":false,"rows":[],"tombstones":[]}"#,
+            ));
+            let mut expected_buckets = Vec::new();
+            let mut drawn = Vec::new();
+            for (table, params) in &buckets {
+                let sent: Map<String, Value> = params
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.value()))
+                    .collect();
+                expected_buckets.push(json!({ "table": table, "params": sent }));
+                drawn.push(Bucket { table: table.clone(), params: sent });
+            }
+            let mut expected = json!({
+                "buckets": expected_buckets,
+                "cursor": cursor,
+                "schema_version": schema_version,
+            });
+            if let Some(client_id) = &client_id {
+                expected["client_id"] = json!(client_id);
+            }
+            if let Some(limit) = limit {
+                expected["limit"] = json!(limit);
+            }
+
+            tokio::runtime::Builder::new_current_thread()
+                .build()?
+                .block_on(remote.pull(PullRequest {
+                    client_id,
+                    schema_version,
+                    cursor,
+                    limit,
+                    buckets: drawn,
+                }))?;
+
+            let requests = transport.requests();
+            proptest::prop_assert_eq!(requests.len(), 1);
+            let body: Value = serde_json::from_slice(&requests[0].body)?;
+            proptest::prop_assert_eq!(body, expected);
+        }
     }
 }

@@ -778,4 +778,126 @@ mod tests {
             );
         }
     }
+
+    // MARK: - A deadline against a stalled socket
+
+    /// What the server does with the socket once it holds the request.
+    #[derive(Debug, Clone, Copy)]
+    enum Socket {
+        NeverAnswers,
+        CutsTheStatusLine,
+        WithholdsTheBody,
+        TricklesTheBody,
+        AnswersAtOnce,
+    }
+
+    fn serve_socket(
+        socket: Socket,
+        body: &[u8],
+        stream: &mut std::net::TcpStream,
+        stop: &std::sync::mpsc::Receiver<()>,
+    ) {
+        use std::io::Write as _;
+
+        let mut request = [0_u8; 1024];
+        let _ = std::io::Read::read(stream, &mut request);
+        let head = |length: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+        match socket {
+            Socket::NeverAnswers => {}
+            Socket::CutsTheStatusLine => {
+                let _ = stream.write_all(b"HTTP/1.1 2");
+            }
+            Socket::WithholdsTheBody => {
+                let _ = stream.write_all(head(16).as_bytes());
+            }
+            Socket::TricklesTheBody => {
+                let _ = stream.write_all(head(1_048_576).as_bytes());
+                while stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty)
+                    && stream.write_all(b"k").is_ok()
+                {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            Socket::AnswersAtOnce => {
+                let _ = stream.write_all(&[head(body.len()).as_bytes(), body].concat());
+            }
+        }
+        // The socket stays open until the case is over: closing it would settle
+        // the request without the deadline.
+        let _ = stop.recv();
+    }
+
+    fn check_settles(socket: Socket, millis: u64, body: &[u8]) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (over, stop) = std::sync::mpsc::channel::<()>();
+        let answer = body.to_vec();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                serve_socket(socket, &answer, &mut stream, &stop);
+            }
+        });
+        let timeout = match socket {
+            Socket::AnswersAtOnce => Duration::from_secs(5),
+            _ => Duration::from_millis(millis),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let settled = runtime.block_on(async {
+            let transport = ReqwestTransport::new().unwrap();
+            let request = HttpRequest {
+                timeout: Some(timeout),
+                ..get(&format!("http://{address}/"))
+            };
+            tokio::time::timeout(Duration::from_secs(10), transport.execute(request)).await
+        });
+
+        drop(over);
+        let result = settled.unwrap_or_else(|_| panic!("{socket:?} hung past {timeout:?}"));
+        match socket {
+            Socket::AnswersAtOnce => {
+                assert_eq!(
+                    result.map(|response| response.body).ok().as_deref(),
+                    Some(body)
+                );
+            }
+            _ => assert!(
+                matches!(result, Err(HttpError::Timeout(_))),
+                "{socket:?}: {result:?}"
+            ),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_with_a_deadline_settles_against_a_stalled_socket() {
+        use proptest::prelude::{Just, any, prop_oneof};
+
+        let sockets = [
+            Socket::NeverAnswers,
+            Socket::CutsTheStatusLine,
+            Socket::WithholdsTheBody,
+            Socket::TricklesTheBody,
+            Socket::AnswersAtOnce,
+        ];
+        for socket in sockets {
+            check_settles(socket, 20, b"whole body");
+        }
+        proptest::proptest!(proptest::prelude::ProptestConfig::with_cases(7), |(
+            socket in prop_oneof![
+                Just(Socket::NeverAnswers),
+                Just(Socket::CutsTheStatusLine),
+                Just(Socket::WithholdsTheBody),
+                Just(Socket::TricklesTheBody),
+                Just(Socket::AnswersAtOnce),
+            ],
+            millis in 20_u64..=200,
+            body in proptest::collection::vec(any::<u8>(), 0..=64),
+        )| {
+            check_settles(socket, millis, &body);
+        });
+    }
 }

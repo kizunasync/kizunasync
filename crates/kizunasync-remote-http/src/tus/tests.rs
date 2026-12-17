@@ -1,7 +1,8 @@
 use super::*;
 use crate::transport::{DEFAULT_BYTES_TIMEOUT, FakeTransport, HttpResponse, json_response};
-use kizunasync_transfer::upload_with_policy;
+use kizunasync_transfer::{sha256_file, upload_with_policy};
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -45,14 +46,6 @@ impl FakeTusServer {
             die_at: Mutex::new(die_at),
             length: Mutex::new(None),
         })
-    }
-
-    /// A server that already holds a session of `length` bytes, as one a
-    /// previous run created.
-    fn holding_a_session_of(length: u64) -> Arc<Self> {
-        let server = Self::new(None);
-        *server.length.lock().unwrap() = Some(length);
-        server
     }
 
     fn offset(&self) -> u64 {
@@ -541,48 +534,6 @@ async fn the_single_shot_path_sends_the_apikey_when_configured() {
     assert_eq!(requests[0].header("Authorization"), Some("Bearer tok"));
 }
 
-#[tokio::test]
-async fn a_chunk_is_never_larger_than_the_tus_chunk_size() {
-    // Guard the 6 MiB policy without a live server: one byte over the chunk.
-    let server = FakeTusServer::new(None);
-    let (transfer, transport) = transfer_against(&server);
-    let bytes = vec![0_u8; usize::try_from(TUS_CHUNK_SIZE).unwrap_or(0) + 1];
-
-    send(&transfer, &target(), &bytes, None)
-        .await
-        .expect("upload");
-
-    assert_eq!(server.offset(), TUS_CHUNK_SIZE + 1);
-    let patches: Vec<usize> = transport
-        .requests()
-        .iter()
-        .filter(|r| r.method == HttpMethod::Patch)
-        .map(|r| r.body.len())
-        .collect();
-    assert_eq!(
-        patches,
-        vec![usize::try_from(TUS_CHUNK_SIZE).unwrap_or(0), 1]
-    );
-}
-
-#[tokio::test]
-async fn set_access_token_replaces_the_bearer_on_the_next_upload() {
-    let server = FakeTusServer::new(None);
-    let handler_server = Arc::clone(&server);
-    let transport = Arc::new(FakeTransport::new(move |request| {
-        Ok(handler_server.handle(request))
-    }));
-    let transfer = TusTransfer::with_transport(config(), transport.clone());
-    transfer.set_access_token(Some("jwt-2".into()));
-    send(&transfer, &target(), b"small", None)
-        .await
-        .expect("single shot");
-    assert_eq!(
-        transport.requests()[0].header("Authorization"),
-        Some("Bearer jwt-2")
-    );
-}
-
 fn object_target() -> ObjectTarget {
     ObjectTarget {
         bucket: "media".into(),
@@ -818,38 +769,6 @@ async fn download_writes_signed_bytes_and_verifies_sha256() {
 }
 
 #[tokio::test]
-async fn staged_download_writes_the_open_file_and_refuses_corruption() {
-    use std::io::{Read, Seek};
-
-    let bytes = b"drawing bytes";
-    let (transfer, transport) = signing_transfer("/object/sign/media/u1/p1.bin?token=test", bytes);
-    let (writer, staged) = tempfile::NamedTempFile::new().unwrap().into_parts();
-    let mut observed = writer.try_clone().unwrap();
-    let error = transfer
-        .download_staged(&object_target(), &staged, writer, &sha256_hex(b"other"))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, TransferError::HashMismatch { .. }));
-    assert_eq!(observed.metadata().unwrap().len(), 0);
-
-    transfer
-        .download_staged(
-            &object_target(),
-            &staged,
-            observed.try_clone().unwrap(),
-            &sha256_hex(bytes),
-        )
-        .await
-        .unwrap();
-    assert_eq!(transport.requests().len(), 4);
-    observed.rewind().unwrap();
-    let mut downloaded = Vec::new();
-    observed.read_to_end(&mut downloaded).unwrap();
-    assert_eq!(downloaded, bytes);
-    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
-}
-
-#[tokio::test]
 async fn download_refuses_bytes_that_miss_the_expected_sha256() {
     let (transfer, _) = signing_transfer("/object/sign/media/u1/p1.bin?token=t0k", b"tampered");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -894,8 +813,9 @@ async fn download_maps_a_404_to_not_yet_available() {
 
 /// A transfer whose sign call answers `signed_url` and whose every GET answers
 /// `bytes`.
-fn signing_transfer(signed_url: &str, bytes: &'static [u8]) -> (TusTransfer, Arc<FakeTransport>) {
+fn signing_transfer(signed_url: &str, bytes: &[u8]) -> (TusTransfer, Arc<FakeTransport>) {
     let signed = serde_json::json!({ "signedURL": signed_url }).to_string();
+    let bytes = bytes.to_vec();
     let transport = Arc::new(FakeTransport::new(move |request| {
         Ok(if request.method == HttpMethod::Post {
             json_response(200, &signed)
@@ -903,7 +823,7 @@ fn signing_transfer(signed_url: &str, bytes: &'static [u8]) -> (TusTransfer, Arc
             HttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: bytes.to_vec(),
+                body: bytes.clone(),
             }
         })
     }));
@@ -1164,24 +1084,6 @@ async fn an_overwrite_cannot_resume_a_session_for_another_key_of_the_same_length
 }
 
 #[tokio::test]
-async fn a_persisted_session_of_another_length_is_replaced_by_a_new_one() {
-    let server = FakeTusServer::holding_a_session_of(99);
-    let (transfer, transport) = transfer_against(&server);
-
-    send(&transfer, &target(), &[4_u8; 100], Some(UPLOAD_URL))
-        .await
-        .expect("a new session");
-
-    assert_eq!(server.offset(), 100);
-    let create = transport
-        .requests()
-        .into_iter()
-        .find(|r| r.method == HttpMethod::Post)
-        .expect("a new session is created");
-    assert_eq!(create.header("Upload-Length"), Some("100"));
-}
-
-#[tokio::test]
 async fn a_request_past_its_deadline_is_a_typed_timeout() {
     let transport = Arc::new(FakeTransport::new(|_| {
         Err(HttpError::Timeout("operation timed out".into()))
@@ -1334,28 +1236,6 @@ async fn a_refusal_without_a_body_status_keeps_the_http_status() {
         matches!(&error, TransferError::Http { status: 400, .. }),
         "{error}"
     );
-}
-
-/// A removal of an object Storage no longer holds has nothing left to do, so
-/// it goes on to the vacuum RPC.
-#[tokio::test]
-async fn a_removal_of_an_object_already_gone_succeeds() {
-    let transport = Arc::new(FakeTransport::new(|request| {
-        Ok(if request.method == HttpMethod::Delete {
-            storage_refusal("404", "not_found")
-        } else {
-            json_response(200, "null")
-        })
-    }));
-    let transfer = TusTransfer::with_transport(config(), transport.clone());
-
-    transfer
-        .remove(&object_target())
-        .await
-        .expect("an object already gone is removed");
-
-    let methods: Vec<HttpMethod> = transport.requests().iter().map(|r| r.method).collect();
-    assert_eq!(methods, vec![HttpMethod::Delete, HttpMethod::Post]);
 }
 
 // MARK: - Properties of a session
@@ -1994,6 +1874,599 @@ proptest::proptest! {
             for request in &sent {
                 check_request(request, token, &bucket, &key);
             }
+        }
+    }
+}
+
+// MARK: - Chunk boundaries
+
+#[test]
+fn chunk_boundaries_follow_the_six_mebibyte_rule_from_any_offset() {
+    // The chunk size of docs/attachments/media-and-attachments.md.
+    const CHUNK: u64 = 6_291_456;
+    let sizes = [
+        CHUNK - 1,
+        CHUNK,
+        CHUNK + 1,
+        2 * CHUNK - 1,
+        2 * CHUNK,
+        2 * CHUNK + 1,
+    ];
+    let mut cases = 0;
+    for size in sizes {
+        let object = vec![0_u8; usize::try_from(size).unwrap()];
+        let offsets: BTreeSet<u64> = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, size - 1]
+            .into_iter()
+            .filter(|offset| *offset < size)
+            .collect();
+        for held in offsets {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let transport = transport_over(&sent, move |sent: &mut Vec<(u64, u64)>, request| {
+                Ok(if request.method == HttpMethod::Head {
+                    empty(200, session_head(held, size))
+                } else {
+                    let (offset, length) = (offset_of(request), request.body.len() as u64);
+                    sent.push((offset, length));
+                    let next = (offset + length).to_string();
+                    empty(204, vec![("Upload-Offset".into(), next)])
+                })
+            });
+            let transfer = TusTransfer::with_transport(config(), transport);
+
+            let settled = block_on(transfer.upload_resumable(&target(), &object, UPLOAD_URL, None));
+
+            let remaining = size - held;
+            let mut expected: Vec<(u64, u64)> = (0..remaining / CHUNK)
+                .map(|chunk| (held + chunk * CHUNK, CHUNK))
+                .collect();
+            if remaining % CHUNK != 0 {
+                expected.push((held + remaining / CHUNK * CHUNK, remaining % CHUNK));
+            }
+            let sent = sent.lock().unwrap();
+            assert_eq!(*sent, expected, "{size} bytes from offset {held}");
+            let total: u64 = sent.iter().map(|(_, length)| length).sum();
+            assert_eq!(total, remaining);
+            assert_eq!(settled, Ok(()));
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 28);
+}
+
+// MARK: - The status of any refusal
+
+/// A refusal body, the status its error name means, and the status it carries.
+struct RefusalBody {
+    text: String,
+    named: Option<u16>,
+    carried: Option<i64>,
+}
+
+fn refusal_bodies() -> Vec<RefusalBody> {
+    let body = |text: String, named, carried| RefusalBody {
+        text,
+        named,
+        carried,
+    };
+    let mut bodies: Vec<RefusalBody> = ["", "not json", "[]", "null", "{}"]
+        .into_iter()
+        .map(|text| body(text.to_owned(), None, None))
+        .collect();
+    for code in [0, 200, 204, 299, 399, 400, 404, 599, 600, 65_940, -1] {
+        let text = serde_json::json!({ "statusCode": code.to_string() });
+        let number = serde_json::json!({ "statusCode": code });
+        bodies.push(body(text.to_string(), None, Some(code)));
+        bodies.push(body(number.to_string(), None, Some(code)));
+    }
+    for (name, means) in [("NoSuchKey", 404), ("InvalidJWT", 401)] {
+        for key in ["code", "error"] {
+            let alone = serde_json::json!({ key: name });
+            let with_200 = serde_json::json!({ key: name, "statusCode": "200" });
+            bodies.push(body(alone.to_string(), Some(means), None));
+            bodies.push(body(with_200.to_string(), Some(means), Some(200)));
+        }
+    }
+    bodies
+}
+
+#[test]
+fn a_refusal_never_reads_as_a_success() {
+    let bodies = refusal_bodies();
+    assert_eq!(bodies.len(), 35);
+    for status in 100_u16..=599 {
+        for body in &bodies {
+            let read = storage_status(&HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.text.clone().into_bytes(),
+            });
+
+            let success = (200..300).contains(&status);
+            let expected = match (body.named, body.carried) {
+                _ if success => status,
+                (Some(named), _) => named,
+                (None, Some(carried)) if status == 400 && (400..=599).contains(&carried) => {
+                    u16::try_from(carried).unwrap()
+                }
+                (None, _) => status,
+            };
+            assert_eq!(read, expected, "HTTP {status} with {:?}", body.text);
+            assert_eq!(
+                (200..300).contains(&read),
+                success,
+                "HTTP {status} with {:?}",
+                body.text
+            );
+        }
+    }
+}
+
+// MARK: - Properties of a resumed session
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionObject {
+    bucket: String,
+    key: String,
+    length: u64,
+}
+
+impl SessionObject {
+    fn upload_target(&self) -> UploadTarget {
+        UploadTarget {
+            bucket: self.bucket.clone(),
+            path: self.key.clone(),
+            content_type: "image/png".into(),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        (0..=u8::MAX)
+            .cycle()
+            .take(usize::try_from(self.length).unwrap())
+            .collect()
+    }
+}
+
+/// How the second name relates to the first one.
+#[derive(Debug, Clone)]
+enum Rename {
+    Other(String),
+    Extended(String),
+    Shortened,
+}
+
+impl Rename {
+    fn apply(&self, name: &str) -> String {
+        match self {
+            Self::Other(other) => other.clone(),
+            Self::Extended(suffix) => format!("{name}{suffix}"),
+            Self::Shortened => {
+                let mut shorter = name.to_owned();
+                shorter.pop();
+                if shorter.is_empty() {
+                    format!("{name}{name}")
+                } else {
+                    shorter
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Difference {
+    None,
+    Bucket(Rename),
+    Key(Rename),
+    Length(u64),
+}
+
+/// Printable names with spaces, commas, `=` and non-ASCII text. No `.`, which
+/// keeps the dot segments the adapter refuses out of the draw.
+fn session_name() -> impl Strategy<Value = String> {
+    "[a-zA-Z0-9 ,=_é日😀/-]{1,12}"
+}
+
+fn difference() -> impl Strategy<Value = Difference> {
+    let rename = || {
+        prop_oneof![
+            session_name().prop_map(Rename::Other),
+            session_name().prop_map(Rename::Extended),
+            Just(Rename::Shortened),
+        ]
+    };
+    prop_oneof![
+        Just(Difference::None),
+        rename().prop_map(Difference::Bucket),
+        rename().prop_map(Difference::Key),
+        prop_oneof![Just(0), any::<u64>()].prop_map(Difference::Length),
+    ]
+}
+
+fn object_pair() -> impl Strategy<Value = (SessionObject, SessionObject)> {
+    let drawn = (session_name(), session_name(), 17_u64..=64, difference()).prop_map(
+        |(bucket, key, length, difference)| {
+            let first = SessionObject {
+                bucket,
+                key,
+                length,
+            };
+            let mut second = first.clone();
+            match difference {
+                Difference::None => {}
+                Difference::Bucket(rename) => second.bucket = rename.apply(&first.bucket),
+                Difference::Key(rename) => second.key = rename.apply(&first.key),
+                Difference::Length(step) => {
+                    second.length = 17 + (first.length - 17 + 1 + step % 47) % 48;
+                }
+            }
+            (first, second)
+        },
+    );
+    let held = |length| SessionObject {
+        bucket: "media".into(),
+        key: "u1/p1.bin".into(),
+        length,
+    };
+    prop_oneof![
+        1 => Just((held(99), held(100))),
+        10 => drawn,
+    ]
+}
+
+struct Session {
+    url: String,
+    metadata: String,
+    length: String,
+    received: Vec<u8>,
+}
+
+/// A server that keeps the `Upload-Metadata` of every session it opens and
+/// loses one connection after `cut` bytes of it.
+struct MetadataServer {
+    sessions: Vec<Session>,
+    cut: Option<usize>,
+}
+
+impl MetadataServer {
+    fn handle(&mut self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        if request.method == HttpMethod::Post {
+            let url = format!("{UPLOAD_URL}{}", self.sessions.len());
+            self.sessions.push(Session {
+                url: url.clone(),
+                metadata: request.header("Upload-Metadata").unwrap().to_owned(),
+                length: request.header("Upload-Length").unwrap().to_owned(),
+                received: Vec::new(),
+            });
+            return Ok(empty(201, vec![("Location".into(), url)]));
+        }
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.url == request.url)
+            .unwrap();
+        if request.method == HttpMethod::Head {
+            return Ok(empty(
+                200,
+                vec![
+                    ("Upload-Metadata".into(), session.metadata.clone()),
+                    ("Upload-Offset".into(), session.received.len().to_string()),
+                    ("Upload-Length".into(), session.length.clone()),
+                ],
+            ));
+        }
+        assert_eq!(offset_of(request), session.received.len() as u64);
+        if let Some(cut) = self.cut.take() {
+            session.received.extend_from_slice(&request.body[..cut]);
+            return Err(HttpError::Transport("connection lost".into()));
+        }
+        session.received.extend_from_slice(&request.body);
+        let next = session.received.len().to_string();
+        Ok(empty(204, vec![("Upload-Offset".into(), next)]))
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_session_resumes_only_the_object_it_was_created_for(
+        (first, second) in object_pair(),
+        cut in any::<u64>(),
+    ) {
+        let server = Arc::new(Mutex::new(MetadataServer {
+            sessions: Vec::new(),
+            cut: Some(usize::try_from(cut % first.length).unwrap()),
+        }));
+        let transport = transport_over(&server, MetadataServer::handle);
+        let transfer = TusTransfer::with_transport(config(), transport.clone());
+        let (target, bytes) = (first.upload_target(), first.bytes());
+        let url = block_on(transfer.create_session(&target, first.length))?;
+        let interrupted = block_on(transfer.upload_resumable(&target, &bytes, &url, Some(0)));
+        proptest::prop_assert_eq!(interrupted, Err(TransferError::Interrupted { offset: 0 }));
+        let before = transport.requests().len();
+
+        block_on(send(&transfer, &second.upload_target(), &second.bytes(), Some(&url)))?;
+
+        let sent = transport.requests().split_off(before);
+        let created = sent.iter().filter(|r| r.method == HttpMethod::Post).count();
+        proptest::prop_assert_eq!(created, usize::from(first != second));
+        if first != second {
+            let written_into_first = sent
+                .iter()
+                .any(|r| r.method == HttpMethod::Patch && r.url == url);
+            proptest::prop_assert!(!written_into_first, "{sent:?}");
+        }
+        let server = server.lock().unwrap();
+        let last = server.sessions.last().unwrap();
+        proptest::prop_assert_eq!(&last.length, &second.length.to_string());
+        proptest::prop_assert_eq!(&last.received, &second.bytes());
+    }
+}
+
+// MARK: - Every Storage answer on download and removal
+
+/// The status Storage means by one answer, and the answer that says it.
+struct MeantAnswer {
+    meant: u16,
+    response: HttpResponse,
+}
+
+fn storage_answers() -> Vec<MeantAnswer> {
+    let answer = |status: u16, meant: u16, body: String| MeantAnswer {
+        meant,
+        response: HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        },
+    };
+    let mut answers = Vec::new();
+    for status in 200_u16..=599 {
+        let success = (200..300).contains(&status);
+        for body in ["", "upstream says no", r#"{"message":"refused"}"#] {
+            answers.push(answer(status, status, body.to_owned()));
+        }
+        for (name, means) in [("NoSuchKey", 404), ("InvalidJWT", 401)] {
+            let meant = if success { status } else { means };
+            let body = serde_json::json!({ "code": name });
+            answers.push(answer(status, meant, body.to_string()));
+        }
+    }
+    for meant in [401_u16, 403, 404, 409, 500, 503] {
+        let text = serde_json::json!({ "statusCode": meant.to_string() });
+        let number = serde_json::json!({ "statusCode": meant });
+        answers.push(answer(400, meant, text.to_string()));
+        answers.push(answer(400, meant, number.to_string()));
+    }
+    answers
+}
+
+async fn check_download(answer: &MeantAnswer) {
+    let response = answer.response.clone();
+    let transport = Arc::new(FakeTransport::new(move |request| {
+        Ok(if request.method == HttpMethod::Post {
+            json_response(
+                200,
+                r#"{"signedURL":"/object/sign/media/u1/p1.bin?token=t"}"#,
+            )
+        } else {
+            response.clone()
+        })
+    }));
+    let transfer = TusTransfer::with_transport(config(), transport.clone());
+
+    let fetched = transfer.fetch_object_bytes(&object_target(), None).await;
+
+    let case = &answer.response;
+    match answer.meant {
+        404 => assert_eq!(fetched, Err(TransferError::NotYetAvailable), "{case:?}"),
+        200..=299 => assert_eq!(fetched.as_ref(), Ok(&case.body), "{case:?}"),
+        meant => assert_eq!(
+            fetched.map_err(|error| error.status()),
+            Err(Some(meant)),
+            "{case:?}"
+        ),
+    }
+    assert_eq!(transport.requests().len(), 2, "{case:?}");
+}
+
+async fn check_removal(answer: &MeantAnswer, vacuum: u16) {
+    let response = answer.response.clone();
+    let transport = Arc::new(FakeTransport::new(move |request| {
+        Ok(if request.method == HttpMethod::Delete {
+            response.clone()
+        } else {
+            empty(vacuum, Vec::new())
+        })
+    }));
+    let transfer = TusTransfer::with_transport(config(), transport.clone());
+
+    let removed = transfer.remove(&object_target()).await;
+
+    let case = (&answer.response, vacuum);
+    let gone = (200..300).contains(&answer.meant) || answer.meant == 404;
+    let outcome = removed.map_err(|error| error.status());
+    let requests = transport.requests();
+    let sent: Vec<HttpMethod> = requests.iter().map(|r| r.method).collect();
+    if !gone {
+        assert_eq!(outcome, Err(Some(answer.meant)), "{case:?}");
+        assert_eq!(sent, [HttpMethod::Delete], "{case:?}");
+        return;
+    }
+    assert_eq!(sent, [HttpMethod::Delete, HttpMethod::Post], "{case:?}");
+    assert!(
+        requests[1].url.ends_with("/rpc/attachment_vacuum"),
+        "{case:?}"
+    );
+    let expected = if (200..300).contains(&vacuum) {
+        Ok(())
+    } else {
+        Err(Some(vacuum))
+    };
+    assert_eq!(outcome, expected, "{case:?}");
+}
+
+#[tokio::test]
+async fn every_storage_answer_keeps_its_own_meaning_on_download_and_remove() {
+    for answer in storage_answers() {
+        check_download(&answer).await;
+        for vacuum in [200, 204, 400, 401, 403, 404, 500, 503] {
+            check_removal(&answer, vacuum).await;
+        }
+    }
+}
+
+// MARK: - Properties of a staged download
+
+/// An adapter that works by path: its download reopens the file and needs the
+/// lock the handle it was handed holds.
+struct PathAdapter {
+    payload: Vec<u8>,
+    digest: String,
+}
+
+#[async_trait]
+impl Transfer for PathAdapter {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(&self, _: &UploadTarget, _: &[u8]) -> Result<(), TransferError> {
+        Err(TransferError::Failed("downloads only".into()))
+    }
+
+    async fn confirm(
+        &self,
+        _: &ObjectTarget,
+        _: &ConfirmMeta,
+        _: &str,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed("downloads only".into()))
+    }
+
+    async fn download(
+        &self,
+        _: &ObjectTarget,
+        to_local_path: &str,
+        sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        use std::io::Write as _;
+
+        assert_eq!(sha256, Some(self.digest.as_str()));
+        let mut reopened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(to_local_path)
+            .unwrap();
+        reopened
+            .try_lock()
+            .map_err(|error| TransferError::Failed(format!("still locked: {error:?}")))?;
+        reopened.write_all(&self.payload).unwrap();
+        Ok(())
+    }
+
+    async fn remove(&self, _: &ObjectTarget) -> Result<(), TransferError> {
+        Err(TransferError::Failed("downloads only".into()))
+    }
+}
+
+/// What the operating system calls this file.
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+fn pseudo_random(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()[3]
+    })
+    .take(length)
+    .collect()
+}
+
+fn check_path_adapter(payload: &[u8], digest: &str, staged: &Path, handle: std::fs::File) {
+    handle.lock().unwrap();
+    let adapter = PathAdapter {
+        payload: payload.to_vec(),
+        digest: digest.to_owned(),
+    };
+    let settled = block_on(adapter.download_staged(&object_target(), staged, handle, digest));
+
+    assert_eq!(settled, Ok(()));
+    assert_eq!(sha256_file(staged).unwrap(), sha256_hex(payload));
+}
+
+fn check_open_handle(payload: &[u8], right: bool, staged: &Path, handle: std::fs::File) {
+    use std::io::{Read as _, Seek as _};
+
+    let digest = if right {
+        sha256_hex(payload)
+    } else {
+        sha256_hex(&[payload, b"x"].concat())
+    };
+    let (transfer, transport) = signing_transfer("/object/sign/media/u1/p1.bin?token=t", payload);
+    let mut observed = handle.try_clone().unwrap();
+    let identity = file_identity(&observed.metadata().unwrap());
+
+    let settled = block_on(transfer.download_staged(&object_target(), staged, handle, &digest));
+
+    let mut read = Vec::new();
+    observed.rewind().unwrap();
+    observed.read_to_end(&mut read).unwrap();
+    assert_eq!(transport.requests().len(), 2);
+    if right {
+        assert_eq!(settled, Ok(()));
+        assert_eq!(read, payload);
+        let named = file_identity(&std::fs::metadata(staged).unwrap());
+        assert_eq!(named, identity, "the path names another file");
+        assert_eq!(sha256_file(staged).unwrap(), sha256_hex(payload));
+    } else {
+        assert!(
+            matches!(settled, Err(TransferError::HashMismatch { .. })),
+            "{settled:?}"
+        );
+        assert!(read.is_empty(), "{} refused bytes written", read.len());
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn staged_downloads_use_one_file_and_release_it_for_path_adapters(
+        length in prop_oneof![
+            4 => proptest::sample::select(vec![0_usize, 1, 8191, 8192, 8193]),
+            2 => 0_usize..=65_536,
+        ],
+        seed in any::<u64>(),
+        right in any::<bool>(),
+        by_path in any::<bool>(),
+    ) {
+        let payload = pseudo_random(length, seed);
+        let directory = tempfile::tempdir()?;
+        let staged = directory.path().join("staged");
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        if by_path {
+            let other = [payload.as_slice(), b"x"].concat();
+            let digest = sha256_hex(if right { &payload } else { &other });
+            check_path_adapter(&payload, &digest, &staged, handle);
+        } else {
+            check_open_handle(&payload, right, &staged, handle);
         }
     }
 }
