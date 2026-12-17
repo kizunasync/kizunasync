@@ -319,6 +319,32 @@ pub fn ledger_newer(rows: &[LedgerRow], binary_version: &str) -> Vec<LedgerAhead
         .collect()
 }
 
+/// The older version that installed every pack file `plan` finds changed, so
+/// re-applying the pack is the upgrade to `binary_version`. `None` when no hash
+/// changed, or when a changed file's row carries `binary_version` itself, a
+/// newer version, or one that cannot be ordered.
+#[must_use]
+pub fn older_install<'r>(
+    plan: &Plan,
+    rows: &'r [LedgerRow],
+    binary_version: &str,
+) -> Option<&'r str> {
+    let binary = Version::parse(binary_version)?;
+    let mut installed = None;
+
+    for changed in plan.hash_mismatches() {
+        let row = rows
+            .iter()
+            .find(|row| row.object_kind == PACK_FILE_KIND && row.object_name == changed.name)?;
+        if Version::parse(&row.pack_version)? >= binary {
+            return None;
+        }
+        installed = Some(row.pack_version.as_str());
+    }
+
+    installed
+}
+
 /// The refusal `upgrade` and the wizard's re-apply print over
 /// [`ledger_ahead`]'s rows: which rows, why, and that nothing ran.
 #[must_use]
@@ -900,6 +926,54 @@ mod tests {
             }]
         );
         assert_eq!(ledger_newer(&rows, "100.0.0"), Vec::<LedgerAhead>::new());
+    }
+
+    /// A changed file an older release recorded is that release's pack. A
+    /// changed file this version recorded, or one whose version cannot be
+    /// ordered, was changed some other way, and one such file is enough.
+    #[test]
+    fn only_a_pack_an_older_release_installed_is_an_older_install() {
+        let files = pack(&[("0001_a.sql", "a"), ("0002_b.sql", "b")]);
+        let same = hash_pack_file("a");
+        let row = |name: &str, hash: &str, version: &str| LedgerRow {
+            content_hash: hash.to_owned(),
+            ..versioned("pack-file", name, version)
+        };
+        let installed = |rows: &[LedgerRow]| {
+            older_install(&plan_provision(&files, rows), rows, "1.0.0").map(ToOwned::to_owned)
+        };
+
+        assert_eq!(
+            installed(&[
+                row("0001_a.sql", "x", "0.3.0"),
+                row("0002_b.sql", "y", "0.3.0")
+            ]),
+            Some("0.3.0".to_owned())
+        );
+        assert_eq!(
+            installed(&[row("0001_a.sql", "x", "1.0.0-rc.1")]),
+            Some("1.0.0-rc.1".to_owned()),
+            "a file the ledger does not record yet changes nothing"
+        );
+        assert_eq!(
+            installed(&[
+                row("0001_a.sql", &same, "1.0.0"),
+                row("0002_b.sql", "y", "0.3.0")
+            ]),
+            Some("0.3.0".to_owned()),
+            "an unchanged file's version is not read"
+        );
+        for version in ["1.0.0", "1.0.1", "latest"] {
+            assert_eq!(
+                installed(&[
+                    row("0001_a.sql", "x", "0.3.0"),
+                    row("0002_b.sql", "y", version)
+                ]),
+                None,
+                "{version}"
+            );
+        }
+        assert_eq!(installed(&[row("0001_a.sql", &same, "0.3.0")]), None);
     }
 
     #[test]

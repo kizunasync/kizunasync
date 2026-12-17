@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Showed the website's headline and the demo's first screen before their scripts run.
 - Answered repeated local reads from memory instead of decoding the whole table again.
 - Raised the Kotlin floor of the Kotlin libraries to 2.2.
+- Let `kizunasync upgrade --yes` move a project that an older release installed to the current SQL pack.
 
 ### Fixed
 

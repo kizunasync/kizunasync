@@ -15,10 +15,12 @@
 //!   statement is breaking, so a pending batch applies only when every statement
 //!   in it is additive.
 //! * `drift` with a genuine offender (a hash mismatch): this build's pack
-//!   differs from the one the project records. Without `--reapply` the run
-//!   lists the offenders and names `kizunasync upgrade --reapply --yes`; with
-//!   it, every pack file runs again and its ledger hash is replaced, in one
-//!   transaction.
+//!   differs from the one the project records. When an older release installed
+//!   that pack this is the upgrade: every pack file runs again and its ledger
+//!   hash is replaced, in one transaction. When this version recorded it, the
+//!   pack changed some other way, and the same batch runs only under
+//!   `--reapply`: without the flag the run lists the offenders and names
+//!   `kizunasync upgrade --reapply --yes`.
 //!
 //! Before any of that, a ledger whose `pack-file` rows a newer build wrote, or
 //! that names files this build does not ship, is refused (exit 2): this build
@@ -61,8 +63,8 @@ use crate::lint::{Severity, classify_sql};
 use crate::pack::{self, PackFile};
 use crate::provision::{
     DriftReason, LedgerRow, LedgerState, Plan, PlanFile, describe_ledger_ahead, ledger_ahead,
-    plan_provision, read_ledger_rows, read_ledger_state, reconcile_pack, render_ledger_guard,
-    render_pack_file_ledger_sql, render_reconcile,
+    older_install, plan_provision, read_ledger_rows, read_ledger_state, reconcile_pack,
+    render_ledger_guard, render_pack_file_ledger_sql, render_reconcile,
 };
 use crate::row::require_string;
 use crate::ui::Ui;
@@ -78,8 +80,8 @@ pub struct UpgradeFlags {
     /// Confirm the apply. Without it a non-interactive session refuses.
     pub yes: bool,
     /// Re-apply every pack file of an up-to-date plan, or of a plan whose
-    /// ledger records another hash, recording this build's. No other plan
-    /// state reads it.
+    /// ledger records another hash, recording this build's. [`run`] sets it
+    /// over a pack an older release installed. No other plan state reads it.
     pub reapply: bool,
     /// Finish on exit 0 when the job schedules cannot be applied after the
     /// upgrade, retention then run by hand.
@@ -152,7 +154,8 @@ pub(crate) fn run_over(
 /// Plan `pack_files` against the ledger `rows` and dispatch the plan, unless
 /// the ledger records a pack this build cannot reconcile: one written by a
 /// newer build, or naming files this build does not ship. That refuses before
-/// anything is read or applied (exit 2).
+/// anything is read or applied (exit 2). A pack an older release installed is
+/// re-applied without asking for `--reapply`.
 pub(crate) fn run(
     ui: &mut Ui,
     applier: &dyn Applier,
@@ -166,7 +169,19 @@ pub(crate) fn run(
         return code;
     }
 
-    run_plan(ui, applier, &plan, flags, reach)
+    let installed = older_install(&plan, rows, crate::VERSION);
+    if let Some(version) = installed {
+        ui.log(&format!(
+            "\n  upgrading the pack from {version} to {}",
+            crate::VERSION
+        ));
+    }
+    let flags = UpgradeFlags {
+        reapply: flags.reapply || installed.is_some(),
+        ..flags.clone()
+    };
+
+    run_plan(ui, applier, &plan, &flags, reach)
 }
 
 /// `Some(2)` once the refusal is on `ui`, when the ledger `rows` record a pack
@@ -945,6 +960,47 @@ mod tests {
 
         assert_eq!(code, OK, "{}", capture.stderr());
         assert!(capture.stderr().contains("the pack is up to date"));
+    }
+
+    /// A project an older release installed upgrades with `--yes` alone. The
+    /// same difference recorded by this version is a changed pack, which only
+    /// `--reapply` runs over.
+    #[test]
+    fn a_pack_an_older_release_installed_upgrades_without_the_reapply_flag() {
+        let pack = [pack_file("0001_a.sql", "select 1;\n")];
+        let older = [ledger_row("0001_a.sql", "deadbeef", "0.0.1")];
+        let applier = provisioned();
+        let (code, capture) = drive_rows(&applier, &pack, &older, &yes());
+        let stderr = capture.stderr();
+
+        assert_eq!(code, OK, "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "upgrading the pack from 0.0.1 to {}",
+                crate::VERSION
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("re-applied 1 pack file(s) and recorded their hashes."),
+            "{stderr}"
+        );
+        assert!(ran(&applier, "do update set content_hash"));
+
+        let applier = provisioned();
+        let (code, capture) = drive_rows(&applier, &pack, &older, &UpgradeFlags::default());
+
+        assert_eq!(code, UNUSABLE, "{}", capture.stderr());
+        assert!(capture.stderr().contains("re-run with --yes"));
+        assert!(!ran(&applier, "select 1;"));
+
+        let current = [ledger_row("0001_a.sql", "deadbeef", crate::VERSION)];
+        let applier = provisioned();
+        let (code, capture) = drive_rows(&applier, &pack, &current, &yes());
+
+        assert_eq!(code, FAILURE, "{}", capture.stderr());
+        assert!(capture.stderr().contains("--reapply --yes"));
+        assert!(!ran(&applier, "select 1;"));
     }
 
     #[test]
