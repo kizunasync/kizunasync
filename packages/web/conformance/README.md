@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Browser conformance lane</span>
 </h1>
 
-The wasm engine, proven in a real browser. `run-corpus.html` builds the `@kizunasync/web` driver and drives the golden client corpus and the query parity vectors through its `engineTransport`, the same seam `packages/core/src/conformance/transport-client.test.ts` drives through the N-API addon under Bun. Playwright then adds the obligations that only exist in a browser.
+The wasm engine, proven in a real browser. `run-corpus.html` builds the `@kizunasync/web` driver and drives the golden client corpus and the query parity vectors through its `engineTransport`, the same seam `packages/core/src/conformance/transport-client.ts` drives through the N-API addon under Bun. Playwright then adds the obligations that only exist in a browser.
 
 | Spec | What it asserts |
 | --- | --- |

@@ -96,6 +96,8 @@ function assertClean(file: string, lines: Array<[number, string]>): void {
   }
 }
 
+const SCRIPTED_ENGINE = /\b(?:TypeScript|JavaScript|TS|JS) (?:sync )?(?:engine|kernel)/i
+
 function assertNoPublicationDisclaimer(file: string, lines: Array<[number, string]>, exemptions: Array<[RegExp, RegExp]> = []): void {
   const exemption = exemptions.find(([pattern]) => pattern.test(file))
 
@@ -137,5 +139,17 @@ describe('public copy rules', () => {
     for (const file of listed(SITE_SOURCE_GLOBS)) {
       assertNoPublicationDisclaimer(file, sourceCopy(readFileSync(join(REPO_ROOT, file), 'utf8')))
     }
+  })
+
+  test('no public page describes a TypeScript engine', () => {
+    const hits = listed(['*.md'])
+      .filter((file) => !EXEMPT_MARKDOWN.some((pattern) => pattern.test(file)))
+      .flatMap((file) =>
+        markdownProse(readFileSync(join(REPO_ROOT, file), 'utf8'))
+          .filter(([, text]) => SCRIPTED_ENGINE.test(text))
+          .map(([line]) => `${file}:${line}`),
+      )
+
+    assert.deepEqual(hits, [])
   })
 })

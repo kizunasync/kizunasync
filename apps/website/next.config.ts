@@ -10,14 +10,16 @@ loadEnvConfig(repoRoot)
 /** Latest commit date touching the public site's content, else the build day. */
 function computeSiteModified(): string {
   try {
-    const date = execFileSync(
+    const dates = execFileSync(
       'git',
-      ['log', '-1', '--format=%cs', '--', 'apps/website', 'docs', 'README.md'],
+      ['log', '--format=%cs', '--', 'apps/website', 'docs', 'README.md'],
       { cwd: repoRoot, encoding: 'utf8' },
-    ).trim()
+    ).trim().split('\n')
+    // The first commit listed is not always the newest: a commit can carry an earlier date than its parent.
+    const newest = dates.sort().at(-1)
 
-    if (date.length > 0) {
-      return date
+    if (newest) {
+      return newest
     }
   } catch {
     // git unavailable (e.g. an archive build outside a checkout); fall through.

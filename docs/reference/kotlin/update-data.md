@@ -91,7 +91,7 @@ kizunasync.apply(
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `columns` | `Map<String, Any?>` | Yes | Columns to assign to every matched row. Unlike `insert`, the builder requires this argument; pass `emptyMap()` for a transform-only update. |
+| `columns` | `Map<String, Any?>` | Yes | Columns to assign to every matched row. The builder requires this argument; pass `emptyMap()` for a transform-only update. |
 | `transforms` | `Map<String, Any?>?` | No | Field transforms, keyed by column, applied to each matched row on top of the assigned columns. See [Using transforms](./using-transforms.md#supported-transforms). Default: `null`. |
 | `precondition` | `Map<String, Any?>?` | No | Column values the server compares per row before it applies that row's mutation. Default: `null`. |
 

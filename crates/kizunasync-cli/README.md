@@ -58,7 +58,7 @@ The CLI never uses a publishable, secret, or service-role key as a database tran
 
 ## Sync contract flags
 
-`kizunasync sync --add` / `--remove` are repeatable and skip introspection, so they provision per-table defaults. Override with `--sync`, `--bucket-column`, `--soft-delete`, `--conflict`, `--min-schema-version`, `--tombstone-ttl-days`, plus `--conflict-journal` and `--register-clients` / `--no-register-clients`.
+`kizunasync sync --add` / `--remove` are repeatable and skip introspection, so they provision per-table defaults. Override with `--sync`, `--bucket-column`, `--soft-delete`, `--conflict`, `--min-schema-version`, `--tombstone-ttl-days`, plus `--conflict-journal` and `--register-clients` / `--no-register-clients`. The schedule flags `--reap-schedule`, `--compact-schedule`, and `--client-prune-schedule` set the pack's three jobs, and `--allow-no-rls` provisions a table whose row level security is disabled.
 
 `init` carries the same per-table flags. Its `--tombstone-ttl-days` is the project-wide default rather than a per-table override, the one flag whose meaning differs by command.
 
