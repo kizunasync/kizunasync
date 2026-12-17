@@ -19,7 +19,7 @@ The repository has six GitHub Actions workflows. Every pull request and every pu
 | `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `darwin-x64`, `ok` |
 | `release.yml` | `v*` tag push, manual dispatch with `tag` and `run_id` | `guard`, `ci`, `stage`, `swift`, `kotlin`, `npm`, `demo`, `website` |
 | `rerun.yml` | `workflow_run` of `ci` and `release` when the run completes | Re-runs failed jobs when every failed or cancelled job except `ok` lost its runner, up to the fourth attempt |
-| `proofs.yml` | Pull requests that change `crates/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits and SQLite file lengths |
+| `proofs.yml` | Pull requests that change `crates/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits, SQLite file lengths and read windows |
 | `deploy-demo.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | `deploy-demo`: builds `apps/demo` and uploads it to Vercel |
 | `deploy-website.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | `deploy-website`: builds `apps/website` with the Vercel CLI and uploads the prebuilt output to Vercel |
 

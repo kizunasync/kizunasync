@@ -305,7 +305,7 @@ impl SyncEngine {
                         reset.insert(row);
                     }
                     None if reset.contains(&row) => {
-                        self.store.overlay_entry(entry, &reset, &now)?;
+                        self.store.overlay_entry(entry, &now)?;
                     }
                     None => {}
                 }

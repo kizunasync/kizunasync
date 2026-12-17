@@ -29,6 +29,7 @@ use kizunasync_store::{
     AttachmentEntry, AttachmentGuard, AttachmentState, LocalMutation, StoreError,
 };
 use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -229,7 +230,7 @@ enum CollectionChange {
 /// network method of the same engine awaits the remote ([`SyncEngine::sync`]).
 pub async fn dispatch(engine: &SyncEngine, method: &str, params: &str) -> String {
     match clock::pin_for_dispatch(params, run(engine, method, params)).await {
-        Ok(value) => encode(&json!({ "ok": true, "value": value })),
+        Ok(value) => format!(r#"{{"ok":true,"value":{value}}}"#),
         Err(error) => failure_envelope(&describe(&error)),
     }
 }
@@ -254,6 +255,11 @@ fn encode(value: &Value) -> String {
         r#"{"ok":false,"error":{"kind":"internal","message":"engine response is not encodable"}}"#
             .to_string()
     })
+}
+
+/// Encode one answered value. A method with nothing to answer encodes `()`.
+fn encoded(value: &impl Serialize) -> Result<String, RpcError> {
+    serde_json::to_string(value).map_err(json_err)
 }
 
 fn failure_envelope(description: &Value) -> String {
@@ -390,16 +396,16 @@ fn parse<T: DeserializeOwned>(params: &str) -> Result<T, RpcError> {
     Ok(serde_json::from_str(params).map_err(EngineError::from)?)
 }
 
-async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, RpcError> {
+async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<String, RpcError> {
     match method {
-        "ping" => Ok(json!("pong")),
+        "ping" => encoded(&"pong"),
         "apply" => apply(engine, parse(params)?),
         "apply_where" => apply_where(engine, parse(params)?),
         "query" => query(engine, parse(params)?),
         "read" => read(engine, parse(params)?),
         "has_tombstone" => has_tombstone(engine, parse(params)?),
-        "outbox_depth" => Ok(json!(engine.get_outbox_depth().map_err(RpcError::from)?)),
-        "store_kind" => Ok(store_kind(engine)),
+        "outbox_depth" => encoded(&engine.get_outbox_depth()?),
+        "store_kind" => encoded(&store_kind(engine)),
         "checkpoint" => checkpoint(engine),
         "seed_checkpoint" => seed_checkpoint(engine, parse(params)?).await,
         "inspect" => inspect(engine),
@@ -407,9 +413,9 @@ async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, R
         "dismiss_rejection" => dismiss_rejection(engine, parse(params)?),
         "overwrites" => overwrites(engine, parse(params)?),
         "dismiss_overwrite" => dismiss_overwrite(engine, parse(params)?),
-        "reset" => serde_json::to_value(engine.reset().await?).map_err(json_err),
+        "reset" => encoded(&engine.reset().await?),
         "set_bucket" => set_bucket(engine, params),
-        "set_access_token" => Ok(set_access_token(engine, parse(params)?)),
+        "set_access_token" => encoded(&set_access_token(engine, parse(params)?)),
         "attachment_status" => attachment_status(engine, parse(params)?),
         "attachment_put" => attachment_put(engine, parse(params)?),
         "attachment_get" => attachment_get(engine, parse(params)?),
@@ -422,33 +428,31 @@ async fn run(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, R
         "attachment_retry" => attachment_retry(engine, parse(params)?),
         "attachment_cancel" => attachment_cancel(engine, parse(params)?),
         "attachment_remove" => attachment_remove(engine, parse(params)?),
-        "attachment_orphaned" => {
-            serde_json::to_value(engine.orphaned_attachments()?).map_err(json_err)
-        }
+        "attachment_orphaned" => encoded(&engine.orphaned_attachments()?),
         "attachment_recover" => {
             engine.recover_in_flight_attachments()?;
-            Ok(Value::Null)
+            encoded(&())
         }
         "attachment_count_at_path" => attachment_count_at_path(engine, parse(params)?),
         "sync" => {
-            engine.sync().await.map_err(RpcError::from)?;
-            Ok(Value::Null)
+            engine.sync().await?;
+            encoded(&())
         }
         "sync_push" => {
-            engine.sync_push().await.map_err(RpcError::from)?;
-            Ok(Value::Null)
+            engine.sync_push().await?;
+            encoded(&())
         }
         "sync_pull" => {
-            engine.sync_pull().await.map_err(RpcError::from)?;
-            Ok(Value::Null)
+            engine.sync_pull().await?;
+            encoded(&())
         }
         "pull_once" => {
-            engine.pull_once().await.map_err(RpcError::from)?;
-            Ok(Value::Null)
+            engine.pull_once().await?;
+            encoded(&())
         }
         "push_once" => {
-            engine.push_once().await.map_err(RpcError::from)?;
-            Ok(Value::Null)
+            engine.push_once().await?;
+            encoded(&())
         }
         other => Err(RpcError::UnknownMethod(other.to_string())),
     }
@@ -460,12 +464,12 @@ fn json_err(error: serde_json::Error) -> RpcError {
 
 // MARK: - Methods
 
-fn apply(engine: &SyncEngine, request: ApplyRequest) -> Result<Value, RpcError> {
+fn apply(engine: &SyncEngine, request: ApplyRequest) -> Result<String, RpcError> {
     engine.apply_at(request.mutation, request.now)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn apply_where(engine: &SyncEngine, request: ApplyWhereRequest) -> Result<Value, RpcError> {
+fn apply_where(engine: &SyncEngine, request: ApplyWhereRequest) -> Result<String, RpcError> {
     let applied = engine.apply_where(ApplyWhere {
         table: request.table,
         filters: request.filters,
@@ -479,24 +483,21 @@ fn apply_where(engine: &SyncEngine, request: ApplyWhereRequest) -> Result<Value,
         cardinality: request.cardinality,
     })?;
     match applied.rows {
-        Some(rows) => serde_json::to_value(rows),
-        None => serde_json::to_value(applied.keys),
+        Some(rows) => encoded(&rows),
+        None => encoded(&applied.keys),
     }
-    .map_err(json_err)
 }
 
-fn query(engine: &SyncEngine, request: QueryRequest) -> Result<Value, RpcError> {
-    let result = engine.query(&request.table, &request.plan)?;
-    serde_json::to_value(result).map_err(json_err)
+fn query(engine: &SyncEngine, request: QueryRequest) -> Result<String, RpcError> {
+    Ok(engine.query_json(&request.table, &request.plan)?)
 }
 
-fn read(engine: &SyncEngine, request: RowRequest) -> Result<Value, RpcError> {
-    let row = engine.read_row(&request.table, &request.pk)?;
-    serde_json::to_value(row).map_err(json_err)
+fn read(engine: &SyncEngine, request: RowRequest) -> Result<String, RpcError> {
+    encoded(&engine.read_row(&request.table, &request.pk)?)
 }
 
-fn has_tombstone(engine: &SyncEngine, request: RowRequest) -> Result<Value, RpcError> {
-    Ok(json!(engine.has_tombstone(&request.table, &request.pk)?))
+fn has_tombstone(engine: &SyncEngine, request: RowRequest) -> Result<String, RpcError> {
+    encoded(&engine.has_tombstone(&request.table, &request.pk)?)
 }
 
 fn store_kind(engine: &SyncEngine) -> Value {
@@ -508,22 +509,22 @@ fn store_kind(engine: &SyncEngine) -> Value {
     })
 }
 
-fn checkpoint(engine: &SyncEngine) -> Result<Value, RpcError> {
-    Ok(json!({
+fn checkpoint(engine: &SyncEngine) -> Result<String, RpcError> {
+    encoded(&json!({
         "cursor": engine.get_checkpoint()?,
         "soft_blocked": engine.is_soft_blocked()?,
         "soft_block_reason": engine.soft_block_reason()?,
     }))
 }
 
-async fn seed_checkpoint(engine: &SyncEngine, request: CursorRequest) -> Result<Value, RpcError> {
+async fn seed_checkpoint(engine: &SyncEngine, request: CursorRequest) -> Result<String, RpcError> {
     engine.seed_checkpoint(&request.cursor).await?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn inspect(engine: &SyncEngine) -> Result<Value, RpcError> {
-    Ok(json!({
-        "queued": serde_json::to_value(engine.list_outbox(OUTBOX_PAGE)?).map_err(json_err)?,
+fn inspect(engine: &SyncEngine) -> Result<String, RpcError> {
+    encoded(&json!({
+        "queued": engine.list_outbox(OUTBOX_PAGE)?,
         "depth": engine.get_outbox_depth()?,
         "last_mutation_id": engine.last_mutation_id()?,
         "cursor": engine.get_checkpoint()?,
@@ -531,38 +532,34 @@ fn inspect(engine: &SyncEngine) -> Result<Value, RpcError> {
     }))
 }
 
-fn rejections(engine: &SyncEngine, request: RejectionsRequest) -> Result<Value, RpcError> {
-    let records = engine.list_rejections(request.include_dismissed)?;
-    serde_json::to_value(records).map_err(json_err)
+fn rejections(engine: &SyncEngine, request: RejectionsRequest) -> Result<String, RpcError> {
+    encoded(&engine.list_rejections(request.include_dismissed)?)
 }
 
-fn dismiss_rejection(engine: &SyncEngine, request: MutationIdRequest) -> Result<Value, RpcError> {
-    Ok(json!(engine.dismiss_rejection(&request.mutation_id)?))
+fn dismiss_rejection(engine: &SyncEngine, request: MutationIdRequest) -> Result<String, RpcError> {
+    encoded(&engine.dismiss_rejection(&request.mutation_id)?)
 }
 
-fn overwrites(engine: &SyncEngine, request: OverwritesRequest) -> Result<Value, RpcError> {
-    let records = engine.list_overwrites(request.include_dismissed)?;
-    serde_json::to_value(records).map_err(json_err)
+fn overwrites(engine: &SyncEngine, request: OverwritesRequest) -> Result<String, RpcError> {
+    encoded(&engine.list_overwrites(request.include_dismissed)?)
 }
 
-fn dismiss_overwrite(engine: &SyncEngine, request: OverwriteIdRequest) -> Result<Value, RpcError> {
-    Ok(json!(engine.dismiss_overwrite(request.id)?))
+fn dismiss_overwrite(engine: &SyncEngine, request: OverwriteIdRequest) -> Result<String, RpcError> {
+    encoded(&engine.dismiss_overwrite(request.id)?)
 }
 
-fn set_bucket(engine: &SyncEngine, params: &str) -> Result<Value, RpcError> {
+fn set_bucket(engine: &SyncEngine, params: &str) -> Result<String, RpcError> {
     let request: BucketRequest = parse(params)?;
     engine.set_bucket_params(&request.params)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn set_access_token(engine: &SyncEngine, request: AccessTokenRequest) -> Value {
+fn set_access_token(engine: &SyncEngine, request: AccessTokenRequest) {
     engine.set_remote_access_token(request.token);
-    Value::Null
 }
 
-fn attachment_status(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    let status = engine.attachment_status(&request.reference)?;
-    serde_json::to_value(status).map_err(json_err)
+fn attachment_status(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
+    encoded(&engine.attachment_status(&request.reference)?)
 }
 
 // MARK: - The embedder-driven queue
@@ -571,7 +568,7 @@ fn attachment_status(engine: &SyncEngine, request: ReferenceRequest) -> Result<V
 // attachment queue moves the bytes (that is where `IFileStore` / `ITransfer`
 // were injected) and the Rust store stays the single writer of the rows.
 
-fn attachment_put(engine: &SyncEngine, request: AttachmentPutRequest) -> Result<Value, RpcError> {
+fn attachment_put(engine: &SyncEngine, request: AttachmentPutRequest) -> Result<String, RpcError> {
     engine.put_attachment(&AttachmentEntry {
         reference: request.reference,
         upload_id: request.upload_id,
@@ -598,51 +595,51 @@ fn attachment_put(engine: &SyncEngine, request: AttachmentPutRequest) -> Result<
         error_code: None,
         created_at: request.created_at,
     })?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn attachment_get(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    serde_json::to_value(engine.get_attachment(&request.reference)?).map_err(json_err)
+fn attachment_get(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
+    encoded(&engine.get_attachment(&request.reference)?)
 }
 
 fn attachment_pending(
     engine: &SyncEngine,
     request: AttachmentDirectionRequest,
-) -> Result<Value, RpcError> {
-    serde_json::to_value(engine.pending_attachments(&request.direction)?).map_err(json_err)
+) -> Result<String, RpcError> {
+    encoded(&engine.pending_attachments(&request.direction)?)
 }
 
 fn attachment_claim(
     engine: &SyncEngine,
     request: AttachmentClaimRequest,
-) -> Result<Value, RpcError> {
+) -> Result<String, RpcError> {
     let repair_upload_id = request
         .repair
         .as_ref()
         .map(|repair| repair.upload_id.as_str());
-    Ok(json!(engine.claim_attachment_for_embedder(
+    encoded(&engine.claim_attachment_for_embedder(
         &request.reference,
         request.state,
         repair_upload_id,
-    )?))
+    )?)
 }
 
 fn attachment_patch(
     engine: &SyncEngine,
     request: AttachmentPatchRequest,
-) -> Result<Value, RpcError> {
+) -> Result<String, RpcError> {
     engine.patch_attachment(&request.reference, &request.patch)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn attachment_orphan(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
+fn attachment_orphan(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
     engine.orphan_attachment(&request.reference)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
-fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
+fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
     engine.purge_attachment(&request.reference)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
 /// Older workers ignore unknown fields on unconditional mutations. A separate
@@ -650,7 +647,7 @@ fn attachment_purge(engine: &SyncEngine, request: ReferenceRequest) -> Result<Va
 fn attachment_collect(
     engine: &SyncEngine,
     request: AttachmentCollectRequest,
-) -> Result<Value, RpcError> {
+) -> Result<String, RpcError> {
     let expected = Some(&request.expected);
     match request.change {
         CollectionChange::Patch(columns) => engine.store.update_attachment_if(
@@ -664,7 +661,7 @@ fn attachment_collect(
             .purge_attachment_if(&request.reference, expected),
     }
     .map_err(EngineError::from)?;
-    Ok(Value::Null)
+    encoded(&())
 }
 
 // MARK: - The app's own attachment controls
@@ -674,26 +671,26 @@ fn attachment_collect(
 // running, and forget one outright. The queue's own rules (the budget, the
 // orphan sweep) never do any of the three on their own.
 
-fn attachment_retry(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    Ok(json!(engine.retry_attachment(&request.reference)?))
+fn attachment_retry(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
+    encoded(&engine.retry_attachment(&request.reference)?)
 }
 
-fn attachment_cancel(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    Ok(json!(engine.cancel_attachment(&request.reference)?))
+fn attachment_cancel(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
+    encoded(&engine.cancel_attachment(&request.reference)?)
 }
 
-fn attachment_remove(engine: &SyncEngine, request: ReferenceRequest) -> Result<Value, RpcError> {
-    serde_json::to_value(engine.remove_attachment(&request.reference)?).map_err(json_err)
+fn attachment_remove(engine: &SyncEngine, request: ReferenceRequest) -> Result<String, RpcError> {
+    encoded(&engine.remove_attachment(&request.reference)?)
 }
 
 fn attachment_count_at_path(
     engine: &SyncEngine,
     request: AttachmentCountRequest,
-) -> Result<Value, RpcError> {
-    Ok(json!(engine.count_live_attachments_at_local_path(
+) -> Result<String, RpcError> {
+    encoded(&engine.count_live_attachments_at_local_path(
         &request.local_path,
         request.excluding_reference.as_deref(),
-    )?))
+    )?)
 }
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,

@@ -15,7 +15,8 @@ use super::eval::overlap_operand;
 /// # Errors
 /// [`QueryError::Unsupported`] naming the construct: a `textSearch` type outside
 /// `plain`, `phrase` and `websearch`, an `is` operand that is not JSON null,
-/// `true` or `false`, or an `overlaps` operand that is not an array.
+/// `true` or `false`, an `overlaps` operand that is not an array, or a column
+/// name that is a JSON path.
 pub fn validate_filters(filters: &[Filter]) -> Result<(), QueryError> {
     for filter in filters {
         validate_filter(filter)?;
@@ -23,9 +24,20 @@ pub fn validate_filters(filters: &[Filter]) -> Result<(), QueryError> {
     Ok(())
 }
 
+/// A column name that contains `->` is a JSON path, which a local read cannot follow.
+fn refuse_json_path(column: &str, place: &str) -> Result<(), QueryError> {
+    if column.contains("->") {
+        return Err(QueryError::Unsupported(format!(
+            "\"{column}\": JSON paths are not supported in a local {place}; filter on a column of the table"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_filter(filter: &Filter) -> Result<(), QueryError> {
     match filter {
         Filter::TextSearch { column, r#type, .. } => {
+            refuse_json_path(column, "filter")?;
             let mode = r#type.as_str();
             if matches!(
                 mode,
@@ -37,7 +49,8 @@ fn validate_filter(filter: &Filter) -> Result<(), QueryError> {
                 "textSearch(\"{column}\", type: \"{mode}\"): type must be plain, phrase, or websearch"
             )))
         }
-        Filter::Is { value, .. } => {
+        Filter::Is { column, value } => {
+            refuse_json_path(column, "filter")?;
             if value.is_null() || value.is_boolean() {
                 return Ok(());
             }
@@ -45,24 +58,34 @@ fn validate_filter(filter: &Filter) -> Result<(), QueryError> {
                 "is(): operand must be null, true, or false".to_string(),
             ))
         }
-        Filter::Overlaps { column, value } => overlap_operand(column, value).map(|_| ()),
+        Filter::Overlaps { column, value } => {
+            refuse_json_path(column, "filter")?;
+            overlap_operand(column, value).map(|_| ())
+        }
         Filter::And { filters } | Filter::Or { filters } => validate_filters(filters),
         Filter::Not { filter } => validate_filter(filter),
-        Filter::Eq { .. }
-        | Filter::Neq { .. }
-        | Filter::Gt { .. }
-        | Filter::Gte { .. }
-        | Filter::Lt { .. }
-        | Filter::Lte { .. }
-        | Filter::Like { .. }
-        | Filter::Ilike { .. }
-        | Filter::RegexMatch { .. }
-        | Filter::RegexIMatch { .. }
-        | Filter::IsDistinct { .. }
-        | Filter::In { .. }
-        | Filter::Contains { .. }
-        | Filter::ContainedBy { .. }
-        | Filter::Search { .. } => Ok(()),
+        Filter::Search { columns, .. } => {
+            if let Some(columns) = columns {
+                for column in columns {
+                    refuse_json_path(column, "filter")?;
+                }
+            }
+            Ok(())
+        }
+        Filter::Eq { column, .. }
+        | Filter::Neq { column, .. }
+        | Filter::Gt { column, .. }
+        | Filter::Gte { column, .. }
+        | Filter::Lt { column, .. }
+        | Filter::Lte { column, .. }
+        | Filter::Like { column, .. }
+        | Filter::Ilike { column, .. }
+        | Filter::RegexMatch { column, .. }
+        | Filter::RegexIMatch { column, .. }
+        | Filter::IsDistinct { column, .. }
+        | Filter::In { column, .. }
+        | Filter::Contains { column, .. }
+        | Filter::ContainedBy { column, .. } => refuse_json_path(column, "filter"),
     }
 }
 
@@ -74,10 +97,14 @@ impl QueryPlan {
     ///
     /// # Errors
     /// [`QueryError::Unsupported`] naming the construct: a projection entry that
-    /// carries `(` or `:` (a relational embed or a rename), a limit or an offset
-    /// below zero, or whatever [`validate_filters`] refuses.
+    /// carries `(` or `:` (a relational embed or a rename), a column name that
+    /// is a JSON path, a limit or an offset below zero, or whatever
+    /// [`validate_filters`] refuses.
     pub fn validate(&self) -> Result<(), QueryError> {
         validate_filters(&self.filters)?;
+        for order in &self.orders {
+            refuse_json_path(&order.column, "sort")?;
+        }
         if let Some(limit) = self.limit
             && limit < 0
         {
@@ -105,6 +132,7 @@ impl QueryPlan {
                         "select(\"{entry}\"): renames are not supported locally"
                     )));
                 }
+                refuse_json_path(entry, "projection")?;
             }
         }
         Ok(())

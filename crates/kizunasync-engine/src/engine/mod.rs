@@ -10,10 +10,11 @@ use crate::error::EngineError;
 use crate::row_key::{DEFAULT_KEY_COLUMN, lowercase_uuid_key_operands, operand_pks};
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_query::{
-    Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, conjunct_keys,
+    Cells, Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, conjunct_keys,
 };
 use kizunasync_store::{CLIENT_ID_KEY, LocalRow, LocalStore, RejectionRecord, StoreError};
 use kizunasync_transfer::Transfer;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
@@ -194,6 +195,45 @@ pub struct SyncEngine {
     /// never take it. See [`SyncEngine::sync`].
     network: tokio::sync::Mutex<()>,
     buckets: Mutex<BucketRouting>,
+}
+
+/// The rows a read that may stop early walks before the engine decodes the
+/// whole table instead: enough for a screen of rows, too few to notice.
+const STREAMED_ROWS: usize = 1024;
+
+/// What a caller wants an answer turned into, over whichever rows hold it.
+///
+/// # Errors
+///
+/// [`EngineError::Json`] when a cell will not encode.
+trait Shape: Copy {
+    type Answer;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<Self::Answer, EngineError>;
+}
+
+/// The rows themselves.
+#[derive(Clone, Copy)]
+struct Owned;
+
+/// The JSON of the rows.
+#[derive(Clone, Copy)]
+struct Encoded;
+
+impl Shape for Owned {
+    type Answer = QueryResult;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<QueryResult, EngineError> {
+        Ok(answer.map(Cells::into_row))
+    }
+}
+
+impl Shape for Encoded {
+    type Answer = String;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<String, EngineError> {
+        Ok(serde_json::to_string(&answer)?)
+    }
 }
 
 impl SyncEngine {
@@ -406,22 +446,31 @@ impl SyncEngine {
     }
 
     /// The first `decisive` visible live rows of `table`, in pk order, that
-    /// `filters` select. The walk stops there, so no later row is read.
+    /// `filters` select. The walk stops there, so no later row is read. `None`
+    /// when it read `give_up_after` rows and found too few.
     fn first_matches(
         &self,
         table: &str,
         filters: &[Filter],
         decisive: usize,
         hidden_by: Option<&str>,
-    ) -> Result<Vec<Row>, EngineError> {
+        give_up_after: Option<usize>,
+    ) -> Result<Option<Vec<Row>>, EngineError> {
         let mut matches = Vec::new();
         if decisive == 0 {
-            return Ok(matches);
+            return Ok(Some(matches));
         }
+        let mut read = 0;
+        let mut gave_up = false;
 
         let predicate = Predicate::new(filters);
         let lone_key = self.lone_key_column(table);
         self.store.for_each_row(table, |stored| {
+            if give_up_after == Some(read) {
+                gave_up = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            read += 1;
             let (_, row) = into_target(stored, lone_key);
             if hidden_by.is_some_and(|column| Self::is_soft_deleted(&row, column))
                 || !predicate.matches(&row)?
@@ -436,7 +485,7 @@ impl SyncEngine {
                 ControlFlow::Continue(())
             })
         })?;
-        Ok(matches)
+        Ok((!gave_up).then_some(matches))
     }
 
     /// Live rows of one table as the query layer addresses them: the column of
@@ -479,14 +528,24 @@ impl SyncEngine {
     /// excluded before the plan is evaluated unless the plan asks for them, so a
     /// `limit` counts the rows the caller can see.
     ///
-    /// The store is read no further than the plan needs. An `eq` or `in` on the
-    /// column of a single-column key among the root filters, or inside a root
-    /// `and`, reads only the rows it names, unless an operand is a number the
-    /// evaluator could equal with more than one integer. Otherwise a plan with no `orders` and a `limit` or a one-row
-    /// cardinality stops at the matches that decide it, which for `single` and
-    /// `maybeSingle` is the second, counted past any `offset`. The answer is the
-    /// one the whole table gives, except that a cardinality refusal from a read
-    /// that stopped counts two rows.
+    /// The store is read no further than the plan needs:
+    ///
+    /// 1. A table held in memory answers from memory.
+    /// 2. A table not held answers a lookup by key from the file, without
+    ///    loading the table.
+    /// 3. A plan decided by its first matches reads up to 1,024 rows from the
+    ///    file, and loads the table only when those did not decide it.
+    /// 4. Everything else loads the table.
+    /// 5. A table too large for the budget answers from the file.
+    ///
+    /// An `eq` or `in` on the column of a single-column key among the root
+    /// filters, or inside a root `and`, is a lookup by key, unless an operand
+    /// is a number the evaluator could equal with more than one integer. A
+    /// plan with no `orders` and a `limit` or a one-row cardinality is decided
+    /// by its first matches, which for `single` and `maybeSingle` is the
+    /// second, counted past any `offset`. The answer is the one the whole
+    /// table gives, except that a cardinality refusal from a read that stopped
+    /// counts two rows.
     ///
     /// A uuid-shaped operand of an `eq`, `neq` or `in` on a key column is
     /// lowercased first, since the engine stores uuid keys in that form.
@@ -497,33 +556,147 @@ impl SyncEngine {
     /// [`EngineError::Query`] for a plan the local subset refuses or a row count
     /// that contradicts the cardinality.
     pub fn query(&self, table: &str, plan: &QueryPlan) -> Result<QueryResult, EngineError> {
+        self.answer(table, plan, Owned)
+    }
+
+    /// The answer of [`Self::query`] as the JSON it crosses a bridge in,
+    /// written without building the rows it carries.
+    ///
+    /// # Errors
+    /// The faults of [`Self::query`], and [`EngineError::Json`] when a cell
+    /// will not encode.
+    pub fn query_json(&self, table: &str, plan: &QueryPlan) -> Result<String, EngineError> {
+        self.answer(table, plan, Encoded)
+    }
+
+    fn answer<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        shape: S,
+    ) -> Result<S::Answer, EngineError> {
+        let plan = self.prepared_plan(table, plan)?;
+        let hidden_by = self.hidden_by(table, plan.include_deleted);
+        let pks = self.key_lookup(table, &plan.filters);
+        let decisive = plan.decisive_matches().filter(|_| pks.is_none());
+
+        if self.store.holds_image(table)
+            && let Some(answer) =
+                self.answer_from_memory(table, &plan, hidden_by, pks.as_deref(), shape)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.answer_from_file(table, &plan, hidden_by, pks.as_deref(), decisive, shape)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.answer_from_memory(table, &plan, hidden_by, pks.as_deref(), shape)?
+        {
+            return Ok(answer);
+        }
+        self.answer_from_whole_file(table, &plan, hidden_by, decisive, shape)
+    }
+
+    /// Refuse an unknown table or a plan outside the local subset, then
+    /// lowercase uuid-shaped key operands.
+    fn prepared_plan(&self, table: &str, plan: &QueryPlan) -> Result<QueryPlan, EngineError> {
         if !self.config.tables.contains_key(table) {
             return Err(EngineError::UnknownTable(table.to_string()));
         }
-        // Refused before any row is read, so a plan outside the local subset never half-streams.
         plan.validate()?;
-        let plan = &QueryPlan {
+        Ok(QueryPlan {
             filters: lowercase_uuid_key_operands(self.table_key(table), &plan.filters),
             ..plan.clone()
-        };
+        })
+    }
 
-        let hidden_by = self.hidden_by(table, plan.include_deleted);
-        let rows = if let Some(decisive) = plan.decisive_matches()
-            && self.key_lookup(table, &plan.filters).is_none()
-        {
-            self.first_matches(table, &plan.filters, decisive, hidden_by)?
-        } else {
-            let mut rows: Vec<Row> = self
-                .read_targets(table, &plan.filters)?
-                .into_iter()
-                .map(|(_, row)| row)
-                .collect();
-            if let Some(column) = hidden_by {
-                rows.retain(|row| !Self::is_soft_deleted(row, column));
-            }
-            rows
+    /// Answer from the decoded table, loading it on the first read. `None` when
+    /// the table is too large for the budget.
+    fn answer_from_memory<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        pks: Option<&[String]>,
+        shape: S,
+    ) -> Result<Option<S::Answer>, EngineError> {
+        let lone_key = self.lone_key_column(table);
+        let held = self.store.with_image(table, lone_key, |image| {
+            shape.of(image.query(plan, hidden_by, pks)?)
+        })?;
+        held.transpose()
+    }
+
+    /// A lookup by key, or a plan decided by its first matches, answered from
+    /// the file without loading the table. `None` when the file path did not
+    /// decide the answer.
+    fn answer_from_file<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        pks: Option<&[String]>,
+        decisive: Option<usize>,
+        shape: S,
+    ) -> Result<Option<S::Answer>, EngineError> {
+        if pks.is_some() {
+            return Ok(Some(shape.of(apply_query(
+                self.visible_rows(table, plan, hidden_by)?,
+                plan,
+            )?)?));
+        }
+        let Some(decisive) = decisive else {
+            return Ok(None);
         };
-        Ok(apply_query(rows, plan)?)
+        let Some(rows) = self.first_matches(
+            table,
+            &plan.filters,
+            decisive,
+            hidden_by,
+            Some(STREAMED_ROWS),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(shape.of(apply_query(rows, plan)?)?))
+    }
+
+    /// The file path a table too large for the budget takes, as every read did.
+    fn answer_from_whole_file<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        decisive: Option<usize>,
+        shape: S,
+    ) -> Result<S::Answer, EngineError> {
+        let rows = match decisive {
+            Some(decisive) => self
+                .first_matches(table, &plan.filters, decisive, hidden_by, None)?
+                .unwrap_or_default(),
+            None => self.visible_rows(table, plan, hidden_by)?,
+        };
+        shape.of(apply_query(rows, plan)?)
+    }
+
+    /// The rows of [`Self::read_targets`] a read of `table` can see.
+    fn visible_rows(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+    ) -> Result<Vec<Row>, EngineError> {
+        let mut rows: Vec<Row> = self
+            .read_targets(table, &plan.filters)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        if let Some(column) = hidden_by {
+            rows.retain(|row| !Self::is_soft_deleted(row, column));
+        }
+        Ok(rows)
     }
 
     /// The durable pull cursor this device resumes from.

@@ -87,7 +87,7 @@ let todo = try await kizunasync.from("todos").select("id, title").eq("id", todoI
 | `op` | `KizunaSyncOp` | Yes | Set to [`.insert`](https://supabase.com/docs/reference/swift/insert#examples), whose column payload is the one Supabase documents. |
 | `columns` | `[String: Any]` | No | Column values for the row, encoded to JSON. Default: empty. |
 | `mutationId` | `String?` | No | Client-side id of this mutation, echoed in the server verdict and in the journal. Default: `nil`, which makes the engine generate a UUID. |
-| `transforms` | `[String: Any]?` | No | Field transforms, keyed by column. The local insert path writes `columns` only, so a transform changes nothing locally on an insert. See [Using transforms](./using-transforms.md). Default: `nil`. |
+| `transforms` | `[String: Any]?` | No | Field transforms, keyed by column. A transform rides only an update: on an insert or a delete it throws `LOCAL_CONSTRAINT`. See [Using transforms](./using-transforms.md). Default: `nil`. |
 | `precondition` | `[String: Any]?` | No | Column values the server compares against the row it can see before it applies the mutation. A mismatch is rejected with reason `PRECONDITION` instead of applied. Default: `nil`. |
 
 ## Returns

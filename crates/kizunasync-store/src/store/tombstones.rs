@@ -21,15 +21,7 @@ impl LocalStore {
         columns: &ColumnValues,
         seq: &str,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO _kizunasync_rows(table_name, pk, row_json, deleted, updated_seq)
-             VALUES (?1, ?2, ?3, 0, ?4)
-             ON CONFLICT(table_name, pk) DO UPDATE SET
-               row_json = excluded.row_json,
-               deleted = 0,
-               updated_seq = excluded.updated_seq",
-            params![table, pk, serde_json::to_string(columns)?, seq],
-        )?;
+        self.write_row(table, pk, columns, seq)?;
         self.conn.execute(
             "DELETE FROM _kizunasync_tombstones WHERE table_name = ?1 AND pk = ?2",
             params![table, pk],
@@ -50,17 +42,8 @@ impl LocalStore {
         seq: &str,
         now: &str,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2",
-            params![table, pk],
-        )?;
-        self.conn.execute(
-            "INSERT INTO _kizunasync_tombstones(table_name, pk, seq, deleted_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(table_name, pk) DO UPDATE SET seq = excluded.seq, deleted_at = excluded.deleted_at",
-            params![table, pk, seq, now],
-        )?;
-        Ok(())
+        self.remove_row(table, pk)?;
+        self.write_shadow(table, pk, seq, Some(now))
     }
 
     /// Hard-remove the committed row WITHOUT a no-resurrection shadow: the row is
@@ -73,11 +56,7 @@ impl LocalStore {
     ///
     /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_row(&self, table: &str, pk: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2",
-            params![table, pk],
-        )?;
-        Ok(())
+        self.remove_row(table, pk)
     }
 
     /// Compensating revert of a client-local write: `None` deletes the row and
@@ -100,18 +79,8 @@ impl LocalStore {
                 // local write, so the delete carries the no-resurrection shadow.
                 // seq '0' with no `deleted_at`: a compensating revert is
                 // client-local, never server-sequenced.
-                self.conn.execute(
-                    "DELETE FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2",
-                    params![table, pk],
-                )?;
-                self.conn.execute(
-                    "INSERT INTO _kizunasync_tombstones(table_name, pk, seq, deleted_at)
-                     VALUES (?1, ?2, '0', NULL)
-                     ON CONFLICT(table_name, pk) DO UPDATE SET
-                       seq = excluded.seq,
-                       deleted_at = excluded.deleted_at",
-                    params![table, pk],
-                )?;
+                self.remove_row(table, pk)?;
+                self.write_shadow(table, pk, "0", None)?;
             }
             Some(cols) => {
                 self.put_server_row(table, pk, cols, "0")?;
@@ -181,7 +150,7 @@ impl LocalStore {
             rows.collect::<Result<Vec<String>, kizunasync_db::Error>>()?
         };
 
-        let tx = TransactionScope::begin(&self.conn)?;
+        let tx = TransactionScope::begin(&self.conn, &self.memory)?;
         let origin_hlc = self.meta_get(ORIGIN_HLC_KEY)?;
         self.conn.execute_batch(
             "DELETE FROM _kizunasync_rows;
@@ -195,6 +164,7 @@ impl LocalStore {
              DELETE FROM _kizunasync_pushed;
              DELETE FROM _kizunasync_meta;",
         )?;
+        self.memory.clear();
         self.set_cursor(BOOTSTRAP_CURSOR)?;
         if !origin_hlc.is_empty() {
             self.meta_set(ORIGIN_HLC_KEY, &origin_hlc)?;

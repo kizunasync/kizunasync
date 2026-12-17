@@ -21,7 +21,10 @@
 
 mod access;
 mod ast;
+mod cells;
 mod eval;
+mod image;
+mod order;
 mod validate;
 
 #[cfg(test)]
@@ -30,7 +33,9 @@ mod tests;
 
 pub use access::conjunct_keys;
 pub use ast::{Filter, OrderBy, QueryError, QueryPlan, Row};
+pub use cells::{AnswerRow, Cells};
 #[cfg(test)]
 pub(crate) use eval::value_as_search_text;
 pub use eval::{Predicate, QueryResult, apply_query, matches_filter, matches_filters};
+pub use image::{ImageRow, TableImage};
 pub use validate::validate_filters;

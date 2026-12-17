@@ -10,9 +10,10 @@ use kizunasync_engine::ScriptedRemote;
 use kizunasync_engine::bridge::{database_path, first_str, open_store_at, parse_config};
 use kizunasync_engine::{EngineDeps, EngineError, ProtocolRemote, SyncEngine};
 use kizunasync_protocol::Op;
-use kizunasync_query::{QueryPlan, QueryResult};
+use kizunasync_query::QueryPlan;
 use kizunasync_store::{LocalMutation, LocalStore};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// Error code for a mutation op outside the closed protocol set. Shared by the
@@ -285,21 +286,20 @@ pub(crate) fn apply_on(
 pub(crate) fn query_on(
     engine: &SyncEngine,
     req_json: &str,
-) -> Result<Value, kizunasync_engine::EngineError> {
-    let v: Value = serde_json::from_str(req_json)?;
-    let table = v
-        .get("table")
-        .and_then(|t| t.as_str())
+) -> Result<String, kizunasync_engine::EngineError> {
+    let request: QueryRequest = serde_json::from_str(req_json)?;
+    let table = request
+        .table
         .ok_or_else(|| kizunasync_engine::EngineError::LocalConstraint("table required".into()))?;
-    let plan: QueryPlan =
-        serde_json::from_value(v.get("plan").cloned().unwrap_or_else(|| json!({})))?;
+    engine.query_json(&table, &request.plan)
+}
 
-    Ok(match engine.query(table, &plan)? {
-        QueryResult::Many(rows) => json!(rows),
-        QueryResult::One(row) => json!(row),
-        QueryResult::Maybe(row) => json!(row),
-        counted @ QueryResult::Counted { .. } => json!(counted),
-    })
+/// The table and the plan one native query names.
+#[derive(Deserialize)]
+struct QueryRequest {
+    table: Option<String>,
+    #[serde(default)]
+    plan: QueryPlan,
 }
 
 /// The current-thread runtime an engine thread drives its calls on.

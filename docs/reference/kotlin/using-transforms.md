@@ -16,7 +16,7 @@ A transform describes a change to one column rather than the value that column e
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `increment` | `mapOf("op" to "increment", "by" to Int or String)` | `by` is required | Adds `by` to the current value, treating a missing or null column as `0`. `by` is a signed integer, either a number or a decimal string; the stored result switches to a string past the 32-bit range. |
+| `increment` | `mapOf("op" to "increment", "by" to Int or String)` | `by` is required | Adds `by` to the current value, treating a missing or null column as `0`. `by` is a signed integer, either a number or a decimal string; the stored result is a number up to 64 bits and a decimal string past them. |
 | `arrayUnion` | `mapOf("op" to "arrayUnion", "values" to List<Any>)` | `values` is required | Appends each member of `values` that the array does not already hold, comparing members by their JSON form. A column that is missing or not an array starts from an empty array. |
 | `arrayRemove` | `mapOf("op" to "arrayRemove", "values" to List<Any>)` | `values` is required | Drops every member equal to one of `values`, comparing members by their JSON form. A column that is missing or not an array yields an empty array. |
 
@@ -54,11 +54,11 @@ kizunasync.apply(
 
 ## Errors
 
-A malformed transform throws `LOCAL_CONSTRAINT` before anything is written: an entry that is not an object, a missing `op`, an `op` outside the three names above, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a `values` array. A `by` of null counts as zero, and a column whose current value is not an integer is left as it is rather than raising.
+A malformed transform throws `LOCAL_CONSTRAINT` before anything is written: an entry that is not an object, a missing `op`, an `op` outside the three names above, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a non-empty `values` array of strings, integers or booleans. A column whose current value is not an integer is left as it is rather than raising.
 
 ## Notes
 
-The local row changes at once and the transform is replayed against the server row when the push lands, so the value a peer reads after sync is the merged one rather than the local guess. [Collaborative fields](../../sync/collaborative-fields.md#2-count-with-increment) shows the pattern in an app, including the case a transform cannot fix. The insert path writes plain columns only, so a transform on an insert changes nothing locally.
+The local row changes at once and the transform is replayed against the server row when the push lands, so the value a peer reads after sync is the merged one rather than the local guess. [Collaborative fields](../../sync/collaborative-fields.md#2-count-with-increment) shows the pattern in an app, including the case a transform cannot fix. A transform rides only an update: on an insert or a delete it throws `LOCAL_CONSTRAINT`.
 
 ## Related reference
 

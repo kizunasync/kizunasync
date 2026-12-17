@@ -87,7 +87,7 @@ val todo = kizunasync.from("todos").select("id, title").eq("id", todoId).single(
 | `op` | `KizunaSyncOp` | Yes | Set to `KizunaSyncOp.Insert`, whose column payload is the one Supabase documents for [`insert()`](https://supabase.com/docs/reference/kotlin/insert#parameters). |
 | `columns` | `Map<String, Any?>` | No | Column values for the row, encoded to a `JSONObject`. Default: empty. |
 | `mutationId` | `String?` | No | Client-side id of this mutation, echoed in the server verdict and in the journal. Default: `null`, which makes the engine generate a UUID. |
-| `transforms` | `Map<String, Any?>?` | No | Field transforms, keyed by column. The local insert path writes `columns` only, so a transform changes nothing locally on an insert. See [Using transforms](./using-transforms.md). Default: `null`. |
+| `transforms` | `Map<String, Any?>?` | No | Field transforms, keyed by column. A transform rides only an update: on an insert or a delete it throws `LOCAL_CONSTRAINT`. See [Using transforms](./using-transforms.md). Default: `null`. |
 | `precondition` | `Map<String, Any?>?` | No | Column values the server compares against the row it can see before it applies the mutation. A mismatch is rejected with reason `PRECONDITION` instead of applied. Default: `null`. |
 
 ## Returns

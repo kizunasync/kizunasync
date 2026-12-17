@@ -1332,3 +1332,192 @@ fn the_count_key_is_optional_and_a_counted_plan_reads_every_match() {
     };
     assert_eq!(uncounted.decisive_matches(), Some(2));
 }
+
+// MARK: - Postgres answers
+
+/// `%` and `.` match a line break, as they do in Postgres.
+#[test]
+fn like_and_regex_match_across_a_line_break() {
+    let row = titled("buy\nmilk");
+    assert!(matches_filter(&row, &like("title", "%milk%")).unwrap());
+    let dotted = titled("a\nb");
+    assert!(
+        matches_filter(
+            &dotted,
+            &Filter::RegexMatch {
+                column: "title".into(),
+                pattern: "a.b".into()
+            }
+        )
+        .unwrap()
+    );
+}
+
+/// Containment compares numbers by the value they name at any depth.
+#[test]
+fn contains_treats_one_and_one_point_zero_as_the_same_number() {
+    let row = row(&json!({"id": "c1", "tags": [1.0]}));
+    assert!(
+        matches_filter(
+            &row,
+            &Filter::Contains {
+                column: "tags".into(),
+                value: json!([1])
+            }
+        )
+        .unwrap()
+    );
+}
+
+/// Two integers past 2^53 stay distinct in `eq` and `in`. JavaScript cannot
+/// hold these integers exactly, so this case lives here rather than in the
+/// shared vectors.
+#[test]
+fn integers_past_double_precision_keep_their_identity() {
+    let left = 9_007_199_254_740_992_i64;
+    let right = 9_007_199_254_740_993_i64;
+    let rows = vec![
+        row(&json!({"id": "a", "n": left})),
+        row(&json!({"id": "b", "n": right})),
+    ];
+    let eq_plan = QueryPlan {
+        filters: vec![Filter::Eq {
+            column: "n".into(),
+            value: json!(right),
+        }],
+        ..QueryPlan::default()
+    };
+    assert_eq!(ids(&apply_query(rows.clone(), &eq_plan).unwrap()), ["b"]);
+    let in_plan = QueryPlan {
+        filters: vec![Filter::In {
+            column: "n".into(),
+            values: vec![json!(right)],
+        }],
+        ..QueryPlan::default()
+    };
+    assert_eq!(ids(&apply_query(rows.clone(), &in_plan).unwrap()), ["b"]);
+    let gt_plan = QueryPlan {
+        filters: vec![Filter::Gt {
+            column: "n".into(),
+            value: json!(left),
+        }],
+        ..QueryPlan::default()
+    };
+    assert_eq!(ids(&apply_query(rows, &gt_plan).unwrap()), ["b"]);
+}
+
+/// A column name that is a JSON path is refused before a row is read.
+#[test]
+fn a_json_path_column_is_refused() {
+    let filters = [Filter::Is {
+        column: "meta->>color".into(),
+        value: Value::Null,
+    }];
+    let err = validate_filters(&filters).unwrap_err();
+    assert!(
+        matches!(err, QueryError::Unsupported(ref message) if message.contains("JSON paths")),
+        "{err}"
+    );
+    let plan = QueryPlan {
+        filters: filters.to_vec(),
+        ..QueryPlan::default()
+    };
+    assert!(matches!(
+        apply_query(vec![row(&json!({"id": "p1"}))], &plan),
+        Err(QueryError::Unsupported(_))
+    ));
+}
+
+/// A refused put leaves the image as it was.
+#[test]
+fn a_refused_put_leaves_the_image_unchanged() {
+    let mut image = crate::TableImage::new(Some("id"));
+    image.put("p1", r#"{"id":"p1","title":"Alpha"}"#).unwrap();
+    let before = image.bytes();
+    assert!(image.put("p2", r#"{"ghost":1"#).is_err());
+    assert_eq!(image.bytes(), before);
+    image.put("p2", r#"{"id":"p2","title":"Beta"}"#).unwrap();
+    let selected = image.select(&[], None, None).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[0].1.get("title").and_then(Value::as_str),
+        Some("Alpha")
+    );
+}
+
+/// A column that mixes types sorts text, then numbers, then booleans, then
+/// arrays, then objects.
+#[test]
+fn a_column_that_mixes_every_type_sorts_as_jsonb() {
+    let rows = vec![
+        row(&json!({"id": "x1", "v": "a"})),
+        row(&json!({"id": "x2", "v": 1})),
+        row(&json!({"id": "x3", "v": false})),
+        row(&json!({"id": "x4", "v": true})),
+        row(&json!({"id": "x5", "v": []})),
+        row(&json!({"id": "x6", "v": {}})),
+    ];
+    let plan = QueryPlan {
+        orders: vec![OrderBy {
+            column: "v".into(),
+            ascending: true,
+            nulls_first: None,
+        }],
+        ..QueryPlan::default()
+    };
+    assert_eq!(
+        ids(&apply_query(rows, &plan).unwrap()),
+        ["x1", "x2", "x3", "x4", "x5", "x6"]
+    );
+}
+
+/// An uncompilable pattern is refused on every read of a decoded table.
+#[test]
+fn an_uncompilable_pattern_is_refused_on_every_read() {
+    let mut image = crate::TableImage::new(Some("id"));
+    for i in 0..100 {
+        image
+            .put(
+                &format!("r{i}"),
+                &format!(r#"{{"id":"r{i}","a":{i},"b":"t"}}"#),
+            )
+            .unwrap();
+    }
+    let plan = QueryPlan {
+        filters: vec![
+            Filter::RegexMatch {
+                column: "b".into(),
+                pattern: "(".into(),
+            },
+            Filter::Eq {
+                column: "a".into(),
+                value: json!(500),
+            },
+        ],
+        ..QueryPlan::default()
+    };
+    for _ in 0..3 {
+        assert!(
+            matches!(
+                image.query(&plan, None, None),
+                Err(QueryError::Unsupported(_))
+            ),
+            "every read refuses the pattern"
+        );
+    }
+}
+
+/// `into_row` gives back the stored row, plus the key column when it lacked it.
+#[test]
+fn into_row_restores_a_missing_key_column() {
+    let mut image = crate::TableImage::new(Some("id"));
+    image.put("p1", r#"{"title":"Alpha"}"#).unwrap();
+    let selected = image.select(&[], None, None).unwrap();
+    assert_eq!(selected[0].0, "p1");
+    assert_eq!(selected[0].1.get("id").and_then(Value::as_str), Some("p1"));
+    assert_eq!(
+        selected[0].1.get("title").and_then(Value::as_str),
+        Some("Alpha")
+    );
+    assert!(selected[0].1.get("ghost").is_none());
+}

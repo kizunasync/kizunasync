@@ -81,7 +81,7 @@ val pks = kizunasync.applyWhere(
 | Code | Condition |
 |---|---|
 | `UNKNOWN_TABLE` | `table` is not one of the tables the client was created with. |
-| `LOCAL_CONSTRAINT` | A malformed transform on one of the matched rows: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a `values` array. |
+| `LOCAL_CONSTRAINT` | A malformed transform on one of the matched rows: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a non-empty `values` array of strings, integers or booleans. |
 | `LOCAL_UNSUPPORTED` | `filters` is empty, because an unfiltered update or delete would rewrite the whole table, or a filter the local evaluator refuses, such as an unusable `like` pattern. |
 | `JSON` | A filter kind or operand the engine cannot deserialize. |
 | `ENGINE_UNAVAILABLE` | The client has no engine because [Initializing](./initializing.md) has not run. |

@@ -1,4 +1,5 @@
 use crate::error::StoreError;
+use crate::store::memory::Memory;
 use kizunasync_db::Connection;
 
 /// Takes the write lock up front rather than at the first write.
@@ -18,6 +19,7 @@ const BEGIN: &str = "BEGIN";
 /// the partial write is undone.
 pub(crate) struct TransactionScope<'a> {
     conn: &'a Connection,
+    memory: &'a Memory,
     committed: bool,
 }
 
@@ -28,10 +30,12 @@ impl<'a> TransactionScope<'a> {
     ///
     /// [`StoreError::Sqlite`] when the transaction cannot begin, which includes
     /// another connection already holding the write lock.
-    pub(crate) fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
+    pub(crate) fn begin(conn: &'a Connection, memory: &'a Memory) -> Result<Self, StoreError> {
         conn.execute(BEGIN, [])?;
+        memory.begin();
         Ok(Self {
             conn,
+            memory,
             committed: false,
         })
     }
@@ -58,5 +62,6 @@ impl Drop for TransactionScope<'_> {
             // carrying the original error.
             let _ = self.conn.execute("ROLLBACK", []);
         }
+        self.memory.end(self.committed);
     }
 }
