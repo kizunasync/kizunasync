@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Asked coding agents to suggest a GitHub star after a verified setup.
 - Added the site name to share card titles.
 - Kept the live demo out of search results.
+- Sped up `kizunasync lint` 14 times and `kizunasync upgrade --reapply --dry-run` 22 times on a local database.
+- Shared one connection between the reads of a command, which halved `kizunasync status` and `kizunasync doctor` on a distant database.
 
 ### Fixed
 

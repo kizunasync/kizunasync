@@ -18,9 +18,42 @@ proptest! {
         let table = format!("tbl{suffix}");
         let archive = format!("{table}_archive");
         let quoted = format!("q{meta}{suffix}");
-        let tables = [table.clone(), table.clone(), archive.clone(), quoted.clone()];
+        let tables = [
+            table.clone(),
+            table.clone(),
+            archive.clone(),
+            quoted.clone(),
+            "a-a".to_owned(),
+            "x-y".to_owned(),
+            "-t".to_owned(),
+            "prova_è".to_owned(),
+            "İstanbul".to_owned(),
+            "drop".to_owned(),
+            "TODOS".to_owned(),
+            "TOD".to_owned(),
+        ];
         let gap = ";".repeat(semis);
-        let sql = format!("ALTER TABLE PUBLIC.{} ADD COLUMN a int{gap}alter table {archive} drop a{gap}alter table \"{quoted}\" add b int;", table.to_uppercase());
+        let sql = format!(
+            "ALTER TABLE PUBLIC.{} ADD COLUMN a int{gap}\
+             alter table {archive} drop a{gap}\
+             alter table \"{quoted}\" add b int{gap}\
+             alter table a-a drop column n{gap}\
+             alter table x-y add column z text{gap}\
+             alter table -t drop column n{gap}\
+             alter table prova_è drop column n{gap}\
+             alter table İstanbul rename to other{gap}\
+             drop table drop{gap}\
+             alter table TODOS add column a text{gap}\
+             alter table TOD add column b text{gap}\
+             alter table {table}inside drop column n{gap}\
+             alter table \"a-a\" drop column n{gap}\
+             drop table {table}, TODOS{gap}\
+             select * from {table}{gap}\
+             -- drop table {table}\n\
+             select 'drop table {table}'{gap}\
+             alter table {table} add column note text;",
+            table.to_uppercase()
+        );
         let mut linear = Vec::new();
         for statement in lint::normalize_sql(&sql).split(';').map(str::trim).filter(|s| !s.is_empty()) {
             for name in &tables {
@@ -31,7 +64,38 @@ proptest! {
         }
         let reused = lint::classify_sql(&sql, &tables)?;
         prop_assert_eq!(&reused, &linear);
-        prop_assert_eq!(reused.iter().map(|hit| &hit.table).collect::<Vec<_>>(), vec![&table, &table, &archive, &quoted]);
+        prop_assert_eq!(
+            reused.iter().map(|hit| hit.table.as_str()).collect::<Vec<_>>(),
+            vec![
+                table.as_str(),
+                table.as_str(),
+                archive.as_str(),
+                "drop",
+                quoted.as_str(),
+                "a-a",
+                "drop",
+                "x-y",
+                "drop",
+                "prova_è",
+                "drop",
+                "İstanbul",
+                "drop",
+                "TODOS",
+                "TOD",
+                "drop",
+                "a-a",
+                "drop",
+                table.as_str(),
+                table.as_str(),
+                "drop",
+                "TODOS",
+                table.as_str(),
+                table.as_str(),
+                "drop",
+                table.as_str(),
+                table.as_str(),
+            ]
+        );
     }
 
     #[test]
