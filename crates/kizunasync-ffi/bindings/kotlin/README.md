@@ -42,7 +42,7 @@ Pass `needsResetSource` reading `client.checkpoint().softBlocked` so the schedul
 
 ## Tests
 
-Checked-in wrapper: Gradle 8.7. Kotlin 1.9.25, JVM 17, JNA 5.19.1 when generated bindings are present.
+Checked-in wrapper: Gradle 9.9.4. Kotlin 2.5.0, JVM 17, JNA 5.19.1 when generated bindings are present.
 
 ```bash
 cargo build -p kizunasync-ffi --features http
@@ -72,7 +72,7 @@ With the Android SDK present, `./gradlew :android:testDebugUnitTest` runs connec
 
 ## Android artifacts
 
-`bun run cargo:aar` requires the Android NDK and `cargo-ndk`. It builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 with `http` into `engine/src/main/jniLibs`, then assembles two AARs with compileSdk 35. `engine/build/outputs/aar/engine-release.aar` holds the three libraries and no classes (minSdk 21, the API level `cargo-ndk` links against). `android/build/outputs/aar/android-release.aar` holds the app client and no native code (minSdk 26). JNI libraries and AAR outputs are gitignored.
+`bun run cargo:aar` requires the Android NDK and `cargo-ndk`. It builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 with `http` into `engine/src/main/jniLibs`, then assembles two AARs with compileSdk 37. `engine/build/outputs/aar/engine-release.aar` holds the three libraries and no classes (minSdk 21, the API level `cargo-ndk` links against). `android/build/outputs/aar/android-release.aar` holds the app client and no native code (minSdk 26). JNI libraries and AAR outputs are gitignored.
 
 A remote works only when the loaded library was built with `http`, as the test build above is. A library built without it refuses any remote and syncs only against the offline `ScriptedRemote`.
 

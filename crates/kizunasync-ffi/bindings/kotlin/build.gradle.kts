@@ -1,9 +1,9 @@
 import com.vanniktech.maven.publish.MavenPublishBaseExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
     kotlin("jvm")
     id("com.android.library") apply false
-    kotlin("android") apply false
     id("com.vanniktech.maven.publish") apply false
 }
 
@@ -11,7 +11,7 @@ plugins {
 val workspaceCargoToml = file("../../../../Cargo.toml")
 
 fun resolveKizunaSyncVersion(): String {
-    (findProperty("kizunasyncVersion") as String?)?.let { return it }
+    providers.gradleProperty("kizunasyncVersion").orNull?.let { return it }
     if (workspaceCargoToml.isFile) {
         val afterHeader = workspaceCargoToml.readText().substringAfter("[workspace.package]", "")
         Regex("""version\s*=\s*"([^"]+)"""").find(afterHeader)?.let { return it.groupValues[1] }
@@ -67,23 +67,29 @@ val generatedKt = file("Generated/uniffi/kizunasync_ffi/kizunasync_ffi.kt")
 val hasGenerated = generatedKt.isFile
 
 dependencies {
-    implementation(kotlin("stdlib"))
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.21")
     implementation("org.json:json:20260814")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     if (hasGenerated) {
         // UniFFI Kotlin bindings load libkizunasync_ffi via JNA.
         implementation("net.java.dev.jna:jna:5.19.1")
     }
     testImplementation(kotlin("test"))
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:1.9.25")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
-    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.10.2")
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.5.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
 }
 
 kotlin {
     jvmToolchain(17)
+    compilerOptions {
+        // Kotlin 2.2 is the oldest consumer compiler guaranteed to read this AAR, and the one React Native 0.88 ships.
+        languageVersion.set(KotlinVersion.KOTLIN_2_2)
+        apiVersion.set(KotlinVersion.KOTLIN_2_2)
+    }
     sourceSets {
-        val main by getting {
+        getByName("main") {
             kotlin {
                 srcDir("src/main/kotlin")
                 if (hasGenerated) {
@@ -92,7 +98,7 @@ kotlin {
                 }
             }
         }
-        val test by getting {
+        getByName("test") {
             kotlin.srcDir("src/test/kotlin")
             // The shared scenario runner is test-only, so the AAR ships the app client alone.
             kotlin.srcDir("src/testFixtures/kotlin")

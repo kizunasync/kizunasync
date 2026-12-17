@@ -20,7 +20,7 @@ In the module `build.gradle.kts`:
 // app/build.gradle.kts
 dependencies {
     implementation("com.kizunasync:kizunasync:0.3.0-alpha.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation(platform("io.github.jan-tennert.supabase:bom:3.8.0"))
     implementation("io.github.jan-tennert.supabase:auth-kt")
     implementation("io.github.jan-tennert.supabase:realtime-kt")
@@ -28,7 +28,7 @@ dependencies {
 }
 ```
 
-The artifact is an Android AAR whose POM depends on `com.kizunasync:kizunasync-engine` at the same version. The engine AAR carries the native `kizunasync_ffi` library for three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Gradle resolves the engine AAR as a transitive dependency, so the app module declares no engine line and needs no Rust toolchain. The client requires minSdk 26 and JDK 17. Its methods are suspending functions, and the client keeps `kotlinx-coroutines` off the app's compile classpath. The app declares `kotlinx-coroutines-android` itself, because its own code launches those calls and the [Swift and Kotlin](../../getting-started/native-clients.md) guide's `TodoSync.kt` imports `kotlinx.coroutines.sync.Mutex`.
+The artifact is an Android AAR whose POM depends on `com.kizunasync:kizunasync-engine` at the same version. The engine AAR carries the native `kizunasync_ffi` library for three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Gradle resolves the engine AAR as a transitive dependency, so the app module declares no engine line and needs no Rust toolchain. The client requires minSdk 26, JDK 17, and Kotlin 2.2 or later. Its methods are suspending functions, and the client keeps `kotlinx-coroutines` off the app's compile classpath. The app declares `kotlinx-coroutines-android` itself, because its own code launches those calls and the [Swift and Kotlin](../../getting-started/native-clients.md) guide's `TodoSync.kt` imports `kotlinx.coroutines.sync.Mutex`.
 
 The other lines add the coroutine runtime and supabase-kt, which Supabase documents under [Kotlin: Installing](https://supabase.com/docs/reference/kotlin/installing), and the HTTP engine it runs on:
 
@@ -39,6 +39,8 @@ The other lines add the coroutine runtime and supabase-kt, which Supabase docume
 | `io.github.jan-tennert.supabase:auth-kt` | The `Auth` plugin `Supabase.kt` installs. The app signs in with it, and the scheduler's `refreshSession` reads the access token from its session. |
 | `io.github.jan-tennert.supabase:realtime-kt` | The `Realtime` plugin the [Realtime wake](./scheduler.md#realtime-wake) adapter subscribes through, installed in `Supabase.kt` beside `Auth`. An app without that doorbell leaves out both the line and the plugin. |
 | `io.ktor:ktor-client-okhttp` | The HTTP engine supabase-kt runs on, one of the [Ktor client engines](https://ktor.io/docs/client-engines.html). OkHttp also opens the WebSocket that Realtime needs. |
+
+supabase-kt 3.8.0 carries Kotlin 2.4 metadata, so an app that adds the lines above needs Kotlin 2.4. Kotlin 2.3 can usually read it, which Kotlin documents as best effort.
 
 ## Import the client
 
