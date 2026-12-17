@@ -9,10 +9,12 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import vectors from '../../../protocol/vectors/attachment-version-vectors.json'
 import { SIGNED_URL_TTL_SECONDS } from '../constants'
 import { createRecordingFileStore } from '../fakes/attachments'
 import { createManualTimers } from '../fakes/manual-timers'
+import { createVirtualClock } from '../fakes/virtual-clock'
 import { ETransferError } from '../ports/transfer'
 import { EEngineErrorCode } from '../wire/types'
 import { noopLogger, type ILogger } from './logger'
@@ -465,23 +467,6 @@ describe('createSignedUrlDownload deadlines', () => {
     expect(writes).toEqual([])
   })
 
-  test('a download that settles disarms both deadlines', async () => {
-    const timers = createManualTimers()
-    const { fileStore, writes } = createRecordingFileStore()
-    const download = createSignedUrlDownload({
-      client: clientAnswering(signed),
-      fileStore,
-      setTimer: timers.setTimer,
-      clearTimer: timers.clearTimer,
-      fetchBytes: async () => answer(200),
-    })
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-
-    expect(writes).toHaveLength(1)
-    expect(timers.armed()).toEqual([])
-  })
-
   test('controlTimeoutMs: 0 and bytesTimeoutMs: 0 arm no timer', async () => {
     const throwingTimer = (): never => {
       throw new Error('setTimer/clearTimer must not be called when timeouts are disabled')
@@ -500,5 +485,127 @@ describe('createSignedUrlDownload deadlines', () => {
     await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
 
     expect(writes).toHaveLength(1)
+  })
+})
+
+// MARK: - Wherever the host stalls
+
+type TStall = {
+  sign: number | null
+  headers: number | null
+  body: number | null
+  control: number
+  bytes: number
+  honoursAbort: boolean
+}
+
+const delayArb = fc.oneof({ weight: 5, arbitrary: fc.nat({ max: 200 }) }, { weight: 2, arbitrary: fc.nat({ max: 40 }) }, { weight: 1, arbitrary: fc.constant(null) })
+
+const deadlineArb = fc.integer({ min: 1, max: 100 })
+
+const stallArb: fc.Arbitrary<TStall> = fc
+  .oneof(
+    { weight: 8, arbitrary: fc.record({ sign: delayArb, headers: delayArb, body: delayArb, control: deadlineArb, bytes: deadlineArb, honoursAbort: fc.boolean() }) },
+    // Instant headers over a body that never settles.
+    { weight: 1, arbitrary: fc.record({ sign: fc.constant(0), headers: fc.constant(0), body: fc.constant(null), control: deadlineArb, bytes: deadlineArb, honoursAbort: fc.boolean() }) },
+    // Each phase fits the bytes deadline and the two together do not.
+    { weight: 1, arbitrary: fc.integer({ min: 4, max: 100 }).map((bytes) => ({ sign: 0, headers: bytes - 2, body: bytes - 2, control: 50, bytes, honoursAbort: false })) },
+  )
+  .filter((stall) => stall.sign !== stall.control && (stall.headers ?? Number.NaN) + (stall.body ?? Number.NaN) !== stall.bytes)
+
+const orNever = (delay: number | null): number => delay ?? Number.POSITIVE_INFINITY
+
+/** Runs one download over virtual time, to the moment both deadlines have passed and then well beyond it. */
+const runStalled = async (stall: TStall) => {
+  const clock = createVirtualClock()
+  const armed = new Set<unknown>()
+  const { fileStore, writes } = createRecordingFileStore()
+  let fetches = 0
+  let signal: AbortSignal | null = null
+  const after = <T>(delay: number | null, value: () => T, abortSignal?: AbortSignal): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      abortSignal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+
+      if (delay !== null) {
+        clock.setTimer(() => resolve(value()), delay)
+      }
+    })
+  const download = createSignedUrlDownload({
+    client: clientAnswering(() => after(stall.sign, () => ({ data: { signedUrl: SIGNED_URL }, error: null }))),
+    fileStore,
+    fetchBytes: (_url, abortSignal) => {
+      const heard = stall.honoursAbort ? abortSignal : undefined
+
+      fetches += 1
+      signal = abortSignal
+
+      return after(stall.headers, () => ({ ok: true, status: 200, arrayBuffer: () => after(stall.body, () => BYTES, heard) }), heard)
+    },
+    controlTimeoutMs: stall.control,
+    bytesTimeoutMs: stall.bytes,
+    setTimer: (callback, delayMs) => {
+      const handle: unknown = clock.setTimer(() => {
+        armed.delete(handle)
+        callback()
+      }, delayMs)
+
+      armed.add(handle)
+
+      return handle
+    },
+    clearTimer: (handle) => {
+      armed.delete(handle)
+      clock.clearTimer(handle)
+    },
+  })
+  let outcome: string | null = null
+  let timersAtSettle = -1
+
+  void download({ bucket: 'todos', path: 'u1/p1.bin' }, 'local').then(
+    () => {
+      outcome = 'written'
+      timersAtSettle = armed.size
+    },
+    (error: { code?: string }) => {
+      outcome = error.code ?? 'failed'
+      timersAtSettle = armed.size
+    },
+  )
+  // The sign request starts a microtask after the call, ahead of any timer.
+  await new Promise((resolve) => setImmediate(resolve))
+  await clock.advance(stall.control + stall.bytes)
+  const byDeadline = outcome as string | null
+
+  await clock.advance(500)
+
+  return { byDeadline, timers: timersAtSettle, writes: writes.length, fetches, isAborted: (signal as AbortSignal | null)?.aborted ?? false }
+}
+
+describe('a stalled signed-URL download', () => {
+  test('a download settles within its two deadlines wherever the host stalls', async () => {
+    const reached = { silentBody: 0, togetherTooSlow: 0, noSign: 0, noHeaders: 0, noBody: 0 }
+
+    await fc.assert(
+      fc.asyncProperty(stallArb, async (stall) => {
+        const isSigned = orNever(stall.sign) < stall.control
+        const isFetched = isSigned && orNever(stall.headers) + orNever(stall.body) < stall.bytes
+
+        reached.silentBody += stall.headers === 0 && stall.body === null ? 1 : 0
+        reached.togetherTooSlow += isSigned && orNever(stall.headers) < stall.bytes && orNever(stall.body) < stall.bytes && !isFetched ? 1 : 0
+        reached.noSign += stall.sign === null ? 1 : 0
+        reached.noHeaders += isSigned && stall.headers === null ? 1 : 0
+        reached.noBody += isSigned && stall.body === null ? 1 : 0
+
+        expect(await runStalled(stall)).toEqual({
+          byDeadline: isFetched ? 'written' : ETransferError.timedOut,
+          timers: 0,
+          writes: isFetched ? 1 : 0,
+          fetches: isSigned ? 1 : 0,
+          isAborted: isSigned && !isFetched,
+        })
+      }),
+      { seed: 61010, numRuns: 300 },
+    )
+    expect(Math.min(...Object.values(reached))).toBeGreaterThanOrEqual(10)
   })
 })

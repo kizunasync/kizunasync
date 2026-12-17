@@ -13,7 +13,9 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import * as fc from 'fast-check'
 import { createAttachmentQueue, DEFAULT_ATTACHMENT_ATTEMPTS, type IAttachmentClient, type IAttachmentQueue } from './attachment-queue'
 import { createMemoryFileStore, createMemoryTransfer, type IMemoryTransfer } from '../fakes/attachments'
 import { sha256Hex } from '../util/sha256'
@@ -21,7 +23,7 @@ import { createSignedUrlDownload } from '../util/signed-url-download'
 import { ETransferError, type ITransfer } from '../ports/transfer'
 import type { IAttachmentStore, TAttachmentEntry, TAttachmentInsert, TAttachmentPatch, TAttachmentStatus } from './attachment-queue'
 import type { IFileStore } from '../ports/file-store'
-import { EAttachmentState, EEngineErrorCode, TEngineError, type TAttachmentState, type TColumnValues, type TEngineConfig, type TLocalMutation } from '../wire/types'
+import { EAttachmentState, EEngineErrorCode, TEngineError, type TAttachmentState, type TColumnValues, type TEngineConfig, type TEngineErrorCode, type TLocalMutation } from '../wire/types'
 
 const CONFIG: TEngineConfig = {
   schemaVersion: 1,
@@ -2475,5 +2477,242 @@ describe('synced attachment repairs are one claim', () => {
       attempts: 1,
       localPath: `downloads/${sha}`,
     })
+  })
+})
+
+// MARK: - Local bytes against their recorded digest
+
+type TLocalBytesCase = {
+  content: Uint8Array
+  file: 'no path' | 'no file' | 'present'
+  recorded: 'digest' | 'other digest' | 'uppercase digest' | 'short' | 'null'
+  flip: boolean
+  flipAt: number
+}
+
+const localBytesArb: fc.Arbitrary<TLocalBytesCase> = fc.record({
+  content: fc.oneof({ weight: 1, arbitrary: fc.constant(new Uint8Array()) }, { weight: 7, arbitrary: fc.uint8Array({ maxLength: 256, size: 'max' }) }),
+  file: fc.constantFrom('no path', 'no file', 'present', 'present', 'present'),
+  recorded: fc.constantFrom('digest', 'digest', 'other digest', 'uppercase digest', 'short', 'null'),
+  flip: fc.boolean(),
+  flipAt: fc.nat(),
+})
+
+const digestOf = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+
+const recordedDigest = ({ content, recorded }: TLocalBytesCase): string | null => {
+  const digest = digestOf(content)
+
+  switch (recorded) {
+    case 'digest':
+      return digest
+    case 'other digest':
+      return digestOf(new Uint8Array([...content, 1]))
+    case 'uppercase digest':
+      return digest.toUpperCase()
+    case 'short':
+      return digest.slice(1)
+    case 'null':
+      return null
+  }
+}
+
+const isFlipped = ({ content, file, flip }: TLocalBytesCase): boolean => flip && file === 'present' && content.length > 0
+
+/** The code a drive records, or null when the bytes are the recorded ones. */
+const refusalOf = (input: TLocalBytesCase): string | null => {
+  if (input.file !== 'present') {
+    return EEngineErrorCode.STORE
+  }
+  if (input.recorded !== 'digest' && input.recorded !== 'other digest') {
+    return EEngineErrorCode.ATTACHMENT_UNVERIFIED
+  }
+  return input.recorded === 'other digest' || isFlipped(input) ? EEngineErrorCode.ATTACHMENT_HASH_MISMATCH : null
+}
+
+/** One upload entry in `state` whose local file is the case's. */
+const placeLocalBytes = async (input: TLocalBytesCase, state: TAttachmentState): Promise<ReturnType<typeof setup> & { ref: string; placed: Uint8Array }> => {
+  const ports = setup({})
+  const ref = `${OWNER}/${PK}/up-1.bin`
+  const placed = new Uint8Array(input.content)
+
+  if (isFlipped(input)) {
+    placed[input.flipAt % placed.length]! ^= 0xff
+  }
+  if (input.file === 'present') {
+    ports.files.set('sandbox/local', placed)
+  }
+  ports.store.putRow('todos', PK, { user_id: OWNER, image_path: ref })
+  await ports.store.enqueueAttachment({ ref, uploadId: 'up-1', table: 'todos', pk: PK, column: 'image_path', bucket: 'todos', owner: OWNER, direction: 'upload', state, createdAt: 'T', sha256: recordedDigest(input), localPath: input.file === 'no path' ? null : 'sandbox/local' })
+
+  return { ...ports, ref, placed }
+}
+
+describe('attachment local bytes', () => {
+  test('local bytes are shown and uploaded only when they match their recorded SHA-256', async () => {
+    let flippedRuns = 0
+    let emptyRuns = 0
+
+    await fc.assert(
+      fc.asyncProperty(localBytesArb, async (input) => {
+        const refusal = refusalOf(input)
+
+        flippedRuns += isFlipped(input) ? 1 : 0
+        emptyRuns += input.content.length === 0 ? 1 : 0
+
+        const shown = await placeLocalBytes(input, EAttachmentState.synced)
+
+        expect((await shown.queue.getStatus(shown.ref))?.localUri ?? null).toBe(refusal === null ? 'mem://sandbox/local' : null)
+
+        const queued = await placeLocalBytes(input, EAttachmentState.queued)
+
+        await queued.queue.drive()
+        const entry = await queued.store.getAttachment(queued.ref)
+
+        expect({ state: entry?.state, errorCode: entry?.errorCode, sent: [...queued.transfer.objects.values()] }).toEqual(
+          refusal === null ? { state: EAttachmentState.synced, errorCode: null, sent: [queued.placed] } : { state: EAttachmentState.failed, errorCode: refusal as TEngineErrorCode, sent: [] },
+        )
+      }),
+      { seed: 61001, numRuns: 300 },
+    )
+    expect(Math.min(flippedRuns, emptyRuns)).toBeGreaterThanOrEqual(10)
+  })
+})
+
+// MARK: - Store calls in any delivery order
+
+type TUploadPlan = { tokens: number; outcome: 'succeeds' | 'fails' | 'expired' }
+
+type TInterruptedRow = { direction: 'upload' | 'download'; plans: TUploadPlan[] }
+
+type TQueueStep = { kind: 'drive' | 'vacuum' } | { kind: 'resolve'; row: number }
+
+type TScript = { rows: TInterruptedRow[]; steps: TQueueStep[] }
+
+const scriptArb: fc.Arbitrary<TScript> = fc.record({
+  rows: fc.array(
+    fc.record({
+      direction: fc.constantFrom('upload', 'upload', 'download'),
+      plans: fc.array(fc.record({ tokens: fc.nat({ max: 3 }), outcome: fc.constantFrom('succeeds', 'fails', 'expired') }), { minLength: 1, maxLength: 3 }),
+    }),
+    { maxLength: 3 },
+  ),
+  steps: fc.array(
+    fc.oneof(
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant('drive' as const) }) },
+      { weight: 1, arbitrary: fc.record({ kind: fc.constant('vacuum' as const) }) },
+      { weight: 1, arbitrary: fc.record({ kind: fc.constant('resolve' as const), row: fc.nat({ max: 2 }) }) },
+    ),
+    { minLength: 1, maxLength: 5 },
+  ),
+})
+
+/** Every call of the port lands only when the scheduler releases it. */
+const scheduledStore = (store: ITestAttachmentStore, scheduler: fc.Scheduler): ITestAttachmentStore =>
+  new Proxy(store, {
+    get: (target, name) => {
+      const member = target[name as keyof ITestAttachmentStore] as (...args: unknown[]) => Promise<unknown>
+
+      return (...args: unknown[]) => scheduler.schedule(Promise.resolve(), String(name)).then(() => member(...args))
+    },
+  })
+
+/** Announces the planned session tokens and then ends as planned, attempt by attempt. */
+const plannedTransfer = (files: Map<string, Uint8Array>, plansOf: (path: string) => TUploadPlan[], seen: { announcedThenFailed: number }): TFakeTransfer => {
+  const base = makeTransfer(files)
+  const attempts = new Map<string, number>()
+
+  return {
+    ...base,
+    createUpload: async (_localPath, target) => {
+      const attempt = attempts.get(target.path) ?? 0
+      const plans = plansOf(target.path)
+      const plan = plans[attempt % plans.length]!
+      const failure = Object.assign(new Error('the upload stopped'), plan.outcome === 'expired' ? { code: ETransferError.expired } : {})
+      const done = plan.outcome === 'succeeds' ? Promise.resolve() : Promise.reject(failure)
+
+      attempts.set(target.path, attempt + 1)
+      seen.announcedThenFailed += plan.tokens > 0 && plan.outcome !== 'succeeds' ? 1 : 0
+      void done.catch(() => undefined)
+
+      return {
+        resumable: true,
+        fingerprint: '',
+        progress: (async function* () {})(),
+        done,
+        abort: async () => undefined,
+        onSessionCreated: (listener) => {
+          for (let token = 0; token < plan.tokens; token += 1) {
+            listener(`tus://${target.path}/${attempt}-${token}`)
+          }
+        },
+      }
+    },
+  }
+}
+
+const runScript = async (script: TScript, scheduler: fc.Scheduler | null, seen: { announcedThenFailed: number }): Promise<unknown[]> => {
+  const { store, fs, files } = freshPorts()
+  const refs: string[] = []
+  const plans = new Map<string, TUploadPlan[]>()
+
+  for (const [index, row] of script.rows.entries()) {
+    const pk = `p${index}`
+    const ref = `${OWNER}/${pk}/up-${index}.bin`
+    const bytes = new Uint8Array([index, 2, 3])
+    const isUpload = row.direction === 'upload'
+
+    refs.push(ref)
+    plans.set(ref, row.plans)
+    store.putRow('todos', pk, { user_id: OWNER, image_path: ref })
+    await store.enqueueAttachment({ ref, uploadId: `up-${index}`, table: 'todos', pk, column: 'image_path', bucket: 'todos', owner: OWNER, direction: row.direction, state: EAttachmentState.queued, createdAt: `T${index}`, sha256: isUpload ? sha256Hex(bytes) : null, localPath: isUpload ? `sandbox/${index}` : null })
+    await store.updateAttachment(ref, { inFlight: true, state: isUpload ? EAttachmentState.uploading : EAttachmentState.downloading }, 'T')
+
+    if (isUpload) {
+      files.set(`sandbox/${index}`, bytes)
+    }
+  }
+  const transfer = plannedTransfer(files, (path) => plans.get(path)!, seen)
+
+  for (const [index, ref] of refs.entries()) {
+    transfer.objects.set(`todos/${ref}`, new Uint8Array([index, 2, 3]))
+    transfer.meta.set(ref, { sha256: sha256Hex(new Uint8Array([index, 2, 3])) })
+  }
+  const queue = createAttachmentQueue({ store: scheduler === null ? store : scheduledStore(store, scheduler), config: CONFIG, fileStore: fs, transfer, apply: writeRowsOf(store), now: () => 'T', uuid: () => 'up' })
+  const land = (pending: Promise<unknown>): Promise<unknown> => (scheduler === null ? pending : scheduler.waitFor(pending))
+
+  for (const step of script.steps) {
+    if (step.kind === 'resolve') {
+      await land(queue.resolveDownload(refs[step.row % Math.max(refs.length, 1)] ?? 'absent'))
+    } else {
+      await land(step.kind === 'drive' ? queue.drive() : queue.vacuum())
+    }
+  }
+  await (scheduler === null ? new Promise((resolve) => setImmediate(resolve)) : scheduler.waitIdle())
+
+  return Promise.all(
+    refs.map(async (ref) => {
+      const entry = await store.getAttachment(ref)
+
+      return { state: entry?.state, fingerprint: entry?.fingerprint, attempts: entry?.attempts, errorCode: entry?.errorCode, inFlight: entry?.inFlight }
+    }),
+  )
+}
+
+describe('attachment queue over a reordering bridge', () => {
+  test('the final rows do not depend on how the bridge schedules the store calls', async () => {
+    const seen = { announcedThenFailed: 0 }
+    let interruptedThenDriven = 0
+
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), scriptArb, async (scheduler, script) => {
+        interruptedThenDriven += script.rows.length > 0 && script.steps[0]?.kind === 'drive' ? 1 : 0
+        const atOnce = await runScript(script, null, seen)
+
+        expect(await runScript(script, scheduler, { announcedThenFailed: 0 })).toEqual(atOnce)
+      }),
+      { seed: 61002, numRuns: 300 },
+    )
+    expect(Math.min(seen.announcedThenFailed, interruptedThenDriven)).toBeGreaterThanOrEqual(10)
   })
 })

@@ -610,3 +610,114 @@ describe('the UniFFI JSON boundaries', () => {
     })
   })
 })
+
+// MARK: - Disposal against calls in flight
+
+type TDisposalStep = 'getOutboxDepth' | 'rejections' | 'pullOnce' | 'pushOnce' | 'dispose' | 'settle-one'
+
+const NETWORK_METHODS = new Set(['pull_once', 'push_once'])
+
+const stepArb = fc.constantFrom<TDisposalStep>('getOutboxDepth', 'rejections', 'pullOnce', 'pushOnce', 'dispose', 'settle-one')
+
+const disposalStepsArb: fc.Arbitrary<TDisposalStep[]> = fc.oneof(
+  { weight: 6, arbitrary: fc.array(stepArb, { maxLength: 12 }) },
+  { weight: 1, arbitrary: fc.array(stepArb, { maxLength: 6 }).map((rest): TDisposalStep[] => ['settle-one', 'pullOnce', 'getOutboxDepth', 'dispose', 'dispose', ...rest]) },
+)
+
+type TLoggedHandle = { handle: TUniffiHandle; log: string[]; open: () => string[] }
+
+/** A handle whose `callAsync` settles when the scheduler releases it, logging everything it is asked. */
+const loggedHandle = (scheduler: fc.Scheduler): TLoggedHandle => {
+  const log: string[] = []
+  const open: string[] = []
+
+  return {
+    log,
+    open: () => open,
+    handle: {
+      create: () => {
+        log.push('create')
+      },
+      call: refuseBlockingCall,
+      callAsync: (method) => {
+        log.push(`call ${method}`)
+        open.push(method)
+
+        return scheduler.schedule(Promise.resolve(envelopeFor(method)), method).then((envelope) => {
+          log.push(`done ${method}`)
+          open.splice(open.indexOf(method), 1)
+
+          return envelope
+        })
+      },
+      subscribe: () => SUBSCRIPTION_ID,
+      unsubscribe: (subscriptionId) => {
+        log.push(`unsubscribe ${subscriptionId}`)
+      },
+      shutdown: () => {
+        log.push(open.length === 0 ? 'shutdown' : `shutdown over ${open.join()}`)
+      },
+    },
+  }
+}
+
+const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
+describe('the UniFFI engine disposal', () => {
+  test('dispose releases the handle once, after every earlier call has answered', async () => {
+    const reached = { bothLanes: 0, idle: 0, twice: 0 }
+
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), disposalStepsArb, fc.boolean(), async (scheduler, steps, isIssuedFirst) => {
+        const fake = loggedHandle(scheduler)
+        const engine = engineOver(fake.handle)
+        let made = 0
+        let settled = 0
+        let disposals = 0
+        const count = (): void => {
+          settled += 1
+        }
+
+        for (const step of steps) {
+          if (step === 'dispose') {
+            // A call reaches the handle a turn after it is made; disposal is tried on both sides of that.
+            if (isIssuedFirst) {
+              await turn()
+            }
+            if (disposals === 0) {
+              const open = fake.open()
+
+              reached.bothLanes += open.some((method) => NETWORK_METHODS.has(method)) && open.some((method) => !NETWORK_METHODS.has(method)) ? 1 : 0
+              reached.idle += open.length === 0 && settled === made ? 1 : 0
+            }
+            disposals += 1
+            reached.twice += disposals === 2 ? 1 : 0
+            engine.dispose!()
+          } else if (step === 'settle-one') {
+            await turn()
+
+            if (scheduler.count() > 0) {
+              await scheduler.waitNext(1)
+              await turn()
+            }
+          } else if (disposals === 0) {
+            made += 1
+            void engine[step]().then(count, count)
+          }
+        }
+        engine.dispose!()
+        engine.dispose!()
+        await scheduler.waitIdle()
+        await turn()
+
+        const released = fake.log.indexOf('shutdown')
+
+        expect(fake.log.filter((line) => line.startsWith('shutdown') || line.startsWith('unsubscribe'))).toEqual([`unsubscribe ${SUBSCRIPTION_ID}`, 'shutdown'])
+        expect(fake.log.slice(released + 1)).toEqual([])
+        expect(settled).toBe(made)
+      }),
+      { seed: 61006, numRuns: 300 },
+    )
+    expect(Math.min(...Object.values(reached))).toBeGreaterThanOrEqual(10)
+  })
+})

@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { bridgeRemote, isPullRequest, isPushRequest } from './remote-bridge'
 import { EEngineErrorCode, type TPullRequest, type TPushRequest } from '../wire/types'
 
@@ -105,5 +106,55 @@ describe('the wire request guards', () => {
     expect(isPushRequest({ ...PUSH, last_mutation_id: undefined })).toBe(false)
     expect(isPushRequest({ ...PUSH, schema_version: null })).toBe(false)
     expect(isPushRequest({ ...PUSH, client_id: 7 })).toBe(false)
+  })
+})
+
+// MARK: - Whatever the remote throws
+
+type TThrown = {
+  shape: 'primitive' | 'array' | 'object' | 'error'
+  value: unknown
+  message: string
+  extras: { retryable?: unknown; code?: unknown }
+}
+
+const extrasArb = fc.record({ retryable: fc.constantFrom<unknown>(true, false, null, 'false'), code: fc.constantFrom<unknown>('AUTH_SESSION_TIMEOUT', '', 7, null) }, { requiredKeys: [] })
+
+const primitiveArb = fc.oneof(fc.constant(null), fc.constant(undefined), fc.boolean(), fc.double(), fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY), fc.bigInt(), fc.string().map((name) => Symbol(name)), fc.string())
+
+const thrownArb: fc.Arbitrary<TThrown> = fc.oneof(
+  { weight: 4, arbitrary: primitiveArb.map((value): TThrown => ({ shape: 'primitive', value, message: '', extras: {} })) },
+  { weight: 1, arbitrary: fc.array(fc.oneof(fc.integer(), fc.string(), fc.constant(null))).map((value): TThrown => ({ shape: 'array', value, message: '', extras: {} })) },
+  { weight: 2, arbitrary: extrasArb.map((extras): TThrown => ({ shape: 'object', value: { ...extras }, message: '', extras })) },
+  { weight: 2, arbitrary: fc.tuple(fc.string(), extrasArb).map(([message, extras]): TThrown => ({ shape: 'error', value: Object.assign(new Error(message), extras), message, extras })) },
+)
+
+describe('bridgeRemote: a failing remote', () => {
+  test('any thrown value becomes a failure envelope, permanent only when it says so', async () => {
+    let nullish = 0
+
+    await fc.assert(
+      fc.asyncProperty(thrownArb, fc.boolean(), fc.boolean(), async (thrown, isSynchronous, isPush) => {
+        const call = (): Promise<unknown> => {
+          if (isSynchronous) {
+            throw thrown.value
+          }
+          return Promise.reject(thrown.value)
+        }
+        const bridge = isPush ? bridgeRemote(call, isPushRequest) : bridgeRemote(call, isPullRequest)
+        const answer = JSON.parse(await bridge(JSON.stringify(isPush ? PUSH : PULL))) as Record<string, unknown>
+        const code = thrown.extras.code
+
+        nullish += thrown.value === null || thrown.value === undefined ? 1 : 0
+        expect(answer).toStrictEqual({
+          ok: false,
+          message: thrown.shape === 'error' ? thrown.message : expect.any(String),
+          retryable: thrown.extras.retryable !== false,
+          ...(typeof code === 'string' ? { code } : {}),
+        })
+      }),
+      { seed: 61005, numRuns: 300, examples: [[{ shape: 'primitive', value: null, message: '', extras: {} }, false, false]] },
+    )
+    expect(nullish).toBeGreaterThanOrEqual(10)
   })
 })

@@ -18,6 +18,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { byColumn, byOwner, defineConfig, type TKizunaSyncConfig } from '../config/config'
 import type { ISyncHealth } from '../host/sync-health'
 import { WAKE_DEBOUNCE_MS } from '../host/sync-scheduler'
@@ -831,24 +832,143 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 })
 
-// MARK: - Bucket owner
+// MARK: - Every declared option reaches the engine
 
-describe('createKizunaSync bucket owner flag', () => {
-  test('a byOwner table reaches the engine with bucket_owner true, a byColumn or unbucketed one without the key', async () => {
-    const config = defineConfig({
-      tables: {
-        items: { sync: 'read-write', bucket: byOwner('user_id') },
-        teams: { sync: 'read-write', bucket: byColumn('team_id') },
-        notes: { sync: 'read-write' },
+type TDeclaredTable = {
+  sync: 'read-write' | 'pull-only'
+  conflict?: 'arrival' | 'hlc'
+  bucket?: { kind: 'byOwner' | 'byColumn'; column: string }
+  softDelete?: string
+  key?: string | string[]
+  attachments?: Record<string, { storageBucket: string; ownerColumn?: string }>
+}
+
+type TDeclaredConfig = {
+  tables: Record<string, TDeclaredTable>
+  pullLimit?: number
+  schemaVersion?: number
+  attachmentAttempts?: number
+}
+
+/** Each snake_case name of the engine config beside the name an app writes. */
+const AUTHORING_NAMES: Record<string, string> = {
+  schema_version: 'schemaVersion',
+  default_limit: 'pullLimit',
+  attachment_attempts: 'attachmentAttempts',
+  sync_mode: 'sync',
+  conflict_mode: 'conflict',
+  soft_delete_column: 'softDelete',
+  storage_bucket: 'storageBucket',
+  owner_column: 'ownerColumn',
+}
+
+const renameKeys = (record: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(record).map(([name, value]) => [AUTHORING_NAMES[name] ?? name, value]))
+
+const readBackTable = (written: Record<string, unknown>): Record<string, unknown> => {
+  const { bucket_column: column, bucket_params: params, bucket_owner: isOwner, attachments, ...rest } = written
+  const table: Record<string, unknown> = { conflict: 'arrival', key: ['id'], ...renameKeys(rest) }
+
+  if (column !== '' || isOwner !== undefined) {
+    table.bucket = { kind: isOwner === true ? 'byOwner' : 'byColumn', column }
+  }
+  if (JSON.stringify(params) !== JSON.stringify(column === '' ? {} : { [column as string]: '' }) || (isOwner !== undefined && isOwner !== true)) {
+    table.unexpectedBucket = { params, isOwner }
+  }
+  if (attachments !== undefined) {
+    table.attachments = Object.fromEntries(Object.entries(attachments as Record<string, Record<string, unknown>>).map(([name, spec]) => [name, renameKeys(spec)]))
+  }
+  return table
+}
+
+/** The input under the documented defaults, with each attachment's owner column named. */
+const withDefaults = (input: TDeclaredConfig): Record<string, unknown> => ({
+  ...input,
+  pullLimit: input.pullLimit ?? 500,
+  schemaVersion: input.schemaVersion ?? 1,
+  tables: Object.fromEntries(
+    Object.entries(input.tables).map(([name, table]) => [
+      name,
+      {
+        ...table,
+        conflict: table.conflict ?? 'arrival',
+        key: table.key === undefined ? ['id'] : [table.key].flat(),
+        ...(table.attachments === undefined
+          ? {}
+          : { attachments: Object.fromEntries(Object.entries(table.attachments).map(([column, spec]) => [column, { ...spec, ownerColumn: spec.ownerColumn ?? table.bucket?.column }])) }),
       },
-    })
-    const run = openHarness({ config })
+    ]),
+  ),
+})
 
-    await run.client.getOutboxDepth()
-    const { tables } = run.openedConfig()
+const snakeNameArb = fc.stringMatching(/^[a-z][a-z0-9]{0,4}(_[a-z0-9]{1,4}){0,2}$/)
 
-    expect(tables.items!.bucket_owner).toBe(true)
-    expect('bucket_owner' in tables.teams!).toBe(false)
-    expect('bucket_owner' in tables.notes!).toBe(false)
+const tableOptions = {
+  sync: fc.constantFrom('read-write' as const, 'pull-only' as const),
+  conflict: fc.constantFrom('arrival' as const, 'hlc' as const),
+  bucket: fc.record({ kind: fc.constantFrom('byOwner' as const, 'byColumn' as const), column: snakeNameArb }),
+  softDelete: snakeNameArb,
+  key: fc.oneof(snakeNameArb, fc.uniqueArray(snakeNameArb, { minLength: 1, maxLength: 3 })),
+  attachments: fc.uniqueArray(fc.tuple(snakeNameArb, fc.record({ storageBucket: snakeNameArb, ownerColumn: snakeNameArb }, { requiredKeys: ['storageBucket'] })), { minLength: 1, maxLength: 2, selector: ([column]) => column }).map((entries) => Object.fromEntries(entries)),
+}
+
+/** An attachment without an owner column is legal only under a byOwner bucket. */
+const ownedAttachments = (table: TDeclaredTable): TDeclaredTable =>
+  table.attachments === undefined || table.bucket?.kind === 'byOwner'
+    ? table
+    : { ...table, attachments: Object.fromEntries(Object.entries(table.attachments).map(([column, spec]) => [column, { ...spec, ownerColumn: spec.ownerColumn ?? 'user_id' }])) }
+
+const declaredTableArb: fc.Arbitrary<TDeclaredTable> = fc
+  .oneof(
+    { weight: 6, arbitrary: fc.record(tableOptions, { requiredKeys: ['sync'] }) },
+    { weight: 1, arbitrary: fc.record({ sync: tableOptions.sync }) },
+    { weight: 1, arbitrary: fc.record({ sync: tableOptions.sync, softDelete: tableOptions.softDelete }) },
+    { weight: 1, arbitrary: fc.record(tableOptions) },
+  )
+  .map(ownedAttachments)
+
+const declaredConfigArb: fc.Arbitrary<TDeclaredConfig> = fc.record(
+  {
+    tables: fc.uniqueArray(fc.tuple(snakeNameArb, declaredTableArb), { minLength: 1, maxLength: 6, selector: ([name]) => name }).map((entries) => Object.fromEntries(entries)),
+    pullLimit: fc.integer({ min: 1, max: 10_000 }),
+    schemaVersion: fc.integer({ min: 1, max: 100 }),
+    attachmentAttempts: fc.integer({ min: 1, max: 20 }),
+  },
+  { requiredKeys: ['tables'] },
+)
+
+const toConfigInput = (input: TDeclaredConfig): Parameters<typeof defineConfig>[0] => ({
+  ...input,
+  tables: Object.fromEntries(
+    Object.entries(input.tables).map(([name, { bucket, ...table }]) => [name, { ...table, ...(bucket === undefined ? {} : { bucket: (bucket.kind === 'byOwner' ? byOwner : byColumn)(bucket.column) }) }]),
+  ),
+})
+
+describe('createKizunaSync engine config', () => {
+  test('every declared table option reaches the engine config', () => {
+    const tables = { onlySoftDelete: 0, everyOption: 0, none: 0 }
+
+    fc.assert(
+      fc.property(declaredConfigArb, (input) => {
+        for (const table of Object.values(input.tables)) {
+          const options = Object.keys(table).filter((name) => name !== 'sync')
+
+          tables.onlySoftDelete += options.join() === 'softDelete' ? 1 : 0
+          tables.everyOption += options.length === 5 ? 1 : 0
+          tables.none += options.length === 0 ? 1 : 0
+        }
+        const harness = openHarness({ config: defineConfig(toConfigInput(input)), options: { fileStore: FAKE_FILE_STORE, transfer: FAKE_TRANSFER } })
+
+        void harness.client.engine
+        const { client_id: clientId, tables: written, ...top } = harness.openedConfig() as unknown as { client_id: unknown; tables: Record<string, Record<string, unknown>> }
+
+        harness.client.dispose()
+        expect(typeof clientId).toBe('string')
+        const readBack: Record<string, unknown> = { ...renameKeys(top), tables: Object.fromEntries(Object.entries(written).map(([name, table]) => [name, readBackTable(table)])) }
+
+        expect(readBack).toStrictEqual(withDefaults(input))
+      }),
+      { seed: 61004, numRuns: 200 },
+    )
+    expect(Math.min(...Object.values(tables))).toBeGreaterThanOrEqual(10)
   })
 })

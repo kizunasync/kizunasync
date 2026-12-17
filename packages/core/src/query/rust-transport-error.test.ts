@@ -12,6 +12,8 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { openScriptedEngine } from '../fakes/scripted-engine'
 import type { IAppClientEngine } from './select-engine'
 import type { IProtocolRemote } from '../ports/protocol-remote'
@@ -124,44 +126,6 @@ describe('rust bridge: the outbound direction', () => {
 })
 
 describe('rust bridge: the return direction', () => {
-  test('a remote envelope rebuilds an Error keeping code and retryable', async () => {
-    const fake = openAnsweringEngine({
-      ok: false,
-      error: {
-        kind: 'remote',
-        message: 'the session was not available before the deadline',
-        code: 'AUTH_SESSION_TIMEOUT',
-        retryable: true,
-      },
-    }, rejectingRemote(codedFailure()))
-    const engine = fake.engine
-    const caught = (await engine.sync().then(
-      () => null,
-      (error: unknown) => error,
-    )) as (Error & { code?: string; retryable?: boolean }) | null
-
-    expect(caught).toBeInstanceOf(Error)
-    expect(caught?.code).toBe('AUTH_SESSION_TIMEOUT')
-    expect(caught?.retryable).toBe(true)
-    engine.dispose?.()
-  })
-
-  test('an envelope without a code leaves the rebuilt Error without one', async () => {
-    const fake = openAnsweringEngine({
-      ok: false,
-      error: { kind: 'remote', message: 'network unreachable', retryable: true },
-    }, rejectingRemote(new Error('network unreachable')))
-    const engine = fake.engine
-    const caught = (await engine.sync().then(
-      () => null,
-      (error: unknown) => error,
-    )) as (Error & { code?: string }) | null
-
-    expect(caught?.message).toBe('network unreachable')
-    expect(caught?.code).toBeUndefined()
-    engine.dispose?.()
-  })
-
   // The wasm bridge answers a call made before create() with this envelope, and the browser worker reaches that path.
   test('an engine_unavailable envelope rebuilds the typed ENGINE_UNAVAILABLE error', async () => {
     const fake = openAnsweringEngine({
@@ -213,5 +177,88 @@ describe('rust bridge call ordering', () => {
     expect(methods[0]).toBe('set_bucket')
     expect([...methods.slice(1)].sort()).toEqual(['pull_once', 'push_once'])
     engine.dispose?.()
+  })
+})
+
+// MARK: - Every method against every failure
+
+const CATALOG = JSON.parse(readFileSync(join(import.meta.dir, '../../../protocol/spec/engine-errors.json'), 'utf8')) as Array<{ code: string }>
+
+const METHODS: Array<[string, (engine: IAppClientEngine) => Promise<unknown>]> = [
+  ['query', (engine) => engine.query('todos', { filters: [], orders: [], cardinality: 'many' })],
+  ['apply', (engine) => engine.apply({ table: 'todos', pk: 'p1', op: 'delete', columns: {} })],
+  ['applyWhere', (engine) => engine.applyWhere({ table: 'todos', op: 'delete', filters: [], columns: {} })],
+  ['getCheckpoint', (engine) => engine.getCheckpoint()],
+  ['getOutboxDepth', (engine) => engine.getOutboxDepth()],
+  ['inspect', (engine) => engine.inspect()],
+  ['rejections', (engine) => engine.rejections()],
+  ['dismissRejection', (engine) => engine.dismissRejection('m1')],
+  ['overwrites', (engine) => engine.overwrites()],
+  ['dismissOverwrite', (engine) => engine.dismissOverwrite(1)],
+  ['sync', (engine) => engine.sync()],
+  ['pullOnce', (engine) => engine.pullOnce()],
+  ['pushOnce', (engine) => engine.pushOnce()],
+  ['reset', (engine) => engine.reset()],
+  ['setRemoteAccessToken', (engine) => engine.setRemoteAccessToken!('session-jwt')],
+]
+
+type TAnsweredFailure = {
+  error: { kind: 'protocol' | 'remote'; message: string; code?: string; retryable?: boolean }
+  rejection: Record<string, unknown>
+}
+
+const remoteFailure = (extras: { code?: string; retryable: boolean }): TAnsweredFailure => ({
+  error: { kind: 'remote', message: 'the remote failed', ...extras },
+  rejection: { isError: true, isTyped: false, message: 'the remote failed', code: extras.code, retryable: extras.retryable },
+})
+
+const FAILURES: TAnsweredFailure[] = [
+  ...CATALOG.map(({ code }): TAnsweredFailure => ({ error: { kind: 'protocol', code, message: `failed with ${code}` }, rejection: { isError: true, isTyped: true, message: `failed with ${code}`, code } })),
+  remoteFailure({ retryable: true }),
+  remoteFailure({ code: 'AUTH_SESSION_TIMEOUT', retryable: true }),
+  remoteFailure({ code: 'RLS_REFUSED', retryable: false }),
+]
+
+/** Opens an engine whose checkpoint read succeeds and whose every later call is answered with `failure`. */
+const openFailingEngine = (failure: TAnsweredFailure): IAppClientEngine => {
+  let hasOpened = false
+
+  return openScriptedEngine({
+    answer: () => {
+      const envelope = hasOpened ? { ok: false, error: failure.error } : { ok: true, value: { cursor: '0', soft_blocked: false } }
+
+      hasOpened = true
+
+      return JSON.stringify(envelope)
+    },
+  }).engine
+}
+
+const rejectionOf = async (pending: Promise<unknown>): Promise<Record<string, unknown> | 'resolved'> =>
+  pending.then(
+    () => 'resolved' as const,
+    (error: Error & { code?: string; retryable?: boolean }) => {
+      const isTyped = error instanceof TEngineError
+
+      return { isError: error instanceof Error, isTyped, message: error.message, code: error.code, ...(isTyped ? {} : { retryable: error.retryable }) }
+    },
+  )
+
+describe('rust bridge: every engine method', () => {
+  test('every engine method rejects with the code of every failure the engine can answer', async () => {
+    const answered: unknown[] = []
+    const expected: unknown[] = []
+
+    for (const [method, run] of METHODS) {
+      for (const failure of FAILURES) {
+        const engine = openFailingEngine(failure)
+
+        answered.push([method, await rejectionOf(run(engine))])
+        expected.push([method, failure.rejection])
+        engine.dispose?.()
+      }
+    }
+    expect(answered).toStrictEqual(expected)
+    expect(answered).toHaveLength(METHODS.length * (CATALOG.length + 3))
   })
 })
