@@ -63,6 +63,14 @@ pub enum Answer {
     NotInteractive,
 }
 
+impl Answer {
+    /// [`Self::Tables`] over `names`.
+    #[must_use]
+    pub fn tables(names: &[&str]) -> Self {
+        Self::Tables(names.iter().map(|&name| name.to_owned()).collect())
+    }
+}
+
 /// A question a [`ScriptedPrompter`] was asked, recorded so a test can assert
 /// what the wizard offered: that the synced set arrived pre-checked, above all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +213,44 @@ impl ScriptedPrompter {
     #[must_use]
     pub fn asked(&self) -> &[Ask] {
         &self.asked
+    }
+
+    /// The message of every [`Prompter::confirm`], in order.
+    #[must_use]
+    pub fn confirms(&self) -> Vec<&str> {
+        self.asked
+            .iter()
+            .filter_map(|ask| match ask {
+                Ask::Confirm { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tables every [`Prompter::select_tables`] offered, in order.
+    #[must_use]
+    pub fn table_lists(&self) -> Vec<Vec<&str>> {
+        self.asked
+            .iter()
+            .filter_map(|ask| match ask {
+                Ask::Tables { choices } => {
+                    Some(choices.iter().map(|choice| choice.table.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The candidates every [`Prompter::select_candidate`] offered, in order.
+    #[must_use]
+    pub fn candidate_lists(&self) -> Vec<&[ConnectionCandidate]> {
+        self.asked
+            .iter()
+            .filter_map(|ask| match ask {
+                Ask::Candidate { candidates, .. } => Some(candidates.as_slice()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every note shown so far, as `(title, body)`. A note is chrome rather

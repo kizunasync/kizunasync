@@ -15,6 +15,20 @@ use crate::error::{Error, Result};
 /// One result row, keyed by column name.
 pub type Row = BTreeMap<String, Value>;
 
+/// The one row `probe` answers.
+///
+/// # Errors
+/// [`Error::Boundary`] when there is any other number of rows.
+pub fn single_row<'a>(rows: &'a [Row], probe: &str) -> Result<&'a Row> {
+    match rows {
+        [row] => Ok(row),
+        _ => Err(Error::Boundary(format!(
+            "{probe} returned {} rows, expected exactly 1",
+            rows.len()
+        ))),
+    }
+}
+
 /// A required text column.
 ///
 /// # Errors
@@ -201,6 +215,27 @@ mod tests {
         assert_eq!(require_string(&value, "a").unwrap(), "x");
         assert!(require_string(&value, "b").is_err());
         assert!(require_string(&value, "missing").is_err());
+    }
+
+    #[test]
+    fn no_row_is_a_boundary_failure_that_names_the_probe() {
+        let error = single_row(&[], "the server-facts probe").unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Boundary(message) if message == "the server-facts probe returned 0 rows, expected exactly 1"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn two_rows_are_a_boundary_failure_that_counts_them() {
+        let rows = [row(&[]), row(&[])];
+        let error = single_row(&rows, "the server-facts probe").unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Boundary(message) if message == "the server-facts probe returned 2 rows, expected exactly 1"),
+            "{error:?}"
+        );
     }
 
     #[test]
