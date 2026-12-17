@@ -781,8 +781,9 @@ const CALL_LANES = new Map<string, TCallLane>([
 interface ICallChain {
   /**
    * Settles once every local call issued so far has settled. `setBucket` puts
-   * its own call's outcome here, so the next call re-throws a failure it could
-   * not throw itself; the tail never rejects otherwise.
+   * its own call's outcome here, so the next call that is not `setBucket`
+   * re-throws a failure it could not throw itself; the tail never rejects
+   * otherwise.
    */
   local: Promise<void>
 
@@ -923,13 +924,18 @@ function createLocalWrites(context: TLocalWritesContext): Pick<IAppClientEngine,
     setBucket: (params: TBucketParams): void => {
       mirrorBucketParams(config, params)
       // The caller's keys ride along unfiltered, so a key no table declares as its bucket column reaches the kernel and is refused there with BUCKET_UNSET. Dropping it here instead would leave a misspelled bucket silently unset and the next pull reading somebody else's partition (@../../../../CONVENTIONS.md).
-      const applied = call('set_bucket', { params }).then(() => undefined)
+      const earlier = chain.local
 
-      // Fire-and-forget on purpose: `setBucket` is synchronous in the app client. It rides the local lane, so every later call is ordered after it, and its outcome becomes the local tail: the next call re-throws a failure, and the handler logs it and keeps an unobserved one from surfacing as an unhandled rejection.
-      chain.local = applied
-      void applied.catch((error: unknown) => {
+      // A refused bucket must not hold back the one after it, so this call waits for the tail and ignores how it ended.
+      chain.local = ignoreOutcome(earlier)
+      const sent = call('set_bucket', { params })
+
+      void sent.catch((error: unknown) => {
         options.logger.error('setBucket failed', error)
       })
+      // Fire-and-forget on purpose: `setBucket` is synchronous in the app client. Its outcome becomes the local tail, so the next call that is not `setBucket` re-throws a refusal once; an earlier refusal stays the tail behind an accepted bucket.
+      chain.local = sent.then(() => earlier)
+      void chain.local.catch(() => undefined)
     },
   }
 }

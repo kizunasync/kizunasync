@@ -191,6 +191,20 @@ describe('rpc-remote request deadline', () => {
     expect(delays).not.toContain(DEFAULT_REQUEST_TIMEOUT_MS)
   })
 
+  test('no deadline arms a delay the timer cannot hold', async () => {
+    const limit = 2_147_483_647
+    const listed = [1, 30_000, limit, limit + 1, 3e9, Number.MAX_SAFE_INTEGER, Number.POSITIVE_INFINITY]
+
+    for (const timeoutMs of listed) {
+      const supabase = spyClient(answer(EMPTY_PULL))
+      const delays = await timerDelays(() => createRpcRemote(supabase.client, { requestTimeoutMs: timeoutMs }).pull(PULL))
+      const armed = delays.filter((delay) => delay !== 0)
+
+      expect(armed).toContain(Math.min(timeoutMs, limit))
+      expect(Math.max(...armed.map((delay) => Number(delay)))).toBeLessThanOrEqual(limit)
+    }
+  })
+
   test('requestTimeoutMs 0 arms no timer and attaches no signal', async () => {
     const supabase = spyClient(answer(EMPTY_PULL))
     const delays = await timerDelays(() => createRpcRemote(supabase.client, { requestTimeoutMs: 0 }).pull(PULL))

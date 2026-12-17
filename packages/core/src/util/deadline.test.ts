@@ -9,7 +9,10 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createRequestSignal, withDeadline } from './deadline'
+
+const TIMER_LIMIT_MS = 2_147_483_647
 
 type TFakeTimer = { callback: () => void; delayMs: number; cleared: boolean }
 
@@ -193,5 +196,42 @@ describe('createRequestSignal', () => {
       throw new Error('setTimer must not be called when the deadline is disabled')
     }
     expect(() => createRequestSignal({ timeoutMs: 0, setTimer })).not.toThrow()
+  })
+})
+
+describe('request deadlines', () => {
+  test('no deadline arms a delay the timer cannot hold', async () => {
+    const listed = [1, 30_000, TIMER_LIMIT_MS, TIMER_LIMIT_MS + 1, 3e9, Number.MAX_SAFE_INTEGER, Number.POSITIVE_INFINITY]
+    const timeoutMs = fc.oneof(fc.constantFrom(...listed), fc.double({ min: Number.MIN_VALUE, max: Number.MAX_VALUE, noNaN: true }))
+
+    await fc.assert(
+      fc.asyncProperty(timeoutMs, async (value) => {
+        const deadlineTimers = makeFakeTimers()
+        const pending = withDeadline(() => new Promise<string>(() => undefined), {
+          timeoutMs: value,
+          onTimeout: () => new Error('deadline'),
+          setTimer: deadlineTimers.setTimer,
+          clearTimer: deadlineTimers.clearTimer,
+        })
+        const signalTimers = makeFakeTimers()
+        const request = createRequestSignal({
+          timeoutMs: value,
+          setTimer: signalTimers.setTimer,
+          clearTimer: signalTimers.clearTimer,
+        })
+        const expected = Math.min(value, TIMER_LIMIT_MS)
+
+        expect(deadlineTimers.armed).toHaveLength(1)
+        expect(deadlineTimers.armed[0]?.delayMs).toBe(expected)
+        expect(deadlineTimers.armed[0]?.delayMs).toBeLessThanOrEqual(TIMER_LIMIT_MS)
+        expect(signalTimers.armed).toHaveLength(1)
+        expect(signalTimers.armed[0]?.delayMs).toBe(expected)
+        expect(signalTimers.armed[0]?.delayMs).toBeLessThanOrEqual(TIMER_LIMIT_MS)
+        request.release()
+        deadlineTimers.clearTimer(deadlineTimers.armed[0])
+        void pending.catch(() => undefined)
+      }),
+      { seed: 11, numRuns: 500 },
+    )
   })
 })

@@ -29,6 +29,9 @@ export interface ITransferDeadlineOptions extends ITimerPair {
   bytesTimeoutMs?: number
 }
 
+/** The longest delay `setTimeout` holds. A longer one fires after 1 ms. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+
 // MARK: - withDeadline
 
 /**
@@ -76,7 +79,7 @@ export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions
       }
       settled = true
       reject(onTimeout())
-    }, timeoutMs)
+    }, Math.min(timeoutMs, MAX_TIMER_DELAY_MS))
 
     runPromise.then(
       (value) => {
@@ -140,6 +143,7 @@ export interface IRequestSignal {
  * caller's own abort, so every fetch/`.abortSignal()` call across the
  * transfer adapters shares one answer to "which of these two reasons ended
  * the request" instead of duplicating the race per call site.
+ * AbortController + setTimeout rather than AbortSignal.timeout: React Native/Hermes lacks the latter.
  */
 export const createRequestSignal = (options: ICreateRequestSignalOptions = {}): IRequestSignal => {
   const { timeoutMs = 0, parentSignal, setTimer, clearTimer } = options
@@ -167,7 +171,7 @@ export const createRequestSignal = (options: ICreateRequestSignalOptions = {}): 
         didTimeOut = true
         controller.abort()
       }
-    }, timeoutMs)
+    }, Math.min(timeoutMs, MAX_TIMER_DELAY_MS))
   }
 
   return {

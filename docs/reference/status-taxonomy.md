@@ -64,10 +64,10 @@ The JSON Schemas carry a parallel `kizunaStatus` annotation on individual nodes,
 | `offline` | The connectivity port reports no network. This wins over every other condition, so an attempt already in flight when the network drops reports `offline` regardless. |
 | `syncing` | An attempt is in flight and has not been called wedged. |
 | `stalled` | An attempt is in flight and has occupied the slot for two scheduler ticks without settling. The slot is not freed, because the request has not returned. |
-| `backoff` | No attempt is in flight and the consecutive-failure count is above zero. The interval grows with the streak, capped at 30 seconds or at the configured poll interval when that is longer. |
+| `backoff` | No attempt is in flight and the consecutive-failure count is above zero. The interval grows with the failures of the loop's own attempts, capped at 30 seconds or at the configured poll interval when that is longer. |
 | `idle` | No attempt is in flight and the failure streak is zero, which is also the state before the first attempt. |
 
-The snapshot beside the phase carries `consecutiveFailures`, a count that resets on the next success, three epoch-millisecond fields that are null when they do not apply (`nextAttemptAt`, `attemptStartedAt`, and `lastSuccessAt`), and `lastError`, which is null or an object carrying `code`, `message`, and the epoch milliseconds it was recorded at. The [React](https://react.dev) and [Vue](https://vuejs.org) `useSyncStatus` bindings surface the same value under the name `nextRetryAt`, so the phase is the stable field to branch on. [Sync health](./javascript/sync-health.md) documents the type and the subscription.
+The snapshot beside the phase carries `consecutiveFailures`, a count that resets on the next success or wake signal, three epoch-millisecond fields that are null when they do not apply (`nextAttemptAt`, `attemptStartedAt`, and `lastSuccessAt`), and `lastError`, which is null or an object carrying `code`, `message`, and the epoch milliseconds it was recorded at. The [React](https://react.dev) and [Vue](https://vuejs.org) `useSyncStatus` bindings surface the same value under the name `nextRetryAt`, so the phase is the stable field to branch on. [Sync health](./javascript/sync-health.md) documents the type and the subscription.
 
 ## Attachment states
 

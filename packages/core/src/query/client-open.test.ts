@@ -143,6 +143,9 @@ type TOpenHarness = {
   /** Delays of every timer armed so far, in order. */
   armedDelays: number[]
 
+  /** Delays of the timers still pending. */
+  armed: () => number[]
+
   /** Run every timer due now, letting the callbacks re-arm as they go. */
   fire: () => Promise<void>
 }
@@ -200,6 +203,7 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
     calls,
     tokens: () => tokens,
     armedDelays: timers.armedDelays,
+    armed: timers.armed,
     fire: async () => {
       timers.fireAll()
       await flush()
@@ -618,18 +622,38 @@ describe('createKizunaSync start attempt', () => {
     expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
   })
 
-  test('the poll resumes its own interval after the start attempt', async () => {
-    const run = openHarness({ options: { pollIntervalMs: 1_000 } })
+  test('with no signal at all the next sync comes within the configured interval or 15 seconds', async () => {
+    const values: Array<number | undefined> = [undefined, 0, 1, 1_000, 60_000]
 
-    await run.client.getOutboxDepth()
-    expect(run.armedDelays.at(-1)).toBe(WAKE_DEBOUNCE_MS)
+    for (const configInterval of values) {
+      for (const optionInterval of values) {
+        const config = configInterval === undefined ? CONFIG : defineConfig({ tables: CONFIG.tables, pollIntervalMs: configInterval })
+        const options = optionInterval === undefined ? { pollIntervalMs: undefined } : { pollIntervalMs: optionInterval }
+        const run = openHarness({ config, options })
+        const effective = configInterval ?? optionInterval ?? 15_000
 
-    await run.fire()
-    const pollDelay = run.armedDelays.at(-1)!
+        await run.client.getOutboxDepth()
+        expect(run.armedDelays.at(-1)).toBe(WAKE_DEBOUNCE_MS)
 
-    expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
-    expect(pollDelay).toBeGreaterThanOrEqual(500)
-    expect(pollDelay).toBeLessThanOrEqual(1_000)
+        await run.fire()
+        expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
+
+        if (effective === 0) {
+          expect(run.armedDelays.filter((delay) => delay !== WAKE_DEBOUNCE_MS)).toEqual([])
+          expect(run.armed()).toEqual([])
+          continue
+        }
+        for (let round = 0; round < 3; round += 1) {
+          const pollDelay = run.armedDelays.at(-1)!
+
+          expect(run.armed()).toHaveLength(1)
+          expect(pollDelay).toBeGreaterThanOrEqual(effective / 2)
+          expect(pollDelay).toBeLessThanOrEqual(effective)
+          await run.fire()
+          expect(run.calls.filter((method) => method === 'sync')).toHaveLength(round + 2)
+        }
+      }
+    }
   })
 
   test('no start attempt while shouldSyncAutomatically answers false', async () => {

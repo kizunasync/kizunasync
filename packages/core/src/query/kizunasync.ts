@@ -25,6 +25,7 @@ import type { IProtocolRemote } from '../ports/protocol-remote'
 import { alwaysOnline, type IConnectivity } from '../ports/connectivity'
 import type { IForeground } from '../ports/foreground'
 import { EBucketKind, type IResolvedTableConfig, type TAttachmentSpec, type TBucketSpec, type TKizunaSyncConfig } from '../config/config'
+import { MAX_TIMER_DELAY_MS } from '../util/deadline'
 import { createLogger, type ILogger, type ILoggerOptions } from '../util/logger'
 import { UUID_PATTERN } from '../util/uuid'
 import { EConflictMode, EEngineErrorCode, ESyncMode, TEngineError, type TBucketParams, type TCheckpointState, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TOverwriteRecord, type TRejectionRecord, type TTableConfig, type TUuid } from '../wire/types'
@@ -398,8 +399,10 @@ function assertClientConfig(input: { config: TKizunaSyncConfig; schemaVersion: n
   if (!Number.isSafeInteger(schemaVersion)) {
     throw configInvalid(`schemaVersion must be an integer, got ${quoteValue(schemaVersion)}`)
   }
-  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 0) {
-    throw configInvalid(`pollIntervalMs must be 0 or a positive number of milliseconds, got ${quoteValue(pollIntervalMs)}`)
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 0 || pollIntervalMs > MAX_TIMER_DELAY_MS) {
+    throw configInvalid(
+      `pollIntervalMs must be 0 or a positive number of milliseconds up to ${MAX_TIMER_DELAY_MS}, got ${quoteValue(pollIntervalMs)}`,
+    )
   }
 }
 

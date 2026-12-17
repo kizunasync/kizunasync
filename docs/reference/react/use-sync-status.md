@@ -78,7 +78,7 @@ export function SyncBanner() {
 | `isOnline` | `boolean` | — | The current reading of the connectivity port, updated on every transition it emits. The port is the app client's `connectivity` unless `opts.connectivity` replaces it. |
 | `health` | `ISyncHealth` | — | The automatic loop's own snapshot, from `getSyncHealth()` and refreshed through `onSyncHealth`. Documented on [Sync health](../javascript/sync-health.md). |
 | `health.phase` | `'idle' \| 'syncing' \| 'backoff' \| 'stalled' \| 'offline'` | — | What the loop is doing right now. Derived on every read, because connectivity changes without telling the tracker its new value. |
-| `health.consecutiveFailures` | `number` | — | Failed attempts since the last success. Reset to `0` by a settled success. |
+| `health.consecutiveFailures` | `number` | — | Failures since the last success or wake signal. A failed attempt counts one, and an attempt that stalls counts one more. Reset to `0` by a success and by any wake signal. |
 | `health.nextAttemptAt` | `number \| null` | — | Epoch milliseconds of the next armed automatic attempt. `null` when none is armed, which is the case with the poll off or the client disposed. |
 | `health.attemptStartedAt` | `number \| null` | — | Epoch milliseconds when the attempt now in flight reached the wire. `null` while idle. |
 | `health.lastSuccessAt` | `number \| null` | — | Epoch milliseconds of the last attempt that settled successfully. `null` before the first one. |
