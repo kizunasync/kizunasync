@@ -36,11 +36,13 @@ rust-version = "1.90"
 # Test-only generators shrink failures to reproducible inputs.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: the default parser can return the neighbour of the written number.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 kizunasync-db = { path = "crates/kizunasync-db" }
-turso = { version = "=0.8.4", default-features = false }
+# The store engine, called directly: the store runs on one thread and needs no asynchronous wrapper.
+turso_core = { version = "=0.8.4", default-features = false, features = ["fs", "pure-rust-crypto", "json", "uuid"] }
 tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }
 async-trait = "0.1"
 regex = "1"

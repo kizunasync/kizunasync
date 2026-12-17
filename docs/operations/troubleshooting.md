@@ -61,6 +61,12 @@ The [browser driver](../reference/javascript/create-web-worker-driver.md) coordi
 
 You should now see one client per app context, with no open-failure line in the console.
 
+## Local native database is held by another process
+
+One process at a time holds a native database file, on Node.js, Bun, React Native, Swift and Kotlin. A second process that opens the same file gets `STORE_BUSY`, which is retryable.
+
+Give each process its own `databasePath`. When the file moves from one process to another, dispose the first client before the second one opens. A JavaScript client keeps a failed open for its lifetime, so create a new client to try again.
+
 ## `BUCKET_UNSET`
 
 A [bucketed](../resources/glossary.md#bucket) table starts with no value for the column its bucket compares against, and the engine holds that value as an empty string until it has a real one. A [pull](../sync/protocol-overview.md#pull) refuses rather than sending the empty value: it fails with `BUCKET_UNSET` and the message `bucket unset`, and the error is not retryable, so every later attempt fails the same way until the value exists.

@@ -1,11 +1,10 @@
 mod wal;
 
 use crate::{Error, Result};
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -264,7 +263,13 @@ impl Migration {
             .create(true)
             .truncate(false)
             .open(appended(path, ".kizunasync-turso.lock"))?;
-        lock.try_lock_exclusive()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::Busy("another client is opening the database".into()));
+            }
+            Err(TryLockError::Error(error)) => return Err(Error::Io(error)),
+        }
         let migration = Self {
             database: path.to_path_buf(),
             marker,
@@ -306,7 +311,7 @@ impl Migration {
             File::open(parent(&self.marker))?.sync_all()?;
         }
         if let Some(lock) = &self.lock {
-            FileExt::unlock(lock)?;
+            lock.unlock()?;
         }
         Ok(())
     }

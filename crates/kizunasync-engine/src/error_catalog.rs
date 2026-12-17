@@ -48,7 +48,7 @@ pub const REMOTE: &str = "REMOTE";
 pub const SOFT_DELETE_VIOLATION: &str = "SOFT_DELETE_VIOLATION";
 /// A local store operation failed.
 pub const STORE: &str = "STORE";
-/// The local store is held by another browser context.
+/// The local store is held by another browser context or process.
 pub const STORE_BUSY: &str = "STORE_BUSY";
 /// No persistent local store can be installed in this environment.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
@@ -194,7 +194,7 @@ pub static CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         code: STORE_BUSY,
         retryable: true,
-        description: "the local store is held by another browser context; retry",
+        description: "the local store is held by another browser context or process; retry",
     },
     CatalogEntry {
         code: STORE_UNAVAILABLE,

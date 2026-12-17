@@ -492,8 +492,7 @@ function valueOfKind(kind: TCellKind): fc.Arbitrary<TColumnValue> {
     return fc.integer({ min: Number.MIN_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER })
   }
   if (kind === 'double') {
-    // The kernel does not match every finite double against the value it stored, so only dyadic values plus 1e-7 and 1e+21 are drawn.
-    return fc.oneof(fc.constantFrom(1e-7, 1e+21), fc.integer({ min: -2048, max: 2048 }).map((n) => n / 8))
+    return finiteDouble
   }
   if (kind === 'bool') {
     return fc.boolean()
@@ -521,14 +520,7 @@ function neighboursOf(kind: TCellKind, cell: TColumnValue): TColumnValue[] {
     return [Math.max(Number.MIN_SAFE_INTEGER, cell - 1), Math.min(Number.MAX_SAFE_INTEGER, cell + 1)]
   }
   if (kind === 'double' && typeof cell === 'number') {
-    if (cell === 1e-7) {
-      return [nextDouble(cell, false), nextDouble(cell, true)]
-    }
-    if (cell === 1e+21) {
-      // The kernel treats the adjacent doubles of 1e+21 as equal to 1e+21, so the next pair is used.
-      return [nextDouble(nextDouble(cell, false), false), nextDouble(nextDouble(cell, true), true)]
-    }
-    return [cell - 1 / 8, cell + 1 / 8]
+    return cell === 0 ? [-Number.MIN_VALUE, Number.MIN_VALUE] : [nextDouble(cell, false), nextDouble(cell, true)].filter((neighbour) => Number.isFinite(neighbour))
   }
   if (kind === 'bool' && typeof cell === 'boolean') {
     return [!cell, !cell]
@@ -560,6 +552,32 @@ const kernelCaseArb = fc.constantFrom('int', 'double', 'bool', 'text').chain((ki
 })
 
 describe.skipIf(!hasAddon)('clause selection on the compiled kernel', () => {
+  test('.eq() finds a stored double and matches no neighbour of it', async () => {
+    if (kernelClient === null) {
+      throw new Error('the compiled kernel is required for this test')
+    }
+    const client = kernelClient
+    const tiny = 3.64976600275e-261
+    const huge = 1e21
+    const selectIds = async (value: number): Promise<string[]> => {
+      const selected = await client.from(KERNEL_TABLE).select('id').eq('cell', value)
+
+      return (selected.data ?? []).map((row) => String(row.id))
+    }
+
+    try {
+      await client.from(KERNEL_TABLE).insert({ id: 'tiny', cell: tiny })
+      await client.from(KERNEL_TABLE).insert({ id: 'huge', cell: huge })
+
+      expect(await selectIds(tiny)).toEqual(['tiny'])
+      expect(await selectIds(huge)).toEqual(['huge'])
+      expect(await selectIds(nextDouble(huge, false))).toEqual([])
+      expect(await selectIds(nextDouble(huge, true))).toEqual([])
+    } finally {
+      await client.from(KERNEL_TABLE).delete().in('id', ['tiny', 'huge'])
+    }
+  })
+
   test('a clause selects the rows its operator describes for numbers, text, booleans and null', async () => {
     if (kernelClient === null) {
       throw new Error('the compiled kernel is required for this property')

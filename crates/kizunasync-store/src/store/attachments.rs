@@ -12,7 +12,7 @@ const PENDING: &str = "direction = ?1 AND state IN ('queued', 'failed')
 fn attachment_predicate(
     reference: &str,
     expected: Option<&AttachmentGuard>,
-    values: &mut Vec<kizunasync_db::types::Value>,
+    values: &mut Vec<kizunasync_db::Value>,
 ) -> Result<String, StoreError> {
     values.push(reference.to_value()?);
     let reference_index = values.len();
@@ -138,7 +138,7 @@ impl LocalStore {
         let sql = format!("{ATTACHMENT_SELECT} WHERE ref = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![reference])?;
-        rows.next()?.map(map_attachment).transpose()
+        rows.next()?.map(|row| map_attachment(&row)).transpose()
     }
 
     /// Checks the original job after an await without decoding the entire queue row.
@@ -160,15 +160,15 @@ impl LocalStore {
                 params![entry.reference],
                 |row| {
                     Ok(row.get::<_, i64>(0)? == 1
-                        && row.get::<_, String>(1)? == state.as_str()
+                        && row.text(1)? == state.as_str()
                         && row.get::<_, i64>(2)? == entry.attempts.saturating_add(1)
-                        && row.get::<_, String>(3)? == entry.upload_id
-                        && row.get::<_, String>(4)? == entry.bucket
-                        && row.get::<_, String>(5)? == entry.owner
+                        && row.text(3)? == entry.upload_id
+                        && row.text(4)? == entry.bucket
+                        && row.text(5)? == entry.owner
                         && row.get::<_, Option<String>>(6)? == entry.sha256
-                        && row.get::<_, String>(7)? == entry.table
-                        && row.get::<_, String>(8)? == entry.pk
-                        && row.get::<_, String>(9)? == entry.column)
+                        && row.text(7)? == entry.table
+                        && row.text(8)? == entry.pk
+                        && row.text(9)? == entry.column)
                 },
             )
             .optional()?
@@ -265,7 +265,7 @@ impl LocalStore {
         ])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_attachment(row)?);
+            out.push(map_attachment(&row)?);
         }
         Ok(out)
     }
@@ -310,7 +310,7 @@ impl LocalStore {
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_attachment(row)?);
+            out.push(map_attachment(&row)?);
         }
         Ok(out)
     }
@@ -617,7 +617,7 @@ impl LocalStore {
             "direction",
         ];
         let mut sets = Vec::with_capacity(patch.len() + 1);
-        let mut values: Vec<kizunasync_db::types::Value> = Vec::with_capacity(patch.len() + 2);
+        let mut values: Vec<kizunasync_db::Value> = Vec::with_capacity(patch.len() + 2);
         for (column, value) in patch {
             if !PATCHABLE.contains(&column.as_str()) {
                 return Err(StoreError::Constraint(format!(
@@ -639,7 +639,7 @@ impl LocalStore {
             values.push(sql_value(column, value)?);
             sets.push(format!("{column} = ?{}", values.len()));
         }
-        values.push(kizunasync_db::types::Value::Text(now.to_string()));
+        values.push(kizunasync_db::Value::Text(now.to_string()));
         sets.push(format!("updated_at = ?{}", values.len()));
         let predicate = attachment_predicate(reference, expected, &mut values)?;
         let sql = format!(
@@ -776,11 +776,11 @@ impl LocalStore {
             "SELECT COUNT(*) FROM _kizunasync_attachments
              WHERE local_path = ?1 AND state NOT IN ('orphaned', 'evicted')",
         );
-        let mut values: Vec<kizunasync_db::types::Value> =
-            vec![kizunasync_db::types::Value::Text(local_path.to_string())];
+        let mut values: Vec<kizunasync_db::Value> =
+            vec![kizunasync_db::Value::Text(local_path.to_string())];
         if let Some(reference) = excluding_reference {
             sql.push_str(" AND ref != ?2");
-            values.push(kizunasync_db::types::Value::Text(reference.to_string()));
+            values.push(kizunasync_db::Value::Text(reference.to_string()));
         }
 
         let count: i64 =
