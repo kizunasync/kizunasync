@@ -843,6 +843,8 @@ fn find_database_types(cwd: &Path, relative: &Path, depth: usize) -> Option<Path
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
 
     fn write(dir: &Path, relative: &str, body: &str) {
         let path = dir.join(relative);
@@ -1551,5 +1553,171 @@ mod tests {
         assert_eq!(Integration::ReactNative.to_string(), "react-native");
         assert_eq!(Integration::Vanilla.to_string(), "vanilla");
         assert_eq!(PackageManagerKind::Bun.to_string(), "bun");
+    }
+
+    // MARK: - Gradle coordinates
+
+    /// A Gradle file or version catalog, and the client it names.
+    #[derive(Debug, Clone)]
+    struct GradleProject {
+        file: &'static str,
+        body: String,
+        client: Option<(String, String)>,
+    }
+
+    /// One dependency line in the notation `file` uses.
+    fn gradle_line(
+        file: &str,
+        alias: &str,
+        coordinate: &str,
+        version: &str,
+        gaps: (usize, bool),
+    ) -> String {
+        let gap = " ".repeat(gaps.0);
+        if file == KOTLIN_VERSION_CATALOG {
+            return format!(
+                "{alias}{gap}={gap}{{{gap}module{gap}={gap}\"{coordinate}\"{gap},{gap}version.ref{gap}={gap}\"{alias}\"{gap}}}"
+            );
+        }
+        if Path::new(file)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("kts"))
+        {
+            return format!("implementation{gap}({gap}\"{coordinate}:{version}\"{gap})");
+        }
+        let quote = if gaps.1 { '"' } else { '\'' };
+
+        format!("implementation {gap}{quote}{coordinate}:{version}{quote}")
+    }
+
+    fn gradle_project() -> impl Strategy<Value = GradleProject> {
+        let unrelated = [
+            "org.jetbrains.kotlin:kotlin-stdlib",
+            "com.kizunasync:kizunasync-other",
+            "com.kizunasync:kizunasync-turso",
+            "com.kizunasync:kizunasync-turso-extra",
+            "com.kizunasync:kizunasyncx",
+            "com.kizunasyncx:kizunasync",
+        ];
+        let clients = ["com.kizunasync:kizunasync"];
+        let versions = ["0.2.7", "0.2.7-turso.2", "1.0.0-alpha.3"];
+        (
+            prop::sample::select(KOTLIN_DEPENDENCY_FILES.to_vec()),
+            prop::collection::vec(prop::sample::select(unrelated.to_vec()), 0..=4),
+            prop::option::of((
+                prop::sample::select(clients.to_vec()),
+                prop::sample::select(versions.to_vec()),
+                any::<prop::sample::Index>(),
+            )),
+            (0..=3_usize, any::<bool>()),
+        )
+            .prop_map(|(file, unrelated, client, gaps)| {
+                let mut entries: Vec<(&str, &str)> =
+                    unrelated.into_iter().map(|name| (name, "9.9.9")).collect();
+                if let Some((coordinate, version, at)) = client {
+                    entries.insert(at.index(entries.len() + 1), (coordinate, version));
+                }
+                let mut lines = Vec::new();
+                let mut versions = Vec::new();
+                for (at, (coordinate, version)) in entries.into_iter().enumerate() {
+                    let alias = format!("dep{at}");
+                    versions.push(format!("{alias} = \"{version}\""));
+                    lines.push(gradle_line(file, &alias, coordinate, version, gaps));
+                }
+                let body = if file == KOTLIN_VERSION_CATALOG {
+                    format!(
+                        "[versions]\n{}\n[libraries]\n{}\n",
+                        versions.join("\n"),
+                        lines.join("\n")
+                    )
+                } else {
+                    format!("dependencies {{\n{}\n}}\n", lines.join("\n"))
+                };
+
+                GradleProject {
+                    file,
+                    body,
+                    client: client.map(|(name, version, _)| (name.to_owned(), version.to_owned())),
+                }
+            })
+    }
+
+    fn check_gradle_project(generated: &GradleProject) -> Result<(), TestCaseError> {
+        let dir = project();
+        write(dir.path(), "settings.gradle.kts", "");
+        write(dir.path(), generated.file, &generated.body);
+
+        let detection = detect(dir.path());
+
+        let expected: Vec<(&str, Option<&str>)> = generated
+            .client
+            .iter()
+            .map(|(name, version)| (name.as_str(), Some(version.as_str())))
+            .collect();
+        let missing: &[&str] = if expected.is_empty() {
+            &["com.kizunasync:kizunasync"]
+        } else {
+            &[]
+        };
+        prop_assert_eq!(installed_names(&detection), expected, "{:?}", generated);
+        prop_assert_eq!(
+            detection.kizuna.missing.as_slice(),
+            missing,
+            "{:?}",
+            generated
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn kotlin_detection_accepts_the_published_coordinate_and_no_lookalike() {
+        for (file, body) in [
+            (
+                "app/build.gradle",
+                "dependencies {\nimplementation 'com.kizunasync:kizunasync:0.2.7'\n}\n",
+            ),
+            (
+                KOTLIN_VERSION_CATALOG,
+                "[versions]\nks=\"0.2.7\"\n[libraries]\nks={module=\"com.kizunasync:kizunasync\",version.ref=\"ks\"}\n",
+            ),
+        ] {
+            let pinned = GradleProject {
+                file,
+                body: body.to_owned(),
+                client: Some(("com.kizunasync:kizunasync".to_owned(), "0.2.7".to_owned())),
+            };
+            check_gradle_project(&pinned).unwrap();
+        }
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(128));
+        runner
+            .run(&gradle_project(), |generated| {
+                check_gradle_project(&generated)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "catalog entries written with group and name, and commented-out lines"]
+    fn kotlin_detection_reads_group_and_name_entries_and_skips_comments() {
+        for (file, body, installed) in [
+            (
+                "gradle/libs.versions.toml",
+                "[versions]\nks = \"0.2.7\"\n[libraries]\nks = { group = \"com.kizunasync\", name = \"kizunasync\", version.ref = \"ks\" }\n",
+                vec![("com.kizunasync:kizunasync", Some("0.2.7"))],
+            ),
+            (
+                "app/build.gradle.kts",
+                "// implementation(\"com.kizunasync:kizunasync:0.2.7\")\n",
+                Vec::new(),
+            ),
+        ] {
+            let dir = project();
+            write(dir.path(), "settings.gradle.kts", "");
+            write(dir.path(), file, body);
+
+            assert_eq!(installed_names(&detect(dir.path())), installed, "{body}");
+        }
     }
 }

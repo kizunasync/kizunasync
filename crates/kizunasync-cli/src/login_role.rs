@@ -428,7 +428,11 @@ fn connect_with_backoff(url: &str, ports: &LinkedPorts<'_>) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::fmt::Write as _;
     use std::path::Path;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
 
     use super::*;
     use crate::management::HttpResponse;
@@ -772,55 +776,6 @@ mod tests {
         );
     }
 
-    /// Appending `sslmode` and rewriting a weak one both leave the
-    /// `sslrootcert` pair's bytes alone, so the TLS policy decodes the file the
-    /// pooler URL named, a `%20` included.
-    #[test]
-    fn the_pooler_rewrite_keeps_the_sslrootcert_file() {
-        let login = LoginRole {
-            role: "r".to_owned(),
-            password: "pw".to_owned(),
-            ttl_seconds: 0,
-        };
-        for (pooler, path) in [
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom-ca_2.pem",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom-ca_2.pem&sslmode=disable",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslmode=prefer&sslrootcert=%2Fetc%2Fssl%2Fcustom-ca_2.pem",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom%20ca.pem",
-                "/etc/ssl/custom ca.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslmode=prefer&sslrootcert=/etc/ssl/custom%20ca.pem",
-                "/etc/ssl/custom ca.pem",
-            ),
-        ] {
-            let url = pooler_url(pooler, &project_ref(), &login).unwrap();
-            let pair = pooler
-                .split(['?', '&'])
-                .find(|pair| pair.starts_with("sslrootcert="))
-                .unwrap();
-            let prepared = crate::tls_url::prepare_connect(&url).unwrap();
-
-            assert!(url.contains(pair), "{pooler} -> {url}");
-            assert!(url.contains("sslmode=require"), "{pooler} -> {url}");
-            assert_eq!(
-                prepared.root_cert.as_deref(),
-                Some(Path::new(path)),
-                "{pooler} -> {url}"
-            );
-        }
-    }
-
     #[test]
     fn the_pooler_connect_is_retried_with_backoff_before_it_succeeds() {
         let dir = tempfile::tempdir().unwrap();
@@ -949,5 +904,145 @@ mod tests {
 
         assert_eq!(login.role, "cli_login_postgres");
         assert_eq!(login.ttl_seconds, 300);
+    }
+
+    // MARK: - the pooler rewrite
+
+    const POOLER: &str =
+        "postgresql://postgres.abcdefghijklmnopqrst:pw@aws-0.pooler.supabase.com:6543/postgres";
+
+    /// `path` as a URL parameter: `%XX` only, a `+` standing for itself.
+    fn encode_path(path: &str, raw_plus: bool, upper_hex: bool) -> String {
+        let mut encoded = String::new();
+        for byte in path.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'/' || (byte == b'+' && raw_plus) {
+                encoded.push(char::from(byte));
+            } else if upper_hex {
+                write!(encoded, "%{byte:02X}").unwrap();
+            } else {
+                write!(encoded, "%{byte:02x}").unwrap();
+            }
+        }
+
+        encoded
+    }
+
+    /// A pooler URL with its `sslmode`, if any, and the certificate path it was
+    /// encoded from.
+    fn pooler_case() -> impl Strategy<Value = (String, Option<&'static str>, String)> {
+        let others = [
+            "application_name=my%20app",
+            "connect_timeout=10",
+            "options=-c%20search_path%3Dpublic",
+        ];
+        let modes = [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ];
+        (
+            prop::collection::vec(prop::sample::select(others.to_vec()), 0..=3),
+            prop::option::of(prop::sample::select(modes.to_vec())),
+            "[a-zA-Z0-9/ %+&=#éàüñ]{1,30}",
+            any::<(bool, bool)>(),
+        )
+            .prop_flat_map(|(others, mode, path, (raw_plus, upper_hex))| {
+                let certificate = encode_path(&path, raw_plus, upper_hex);
+                let mut pairs: Vec<String> = others.into_iter().map(ToOwned::to_owned).collect();
+                pairs.push(format!("sslrootcert={certificate}"));
+                pairs.extend(mode.map(|mode| format!("sslmode={mode}")));
+
+                (Just(pairs).prop_shuffle(), Just(mode), Just(path))
+            })
+            .prop_map(|(pairs, mode, path)| (format!("{POOLER}?{}", pairs.join("&")), mode, path))
+    }
+
+    fn split_pairs(url: &str) -> (Vec<&str>, Vec<&str>) {
+        let query = url.split_once('?').map_or("", |(_, query)| query);
+
+        query
+            .split('&')
+            .partition(|pair| pair.starts_with("sslmode="))
+    }
+
+    fn check_rewrite(
+        pooler: &str,
+        sslmode: Option<&str>,
+        path: &str,
+    ) -> std::result::Result<(), TestCaseError> {
+        let login = LoginRole {
+            role: "r".to_owned(),
+            password: "pw".to_owned(),
+            ttl_seconds: 0,
+        };
+        let url = pooler_url(pooler, &project_ref(), &login)
+            .map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+        let (_, given) = split_pairs(pooler);
+        let (modes, kept) = split_pairs(&url);
+        prop_assert_eq!(kept, given, "{} -> {}", pooler, url);
+        let expected = sslmode
+            .filter(|mode| ["require", "verify-ca", "verify-full"].contains(mode))
+            .unwrap_or("require");
+        prop_assert_eq!(
+            modes,
+            [format!("sslmode={expected}")],
+            "{} -> {}",
+            pooler,
+            url
+        );
+        let prepared = crate::tls_url::prepare_connect(&url)
+            .map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+        let opened = prepared.root_cert.map(std::path::PathBuf::into_os_string);
+        prop_assert_eq!(opened, Some(path.into()), "{} -> {}", pooler, url);
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_pooler_rewrite_changes_only_the_sslmode_pair() {
+        for (query, sslmode, path) in [
+            (
+                "sslrootcert=/etc/ssl/custom-ca_2.pem",
+                None,
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslrootcert=/etc/ssl/custom-ca_2.pem&sslmode=disable",
+                Some("disable"),
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslmode=prefer&sslrootcert=%2Fetc%2Fssl%2Fcustom-ca_2.pem",
+                Some("prefer"),
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslrootcert=/etc/ssl/custom%20ca.pem",
+                None,
+                "/etc/ssl/custom ca.pem",
+            ),
+            (
+                "sslmode=prefer&sslrootcert=/etc/ssl/custom%20ca.pem",
+                Some("prefer"),
+                "/etc/ssl/custom ca.pem",
+            ),
+            (
+                "sslrootcert=/etc/c+a%20b&sslmode=allow",
+                Some("allow"),
+                "/etc/c+a b",
+            ),
+        ] {
+            check_rewrite(&format!("{POOLER}?{query}"), sslmode, path).unwrap();
+        }
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(&pooler_case(), |(pooler, sslmode, path)| {
+                check_rewrite(&pooler, sslmode, &path)
+            })
+            .unwrap();
     }
 }

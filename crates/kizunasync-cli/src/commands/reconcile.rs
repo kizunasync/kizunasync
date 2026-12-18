@@ -262,13 +262,19 @@ fn owned(args: &[&str]) -> Vec<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use clap::Parser;
+    use proptest::prelude::*;
+
     use super::*;
     use crate::applier::fake::{FakeApplier, text_row};
+    use crate::cli::{Cli, Command};
     use crate::commands::FAILURE;
+    use crate::pack::PackFile;
     use crate::project_ref::ProjectRef;
     use crate::prompts::{Answer, Ask, ScriptedPrompter};
     use crate::provision::fake::changed_and_unrecorded;
     use crate::provision::{Drift, PlanFile, render_reconcile};
+    use crate::provision::{hash_pack_file, plan_provision};
     use crate::ui::Capture;
 
     fn file(name: &str, sql: &str, hash: &str) -> PlanFile {
@@ -781,5 +787,154 @@ mod tests {
             earlier_build_step(Some(Reach::DbUrl(DB_URL))),
             "the database holds kizunasync tables from an earlier build of the pack, which a re-apply does not reshape. Remove Kizuna with `PGPASSWORD=… kizunasync deprovision --purge --db-url postgresql://postgres@127.0.0.1:55322/kz_drift` (your application tables and their data stay), then install it again with `PGPASSWORD=… kizunasync init --db-url postgresql://postgres@127.0.0.1:55322/kz_drift`."
         );
+    }
+
+    // MARK: - the printed re-apply command
+
+    const DRIFT_PASSWORD: &str = "pw-never-printed";
+
+    /// What the ledger holds for one pack file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Recorded {
+        Unchanged,
+        OtherSql,
+        OtherComment,
+        Missing,
+    }
+
+    fn pack_file(at: usize) -> PackFile {
+        PackFile {
+            name: format!("000{}_part.sql", at + 1),
+            sql: format!("select {at}; -- this build\n"),
+        }
+    }
+
+    /// The ledger rows `recorded` describes, for the pack files in order.
+    fn recorded_rows(recorded: &[Recorded]) -> Vec<LedgerRow> {
+        recorded
+            .iter()
+            .enumerate()
+            .filter_map(|(at, held)| {
+                let sql = match held {
+                    Recorded::Unchanged => pack_file(at).sql,
+                    Recorded::OtherSql => "select 'another build';\n".to_owned(),
+                    Recorded::OtherComment => format!("select {at}; -- another build\n"),
+                    Recorded::Missing => return None,
+                };
+
+                Some(LedgerRow {
+                    object_kind: "pack-file".to_owned(),
+                    object_name: pack_file(at).name,
+                    content_hash: hash_pack_file(&sql),
+                    pack_version: crate::VERSION.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The ledger `rows` once the `pack-file` inserts of `script` ran over them.
+    fn record_pack_files(rows: &mut Vec<LedgerRow>, script: &str) {
+        let marker = "values ('pack-file', '";
+        for line in script.lines() {
+            let Some((_, values)) = line.split_once(marker) else {
+                continue;
+            };
+            let mut fields = values.split("', '");
+            let (name, hash) = (fields.next().unwrap(), fields.next().unwrap());
+            if line.contains("do nothing") && rows.iter().any(|row| row.object_name == name) {
+                continue;
+            }
+            rows.retain(|row| row.object_name != name);
+            rows.push(LedgerRow {
+                object_kind: "pack-file".to_owned(),
+                object_name: name.to_owned(),
+                content_hash: hash.to_owned(),
+                pack_version: crate::VERSION.to_owned(),
+            });
+        }
+    }
+
+    /// The flags and subcommand a reader gets by running `printed`.
+    fn read_upgrade_flags(printed: &str) -> std::result::Result<UpgradeFlags, TestCaseError> {
+        let words = printed
+            .split_whitespace()
+            .skip_while(|word| word.contains('='))
+            .map(|word| word.trim_matches('\''));
+        let parsed = Cli::try_parse_from(words)
+            .map_err(|cause| TestCaseError::fail(format!("{printed}: {cause}")))?;
+        let Some(Command::Upgrade(args)) = parsed.command else {
+            return Err(TestCaseError::fail(format!("not an upgrade: {printed}")));
+        };
+
+        Ok(UpgradeFlags {
+            dry_run: args.dry_run,
+            yes: args.yes,
+            reapply: args.reapply,
+            allow_no_cron: args.allow_no_cron,
+        })
+    }
+
+    fn check_printed_command(
+        recorded: &[Recorded],
+        reach: Option<Reach<'_>>,
+    ) -> std::result::Result<(), TestCaseError> {
+        let files: Vec<PackFile> = (0..recorded.len()).map(pack_file).collect();
+        let mut rows = recorded_rows(recorded);
+        let plan = plan_provision(&files, &rows);
+        let database = schedules();
+        let mut refused = gate(&plan, &rows, &database, ReapplyVia::Connection);
+        refused.reach = reach;
+        let (result, capture) = run(&refused, None);
+        let stderr = capture.stderr();
+        prop_assert_eq!(result, Err(ApplyEnd::Exit(UNUSABLE)), "{}", stderr);
+        prop_assert!(database.executed.borrow().is_empty());
+        prop_assert!(!stderr.contains(DRIFT_PASSWORD), "{}", stderr);
+
+        let printed = stderr.split('`').nth(1).unwrap_or_default();
+        let flags = read_upgrade_flags(printed)?;
+        let (mut ui, _) = Ui::capture();
+        let code = upgrade::run_plan(&mut ui, &database, &plan, &flags, reach);
+        prop_assert_eq!(code, OK, "{}", printed);
+        for script in database.executed.borrow().iter() {
+            record_pack_files(&mut rows, script);
+        }
+        let again = plan_provision(&files, &rows);
+        prop_assert!(
+            matches!(again, Plan::UpToDate { .. }),
+            "{}: {:?}",
+            printed,
+            again
+        );
+
+        Ok(())
+    }
+
+    fn drifted_ledger() -> impl Strategy<Value = Vec<Recorded>> {
+        let held = prop::sample::select(vec![
+            Recorded::Unchanged,
+            Recorded::OtherSql,
+            Recorded::OtherComment,
+            Recorded::Missing,
+        ]);
+        prop::collection::vec(held, 1..=4).prop_filter(
+            "a ledger with a pack-file row and an offender",
+            |recorded| {
+                recorded.iter().any(|held| *held != Recorded::Missing)
+                    && recorded.iter().any(|held| *held != Recorded::Unchanged)
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn the_printed_command_brings_a_drifted_ledger_up_to_date(recorded in drifted_ledger()) {
+            let url = format!("postgresql://postgres:{DRIFT_PASSWORD}@127.0.0.1:55322/kz_drift");
+            let project_ref = ProjectRef::parse("abcdefghijklmnopqrst").unwrap();
+            for reach in [None, Some(Reach::DbUrl(&url)), Some(Reach::ProjectRef(&project_ref))] {
+                check_printed_command(&recorded, reach)?;
+            }
+        }
     }
 }

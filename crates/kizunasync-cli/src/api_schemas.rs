@@ -504,6 +504,11 @@ fn split_at_checked(text: &str, at: usize) -> (&str, &str) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::fmt::Write as _;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
 
     /// The patched body parses, lists every original entry and `kizunasync`,
@@ -994,5 +999,304 @@ mod tests {
 
         assert_eq!(unpatch.outcome, UnpatchOutcome::Removed);
         assert_eq!(unpatch.body, body);
+    }
+
+    // MARK: - any supported shape
+
+    /// One `config.toml` assembled from parts, with the list it was given:
+    /// `None` when it has no `schemas` key.
+    #[derive(Debug, Clone)]
+    struct GeneratedConfig {
+        body: String,
+        names: Option<Vec<String>>,
+    }
+
+    /// How the `schemas` array is written.
+    #[derive(Debug, Clone)]
+    struct ArrayLayout {
+        multiline: bool,
+        trailing_comma: bool,
+        before_comma: usize,
+        before_bracket: usize,
+        indent: usize,
+        entry_comments: Vec<Option<String>>,
+        closing_comment: Option<String>,
+    }
+
+    /// What surrounds the `api` table.
+    #[derive(Debug, Clone)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "each switch adds or drops one neighbour of the api table"
+    )]
+    struct Surroundings {
+        /// `[api]`'s indent, trailing spaces and comment; `None` for root
+        /// `api.*` keys.
+        header: Option<(usize, usize, Option<String>)>,
+        top_comment: Option<String>,
+        db_before: bool,
+        db_after: bool,
+        sibling_before: bool,
+        sibling_after: bool,
+        crlf: bool,
+    }
+
+    const DB_SECTION: &str = "[db]\nport = 54322\n";
+
+    fn comment_text() -> impl Strategy<Value = String> {
+        "[a-z ,#\\[\\]]{0,10}"
+    }
+
+    /// Up to four distinct quoted names, `kizunasync` among them in a quarter of
+    /// the draws.
+    fn entries() -> impl Strategy<Value = Vec<(String, char)>> {
+        let quoted = ("[a-z_#,\\]]{1,8}", prop_oneof![Just('"'), Just('\'')]);
+        (
+            prop::collection::vec(quoted, 0..=4),
+            prop::bool::weighted(0.25),
+            any::<prop::sample::Index>(),
+        )
+            .prop_map(|(mut names, listed, at)| {
+                let mut seen = std::collections::BTreeSet::new();
+                names.retain(|(name, _)| seen.insert(name.clone()));
+                if listed {
+                    names.insert(at.index(names.len() + 1), (SCHEMA.to_owned(), '"'));
+                }
+
+                names
+            })
+    }
+
+    fn layout() -> impl Strategy<Value = ArrayLayout> {
+        (
+            (any::<bool>(), any::<bool>()),
+            (0..=2_usize, 0..=2_usize, 0..=4_usize),
+            prop::collection::vec(prop::option::of(comment_text()), 5),
+            prop::option::of(comment_text()),
+        )
+            .prop_map(
+                |(shape, spaces, entry_comments, closing_comment)| ArrayLayout {
+                    multiline: shape.0,
+                    trailing_comma: shape.1,
+                    before_comma: spaces.0,
+                    before_bracket: spaces.1,
+                    indent: spaces.2,
+                    entry_comments,
+                    closing_comment,
+                },
+            )
+    }
+
+    fn surroundings() -> impl Strategy<Value = Surroundings> {
+        let header = (0..=3_usize, 0..=3_usize, prop::option::of(comment_text()));
+        (
+            prop::option::weighted(0.75, header),
+            prop::option::of(comment_text()),
+            any::<[bool; 5]>(),
+        )
+            .prop_map(|(header, top_comment, switches)| Surroundings {
+                header,
+                top_comment,
+                db_before: switches[0],
+                db_after: switches[1],
+                sibling_before: switches[2],
+                sibling_after: switches[3],
+                crlf: switches[4],
+            })
+    }
+
+    fn render_array(entries: &[(String, char)], layout: &ArrayLayout, multiline: bool) -> String {
+        let gap = " ".repeat(layout.before_comma);
+        let last = entries.len().saturating_sub(1);
+        let mut array = String::from(if multiline { "[\n" } else { "[" });
+        for (at, (name, quote)) in entries.iter().enumerate() {
+            if multiline {
+                array.push_str(&" ".repeat(layout.indent));
+            }
+            write!(array, "{quote}{name}{quote}").unwrap();
+            if at < last || layout.trailing_comma {
+                write!(array, "{gap},").unwrap();
+            }
+            if !multiline {
+                if at < last {
+                    array.push(' ');
+                }
+                continue;
+            }
+            if let Some(comment) = &layout.entry_comments[at] {
+                write!(array, " # {comment}").unwrap();
+            }
+            array.push('\n');
+        }
+        if let Some(comment) = layout.closing_comment.as_ref().filter(|_| multiline) {
+            writeln!(array, "# {comment}").unwrap();
+        }
+        if !multiline {
+            array.push_str(&" ".repeat(layout.before_bracket));
+        }
+        array.push(']');
+
+        array
+    }
+
+    fn assemble(
+        parts: &Surroundings,
+        schemas: Option<(Vec<(String, char)>, ArrayLayout)>,
+    ) -> GeneratedConfig {
+        let mut body = String::new();
+        if let Some(comment) = &parts.top_comment {
+            writeln!(body, "# {comment}").unwrap();
+        }
+        let prefix = if let Some((indent, trailing, comment)) = &parts.header {
+            if parts.db_before {
+                body.push_str(DB_SECTION);
+                body.push('\n');
+            }
+            let comment = comment.as_ref().map(|text| format!("# {text}"));
+            writeln!(
+                body,
+                "{}[api]{}{}",
+                " ".repeat(*indent),
+                " ".repeat(*trailing),
+                comment.unwrap_or_default()
+            )
+            .unwrap();
+            if parts.sibling_before {
+                body.push_str("port = 54321\n");
+            }
+            ""
+        } else {
+            body.push_str("api.port = 54321\n");
+            "api."
+        };
+        if let Some((entries, layout)) = &schemas {
+            // A root `api.schemas` array stays on its line.
+            let array = render_array(entries, layout, layout.multiline && parts.header.is_some());
+            writeln!(body, "{prefix}schemas = {array}").unwrap();
+        }
+        if parts.header.is_some() && parts.sibling_after {
+            body.push_str("max_rows = 1000\n");
+        }
+        if parts.db_after && !(parts.db_before && parts.header.is_some()) {
+            body.push('\n');
+            body.push_str(DB_SECTION);
+        }
+        if parts.crlf {
+            body = body.replace('\n', "\r\n");
+        }
+
+        GeneratedConfig {
+            body,
+            names: schemas.map(|(entries, _)| entries.into_iter().map(|(name, _)| name).collect()),
+        }
+    }
+
+    fn generated_config() -> impl Strategy<Value = GeneratedConfig> {
+        (
+            surroundings(),
+            prop::option::weighted(0.75, (entries(), layout())),
+        )
+            .prop_map(|(parts, schemas)| assemble(&parts, schemas))
+    }
+
+    fn parse_toml(body: &str) -> Result<toml::Table, TestCaseError> {
+        toml::from_str(body).map_err(|cause| TestCaseError::fail(format!("{cause}\n{body:?}")))
+    }
+
+    /// Take `api.schemas` out of `table`, leaving every other key.
+    fn take_schemas(table: &mut toml::Table) -> Option<Vec<String>> {
+        let listed = table.get_mut("api")?.as_table_mut()?.remove("schemas")?;
+
+        listed
+            .as_array()?
+            .iter()
+            .map(|entry| entry.as_str().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    fn check_patch(config: &GeneratedConfig) -> Result<(), TestCaseError> {
+        let GeneratedConfig { body, names } = config;
+        let patch = patch_api_schemas(body);
+        let mut before = parse_toml(body)?;
+        let mut after = parse_toml(&patch.body)?;
+
+        let listed = take_schemas(&mut after).unwrap_or_default();
+        let ours = listed.iter().filter(|name| *name == SCHEMA).count();
+        prop_assert_eq!(ours, 1, "{:?}", patch.body);
+        let others = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .filter(|name| *name != SCHEMA)
+                .cloned()
+                .collect()
+        };
+        let defaults = ["public".to_owned(), "graphql_public".to_owned()];
+        let expected = others(names.as_deref().unwrap_or(&defaults));
+        prop_assert_eq!(others(&listed), expected, "{:?}", patch.body);
+        take_schemas(&mut before);
+        prop_assert_eq!(before, after, "{:?}", patch.body);
+
+        let mut rest = patch.body.chars();
+        let kept = body.chars().all(|c| rest.any(|found| found == c));
+        prop_assert!(kept, "{:?} lost bytes of {:?}", patch.body, body);
+
+        let twice = patch_api_schemas(&patch.body);
+        prop_assert_eq!(twice.outcome, PatchOutcome::AlreadyPresent);
+        prop_assert_eq!(&twice.body, &patch.body);
+
+        let Some(names) = names else {
+            return Ok(());
+        };
+        if names.iter().any(|name| name == SCHEMA) {
+            prop_assert_eq!(&patch.body, body);
+            return Ok(());
+        }
+        let unpatch = unpatch_api_schemas(&patch.body);
+        // An empty list would expose nothing, so an only entry stays.
+        if names.is_empty() {
+            prop_assert_eq!(unpatch.outcome, UnpatchOutcome::OnlyEntry);
+            prop_assert_eq!(&unpatch.body, &patch.body);
+        } else {
+            let restored = take_schemas(&mut parse_toml(&unpatch.body)?);
+            prop_assert_eq!(restored.as_ref(), Some(names), "{:?}", unpatch.body);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn patching_any_supported_api_section_is_sound_and_reversible() {
+        for (body, names) in [
+            ("[api]\nschemas = [\"public\",]\n", Some(vec!["public"])),
+            ("[api] # note\nport = 54321\n", None),
+            ("[api]\nschemas = []\n", Some(Vec::new())),
+        ] {
+            let config = GeneratedConfig {
+                body: body.to_owned(),
+                names: names.map(|list| list.into_iter().map(ToOwned::to_owned).collect()),
+            };
+            check_patch(&config).unwrap();
+        }
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(&generated_config(), |config| check_patch(&config))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "the patcher does not handle these spellings"]
+    fn patching_the_unhandled_api_spellings_is_sound() {
+        for body in [
+            "[ api ]\nport = 54321\n",
+            "[\"api\"]\nport = 54321\n",
+            "api = { port = 54321 }\n",
+            "api.extra_search_path = [\n  \"public\",\n]\n",
+        ] {
+            let config = GeneratedConfig {
+                body: body.to_owned(),
+                names: None,
+            };
+            check_patch(&config).unwrap();
+        }
     }
 }
