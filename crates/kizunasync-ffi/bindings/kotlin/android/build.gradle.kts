@@ -18,6 +18,7 @@ android {
             minCompileSdk = 34
         }
         consumerProguardFiles("consumer-rules.pro")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -28,6 +29,13 @@ android {
             // The module's own src/main/kotlin is a default source directory. It holds KizunaSyncConnectivityPathMonitor, which needs android.net.
             kotlin.directories += "../Generated"
             kotlin.directories += "../src/main/kotlin"
+        }
+        // The host suite, compiled again for a device, with the shared scenarios packaged as a resource.
+        named("androidTest") {
+            kotlin.directories += "../src/test/kotlin"
+            kotlin.directories += "../src/testFixtures/kotlin"
+            kotlin.directories += "../src/testGenerated/kotlin"
+            resources.directories += "../../../../kizunasync-scenarios"
         }
     }
     testOptions {
@@ -66,6 +74,10 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
     testImplementation("androidx.lifecycle:lifecycle-runtime-testing:2.11.1")
+    // The device run of the host suite: its assertions, its coroutine test scope and the instrumentation runner.
+    androidTestImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.5.0")
+    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
 }
 
 mavenPublishing {

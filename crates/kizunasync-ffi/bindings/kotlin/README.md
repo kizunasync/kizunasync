@@ -62,6 +62,8 @@ env -u ANDROID_HOME -u ANDROID_SDK_ROOT KSYNC_TEST_SCRIPTED_REMOTE=1 \
 
 Rebuild with `--features http` before testing a networked client.
 
+The same tests run on a device or an emulator, against the native library packaged in the `:engine` module. With one device on `adb`, the Android SDK present, and the libraries built by `bun run cargo:aar`, run `./gradlew :android:connectedDebugAndroidTest` from this directory.
+
 | Source set | Backend | Coverage |
 | --- | --- | --- |
 | `src/testGenerated/kotlin` | Generated API through JNA | Shared scenarios, builders, inspector, typed error mapping |
