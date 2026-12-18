@@ -68,7 +68,7 @@ try await kizunasync.from("todos").insert(["id": todoId, "title": "works on a pl
 let todo = try await kizunasync.from("todos").select("id, title").eq("id", todoId).single()
 ```
 
-`insert(_:)` writes the row at once and answers nothing. Pass the `id`, then read the row back by it, with any column the engine filled. `UUID().uuidString` is uppercase and the engine stores the key in lowercase, and the `eq` filter on the key column is lowercased the same way, so `todoId` finds the row as it is.
+`insert(_:)` writes the row at once and answers nothing. Pass the `id`, then read the row back by it, with any column the engine filled. `UUID().uuidString` is uppercase and the engine stores the key in lowercase, and the `eq` filter on the key column also matches the lowercase form, so `todoId` finds the row as it is.
 
 ## Parameters
 

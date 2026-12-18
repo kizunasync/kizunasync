@@ -7,7 +7,7 @@ use crate::config::{
     EngineConfig, EngineDeps, EngineEvent, EventHandler, ProtocolRemote, SoftBlockReason,
 };
 use crate::error::EngineError;
-use crate::row_key::{DEFAULT_KEY_COLUMN, lowercase_uuid_key_operands, operand_pks};
+use crate::row_key::{DEFAULT_KEY_COLUMN, operand_pks, spell_uuid_key_operands};
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_query::{
     Cells, Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, conjunct_keys,
@@ -599,15 +599,15 @@ impl SyncEngine {
         self.answer_from_whole_file(table, &plan, hidden_by, decisive, shape)
     }
 
-    /// Refuse an unknown table or a plan outside the local subset, then
-    /// lowercase uuid-shaped key operands.
+    /// Refuse an unknown table or a plan outside the local subset, then spell
+    /// uuid-shaped key operands in both their forms.
     fn prepared_plan(&self, table: &str, plan: &QueryPlan) -> Result<QueryPlan, EngineError> {
         if !self.config.tables.contains_key(table) {
             return Err(EngineError::UnknownTable(table.to_string()));
         }
         plan.validate()?;
         Ok(QueryPlan {
-            filters: lowercase_uuid_key_operands(self.table_key(table), &plan.filters),
+            filters: spell_uuid_key_operands(self.table_key(table), &plan.filters),
             ..plan.clone()
         })
     }
