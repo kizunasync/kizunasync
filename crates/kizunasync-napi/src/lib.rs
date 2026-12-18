@@ -149,8 +149,10 @@ mod engine_object {
             }
         }
 
-        /// Run one engine method. Resolves with the response envelope; rejects only
-        /// when the engine handle itself is gone (a method failure is `ok:false`).
+        /// Run one engine method. Always resolves with the response envelope: a
+        /// method failure is `ok:false`, and a call that finds no engine to run
+        /// it, on a closed handle or a stopped engine thread, is `ok:false` with
+        /// the `engine_unavailable` kind.
         ///
         /// A local read or write answers while another call awaits the JS remote;
         /// the calls that pull or push, `reset`, and `seed_checkpoint` run one at
@@ -163,23 +165,27 @@ mod engine_object {
         ///
         /// # Errors
         ///
-        /// A JS error when the engine thread is closed or died before replying.
+        /// None: the promise never rejects, a missing engine included.
         #[napi]
         pub async fn call(&self, method: String, params: String) -> Result<String> {
-            let commands = self.sender().ok_or_else(closed)?;
+            let Some(commands) = self.sender() else {
+                return Ok(unavailable("the engine is closed"));
+            };
             let (reply, response) = oneshot::channel();
-            commands
+            let sent = commands
                 .send(Command::Call {
                     method,
                     params,
                     reply,
                 })
-                .await
-                .map_err(|_| closed())?;
+                .await;
+            if sent.is_err() {
+                return Ok(unavailable("the engine is closed"));
+            }
 
-            response
+            Ok(response
                 .await
-                .map_err(|_| Error::from_reason("kizunasync engine stopped before replying"))
+                .unwrap_or_else(|_| unavailable("the engine stopped before it answered")))
         }
 
         /// Stop the engine thread and close the database. Idempotent.
@@ -222,10 +228,11 @@ mod engine_object {
         }
     }
 
-    /// What a call reaching a closed handle is told. One sentence for both the
-    /// taken sender and the closed channel: the handle is gone either way.
-    fn closed() -> Error {
-        Error::from_reason("kizunasync engine is closed")
+    /// The envelope a call answers when no engine is left to run it.
+    fn unavailable(message: &str) -> String {
+        kizunasync_engine::rpc::error_envelope(&kizunasync_engine::EngineError::EngineUnavailable {
+            message: message.to_owned(),
+        })
     }
 }
 

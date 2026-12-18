@@ -79,6 +79,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Kept every double exactly as the server wrote it.
 - Stopped native clients from leaving a folder in the system's temp directory when their process was killed.
 - Found, updated and deleted a row by a text key the server stores in uppercase.
+- Rejected a call on a closed Node.js or Bun client with `ENGINE_UNAVAILABLE` instead of an error without a code.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
