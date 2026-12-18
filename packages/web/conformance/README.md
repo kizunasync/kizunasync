@@ -49,9 +49,9 @@ bunx playwright test --project=chromium --output=/tmp/pw-loop/$i --reporter=list
 
 `playwright.config.ts` holds a hermetic lane and a demo lane. They are not interchangeable.
 
-The hermetic lane is a browser plus the glue on disk. `test:browser` runs it once in each browser, as the projects `chromium`, `firefox` and `webkit`, and ignores `demo.spec.ts`. The `browser-conformance` job in `rust-ci.yml` runs it.
+The hermetic lane is a browser plus the glue on disk. `test:browser` runs it once in each browser, as the projects `chromium`, `firefox` and `webkit`, and ignores `demo.spec.ts`. The `browser` job in `ci.yml` runs the three projects on machines of their own.
 
-The demo lane drives `apps/demo` in Chromium, which signs in anonymously, stages a fixture-owned row, and syncs both panes before render. It needs the local Supabase stack and the repo-root `.env` / `.env.local` demo keys. The `db-tests` job in `ci.yml` builds the glue, installs Chromium, writes those keys from `supabase status`, and runs `bun run --filter @kizunasync/web test:browser:demo`. `KSYNC_DEMO_LANE` keeps the demo's dev server out of the hermetic job.
+The demo lane drives `apps/demo` in Chromium, which signs in anonymously, stages a fixture-owned row, and syncs both panes before render. It needs the local Supabase stack and the repo-root `.env` / `.env.local` demo keys. The `db` job in `ci.yml` downloads the glue from `js-engine`, installs Chromium, writes those keys from `supabase status`, and runs `bun run --filter @kizunasync/web test:browser:demo`. `KSYNC_DEMO_LANE` keeps the demo's dev server out of the hermetic job.
 
 ## Test-only machinery
 
@@ -59,7 +59,7 @@ The hermetic specs take `test` from `browser-test.ts`. WebKit gives an ephemeral
 
 `?opfs=absent`, `?opfs=off` and `?opfs=failing` wrap `globalThis.Worker` so the spawned worker is a blob module that takes OPFS away, or makes it fail, before importing the real entry. Playwright's `page.addInitScript` never reaches a dedicated worker's global, and the worker URL is built inside `worker-driver.ts`. The wrapper buffers messages across its dynamic import so the driver's `open` is not lost. None of this exists in shipped code. `refuse-opfs.ts` carries the three shapes and why the first two are not one.
 
-Corpus cases use private in-memory stores and distinct names so they share neither locks nor channels. The `two-databases.spec.ts` test checks isolation between OPFS databases, and `durability.spec.ts` checks persistence after reopening a store. The demo reload test verifies that data survives a page load in the `db-tests` job.
+Corpus cases use private in-memory stores and distinct names so they share neither locks nor channels. The `two-databases.spec.ts` test checks isolation between OPFS databases, and `durability.spec.ts` checks persistence after reopening a store. The demo reload test verifies that data survives a page load in the `db` job.
 
 Everything that closes an engine awaits the driver's teardown through `whenClosed()`, which settles once the worker is terminated. That lets reopen happen in the same page without racing the outgoing worker for the store it still holds.
 

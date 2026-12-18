@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Swift bindings</span>
 </h1>
 
-Source of the `KizunaSync` Swift package. `release-swift.yml` attaches `KizunaSyncFfi.xcframework.zip` to the GitHub Release and renders `https://github.com/kizunasync/kizunasync-swift` from this tree. App developers add that package URL, not this path.
+Source of the `KizunaSync` Swift package. `release.yml` attaches `KizunaSyncFfi.xcframework.zip` to the GitHub Release and renders `https://github.com/kizunasync/kizunasync-swift` from this tree. App developers add that package URL, not this path.
 
 ## Products
 

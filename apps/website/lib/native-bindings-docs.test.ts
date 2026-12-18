@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { listRepositoryFiles, REPO_ROOT } from './doc-code-blocks'
 import { NUMBER_WORDS } from './markdown-tables'
+import { readNativeArtifacts } from './native-artifacts'
 import { readBalanced, splitTopLevel, stripCommentsAndStrings } from './source-text'
 
 const FFI = 'crates/kizunasync-ffi'
@@ -94,8 +95,7 @@ function findAbiFaults(line: string, abis: string[]): string[] {
 describe('native bindings docs', () => {
   test('the UDL and the binding READMEs match the exported surface and the built artefacts', () => {
     const exported = listExported()
-    const slices = [...read('scripts/build-xcframework.sh').matchAll(/^\s*-library /gm)].length
-    const abis = [...read('scripts/build-android-aar.sh').matchAll(/ -t (\S+)/g)].map((match) => match[1] ?? '').sort()
+    const { abis, slices } = readNativeArtifacts()
     const counts = [...read(`${FFI}/bindings/README.md`).matchAll(/\b(\d+) methods\b|\bthose (\d+)\b/g)].map((match) => Number(match[1] ?? match[2]))
     const lines = [...READMES, 'docs/resources/native-packaging.md'].flatMap((file) => read(file).split('\n').map((line, index) => ({ at: `${file}:${index + 1}`, line })))
     const artefactFaults = lines.flatMap(({ at, line }) => [...findSliceFaults(line, slices), ...findAbiFaults(line, abis)].map((fault) => `${at} ${fault}`))

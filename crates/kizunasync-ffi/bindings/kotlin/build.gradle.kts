@@ -31,7 +31,7 @@ subprojects {
     plugins.withId("com.vanniktech.maven.publish") {
         extensions.configure<MavenPublishBaseExtension> {
             publishToMavenCentral(automaticRelease = true)
-            // Maven Central refuses unsigned artifacts and release-kotlin.yml supplies this key; without it publishToMavenLocal stays unsigned.
+            // Maven Central refuses unsigned artifacts and the kotlin job of release.yml supplies this key; without it publishToMavenLocal stays unsigned.
             if (providers.gradleProperty("signingInMemoryKey").isPresent) {
                 signAllPublications()
             }

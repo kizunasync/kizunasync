@@ -87,7 +87,7 @@ bun run --filter=@kizunasync/example-todo-expo start
 
 ## Running tests and checks
 
-Cargo crates are Turborepo packages, through experimental Cargo workspace discovery. `bun run build` is unfiltered `turbo run build`. JavaScript packages and Cargo entrypoints (`kizunasync-napi`, `kizunasync-ffi`, `kizunasync-cli`, `kizunasync-bindgen`, `kizunasync-conformance`, host `kizunasync-wasm`) therefore share one graph. `bun run test` is unfiltered `turbo run test --ui stream`. It runs the JavaScript tests plus `cargo test --workspace --locked` without Turbo's TUI, and then the conformance binary. `bun run dev` still filters `./apps/*`, `./packages/*`, and `./examples/*`, so it does not `cargo run` those CLI binaries.
+Turbo reaches Cargo through two private task adapters: `tools/cargo` (`kizunasync-cargo`) for the workspace and `crates/kizunasync-napi` for the addon. `bun run build` is unfiltered `turbo run build`. JavaScript packages and those two adapters therefore share one graph. `bun run test` is unfiltered `turbo run test --ui stream`. It runs the JavaScript tests plus `cargo test --workspace --locked` without Turbo's TUI, and then the conformance binary. `bun run dev` still filters `./apps/*`, `./packages/*`, and `./examples/*`, so it does not `cargo run` the CLI binaries.
 
 `turbo run build --filter=kizunasync-napi` builds the N-API addon. `turbo run test --filter=kizunasync-cargo` runs `cargo test --workspace --locked`. `bun run lint` and `turbo run lint --ui stream` run Clippy with `-D warnings`, `--all-targets`, and `kizunasync-ffi/http`. Nextest stays on `bun run cargo:test`.
 
@@ -113,12 +113,12 @@ CI and local development both work without it, because Turbo falls back to cachi
 
 A maintainer who wants Vercel Remote Cache for faster CI runs sets it up once. Run `turbo login` to authenticate. Run `turbo link` to connect this repository to the Vercel team. Then add `TURBO_TOKEN` (a secret) and `TURBO_TEAM` (the team slug, a plain variable) under the repository's GitHub Settings → Secrets and variables → Actions.
 
-Once both are present, `ci.yml` and the `examples-rust` job in `rust-ci.yml` pick them up automatically on every turbo invocation.
+Once both are present, `ci.yml` picks them up automatically on every turbo invocation.
 
 ## Making changes
 
 1. Search the issues and Discussions first. For a protocol-shaped change, open a Discussion before writing code.
-2. Branch from `develop` and keep each PR to one logical change. Every pull request runs the Linux test lanes of `ci.yml` and `rust-ci.yml`.
+2. Branch from `develop` and keep each PR to one logical change. Every pull request runs the Linux test lanes of `ci.yml`.
 3. Follow [CONVENTIONS.md](./CONVENTIONS.md), which wins over any other document: no `any`, `as const` instead of `enum`, kebab-case filenames, theme tokens only, and `// MARK:` section markers.
 4. Write commits short, English, lowercase, and imperative, with no body: `feat(core): hold checkpoint while outbox non-empty`, `fix(website): broken anchor in quickstart`. Always pass `git commit -s`.
 5. Add a line under `[Unreleased]` in [CHANGELOG.md](./CHANGELOG.md) for every user-visible change, in the same PR and under the Keep a Changelog categories.
@@ -165,5 +165,3 @@ If you suspect a vulnerability in the SQL pack, the RPCs, the RLS templates, or 
 ## Releases
 
 All packages share one version from the root `Cargo.toml` and `package.json`. A maintainer cuts the release section from `[Unreleased]` in `CHANGELOG.md` before tagging. For regular releases, merge `develop` into `main` and push the annotated `v<version>` tag there. The release workflow checks the version, runs full CI, publishes Swift and Kotlin before npm, then deploys the demo and website.
-
-For the Turso pilot, branch from `feat/turso-expo58` and open the PR against that branch. Run the full Rust workflow on the PR head, wait for the checks, and tag the merged branch tip with an unused annotated `v0.2.7-turso.N`. The [release workflow](./docs/operations/ci-cd.md) checks the merged PR and repeats full CI. It publishes only to the Turso channels and skips both deployments.

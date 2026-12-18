@@ -316,7 +316,8 @@
         "CARGO_ENCODED_RUSTFLAGS",
         "RUSTDOCFLAGS",
         "RUSTUP_TOOLCHAIN",
-        "CARGO_BUILD_TARGET"
+        "CARGO_BUILD_TARGET",
+        "KSYNC_SKIP_RUST"
       ]
     }
   }

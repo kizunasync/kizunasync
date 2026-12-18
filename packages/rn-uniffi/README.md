@@ -17,7 +17,7 @@ A React Native host can supply this handle through `uniffiHandle` or a locatorâ€
 
 For a custom Android locator, get the appâ€™s private directory from `context.filesDir` and check that the parent directory exists before opening the database. Android may create that directory on first access. A hard-coded path can fail even on a fresh install. If a known replica goes missing, follow the [recovery guide](../../docs/operations/turso-migration.md) before opening another store. The Expo driver already resolves its directory through the native module.
 
-The `simulator-smoke` job in `.github/workflows/rust-ci.yml` launches `examples/todo-expo` on an iOS simulator and checks for `rust` in `Documents/kizunasync-engine.txt`. That check covers the Expo host. To test the separate Turbo Module in an app, run a native build with a locator that loads its handle. The unit tests in this workspace cover the loader and the availability probe.
+The `apple-expo` job in `.github/workflows/ci.yml` launches `examples/todo-expo` on an iOS simulator and checks for `rust` in `Documents/kizunasync-engine.txt`. That check covers the Expo host. To test the separate Turbo Module in an app, run a native build with a locator that loads its handle. The unit tests in this workspace cover the loader and the availability probe.
 
 ## Engine library
 

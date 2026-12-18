@@ -77,7 +77,7 @@ The hardening file closes what the local-only fixture leaves open on a server th
 
 A visitor's account lasts only while it is in use. The demo reaps an anonymous account once it has been idle for six hours, or for one hour when it owns no todos, and takes its rows with it through the same cascade `0002_example.sql` sets up locally. The account's latest token refresh or sync counts as activity, so an open tab keeps its visitor. A visitor who returns after the reap gets a new anonymous account, and each pane wipes its local database and resets itself to that account.
 
-The static build runs on Vercel. `.github/workflows/deploy-demo.yml` uploads it as one of `release.yml`'s steps, once a pushed `v*` tag has run `ci` and `rust-ci` with `full: true`. Vercel reads its routing, headers, and Content-Security-Policy from `public/vercel.json`, scoped to this Supabase project and to Cloudflare Turnstile. That policy also admits Google Tag Manager and Google Analytics; visitors in the EEA, the UK, and Switzerland see a consent banner and are tracked only after they accept.
+The static build runs on Vercel. `.github/workflows/deploy-demo.yml` uploads it as one of `release.yml`'s steps, once a pushed `v*` tag has run `ci` with `full: true`. Vercel reads its routing, headers, and Content-Security-Policy from `public/vercel.json`, scoped to this Supabase project and to Cloudflare Turnstile. That policy also admits Google Tag Manager and Google Analytics; visitors in the EEA, the UK, and Switzerland see a consent banner and are tracked only after they accept.
 
 The Turnstile widget is optional. Set `VITE_DEMO_TURNSTILE_SITE_KEY` to show it. Leave it unset, as the local `.env.example` does, and the demo runs with no widget at all.
 

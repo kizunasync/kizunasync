@@ -1,0 +1,63 @@
+name: rerun
+on:
+  workflow_run:
+    workflows: [ci, release]
+    types: [completed]
+permissions: { contents: read }
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: { actions: write, checks: read }
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          decide_rerun() {
+            local jobs_json="$1"
+            local annotations_for="$2"
+            if [ "${RUN_ATTEMPT}" -ge 4 ]; then
+              echo "skip: run_attempt ${RUN_ATTEMPT} is past the fourth attempt"
+              return 1
+            fi
+            local lost=0
+            local real=0
+            local job name conclusion job_id check_id annotations
+            while IFS= read -r job; do
+              name="$(printf '%s' "$job" | jq -r '.name')"
+              conclusion="$(printf '%s' "$job" | jq -r '.conclusion')"
+              job_id="$(printf '%s' "$job" | jq -r '.id')"
+              check_id="$(printf '%s' "$job" | jq -r '.check_run_url' | awk -F/ '{print $NF}')"
+              if [ "$name" = "ok" ] || [ "$name" = "ci / ok" ]; then
+                continue
+              fi
+              if [ "$conclusion" != "failure" ] && [ "$conclusion" != "cancelled" ]; then
+                continue
+              fi
+              annotations="$("$annotations_for" "$check_id")"
+              if printf '%s' "$annotations" | jq -e 'map(.message) | join("\n") | contains("not acquired by Runner")' >/dev/null; then
+                lost=$((lost + 1))
+              else
+                echo "job ${name} (${job_id}) failed without a lost-runner annotation"
+                real=$((real + 1))
+              fi
+            done < <(printf '%s' "$jobs_json" | jq -c 'if type == "array" then .[] else .jobs[] end')
+            if [ "$real" -eq 0 ] && [ "$lost" -gt 0 ]; then
+              echo "rerun"
+              return 0
+            fi
+            echo "skip: a failed job lost no runner, or no failed job remains"
+            return 1
+          }
+          fetch_annotations() {
+            gh api "repos/${GH_REPO}/check-runs/${1}/annotations"
+          }
+          jobs_json="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" --jq '{jobs: .jobs}')"
+          if decide_rerun "$jobs_json" fetch_annotations; then
+            gh run rerun "$RUN_ID" --failed --repo "$GH_REPO"
+          fi

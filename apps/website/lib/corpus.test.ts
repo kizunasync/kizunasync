@@ -45,7 +45,6 @@ const CORPUS_PHRASES: ReadonlyArray<{ pattern: RegExp; counts: TCorpusCount[] }>
 
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten']
 const NUMBER_WORD = `(${NUMBER_WORDS.join('|')})`
-const SLICES = new RegExp(`\\b${NUMBER_WORD} slices\\b`, 'gi')
 const CANDIDATES = new RegExp(`\\b(?:${NUMBER_WORD} candidates|none of the ${NUMBER_WORD})\\b`, 'gi')
 const SELECT_ENGINE = 'packages/core/src/query/select-engine.ts'
 
@@ -86,13 +85,6 @@ function listWordClaims(options: { file: string; text: string; firstLine: number
       expected,
     })),
   )
-}
-
-function listSliceClaims(): IClaim[] {
-  const call = /xcodebuild -create-xcframework(?:.*\\\n)*.*/.exec(read('scripts/build-xcframework.sh'))?.[0] ?? ''
-  const expected = [...call.matchAll(/^\s*-library /gm)].length
-
-  return listMarkdown().flatMap((file) => listWordClaims({ file, text: read(file), firstLine: 1, pattern: SLICES, expected }))
 }
 
 function listCandidateClaims(): IClaim[] {
@@ -171,12 +163,10 @@ describe('protocol corpus stats', () => {
     expect(reportStale(claims)).toEqual([])
   })
 
-  test('every stated count of cases, slices and engine candidates matches its source', () => {
-    const slices = listSliceClaims()
+  test('every stated count of engine candidates matches the engine selection', () => {
     const candidates = listCandidateClaims()
 
-    expect(slices.length).toBeGreaterThan(0)
     expect(candidates.length).toBeGreaterThan(0)
-    expect(reportStale([...listCorpusClaims(), ...slices, ...candidates])).toEqual([])
+    expect(reportStale(candidates)).toEqual([])
   })
 })

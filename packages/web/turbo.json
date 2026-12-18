@@ -1,0 +1,10 @@
+{
+  "$schema": "https://v2-10-12.turborepo.dev/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      // The demo lane test reads the environment names the demo's sources use.
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/demo/src/**"]
+    }
+  }
+}
