@@ -9,11 +9,9 @@
 
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { attachment, defineConfig, EEngineErrorCode, EVerdictKind, type IFileStore, type IForeground, type IKizunaSync, type ILogger, type ISyncHealth, type ITransfer, type IWakeup, type TPullResponse, type TPushRequest, type TUniffiHandle } from '@kizunasync/core'
-import { MEMORY_STORE } from '@kizunasync/core/fakes'
+import { attachment, defineConfig, EEngineErrorCode, EVerdictKind, type IFileStore, type IForeground, type IKizunaSync, type ILogger, type ISyncHealth, type ITransfer, type IWakeup, type TPushRequest, type TUniffiHandle } from '@kizunasync/core'
+import { createRecordingLogger, createVirtualClock, EMPTY_PULL, MEMORY_STORE } from '@kizunasync/core/fakes'
 import { createDocumentForeground, createSupabaseKizunaSync } from './create-supabase-kizunasync'
-
-const EMPTY_PULL: TPullResponse = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
 type TTodoRow = {
   id: string
@@ -102,62 +100,11 @@ const dispose = async (kizunasync: Pick<IKizunaSync, 'dispose' | 'getCheckpoint'
 }
 
 /**
- * Virtual setTimer/clearTimer pair for a test that races two real timers
- * chained through createSupabaseKizunaSync (the session deadline via withDeadline,
- * then the scheduler's WAKE_DEBOUNCE_MS): both flow through the same injected
- * pair, so advance() fires each in turn deterministically instead of a wall-clock
- * wait. setImmediate flushes both microtasks and any pending NAPI callback
- * between timers, mirroring the scheduler's own virtual-clock test helper.
+ * More turns than the virtual clock's default two: firing the wake timer drives a REAL NAPI round trip (engine call queued behind `pending`, dispatched to Rust, answered through a threadsafe function callback), which can take several event-loop turns to settle.
  */
-const createVirtualClock = (): {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-  advance: (ms: number) => Promise<void>
-} => {
-  const pending = new Map<number, { at: number; callback: () => void }>()
-  let nowMs = 0
-  let nextHandle = 0
-  // More rounds than the scheduler's own virtual-clock helper needs: firing the wake timer here drives a REAL NAPI round trip (engine call queued behind `pending`, dispatched to Rust, answered through a threadsafe function callback), which can take several event-loop turns to settle.
-  const flush = async (): Promise<void> => {
-    for (let i = 0; i < 200; i += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve))
-    }
-  }
-  return {
-    setTimer: (callback, delayMs) => {
-      nextHandle += 1
-      pending.set(nextHandle, { at: nowMs + delayMs, callback })
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    advance: async (ms) => {
-      const target = nowMs + ms
-
-      for (;;) {
-        let dueHandle: number | null = null
-        let dueAt = Number.POSITIVE_INFINITY
-
-        for (const [handle, entry] of pending) {
-          if (entry.at <= target && entry.at < dueAt) {
-            dueHandle = handle
-            dueAt = entry.at
-          }
-        }
-        if (dueHandle === null) {
-          break
-        }
-        const entry = pending.get(dueHandle)!
-
-        pending.delete(dueHandle)
-        nowMs = entry.at
-        entry.callback()
-        await flush()
-      }
-      nowMs = target
-    },
+const flushEventLoopTurns = async (): Promise<void> => {
+  for (let i = 0; i < 200; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve))
   }
 }
 
@@ -450,34 +397,6 @@ const tokensHandedToEngine = (calls: IRecordingUniffiHandle['calls']): Array<str
   calls
     .filter((entry) => entry.method === 'set_access_token')
     .map((entry) => (JSON.parse(entry.params) as { token: string | null }).token)
-
-interface ILogEntry {
-  level: 'debug' | 'info' | 'warn' | 'error'
-  message: string
-  meta: unknown
-}
-
-/** A caller sink for `logging.logger`: every namespace lands in one list. */
-const recordingLogger = (): { logger: ILogger; entries: ILogEntry[] } => {
-  const entries: ILogEntry[] = []
-  const logger: ILogger = {
-    debug: (message, meta) => {
-      entries.push({ level: 'debug', message, meta })
-    },
-    info: (message, meta) => {
-      entries.push({ level: 'info', message, meta })
-    },
-    warn: (message, meta) => {
-      entries.push({ level: 'warn', message, meta })
-    },
-    error: (message, meta) => {
-      entries.push({ level: 'error', message, meta })
-    },
-    child: () => logger,
-  }
-
-  return { logger, entries }
-}
 
 type TRefreshAnswer = {
   data: { session: { access_token: string } | null }
@@ -862,7 +781,7 @@ describe('createSupabaseKizunaSync', () => {
       supabase.hangRefreshSession()
       let onForeground: (() => void) | undefined
       let unsubCalls = 0
-      const clock = createVirtualClock()
+      const clock = createVirtualClock({ settle: flushEventLoopTurns })
       const kizunasync = compose({
         supabase: supabase.client,
         driver: MEMORY_STORE,
@@ -1167,7 +1086,7 @@ describe('createSupabaseKizunaSync', () => {
   describe('foreground refresh outcome', () => {
     const composeWithRefresh = (refreshAnswer: TRefreshAnswer) => {
       const { state, auth } = scriptedAuth('jwt-1')
-      const { logger, entries } = recordingLogger()
+      const { logger, lines: entries } = createRecordingLogger()
       const tokens: Array<string | null> = []
       let onForegroundCb: (() => void) | undefined
 
@@ -1254,7 +1173,7 @@ describe('createSupabaseKizunaSync', () => {
   describe('session plumbing failures', () => {
     test('a getSession that rejects while seeding the token is logged', async () => {
       const { auth } = scriptedAuth('jwt-1')
-      const { logger, entries } = recordingLogger()
+      const { logger, lines: entries } = createRecordingLogger()
       const storageError = Object.assign(new Error('storage unavailable'), { name: 'StorageError' })
       const kizunasync = compose({
         supabase: makeFakeSupabase({
@@ -1282,7 +1201,7 @@ describe('createSupabaseKizunaSync', () => {
 
     test('a setRemoteAccessToken that rejects is logged', async () => {
       const supabase = makeFakeSupabase()
-      const { logger, entries } = recordingLogger()
+      const { logger, lines: entries } = createRecordingLogger()
       const kizunasync = compose({
         supabase: supabase.client,
         driver: MEMORY_STORE,
@@ -1493,7 +1412,7 @@ describe('createSupabaseKizunaSync', () => {
     test('a recovery past sessionTimeoutMs fails the attempt with AUTH_SESSION_TIMEOUT, and the next attempt recovers', async () => {
       const { state, auth, releaseSignIn } = anonymousAuth()
       const supabase = makeFakeSupabase({ auth })
-      const clock = createVirtualClock()
+      const clock = createVirtualClock({ settle: flushEventLoopTurns })
       const kizunasync = compose({
         supabase: supabase.client,
         driver: MEMORY_STORE,
