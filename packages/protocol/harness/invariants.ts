@@ -733,6 +733,65 @@ function checkBlockedEntry({ entry, id, where, transcripts, issues }: TBlockedEn
   }
 }
 
+/**
+ * A case is `open-decision` exactly when its manifest entry has no transcript, and
+ * such an entry waits on a decision the registry still holds open.
+ */
+export const checkOpenDecisionStatus = (
+  transcripts: Map<string, TCorpusEntry>,
+  manifest: unknown,
+  registry: unknown,
+): TValidationIssue[] => {
+  const issues: TValidationIssue[] = []
+  const decisions = asObject(registry) ?? {}
+
+  for (const entry of manifestEntries(manifest) ?? []) {
+    const path = `cases/manifest.json (${String(entry.id)})`
+    const isBlocked = entry.file === null
+
+    if ((entry.status === 'open-decision') !== isBlocked) {
+      issues.push({ path, message: `status ${String(entry.status)} with ${isBlocked ? 'no' : 'a'} transcript (I-12)` })
+    }
+    if (isBlocked && !asArray(entry.blocked_on).some((id) => typeof id === 'string' && asObject(decisions[id])?.status === 'open')) {
+      issues.push({ path, message: 'blocked_on names no open decision (I-12)' })
+    }
+  }
+  for (const [path, entry] of transcripts) {
+    if (asObject(entry.json)?.status === 'open-decision') {
+      issues.push({ path, message: 'a transcript cannot be open-decision (I-12)' })
+    }
+  }
+
+  return issues
+}
+
+/** Each local step that expects a refusal while no earlier write or pull put its row on the client. */
+export const checkRefusalRows = (transcripts: Map<string, TCorpusEntry>): TValidationIssue[] => {
+  const issues: TValidationIssue[] = []
+
+  for (const [rel, entry] of transcripts) {
+    const held = new Set<string>()
+
+    for (const raw of asArray(asObject(entry.json)?.steps)) {
+      const step = asObject(raw) ?? {}
+
+      if (step.kind === 'local' && step.expect_error !== undefined && !held.has(`${step.table} ${step.pk}`)) {
+        issues.push({ path: rel, message: `step ${step.n} expects a refusal for a row no earlier step put on the client (I-12)` })
+      }
+      if (step.kind === 'local' && step.op === 'insert' && step.expect_error === undefined) {
+        held.add(`${step.table} ${step.pk}`)
+      }
+      for (const rawRow of step.rpc === 'pull' ? asArray(asObject(step.response)?.rows) : []) {
+        const row = asObject(rawRow) ?? {}
+
+        held.add(`${row.table} ${row.pk}`)
+      }
+    }
+  }
+
+  return issues
+}
+
 const checkManifestBijection = (
   transcripts: Map<string, TCorpusEntry>,
   manifest: unknown,
