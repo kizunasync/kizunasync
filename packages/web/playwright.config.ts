@@ -1,10 +1,11 @@
 /**
- * Chromium only, and deliberately serial: every spec opens dedicated workers that
- * each instantiate the wasm engine and take OPFS access handles.
- * Parallel workers would measure the runner, not the engine.
+ * Deliberately serial: every spec opens dedicated workers that each instantiate
+ * the wasm engine and take OPFS access handles. Parallel workers would measure
+ * the runner, not the engine.
  *
- * Two projects, not interchangeable. `conformance` is hermetic: a browser and the
- * wasm glue on disk (`bun run cargo:wasm`). That is why `browser-conformance` in
+ * Two lanes, not interchangeable. The hermetic one is a browser and the wasm
+ * glue on disk (`bun run cargo:wasm`), with one project per browser: `chromium`,
+ * `firefox` and `webkit`. That is why `browser-conformance` in
  * rust-ci.yml can run it. `demo` drives `apps/demo`, whose boot signs in against
  * a live Supabase stack before it renders anything. Locally that is
  * `test:browser:demo`, which sets `KSYNC_DEMO_LANE=1`. In CI it is the `db-tests`
@@ -41,9 +42,21 @@ const DEMO_SPEC = /demo\.spec\.ts$/
  * Set by the `test:browser:demo` script alone. Playwright starts every `webServer`
  * entry whatever `--project` selects, so listing both unconditionally would start
  * the demo's dev server inside the hermetic CI job. The flag keeps each lane to
- * the server it needs; the two package scripts are the supported entry points.
+ * the projects and the server it needs; the two package scripts are the supported
+ * entry points.
  */
 const isDemoLane = process.env.KSYNC_DEMO_LANE === '1'
+
+/** Replaces the Chromium that Playwright installs, for a machine that carries its own. */
+const chromium = {
+  ...devices['Desktop Chrome'],
+  launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH === undefined ? {} : {
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  },
+}
+
+/** The hermetic lane runs once in each browser engine. */
+const BROWSERS = { chromium, firefox: devices['Desktop Firefox'], webkit: devices['Desktop Safari'] }
 
 const conformanceServer = {
   command: `vite --config conformance/vite.config.ts --port ${PORT} --strictPort`,
@@ -82,9 +95,6 @@ export default defineConfig({
   use: {
     baseURL: ORIGIN,
     trace: 'retain-on-failure',
-    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH === undefined ? {} : {
-      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
-    },
   },
   /**
    * One output directory per project. A run of one lane must not clear the
@@ -99,19 +109,8 @@ export default defineConfig({
    * invocation. For an ad-hoc loop, pass `--output` a directory of its own per
    * run.
    */
-  projects: [
-    {
-      name: 'conformance',
-      testIgnore: DEMO_SPEC,
-      outputDir: './test-results/conformance',
-      use: { ...devices['Desktop Chrome'] },
-    },
-    {
-      name: 'demo',
-      testMatch: DEMO_SPEC,
-      outputDir: './test-results/demo',
-      use: { ...devices['Desktop Chrome'], baseURL: DEMO_ORIGIN },
-    },
-  ],
+  projects: isDemoLane
+    ? [{ name: 'demo', testMatch: DEMO_SPEC, outputDir: './test-results/demo', use: { ...chromium, baseURL: DEMO_ORIGIN } }]
+    : Object.entries(BROWSERS).map(([name, use]) => ({ name, testIgnore: DEMO_SPEC, outputDir: `./test-results/${name}`, use })),
   webServer: isDemoLane ? [demoServer] : [conformanceServer],
 })

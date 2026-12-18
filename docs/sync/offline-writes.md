@@ -381,7 +381,7 @@ Open the todo example app, check Offline in the network tab of DevTools, add a t
 3. `outboxDepth` back to 0 shortly after reconnecting.
 4. No duplicated row and no flicker as the pending row is confirmed.
 
-[Test offline behavior](../operations/test-offline-behavior.md) shows the headless engine and example integration tests for retries, acknowledgments, and rejections. None of them kills a running browser or a native process, so a pass is evidence for the engine path it runs and not for crash safety.
+[Test offline behavior](../operations/test-offline-behavior.md) shows the headless engine and example integration tests for retries, acknowledgments, and rejections. Its [table of claims](../operations/test-offline-behavior.md#6-match-the-test-to-the-claim) names the tests that kill a running process, and the platforms they cover.
 
 ## Common errors
 

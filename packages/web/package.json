@@ -21,8 +21,8 @@
   "files": ["src", "!src/**/*.test.ts", "!src/test-helpers.ts", "README.md"],
   "scripts": {
     "test": "bun test --timeout 30000 src",
-    "test:browser": "playwright test --project=conformance",
-    "test:browser:demo": "KSYNC_DEMO_LANE=1 playwright test --project=demo",
+    "test:browser": "playwright test",
+    "test:browser:demo": "KSYNC_DEMO_LANE=1 playwright test",
     "type-check": "tsc -p tsconfig.json && tsc -p conformance/tsconfig.json"
   },
   "dependencies": {

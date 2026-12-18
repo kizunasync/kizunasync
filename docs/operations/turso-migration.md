@@ -99,9 +99,9 @@ Keep Supabase auth storage unchanged during an installed-app upgrade. If an app 
 
 ## Verification and release
 
-The native tests use SQLite fixtures with queued edits, WAL pages and upload offsets. The browser suite exercises permissions, interrupted copies, tab handover and reloads in Chromium. The [CI workflow](./ci-cd.md) also checks Swift and Kotlin bindings, the Expo iOS simulator and Android packages. An APK check compares the embedded native code across supported ABIs and checks 16 KB alignment for the 64-bit libraries.
+The native tests use SQLite fixtures with queued edits, WAL pages and upload offsets. The browser suite exercises permissions, interrupted copies, tab handover and reloads in Chromium, Firefox and WebKit. The [CI workflow](./ci-cd.md) also checks Swift and Kotlin bindings, the Expo iOS simulator and Android packages. An APK check compares the embedded native code across supported ABIs and checks 16 KB alignment for the 64-bit libraries.
 
-For an installed-app test, queue an edit and an upload, close the old app and upgrade it in place. Reopen offline and compare the rows, outbox and bytes. Reconnect, wait for the queue to settle, then download each revision with a second client and compare its digest. Repeat on the devices and browsers you support. Chromium results alone leave Safari and Firefox unverified.
+For an installed-app test, queue an edit and an upload, close the old app and upgrade it in place. Reopen offline and compare the rows, outbox and bytes. Reconnect, wait for the queue to settle, then download each revision with a second client and compare its digest. Repeat on the devices and browsers you support. Playwright's WebKit is close to Safari, not Safari itself.
 
 ## Recovery
 

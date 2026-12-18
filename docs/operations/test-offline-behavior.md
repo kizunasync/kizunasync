@@ -160,7 +160,7 @@ Cover at least the paths your application depends on:
 
 Use a fresh `createTempDatabase()` per test for isolation. To test close-and-reopen behavior, capture the first client's `path` and open a second client directly with `{ databasePath: path }`, rather than calling `createTempDatabase()` again. You should now see one test per case above, each of them failing when you break the behavior it covers.
 
-Each `createTempDatabase()` call mints its own temp file, so two clients never share a store, and a second call mints a fresh path every time. The repository's process-kill test covers only the native addon under Bun. A normal test-runner restart is not proof of crash safety on any other runtime, so write a restart test yourself for a browser, Expo, Swift, or Kotlin.
+Each `createTempDatabase()` call mints its own temp file, so two clients never share a store, and a second call mints a fresh path every time. The repository's process-kill tests cover the native addon under Bun and the browser engine in Chromium, Firefox and WebKit. A normal test-runner restart is not proof of crash safety on any other runtime, so write a restart test yourself for Expo, Swift, or Kotlin.
 
 ## 6. Match the test to the claim
 
@@ -168,11 +168,11 @@ Each `createTempDatabase()` call mints its own temp file, so two clients never s
 | --- | --- | --- |
 | Engine, outbox, pull/push, and protocol transcripts | Bun unit, integration, and corpus tests | Add an app-specific fake-remote scenario when your rules differ |
 | React and Vue hooks ([`useSyncStatus`](../reference/react/use-sync-status.md)) | Package tests in their configured headless runtimes | A real browser test for browser scheduling and storage behavior |
-| Web worker and [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) driver ([`createWebWorkerDriver`](../reference/javascript/create-web-worker-driver.md)) | Unit tests cover helpers and declared capabilities; the Bun suite does not run the browser driver | Test in each supported browser and exercise multiple tabs |
+| Web worker and [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) driver ([`createWebWorkerDriver`](../reference/javascript/create-web-worker-driver.md)) | A Playwright suite runs the driver in Chromium, Firefox and WebKit, with several tabs, reloads and refused storage | Run your app in Safari and on phones: the suite covers desktop builds |
 | Expo adapters and [OP-SQLite bridge](../reference/expo/open-op-sqlite-driver.md) | Unit tests use fakes; `verifyOpSqliteDriver` is available for a native host | Run on the physical iOS and Android versions you support |
 | Supabase [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters), [RLS](https://supabase.com/docs/guides/database/postgres/row-level-security#write-a-policy-for-each-operation), and Storage | Adapter and SQL tests plus opt-in integration paths | Run against the installed [SQL pack](../reference/sql-pack.md) and your live or local Supabase project |
 | Large-file [TUS upload](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) | Mocked TUS tests; the live suite is skipped unless explicitly enabled | Run the opt-in live Storage test with its documented environment variables |
-| Forced process termination and recovery | [`client-kill-recovery.test.ts`](../../packages/supabase-pack/tests/client-kill-recovery.test.ts) kills two syncing Bun processes with `SIGKILL` and compares their stores with Postgres | Add a platform-level restart test for browsers, Expo, Swift, and Kotlin before making durability claims there |
+| Forced process termination and recovery | [`client-kill-recovery.test.ts`](../../packages/supabase-pack/tests/client-kill-recovery.test.ts) kills two syncing Bun processes with `SIGKILL` and compares their stores with Postgres; [`crash.spec.ts`](../../packages/web/conformance/crash.spec.ts) kills Chromium, Firefox and WebKit while they write | Add a platform-level restart test for Expo, Swift, and Kotlin before making durability claims there |
 
 The Supabase and TUS rows need a running project. Start the repository stack with `bun run db:start` and read [Local Supabase](../cli/local-supabase.md#1-start-the-stack). You should now be able to name, for every claim your app makes, the row that covers it and the verification it owes.
 

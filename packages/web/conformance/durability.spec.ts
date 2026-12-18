@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { callEngineOn, closeEngines, insertRow, openEngine, PAGE_PATH, readRowIds, readStoreKindOn } from './harness'
 
 // MARK: - The default path is the durable one, and it keeps what it was given
