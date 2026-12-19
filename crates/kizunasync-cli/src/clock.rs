@@ -44,7 +44,7 @@ pub fn migration_second(version: &str) -> Option<i64> {
     let civil = jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", version).ok()?;
 
     civil
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .ok()
         .map(|zoned| zoned.timestamp().as_second())
 }

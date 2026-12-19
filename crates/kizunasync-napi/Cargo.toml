@@ -16,13 +16,13 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-napi = { version = "2", default-features = false, features = ["napi4", "serde-json", "tokio_rt", "async"] }
-napi-derive = "2"
+napi = { version = "3.18", default-features = false, features = ["napi4", "serde-json", "tokio_rt", "async"] }
+napi-derive = "3.9"
 kizunasync-engine = { path = "../kizunasync-engine" }
 kizunasync-protocol = { path = "../kizunasync-protocol" }
 
 [build-dependencies]
-napi-build = "2"
+napi-build = "2.8"
 
 [lints]
 workspace = true

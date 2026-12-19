@@ -18,7 +18,7 @@ If you are new to the project or to sync engines, or you are unsure whether a ch
 - Install a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`.
 - Install a clang with a [WebAssembly](https://grokipedia.com/page/WebAssembly) backend to build the browser engine for the `wasm32-unknown-unknown` target, export it as `CC_wasm32_unknown_unknown`, and read the platform package names from the toolchain table in [CI and CD](../operations/ci-cd.md#toolchain-recorded-by-the-repository).
 - Install [Docker](https://docs.docker.com/get-started/get-docker/), which the local Supabase stack runs on.
-- Install [Git](https://git-scm.com/downloads), and on Linux add the `libdbus-1-dev` and `pkg-config` packages that the Rust `kizunasync` CLI links against.
+- Install [Git](https://git-scm.com/downloads).
 
 ## Licenses
 

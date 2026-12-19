@@ -9,12 +9,15 @@
 use async_trait::async_trait;
 use kizunasync_engine::{EngineError, ProtocolRemote, remote_envelope};
 use kizunasync_protocol::{PullRequest, PullResponse, PushRequest, PushResponse};
+use napi::Status;
 use napi::bindgen_prelude::Promise;
-use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction};
+use napi::threadsafe_function::ThreadsafeFunction;
 use serde::de::DeserializeOwned;
 
 /// A JS remote callback: `(requestJson) => Promise<envelopeJson>`.
-pub type RemoteCallback = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
+///
+/// The last two parameters: `false` passes the request as the first argument, with no error argument before it; `true` keeps the callback unreferenced from the event loop, so a live engine never keeps the process alive.
+pub type RemoteCallback = ThreadsafeFunction<String, Promise<String>, String, Status, false, true>;
 
 pub struct JsRemote {
     pull: RemoteCallback,
@@ -32,7 +35,7 @@ impl JsRemote {
         operation: &str,
         request: String,
     ) -> Result<Response, EngineError> {
-        let promise: Promise<String> = callback.call_async(request).await.map_err(|error| {
+        let promise = callback.call_async_catch(request).await.map_err(|error| {
             // A closing/aborted threadsafe function or a synchronously throwing
             // callback: environmental, so the queued write stays queued.
             EngineError::remote(format!("{operation}: js remote unavailable ({error})"))

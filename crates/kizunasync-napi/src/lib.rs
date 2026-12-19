@@ -33,19 +33,12 @@
 //! rather than the JS thread, which is what keeps the event loop free to
 //! resolve the promise a `pull` or `push` is parked on.
 
-#![expect(
-    clippy::needless_pass_by_value,
-    reason = "napi-rs requires owned `String` parameters on every exported function"
-)]
-
 mod actor;
 mod remote;
 mod rpc;
 
 pub use engine_object::KizunaSyncEngine;
 
-use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
 use napi_derive::napi;
 
 /// Health check. The `kizunasync` package's addon loader calls it to confirm a module it
@@ -62,7 +55,7 @@ mod engine_object {
     #![allow(missing_docs)]
 
     use crate::actor::{self, Command, EngineSpec};
-    use crate::forwarder;
+    use crate::remote::RemoteCallback;
     use napi::bindgen_prelude::*;
     use napi_derive::napi;
     use std::sync::Mutex;
@@ -113,19 +106,18 @@ mod engine_object {
         /// built, and a plain message when the engine thread will not start.
         #[napi(constructor)]
         pub fn new(
-            env: Env,
             config_json: String,
             database_path: Option<String>,
-            pull: JsFunction,
-            push: JsFunction,
-            on_event: JsFunction,
+            pull: RemoteCallback,
+            push: RemoteCallback,
+            on_event: RemoteCallback,
         ) -> Result<Self> {
             let spec = EngineSpec {
                 config_json,
                 database_path,
-                pull: forwarder(env, pull)?,
-                push: forwarder(env, push)?,
-                on_event: forwarder(env, on_event)?,
+                pull,
+                push,
+                on_event,
             };
 
             let (commands, inbox) = channel(ENGINE_COMMAND_QUEUE_CAPACITY);
@@ -234,22 +226,4 @@ mod engine_object {
             message: message.to_owned(),
         })
     }
-}
-
-/// Wrap a JS callback so the engine thread can invoke it.
-///
-/// Unreferenced from the event loop on purpose: a live engine must not by itself
-/// keep the process alive, or every test that forgets `close()` would hang.
-///
-/// # Errors
-///
-/// A JS error when the threadsafe function cannot be created or unreferenced.
-fn forwarder(
-    env: Env,
-    callback: JsFunction,
-) -> Result<ThreadsafeFunction<String, ErrorStrategy::Fatal>> {
-    let mut tsfn = callback
-        .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.value]))?;
-    tsfn.unref(&env)?;
-    Ok(tsfn)
 }

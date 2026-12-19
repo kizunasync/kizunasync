@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use thiserror::Error;
 
+use crate::tls::tls_config;
+
 /// Hard per-request deadline. Without it a half-open socket parks the caller's
 /// in-flight slot until the OS gives up; matches the scheduler backoff ceiling
 /// (`MAX_BACKOFF_MS` in `packages/core/src/host/sync-scheduler.ts`), so a
@@ -278,6 +280,7 @@ impl ReqwestTransport {
     /// When the TLS backend or the client builder cannot be initialised.
     pub fn new() -> Result<Self, HttpError> {
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config()?)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -290,7 +293,12 @@ impl ReqwestTransport {
     }
 
     /// Wraps an already-built `reqwest` client (tests, or a host-supplied one).
-    /// Its redirect policy and deadlines are the caller's.
+    /// Its redirect policy and deadlines are the caller's, and so is its TLS:
+    /// this crate builds `reqwest` without a crypto provider, so give the builder
+    /// a rustls configuration with `tls_backend_preconfigured`. Without one,
+    /// building the client panics, or, when the process has installed a rustls
+    /// provider, the client trusts the platform's certificate store, which needs
+    /// its own setup on Android.
     #[must_use]
     pub const fn with_client(client: reqwest::Client) -> Self {
         Self {
@@ -476,6 +484,7 @@ mod tests {
         });
 
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config().unwrap())
             .timeout(Duration::from_millis(50))
             .build()
             .unwrap();
@@ -504,16 +513,16 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut request = [0_u8; 1024];
                 let _ = std::io::Read::read(&mut stream, &mut request);
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(60));
                 let _ = std::io::Write::write_all(
                     &mut stream,
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
                 );
-                std::thread::sleep(Duration::from_millis(50));
             }
         });
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
+            .tls_backend_preconfigured(tls_config().unwrap())
+            .timeout(Duration::from_millis(20))
             .build()
             .unwrap();
 
@@ -621,6 +630,7 @@ mod tests {
 
     fn bounded_transport(limit: u64) -> ReqwestTransport {
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config().unwrap())
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();

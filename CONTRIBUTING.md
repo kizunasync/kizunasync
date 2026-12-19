@@ -47,10 +47,6 @@ Apps never import from other apps, and packages never import apps or examples, s
 
 You need [Bun](https://bun.sh/docs/installation) `1.5.0`, the version pinned by the root `packageManager` field. You also need a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`, and [Docker](https://docs.docker.com/get-started/get-docker/) for the local Supabase stack unless it runs on the stack's [native runtime](./docs/cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon.
 
-On Linux, building the Rust `kizunasync` CLI also needs `libdbus-1-dev` and `pkg-config` on `PATH`. On Debian or Ubuntu that is `apt install libdbus-1-dev pkg-config`.
-
-The `keyring` crate's Secret Service backend links against `libdbus`.
-
 Building the browser engine for the `wasm32-unknown-unknown` target also needs a clang with a [WebAssembly](https://grokipedia.com/page/WebAssembly) backend, exported as `CC_wasm32_unknown_unknown`. The build needs binaryen `116` or newer for `wasm-opt`. [CI and CD](./docs/operations/ci-cd.md#toolchain-recorded-by-the-repository) lists the platform packages. Linux also needs `CFLAGS_wasm32_unknown_unknown` set to `-std=gnu2x`. `bun run cargo:wasm` sets that by default.
 
 ```bash
