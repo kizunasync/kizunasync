@@ -13,17 +13,17 @@
  * `winner_seq` when the writing transaction commits, so every step here commits
  * the way a client's request does and the traces are read after the commit. Each
  * case builds its strict owner-only fixture table, then drops it with every
- * bookkeeping row it left. The table-shape property is the exception: each
- * combination runs in a transaction that is rolled back, so its traces are read
- * inside it and a queued change shows in `_change_pending`. Skips loudly (named
- * reason) when no DB is reachable.
+ * bookkeeping row it left. The table-shape and any-rejection properties are the
+ * exception: their pushes run in a transaction that is rolled back, so their
+ * traces are read inside it and a queued change shows in `_change_pending`. Skips
+ * loudly (named reason) when no DB is reachable.
  */
 
 import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { connectOrSkip } from './support/pg'
 import { beginAs, purgeBookkeeping, withSession } from './support/session'
-import { closeAfterAll, inRolledBackTxn, type TConn } from './support/transaction'
+import { closeAfterAll, inRolledBackTxn, insertUser, type TConn } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_mutation_unit_strict'
@@ -73,7 +73,7 @@ interface IMutation {
   mutation_id: string
   table: string
   pk: string
-  op: 'insert' | 'update'
+  op: 'insert' | 'update' | 'delete'
   columns: TColumns
   precondition?: TColumns
   transforms?: TColumns
@@ -937,5 +937,244 @@ describe.skipIf(!reachable)('an update behaves as an update on every table shape
         }
       }
     }
+  })
+})
+
+// MARK: - Any rejection leaves no effect
+
+const ANY_TABLE = '_mutation_unit_any'
+const SEEDED_HLC = '2024-06-01T00:00:00.000Z|0|00000000-0000-4000-8000-c10000000001'
+const REASONS = ['COLUMN_DENIED', 'CONSTRAINT', 'DELETE_WINS', 'PRECONDITION', 'RLS_DENIED', 'SUPERSEDED']
+
+interface IAnyMutation {
+  op: IMutation['op']
+  target: 'mine-0' | 'mine-1' | 'hidden' | 'missing' | 'deleted'
+  value: 'valid' | 'check' | 'unique' | 'not-null' | 'restricted' | 'frozen'
+  precondition: 'none' | 'matching' | 'stale'
+  transform: 'none' | 'valid' | 'check' | 'non-numeric'
+  stamp: 'newer' | 'older'
+}
+
+interface IAnyCase {
+  conflictMode: TConflictMode
+  batch: IAnyMutation[]
+}
+
+/** The target table and every ledger a mutation can write, with the verdicts apart. */
+interface ITraces {
+  traces: { rows: TColumns[] }
+  verdicts: number
+}
+
+interface ITracedPush {
+  pushed: TPushResponse
+  after: ITraces
+}
+
+/** `usual` three times in four or more, so a batch keeps enough accepted mutations to compare. */
+const mostly = <T>(usual: T, ...rest: T[]): fc.Arbitrary<T> => fc.oneof({ weight: 3 * rest.length, arbitrary: fc.constant(usual) }, { weight: rest.length, arbitrary: fc.constantFrom(...rest) })
+
+const anyMutation: fc.Arbitrary<IAnyMutation> = fc.record({
+  op: fc.constantFrom<IAnyMutation['op']>('insert', 'update', 'delete'),
+  target: fc.oneof({ weight: 6, arbitrary: fc.constantFrom<IAnyMutation['target']>('mine-0', 'mine-1') }, { weight: 3, arbitrary: fc.constantFrom<IAnyMutation['target']>('hidden', 'missing', 'deleted') }),
+  value: mostly<IAnyMutation['value']>('valid', 'check', 'unique', 'not-null', 'restricted', 'frozen'),
+  precondition: mostly<IAnyMutation['precondition']>('none', 'matching', 'stale'),
+  transform: mostly<IAnyMutation['transform']>('none', 'valid', 'check', 'non-numeric'),
+  stamp: mostly<IAnyMutation['stamp']>('newer', 'older'),
+})
+
+const anyCase: fc.Arbitrary<IAnyCase> = fc.record({
+  conflictMode: fc.constantFrom<TConflictMode>('arrival', 'hlc'),
+  batch: fc.array(anyMutation, { minLength: 1, maxLength: 4 }),
+})
+
+const planned = (op: IAnyMutation['op'], target: IAnyMutation['target'], overrides: Partial<IAnyMutation> = {}): IAnyMutation => ({ op, target, value: 'valid', precondition: 'none', transform: 'none', stamp: 'newer', ...overrides })
+
+/** Every reason, and a failing transform behind a column write in both modes. */
+const ANY_PINNED: [IAnyCase][] = [
+  [{ conflictMode: 'arrival', batch: [planned('update', 'mine-0', { transform: 'non-numeric' }), planned('update', 'mine-0'), planned('update', 'mine-1', { value: 'frozen' }), planned('delete', 'mine-1', { precondition: 'stale' })] }],
+  [{ conflictMode: 'hlc', batch: [planned('update', 'mine-0', { transform: 'check' }), planned('update', 'mine-1', { stamp: 'older' }), planned('update', 'deleted'), planned('insert', 'hidden')] }],
+]
+
+const anyColumns = (planted: IAnyMutation, index: number, actorId: string): TColumns => {
+  if (planted.op === 'delete') {
+    return {}
+  }
+  const written: Record<IAnyMutation['value'], TColumns> = {
+    valid: { stock: 1 },
+    check: { stock: -1 },
+    unique: { code: 'seed-hidden' },
+    'not-null': { title: null },
+    restricted: { title: 'restricted' },
+    frozen: { frozen: 'thawed' },
+  }
+
+  return { title: `title-${index}`, ...(planted.op === 'insert' ? { user_id: actorId } : {}), ...written[planted.value] }
+}
+
+const anyTransforms: Record<IAnyMutation['transform'], TColumns | undefined> = {
+  none: undefined,
+  valid: { likes: { op: 'increment', by: 1 } },
+  check: { stock: { op: 'increment', by: -99 } },
+  'non-numeric': NON_NUMERIC_INCREMENT,
+}
+
+const buildAny = (planted: IAnyMutation, index: number, owners: { pks: Map<string, string>; actorId: string; mode: TConflictMode }): IMutation => ({
+  mutation_id: crypto.randomUUID(),
+  table: ANY_TABLE,
+  pk: owners.pks.get(planted.target) as string,
+  op: planted.op,
+  columns: anyColumns(planted, index, owners.actorId),
+  ...(planted.precondition === 'none' ? {} : { precondition: { stock: planted.precondition === 'matching' ? 2 : 99 } }),
+  ...(planted.op === 'update' && planted.transform !== 'none' ? { transforms: anyTransforms[planted.transform] } : {}),
+  ...(owners.mode === 'hlc' ? { hlc: planted.stamp === 'newer' ? `2025-01-01T00:00:00.000Z|${index}|00000000-0000-4000-8000-c10000000002` : STALE_HLC } : {}),
+})
+
+const provisionAny = async (session: TConn): Promise<void> => {
+  await session.unsafe(`
+    create table public.${ANY_TABLE} (
+      id uuid primary key,
+      user_id uuid not null,
+      title text not null,
+      code text unique,
+      stock integer not null default 0 check (stock >= 0),
+      likes integer not null default 0,
+      frozen text
+    );
+    alter table public.${ANY_TABLE} enable row level security;
+    grant select, insert, delete on public.${ANY_TABLE} to authenticated;
+    grant update (user_id, title, code, stock, likes) on public.${ANY_TABLE} to authenticated;
+    create policy ma_own on public.${ANY_TABLE} for all to authenticated
+      using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
+    create policy ma_restrict on public.${ANY_TABLE} as restrictive for all to authenticated
+      using (true) with check (title <> 'restricted');
+    ${captureTriggersSql(ANY_TABLE)}
+
+    create function pg_temp.any_traces() returns jsonb language sql as $$
+      select jsonb_build_object(
+        'traces', jsonb_build_object(
+          'rows', (select coalesce(jsonb_agg(to_jsonb(t) order by t.id), '[]') from public.${ANY_TABLE} t),
+          'pending', (select coalesce(jsonb_agg(to_jsonb(p) order by p.id), '[]') from kizunasync._change_pending p),
+          'hlc', (select coalesce(jsonb_agg(to_jsonb(h) order by h.pk), '[]') from kizunasync._row_hlc h where h.table_name = '${ANY_TABLE}'),
+          'journal', (select coalesce(jsonb_agg(to_jsonb(j) order by j.id), '[]') from kizunasync._conflict_journal j where j.table_name = '${ANY_TABLE}'),
+          'tombstones', (select coalesce(jsonb_agg(to_jsonb(d) order by d.seq), '[]') from kizunasync._tombstones d where d.table_name = '${ANY_TABLE}')
+        ),
+        'verdicts', (select count(*) from kizunasync._verdicts v where v.table_name = '${ANY_TABLE}'))
+    $$;
+
+    -- One round trip for a push as the signed-in caller and the read the table owner makes of it.
+    create function pg_temp.traced_push(batch jsonb) returns jsonb language plpgsql as $$
+    declare
+      v_pushed jsonb;
+    begin
+      set local role authenticated;
+      v_pushed := kizunasync.push(batch, null::uuid, 1);
+      reset role;
+      return jsonb_build_object('pushed', v_pushed, 'after', pg_temp.any_traces());
+    end $$;
+  `)
+  await session`
+    insert into kizunasync._config (table_name, sync_mode, bucket_column, conflict_mode, conflict_journal, min_schema_version, register_clients)
+    values (${ANY_TABLE}, 'read-write', 'user_id', 'arrival', true, 1, false)`
+}
+
+/** Two rows of the actor's, one it cannot see, a pk no row carries, and one the actor received and then saw deleted. */
+const seedAny = async (session: TConn, conflictMode: TConflictMode, [actorId, otherId]: [string, string]): Promise<Map<string, string>> => {
+  const pks = new Map(['mine-0', 'mine-1', 'hidden', 'missing', 'deleted'].map((target) => [target, crypto.randomUUID()]))
+  const seeds = [['mine-0', actorId, 'seed-0'], ['mine-1', actorId, 'seed-1'], ['hidden', otherId, 'seed-hidden'], ['deleted', actorId, 'seed-deleted']] as const
+  const stamps = JSON.stringify({ title: SEEDED_HLC, stock: SEEDED_HLC, code: SEEDED_HLC, user_id: SEEDED_HLC })
+
+  // The last two statements stamp the seed now, so the deleted row has its tombstone before any push.
+  await session.unsafe(`
+    update kizunasync._config set conflict_mode = '${conflictMode}' where table_name = '${ANY_TABLE}';
+    insert into public.${ANY_TABLE} (id, user_id, title, code, stock) values
+      ${seeds.map(([target, owner, code]) => `('${pks.get(target)}', '${owner}', 'start', '${code}', 2)`).join(', ')};
+    insert into kizunasync._row_hlc (table_name, pk, column_hlc) values
+      ${seeds.map(([target]) => `('${ANY_TABLE}', '${pks.get(target)}', '${stamps}')`).join(', ')};
+    delete from public.${ANY_TABLE} where id = '${pks.get('deleted')}';
+    insert into kizunasync._bucket_grants (user_id, table_name, bucket_value) values ('${actorId}', '${ANY_TABLE}', '${actorId}');
+    set constraints kizunasync.kizunasync_stamp_transaction immediate;
+    set constraints kizunasync.kizunasync_stamp_transaction deferred;
+  `)
+
+  return pks
+}
+
+const pushTraced = async (session: TConn, mutations: IMutation[]): Promise<ITracedPush> => {
+  const [row] = await session`select pg_temp.traced_push(${{ atomic: false, mutations }}::jsonb) as traced`
+
+  return row.traced as ITracedPush
+}
+
+/** Runs the batch one mutation at a time, then whole, then its accepted members alone, each from the same seeded state. */
+async function checkAnyRejection(session: TConn, { conflictMode, batch }: IAnyCase, users: [string, string]): Promise<string[]> {
+  await session`savepoint any_case`
+
+  // A failing case leaves the savepoint too, so the runs that shrink it start from a clean transaction.
+  try {
+    const pks = await seedAny(session, conflictMode, users)
+    const mutations = batch.map((planted, index) => buildAny(planted, index, { pks, actorId: users[0], mode: conflictMode }))
+    const reasons: string[] = []
+
+    await session`savepoint any_seeded`
+    const [seeded] = await session`select pg_temp.any_traces() as read`
+    let before = seeded.read as ITraces
+
+    for (const mutation of mutations) {
+      const { pushed, after } = await pushTraced(session, [mutation])
+      const [verdict] = verdictsOf(pushed)
+
+      if (verdict?.verdict === 'rejected') {
+        reasons.push(verdict.reason as string)
+        expect(after).toEqual({ traces: before.traces, verdicts: before.verdicts + 1 })
+      }
+      before = after
+    }
+
+    await session`rollback to savepoint any_seeded`
+    const together = await pushTraced(session, mutations)
+    const accepted = mutations.filter((_, index) => verdictsOf(together.pushed)[index]?.verdict === 'applied')
+
+    // A batch with no rejection is already the run of its accepted mutations.
+    if (accepted.length < mutations.length) {
+      await session`rollback to savepoint any_seeded`
+      const alone = await pushTraced(session, accepted)
+
+      expect(together.after.traces.rows).toEqual(alone.after.traces.rows)
+    }
+
+    return reasons
+  } finally {
+    await session`rollback to savepoint any_case`
+  }
+}
+
+describe.skipIf(!reachable)('every reason the server rejects with leaves no effect', () => {
+  test('any mutation the server rejects leaves every table as it was, verdict aside', async () => {
+    const seen = new Set<string>()
+
+    await withSession(async (session) => {
+      await session`begin`
+
+      try {
+        await provisionAny(session)
+        const users: [string, string] = [await insertUser(session as never), await insertUser(session as never)]
+
+        await session`select set_config('request.jwt.claims', ${JSON.stringify({ sub: users[0], role: 'authenticated' })}, true)`
+
+        await fc.assert(
+          fc.asyncProperty(anyCase, async (generated) => {
+            for (const reason of await checkAnyRejection(session, generated, users)) {
+              seen.add(reason)
+            }
+          }),
+          { examples: ANY_PINNED, numRuns: 80, seed: 7102 },
+        )
+      } finally {
+        await session`rollback`
+      }
+    })
+
+    expect([...seen].sort()).toEqual(REASONS)
   })
 })

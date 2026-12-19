@@ -14,11 +14,13 @@
  * seeded shapes hold rows from before their triggers existed. One more table
  * carries the capture triggers and no `_config` row, which makes it unsynced.
  * Writes commit; the tables go at the end with every bookkeeping row and user
- * they produced. Skips loudly when Postgres is unreachable.
+ * they produced. The generated cases call the key functions alone and touch no
+ * table. Skips loudly when Postgres is unreachable.
  */
 
 import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
@@ -329,11 +331,6 @@ describe.skipIf(!reachable)('the row key text', () => {
     })
   }
 
-  test('_pk_text_sql quotes each key column name as a literal', async () => {
-    expect(await inlinePk(["it's"], { "it's": 'v' })).toEqual({ inline: 'v', same: true })
-    expect(await inlinePk(["it's", 'back\\slash'], { "it's": 1, 'back\\slash': 'x' })).toEqual({ inline: '["1", "x"]', same: true })
-  })
-
   test('_pk_text_sql renders one key column as ->> and several as a jsonb array cast to text', async () => {
     const [row] = await db!`select kizunasync._pk_text_sql('{id}'::text[], 'd.doc') as one, kizunasync._pk_text_sql('{a,b}'::text[], 'd.doc') as two`
 
@@ -371,13 +368,217 @@ describe.skipIf(!reachable)('the row key text', () => {
     expect(failure?.sqlstate).toBe('0A000')
     expect(failure?.message).toContain('_keys_not_configured')
   })
+})
 
-  test('_pk_object decodes a pk into its key columns, the inverse of _pk_text', async () => {
-    const [single] = await db!`select kizunasync._pk_object('{id}'::text[], '42') as decoded`
-    const [composite] = await db!`select kizunasync._pk_object('{label,n}'::text[], ${compositePk(ESCAPED_LABEL, '1')}) as decoded`
+// MARK: - Generated keys
 
-    expect(single.decoded).toEqual({ id: '42' })
-    expect(composite.decoded).toEqual({ label: ESCAPED_LABEL, n: '1' })
+type TKeyType = 'uuid' | 'text' | 'smallint' | 'integer' | 'bigint'
+
+interface IKey {
+  names: string[]
+  types: TKeyType[]
+  values: string[]
+}
+
+const INTEGER_RANGES = {
+  smallint: [-32_768n, 32_767n],
+  integer: [-2_147_483_648n, 2_147_483_647n],
+  bigint: [-9_223_372_036_854_775_808n, 9_223_372_036_854_775_807n],
+} as const
+
+type TIntegerType = keyof typeof INTEGER_RANGES
+
+/** Names whose alphabetical order is not their key order. */
+const KEY_NAMES = ['z', 'a', 'm']
+
+const TEXT_CHARACTERS = ['"', '\\', ',', ' ', '[', ']', ...Array.from({ length: 31 }, (_, code) => String.fromCharCode(code + 1)), '\u007F', '\u2028', '\u{1F600}']
+
+const textComponent = fc.oneof(
+  { weight: 8, arbitrary: fc.string({ unit: fc.constantFrom(...TEXT_CHARACTERS), maxLength: 12, size: 'max' }) },
+  { weight: 1, arbitrary: fc.constantFrom('["a", "b"]', 'null') },
+)
+
+const integerComponent = (type: TIntegerType): fc.Arbitrary<string> => {
+  const [min, max] = INTEGER_RANGES[type]
+
+  return fc.oneof(fc.constantFrom(min, max, 0n, 1n, -1n), fc.bigInt({ min, max })).map(String)
+}
+
+const COMPONENTS: Record<TKeyType, fc.Arbitrary<string>> = {
+  uuid: fc.uuid(),
+  text: textComponent,
+  smallint: integerComponent('smallint'),
+  integer: integerComponent('integer'),
+  bigint: integerComponent('bigint'),
+}
+
+const keyType = fc.constantFrom<TKeyType>('uuid', 'text', 'smallint', 'integer', 'bigint')
+
+const generatedKey: fc.Arbitrary<IKey> = fc.array(keyType, { minLength: 1, maxLength: 3 }).chain((types) => fc.record({
+  names: fc.constant(KEY_NAMES.slice(0, types.length)),
+  types: fc.constant(types),
+  values: fc.tuple(...types.map((type) => COMPONENTS[type])),
+}))
+
+const PINNED_KEYS: IKey[] = [
+  { names: ['id'], types: ['text'], values: [''] },
+  { names: ['id'], types: ['text'], values: ['["a", "b"]'] },
+  { names: ['id'], types: ['text'], values: ['null'] },
+  { names: ['id'], types: ['bigint'], values: ['42'] },
+  { names: ['label', 'n'], types: ['text', 'smallint'], values: [ESCAPED_LABEL, '1'] },
+  { names: ["it's"], types: ['text'], values: ['v'] },
+  { names: ["it's", 'back\\slash'], types: ['integer', 'text'], values: ['1', 'x'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a, b', 'c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a', 'b, c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a", "b', 'c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a', 'b", "c'] },
+]
+
+/** The key text rule of `$defs/rowKey`: one component is itself, several are the JSON array of their texts. */
+const expectedPk = (values: readonly string[]): string => (values.length === 1 ? (values[0] as string) : compositePk(...values))
+
+/** Renders, reads back and checks every key in one statement, keying its row by the typed values as a synced table holds them. */
+async function renderKeys(keys: readonly IKey[]): Promise<unknown[]> {
+  const shapes = [...new Set(keys.map((key) => JSON.stringify(key.names)))]
+  const inline: string[] = []
+
+  for (const [index, shape] of shapes.entries()) {
+    const columns = 'array(select jsonb_array_elements_text($1::jsonb))'
+    const [built] = await db!.unsafe(`select kizunasync._pk_text_sql(${columns}, 'd.doc') as expr`, [JSON.parse(shape) as string[]])
+
+    inline.push(`when ${index} then ${built.expr as string}`)
+  }
+  const input = keys.map((key) => ({ ...key, shape: shapes.indexOf(JSON.stringify(key.names)) }))
+  const rows = await db!.unsafe(`
+    select d.text, case d.shape ${inline.join(' ')} end as inline, kizunasync._pk_object(d.names, d.text) as object,
+      kizunasync._is_canonical_pk(d.text, d.names, d.types) as canonical
+    from (
+      select k.ord, k.shape, k.names, k.types, k.doc, kizunasync._pk_text(k.names, k.doc) as text
+      from (
+        select i.ord, (i.value ->> 'shape')::int as shape,
+          array(select jsonb_array_elements_text(i.value -> 'names')) as names,
+          array(select jsonb_array_elements_text(i.value -> 'types')) as types,
+          (select jsonb_object_agg(c.name, case c.type
+              when 'uuid' then to_jsonb(c.value::uuid)
+              when 'smallint' then to_jsonb(c.value::smallint)
+              when 'integer' then to_jsonb(c.value::integer)
+              when 'bigint' then to_jsonb(c.value::bigint)
+              else to_jsonb(c.value)
+            end)
+          from rows from (jsonb_array_elements_text(i.value -> 'names'), jsonb_array_elements_text(i.value -> 'types'), jsonb_array_elements_text(i.value -> 'values')) as c(name, type, value)) as doc
+        from jsonb_array_elements($1::jsonb) with ordinality as i(value, ord)
+      ) k
+    ) d
+    order by d.ord`, [input])
+
+  return [...rows]
+}
+
+/** How each spelling writes one integer; only the plain one is the key text. */
+const SPELLINGS = {
+  plain: (digits: string) => digits,
+  'leading-zero': (digits: string) => digits.replace(/^(-?)/, '$10'),
+  plus: (digits: string) => `+${digits}`,
+  'minus-zero': (digits: string) => `-0${digits.replace(/^-|^0$/g, '')}`,
+  'space-before': (digits: string) => ` ${digits}`,
+  'space-after': (digits: string) => `${digits} `,
+  exponent: (digits: string) => `${digits}e0`,
+  point: (digits: string) => `${digits}.0`,
+  underscore: (digits: string) => digits.replace(/(\d)(\d{3})$/, '$1_$2'),
+  hexadecimal: (digits: string) => `${digits.startsWith('-') ? '-' : ''}0x${BigInt(digits.replace('-', '')).toString(16)}`,
+  empty: () => '',
+} as const
+
+type TEdge = 'zero' | 'one' | 'minus-one' | 'min' | 'max' | 'below-min' | 'above-max' | 'thousand'
+
+interface ISpelledInteger {
+  type: TIntegerType
+
+  /** The pk alone, or the component at this position of a two-column key. */
+  place: 'alone' | 'first' | 'second'
+
+  value: TEdge | bigint
+  spelling: keyof typeof SPELLINGS
+}
+
+const EDGES: TEdge[] = ['zero', 'one', 'minus-one', 'min', 'max', 'below-min', 'above-max', 'thousand']
+
+const resolveInteger = ({ type, value }: ISpelledInteger): bigint => {
+  const [min, max] = INTEGER_RANGES[type]
+
+  if (typeof value === 'bigint') {
+    return value
+  }
+  return { zero: 0n, one: 1n, 'minus-one': -1n, min, max, 'below-min': min - 1n, 'above-max': max + 1n, thousand: 1_000n }[value]
+}
+
+const spelledInteger: fc.Arbitrary<ISpelledInteger> = fc.record({
+  type: fc.constantFrom<TIntegerType>('smallint', 'integer', 'bigint'),
+  place: fc.constantFrom<ISpelledInteger['place']>('alone', 'first', 'second'),
+  value: fc.oneof({ weight: 4, arbitrary: fc.constantFrom(...EDGES) }, { weight: 1, arbitrary: fc.bigInt({ min: -(2n ** 65n), max: 2n ** 65n }) }),
+  spelling: fc.constantFrom(...(Object.keys(SPELLINGS) as (keyof typeof SPELLINGS)[])),
+})
+
+/** Every edge of every type in plain spelling, and the spellings Postgres would read as a key it prints otherwise. */
+const PINNED_INTEGERS: ISpelledInteger[] = (['smallint', 'integer', 'bigint'] as const).flatMap((type) => [
+  ...EDGES.map((value): ISpelledInteger => ({ type, place: 'alone', value, spelling: 'plain' })),
+  { type, place: 'alone', value: 'one', spelling: 'leading-zero' },
+  { type, place: 'first', value: 'one', spelling: 'plus' },
+  { type, place: 'second', value: 'zero', spelling: 'minus-zero' },
+  { type, place: 'alone', value: 'thousand', spelling: 'underscore' },
+])
+
+const spelledPk = (integer: ISpelledInteger, spelled: string): string => {
+  if (integer.place === 'alone') {
+    return spelled
+  }
+  return integer.place === 'first' ? compositePk(spelled, '1') : compositePk('1', spelled)
+}
+
+describe.skipIf(!reachable)('the row key text over generated keys', () => {
+  test('the key text matches the documented form, reads back to its components, and is one per key', async () => {
+    const keys = [...PINNED_KEYS, ...(await fc.sample(generatedKey, { seed: 7103, numRuns: 400 }))]
+
+    expect(await renderKeys(keys)).toEqual(keys.map((key) => ({
+      text: expectedPk(key.values),
+      inline: expectedPk(key.values),
+      object: Object.fromEntries(key.names.map((name, index) => [name, key.values[index]])),
+      canonical: true,
+    })))
+
+    const owners = new Map<string, string>()
+
+    for (const key of keys) {
+      const table = JSON.stringify([key.names, key.types, expectedPk(key.values)])
+      const components = JSON.stringify(key.values)
+
+      expect(owners.get(table) ?? components).toBe(components)
+      owners.set(table, components)
+    }
+  })
+
+  test('an integer key text is canonical exactly when it is the decimal Postgres prints, in range', async () => {
+    const integers = [...PINNED_INTEGERS, ...(await fc.sample(spelledInteger, { seed: 7104, numRuns: 500 }))]
+    const shapes = Map.groupBy(integers, (integer) => `${integer.type} ${integer.place}`)
+
+    for (const group of shapes.values()) {
+      const { type, place } = group[0] as ISpelledInteger
+      const columns = place === 'alone' ? ['k'] : ['a', 'b']
+      const types = place === 'alone' ? [type] : place === 'first' ? [type, 'integer'] : ['integer', type]
+      const spelled = group.map((integer) => SPELLINGS[integer.spelling](String(resolveInteger(integer))))
+      const pks = group.map((integer, index) => spelledPk(integer, spelled[index] as string))
+      const rows = await db!.unsafe(
+        'select p.pk, kizunasync._is_canonical_pk(p.pk, $2::text[], $3::text[]) as canonical from jsonb_array_elements_text($1::jsonb) with ordinality as p(pk, ord) order by p.ord',
+        [pks, textArray(columns), textArray(types)],
+      )
+      const [min, max] = INTEGER_RANGES[type]
+
+      expect([...rows]).toEqual(pks.map((pk, index) => {
+        const component = spelled[index] as string
+
+        return { pk, canonical: /^(0|-?[1-9][0-9]*)$/.test(component) && BigInt(component) >= min && BigInt(component) <= max }
+      }))
+    }
   })
 })
 
