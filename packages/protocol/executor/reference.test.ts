@@ -17,6 +17,7 @@
 import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { join } from 'node:path'
+import { validateAgainst } from '../harness/ajv-validate'
 import { canonicalize } from '../harness/canonical'
 import { loadCorpus } from '../harness/load'
 import { MAX_PULL_BUCKETS } from '../spec/limits'
@@ -763,6 +764,41 @@ describe('golden-byte self-probe (reference vs corpus transcripts)', () => {
   }
 })
 
+/** Each CHECKPOINT_EXPIRED answer of a transcript that no later pull from "0" follows to a final page. */
+const unrehydrated = (transcript: TProbeTranscript): { expiries: number; stuck: number[] } => {
+  const pulls = transcript.steps.filter((step) => step.kind === 'rpc' && step.rpc === 'pull') as Array<{ n: number; request: TPullRequest; response: TPullResponse }>
+  const expired = pulls.flatMap((step, index) => (step.response.signal?.type === ESignalType.CHECKPOINT_EXPIRED ? [index] : []))
+  const completes = (later: typeof pulls): boolean => {
+    let cursor = '0'
+
+    for (const step of later.slice(later.findIndex((pull) => pull.request.cursor === '0'))) {
+      if (step.request.cursor === cursor) {
+        if (!step.response.has_more) {
+          return step.response.signal === null
+        }
+        cursor = step.response.cursor
+      }
+    }
+    return false
+  }
+  const stuck = expired.filter((index) => {
+    const later = pulls.slice(index + 1)
+
+    return !later.some((pull) => pull.request.cursor === '0') || !completes(later)
+  })
+
+  return { expiries: expired.length, stuck: stuck.map((index) => pulls[index]!.n) }
+}
+
+describe('a transcript that expires a checkpoint', () => {
+  test('every transcript that expires a checkpoint rehydrates from 0 to the last page', () => {
+    const runs = [...loadCorpus(join(import.meta.dir, '..')).transcripts].map(([path, entry]) => ({ path, ...unrehydrated(entry.json as TProbeTranscript) }))
+
+    expect(runs.filter((run) => run.stuck.length > 0)).toEqual([])
+    expect(runs.reduce((total, run) => total + run.expiries, 0)).toBeGreaterThan(0)
+  })
+})
+
 // MARK: - Pull pagination corner
 
 describe('keyset pagination', () => {
@@ -875,6 +911,10 @@ const pullRefusal = (server: IProtocolServer, request: TPullRequest): { code: un
   return null
 }
 
+const LIMIT_SEED = 22131
+const MIN_INT32 = -(2 ** 31)
+const MAX_INT32 = 2 ** 31 - 1
+
 describe('page limit', () => {
   test('a limit below 1 is refused with SQLSTATE 22023 before any gate runs, like the pack', () => {
     // A stale schema would answer RESET_REQUIRED and an unscoped bucket would raise the pull policy, so only a refusal that runs first surfaces here.
@@ -886,6 +926,19 @@ describe('page limit', () => {
         message: 'kizunasync.pull(): limit must be at least 1',
       })
     }
+  })
+
+  test('the reference refuses every limit the pull schema refuses, and no other', async () => {
+    const server = seededServer()
+
+    await fc.assert(
+      fc.property(fc.integer({ min: MIN_INT32, max: MAX_INT32 }), (limit) => {
+        const request = pullRequest('0', { limit })
+
+        expect(pullRefusal(server, request)?.code).toBe(validateAgainst('pull-request', request).length === 0 ? undefined : '22023')
+      }),
+      { seed: LIMIT_SEED, numRuns: 500, examples: [[-1], [0], [1], [MIN_INT32], [MAX_INT32]] },
+    )
   })
 
   test('a null limit pages at the default of 500', () => {
@@ -1390,5 +1443,108 @@ describe('applying the rows of a page before its tombstones equals applying it i
       ),
       { seed: PAGE_ORDER_SEED, numRuns: 500 },
     )
+  })
+})
+
+// MARK: - Commit order across page splits
+
+const FEED_SEED = 22141
+
+type TFeedStep = { kind: 'write' } | { kind: 'open'; writes: number } | { kind: 'commit'; pick: number } | { kind: 'pull'; limit: number }
+
+type TFeed = { steps: TFeedStep[]; endLimit: number }
+
+const pageLimit = fc.integer({ min: 1, max: 5 })
+
+const feedStep: fc.Arbitrary<TFeedStep> = fc.oneof(
+  { weight: 4, arbitrary: fc.constant({ kind: 'write' as const }) },
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant('open' as const), writes: fc.integer({ min: 1, max: 3 }) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant('commit' as const), pick: fc.nat({ max: 24 }) }) },
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant('pull' as const), limit: pageLimit }) },
+)
+
+const feed: fc.Arbitrary<TFeed> = fc.record({ steps: fc.array(feedStep, { minLength: 1, maxLength: 25 }), endLimit: pageLimit })
+
+/** An open transaction holds the lowest seq while more than a page of later writes commits and is pulled. */
+const heldBelowAFullPage: [TFeed] = [
+  { steps: [{ kind: 'open', writes: 1 }, { kind: 'write' }, { kind: 'write' }, { kind: 'write' }, { kind: 'pull', limit: 2 }], endLimit: 2 },
+]
+
+/** Feeds the server, chains one client's cursors through it, and returns what was written, what arrived, and whether a cursor carried a hole. */
+function runFeed({ steps, endLimit }: TFeed): { written: string[]; received: string[]; holes: boolean } {
+  const server = seededServer()
+  const open: Array<{ txn: string; pks: string[] }> = []
+  const written: string[] = []
+  const received = new Set<string>()
+  let cursor = '0'
+  let holes = false
+  const write = (txn?: string): string => {
+    const pk = rowPk(written.length + 1)
+
+    upsert(server, pk, { done: false, owner_id: USER_A, title: pk }, txn)
+    written.push(pk)
+
+    return pk
+  }
+  const pull = (limit: number): boolean => {
+    const page = server.pull(pullRequest(cursor, { limit }))
+    const pks = page.rows.map((row) => row.pk)
+
+    expect(pks.filter((pk) => open.some((transaction) => transaction.pks.includes(pk))), 'delivered before its commit').toEqual([])
+
+    for (const pk of pks) {
+      received.add(pk)
+    }
+    cursor = page.cursor
+    holes = holes || cursor.includes('~')
+
+    return page.has_more
+  }
+  const commit = (pick: number): void => {
+    const [transaction] = open.splice(pick % open.length, 1)
+
+    server.commitTxn(transaction!.txn)
+  }
+
+  for (const [index, step] of steps.entries()) {
+    if (step.kind === 'write') {
+      write()
+    } else if (step.kind === 'open') {
+      const txn = `t${index}`
+
+      open.push({ txn, pks: Array.from({ length: step.writes }, () => write(txn)) })
+    } else if (step.kind === 'pull') {
+      pull(step.limit)
+    } else if (open.length > 0) {
+      commit(step.pick)
+    }
+  }
+  while (open.length > 0) {
+    commit(0)
+  }
+  let hasMore = true
+
+  for (let pages = 0; hasMore; pages += 1) {
+    expect(pages, 'the drain ends').toBeLessThanOrEqual(written.length)
+    hasMore = pull(endLimit)
+  }
+  return { written, received: [...received].sort(), holes }
+}
+
+describe('a client chaining cursors receives every committed write', () => {
+  test('a change held back by an open transaction is delivered after it commits, across any page split', async () => {
+    let withHoles = 0
+
+    await fc.assert(
+      fc.property(feed, (input) => {
+        const { written, received, holes } = runFeed(input)
+
+        withHoles += holes ? 1 : 0
+        expect(received).toEqual(written)
+      }),
+      { seed: FEED_SEED, numRuns: 1000, examples: [heldBelowAFullPage] },
+    )
+
+    expect(withHoles, 'cases whose cursor carried a hole').toBeGreaterThanOrEqual(10)
   })
 })

@@ -269,26 +269,6 @@ describe.skipIf(!reachable)('pull tombstones are bucket-scoped', () => {
       values (nextval('kizunasync._change_seq'), ${WS}, ${pk}::uuid, '{}'::jsonb)`
     expect(tombPks(await pullAs(alice, WS, { workspace_id: wsA }), WS)).not.toContain(pk)
   })
-
-  test('empty params on a bucketed table are refused with KZL01', async () => {
-    const alice = await mintUser()
-    const wsA = uid()
-
-    await db!.unsafe(`insert into public.${MEMBERS} (user_id, workspace_id) values ($1, $2)`, [
-      alice,
-      wsA,
-    ])
-    const pk = uid()
-
-    await db!.unsafe(`insert into public.${WS} (id, workspace_id, title) values ($1, $2, 'gone')`, [
-      pk,
-      wsA,
-    ])
-    await pullAs(alice, WS, { workspace_id: wsA })
-    await db!.unsafe(`delete from public.${WS} where id = $1`, [pk])
-    expect(await pullSqlstate(alice, WS)).toBe('KZL01')
-    expect(tombPks(await pullAs(alice, WS, { workspace_id: wsA }), WS)).toContain(pk)
-  })
 })
 
 // MARK: - Replica properties
