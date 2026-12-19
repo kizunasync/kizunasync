@@ -7,10 +7,11 @@
 //! byte-preserving surgery located by the spans the parser reports: every edit
 //! inserts into the original string, so comments, key order, blank lines, and
 //! line endings outside the edit survive untouched. Single-line and multi-line
-//! arrays are both patched. A body that does not parse is reported as
-//! `Unparseable` and left alone. `deprovision --purge` takes the entry out
+//! arrays are both patched. A body that does not parse, or whose `api` table
+//! no line can extend, is reported as `Unparseable` and left alone. `deprovision --purge` takes the entry out
 //! again the same way: only the entry and its separator go.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 
@@ -40,8 +41,6 @@ pub(crate) fn unpatch_file(path: &Path, body: &str) -> Unpatch {
     }
 }
 
-const API_SECTION_HEADER: &str = "[api]";
-
 /// The indentation an entry of an empty multi-line array gets, relative to the
 /// line of its closing bracket.
 const ENTRY_INDENT: &str = "  ";
@@ -57,7 +56,8 @@ pub enum PatchOutcome {
     AddedKey,
     /// No `[api]` section existed; one was appended.
     AddedSection,
-    /// The body does not parse as TOML: reported, never rewritten.
+    /// The body does not parse as TOML, or no edit made here would leave it
+    /// parsing with the schema listed: reported, never rewritten.
     Unparseable,
 }
 
@@ -125,50 +125,48 @@ pub fn patch_api_schemas(config_body: &str) -> Patch {
         return unchanged(PatchOutcome::Unparseable);
     };
 
-    let Some(schemas) = config.api.schemas else {
-        return match api_header_end(config_body) {
-            Some(header_end) => insert_after(
-                config_body,
-                header_end,
-                &schemas_key_line(),
-                PatchOutcome::AddedKey,
-            ),
-            // No `[api]` header, but the table exists through dotted keys
-            // (`api.port = …`): add ours as one more dotted key, never a
-            // second `[api]` section that would collide with the first.
-            None => match last_api_dotted_key_line_end(config_body) {
-                Some(dotted_key_end) => insert_after(
-                    config_body,
-                    dotted_key_end,
-                    &format!("api.{}", schemas_key_line()),
-                    PatchOutcome::AddedKey,
-                ),
-                None => Patch {
-                    body: format!(
-                        "{config_body}\n{API_SECTION_HEADER}\n{}\n",
-                        schemas_key_line()
-                    ),
-                    outcome: PatchOutcome::AddedSection,
-                },
-            },
-        };
-    };
-
-    if schemas
-        .get_ref()
-        .iter()
-        .any(|entry| entry.get_ref() == SCHEMA)
-    {
-        return unchanged(PatchOutcome::AlreadyPresent);
-    }
-
-    insert_entry(config_body, &schemas).map_or_else(
-        || unchanged(PatchOutcome::Unparseable),
-        |body| Patch {
+    let edit = match config.api.schemas {
+        Some(_) if exposes_kizuna(config_body) => {
+            return unchanged(PatchOutcome::AlreadyPresent);
+        }
+        Some(schemas) => insert_entry(config_body, &schemas).map(|body| Patch {
             body,
             outcome: PatchOutcome::Inserted,
-        },
-    )
+        }),
+        None => Some(add_schemas_key(config_body)),
+    };
+
+    // An edit whose result does not list the schema is never handed out to be written.
+    edit.filter(|patch| exposes_kizuna(&patch.body))
+        .unwrap_or_else(|| unchanged(PatchOutcome::Unparseable))
+}
+
+fn exposes_kizuna(config_body: &str) -> bool {
+    read_api_schemas(config_body).is_some_and(|names| names.iter().any(|name| name == SCHEMA))
+}
+
+/// Write the missing `schemas` key: under the `[api]` header, else as one more
+/// dotted key where the table is written as `api.port = …`, else in an `[api]`
+/// section of its own at the end.
+fn add_schemas_key(config_body: &str) -> Patch {
+    let key = schemas_key_line();
+    if let Some(at) = api_header_end(config_body) {
+        return Patch {
+            body: splice(config_body, &[(at, format!("\n{key}"))]),
+            outcome: PatchOutcome::AddedKey,
+        };
+    }
+    if let Some(at) = first_api_dotted_key(config_body) {
+        return Patch {
+            body: splice(config_body, &[(at, format!("api.{key}\n"))]),
+            outcome: PatchOutcome::AddedKey,
+        };
+    }
+
+    Patch {
+        body: format!("{config_body}\n[api]\n{key}\n"),
+        outcome: PatchOutcome::AddedSection,
+    }
 }
 
 /// Remove `kizunasync` from `[api].schemas`. Pure and byte-preserving outside
@@ -423,72 +421,39 @@ fn splice(body: &str, insertions: &[(usize, String)]) -> String {
     spliced
 }
 
-/// Insert `line` as a new line right after byte offset `at`.
-fn insert_after(body: &str, at: usize, line: &str, outcome: PatchOutcome) -> Patch {
-    let (before, after) = split_at_checked(body, at);
+/// Every line of `body` without its line feed, after the offset it starts at.
+fn lines_at(body: &str) -> impl Iterator<Item = (usize, &str)> {
+    body.split('\n').scan(0_usize, |next, line| {
+        let at = *next;
+        *next += line.len() + 1;
 
-    Patch {
-        body: format!("{before}\n{line}{after}"),
-        outcome,
-    }
+        Some((at, line))
+    })
 }
 
-/// Absolute byte offset just past the `[api]` header line, the insertion
-/// point for a missing `schemas` key, or `None` when no line opens `[api]`.
+/// Just past the line that opens the `[api]` table.
 fn api_header_end(config_body: &str) -> Option<usize> {
-    let mut start = 0_usize;
-    for text in config_body.split('\n') {
-        let line_end = start + text.len();
-        if strip_header_comment(text.trim()) == API_SECTION_HEADER {
-            return Some(line_end);
-        }
-        start = line_end + 1;
-    }
-
-    None
+    lines_at(config_body)
+        .find(|(_, line)| opens_api_table(line.trim()))
+        .map(|(at, line)| at + line.len())
 }
 
-/// Absolute byte offset just past the last top-level `api.<key> = …` dotted
-/// key line, the insertion point for a missing `schemas` key when the `api`
-/// table exists that way instead of under an `[api]` header. Dotted keys stop
-/// naming the root-level `api` table once any `[section]` header has opened
-/// (a later `x.y = …` belongs to that section instead), so lines from there
-/// on are not candidates. `None` when no such line exists.
-fn last_api_dotted_key_line_end(config_body: &str) -> Option<usize> {
-    let mut start = 0_usize;
-    let mut root_scope = true;
-    let mut last_end = None;
-    for text in config_body.split('\n') {
-        let line_end = start + text.len();
-        let trimmed = text.trim();
-        if trimmed.starts_with('[') {
-            root_scope = false;
-        } else if root_scope
-            && trimmed
-                .strip_prefix("api.")
-                .is_some_and(|rest| !rest.is_empty())
-        {
-            last_end = Some(line_end);
-        }
-        start = line_end + 1;
-    }
-
-    last_end
+/// Whether `line` is the header of the `api` table. The parser reads it, so
+/// spaces, quotes and a comment do not hide the name.
+fn opens_api_table(line: &str) -> bool {
+    line.starts_with('[')
+        && toml::from_str::<BTreeMap<String, toml::Table>>(line)
+            .is_ok_and(|tables| tables.get("api").is_some_and(toml::Table::is_empty))
 }
 
-/// `[api] # the Data API` is still the `[api]` section. Only a `#` AFTER the
-/// closing bracket is a comment (one inside the brackets belongs to the key)
-/// and only the recognition is affected: the insertion point still lands past
-/// the comment.
-fn strip_header_comment(line: &str) -> &str {
-    let Some(closing_bracket) = line.find(']') else {
-        return line;
-    };
-    line.get(closing_bracket..)
-        .and_then(|rest| rest.find('#'))
-        .map_or(line, |at| {
-            line.get(..closing_bracket + at).unwrap_or(line).trim_end()
-        })
+/// Where the first root-level `api.<key>` starts: the start of a key never
+/// falls inside the value of another. Once a `[section]` has opened, a dotted
+/// key belongs to that section.
+fn first_api_dotted_key(config_body: &str) -> Option<usize> {
+    lines_at(config_body)
+        .take_while(|(_, line)| !line.trim_start().starts_with('['))
+        .find(|(_, line)| line.trim_start().starts_with("api."))
+        .map(|(at, _)| at)
 }
 
 /// Byte-offset split that never panics on a bad index.
@@ -714,7 +679,7 @@ mod tests {
         assert_eq!(patch.outcome, PatchOutcome::AddedKey);
         assert_eq!(
             patch.body,
-            "project_id = \"demo\"\napi.port = 54321\napi.schemas = [\"public\", \"graphql_public\", \"kizunasync\"]\n\n[db]\nport = 54322\n"
+            "project_id = \"demo\"\napi.schemas = [\"public\", \"graphql_public\", \"kizunasync\"]\napi.port = 54321\n\n[db]\nport = 54322\n"
         );
     }
 
@@ -1030,9 +995,9 @@ mod tests {
         reason = "each switch adds or drops one neighbour of the api table"
     )]
     struct Surroundings {
-        /// `[api]`'s indent, trailing spaces and comment; `None` for root
-        /// `api.*` keys.
-        header: Option<(usize, usize, Option<String>)>,
+        /// The header as written, its indent, trailing spaces and comment;
+        /// `None` for root `api.*` keys.
+        header: Option<(&'static str, usize, usize, Option<String>)>,
         top_comment: Option<String>,
         db_before: bool,
         db_after: bool,
@@ -1088,7 +1053,12 @@ mod tests {
     }
 
     fn surroundings() -> impl Strategy<Value = Surroundings> {
-        let header = (0..=3_usize, 0..=3_usize, prop::option::of(comment_text()));
+        let header = (
+            prop::sample::select(vec!["[api]", "[ api ]", "[\"api\"]", "['api']"]),
+            0..=3_usize,
+            0..=3_usize,
+            prop::option::of(comment_text()),
+        );
         (
             prop::option::weighted(0.75, header),
             prop::option::of(comment_text()),
@@ -1147,7 +1117,7 @@ mod tests {
         if let Some(comment) = &parts.top_comment {
             writeln!(body, "# {comment}").unwrap();
         }
-        let prefix = if let Some((indent, trailing, comment)) = &parts.header {
+        let prefix = if let Some((header, indent, trailing, comment)) = &parts.header {
             if parts.db_before {
                 body.push_str(DB_SECTION);
                 body.push('\n');
@@ -1155,7 +1125,7 @@ mod tests {
             let comment = comment.as_ref().map(|text| format!("# {text}"));
             writeln!(
                 body,
-                "{}[api]{}{}",
+                "{}{header}{}{}",
                 " ".repeat(*indent),
                 " ".repeat(*trailing),
                 comment.unwrap_or_default()
@@ -1166,7 +1136,11 @@ mod tests {
             }
             ""
         } else {
-            body.push_str("api.port = 54321\n");
+            body.push_str(if parts.sibling_before {
+                "api.extra_search_path = [\n  \"public\",\n]\n"
+            } else {
+                "api.port = 54321\n"
+            });
             "api."
         };
         if let Some((entries, layout)) = &schemas {
@@ -1283,20 +1257,14 @@ mod tests {
             .unwrap();
     }
 
+    /// TOML lets no later line extend these two, so the file is reported instead of broken.
     #[test]
-    #[ignore = "the patcher does not handle these spellings"]
-    fn patching_the_unhandled_api_spellings_is_sound() {
-        for body in [
-            "[ api ]\nport = 54321\n",
-            "[\"api\"]\nport = 54321\n",
-            "api = { port = 54321 }\n",
-            "api.extra_search_path = [\n  \"public\",\n]\n",
-        ] {
-            let config = GeneratedConfig {
-                body: body.to_owned(),
-                names: None,
-            };
-            check_patch(&config).unwrap();
+    fn an_api_table_no_line_can_extend_is_reported_and_never_rewritten() {
+        for body in ["api = { port = 54321 }\n", "\"api\".port = 54321\n"] {
+            let patch = patch_api_schemas(body);
+
+            assert_eq!(patch.outcome, PatchOutcome::Unparseable, "{body}");
+            assert_eq!(patch.body, body);
         }
     }
 }

@@ -1920,26 +1920,34 @@ fn api_schemas_yes_patches_a_multiline_array_in_place() {
 }
 
 #[test]
-fn api_schemas_an_unparseable_config_toml_is_left_alone_naming_the_parse_error() {
-    let dir = api_schemas_dir();
-    std::fs::write(config_toml_path(dir.path()), CONFIG_TOML_UNPARSEABLE).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+fn api_schemas_a_config_toml_it_cannot_edit_is_left_alone_naming_the_reason() {
+    for (config, reason) in [
+        (CONFIG_TOML_UNPARSEABLE, "does not parse (line "),
+        (
+            "api = { port = 54321 }\n",
+            "supabase/config.toml writes api in a form this command cannot edit",
+        ),
+    ] {
+        let dir = api_schemas_dir();
+        std::fs::write(config_toml_path(dir.path()), config).unwrap();
+        let (code, capture) = run_in(
+            dir.path(),
+            &InitFlags {
+                yes: true,
+                local_only: true,
+                ..base_flags()
+            },
+            None,
+        );
 
-    assert_eq!(code, OK);
-    assert_eq!(
-        std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
-        CONFIG_TOML_UNPARSEABLE
-    );
-    assert!(capture.stderr().contains("does not parse (line "));
-    assert!(capture.stderr().contains("supabase config push"));
+        assert_eq!(code, OK);
+        assert_eq!(
+            std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
+            config
+        );
+        assert!(capture.stderr().contains(reason), "{}", capture.stderr());
+        assert!(capture.stderr().contains("supabase config push"));
+    }
 }
 
 #[test]
