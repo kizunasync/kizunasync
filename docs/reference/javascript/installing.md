@@ -48,6 +48,8 @@ Use `kizunasync/web` in the browser, [`kizunasync/expo`](../expo/installing.md) 
 
 ## What the install resolves per platform
 
+The packages are tested on [Node](https://grokipedia.com/page/Node.js) 22.12 and newer, [Bun](https://bun.sh), and [Deno](https://deno.com), on Linux x64 and arm64 with glibc, macOS on Apple silicon and Intel, and Windows x64.
+
 `kizunasync` declares one optional dependency per platform: `@kizunasync/darwin-arm64`, `@kizunasync/darwin-x64`, `@kizunasync/linux-x64-gnu`, `@kizunasync/linux-arm64-gnu`, and `@kizunasync/win32-x64-msvc`. Each one holds the `kizunasync` CLI binary under `bin/` and the [N-API](https://nodejs.org/api/n-api.html) library at the package root, and each sets its own `os` and `cpu`. npm therefore installs the one the host machine matches and skips the other four. Node and [Bun](https://bun.sh) then run the Rust engine with no build step and no `node-gyp`. The app never imports a platform package. On a platform with no matching package, or where that library fails to load, the app client's first use fails with `ENGINE_UNAVAILABLE`, as [Initializing](./initializing.md#errors) describes, and the message names the package to install. There is no fallback engine and no environment variable that changes the outcome. [Engine selection](../../getting-started/status.md#engine-selection) states this in full.
 
 `kizunasync/web` needs no platform package. The package carries the WebAssembly engine and its glue, and the driver loads both from inside it, so the browser runs the same Rust engine everywhere. Bundler settings for the worker and the wasm asset are on [Build integration](./build-integration.md).

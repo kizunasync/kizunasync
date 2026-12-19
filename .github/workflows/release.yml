@@ -54,11 +54,9 @@ jobs:
             echo "::error::ci / ok of run $RUN_ID did not succeed"
             exit 1
           fi
-      - uses: ./.github/actions/setup
       - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { path: dist/run, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
       - run: |
-          cp -R dist/run/js-engine/. . && mkdir -p dist/binaries && cp -R dist/run/binaries-*/. dist/binaries/
-          bun run turbo run build --filter=kizunasync... && bun scripts/prepare-npm-release.ts "$VERSION" --binaries dist/binaries --smoke
+          mkdir -p dist/binaries && cp -R dist/run/binaries-*/. dist/binaries/
           mkdir -p dist/release
           for file in dist/binaries/*/kizunasync dist/binaries/*/kizunasync.exe; do
             triple="$(basename "$(dirname "$file")")" name="$(basename "$file")"
@@ -69,8 +67,6 @@ jobs:
           cp dist/run/aar/android/build/outputs/aar/android-release.aar "dist/release/kizunasync-$VERSION.aar"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" dist/release/* --verify-tag --title "$TAG" --generate-notes --prerelease=${{ needs.guard.outputs.prerelease }}
           gh release download "$TAG" --dir dist/published && diff -r dist/release dist/published
-          tar -cf dist/npm.tar --exclude=./smoke -C dist/npm . # an artifact drops the CLI executable bit, a tar keeps it
-      - { uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: { name: npm-staged, path: dist/npm.tar, if-no-files-found: error, retention-days: 30, overwrite: true } } # v7
   swift:
     needs: [guard, stage]
     if: ${{ !cancelled() && needs.stage.result == 'success' }}
@@ -138,15 +134,14 @@ jobs:
     env: { VERSION: '${{ needs.guard.outputs.version }}', NPM_TAG: '${{ needs.guard.outputs.npm_tag }}' }
     steps:
       - { uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce, with: { node-version: 22, registry-url: 'https://registry.npmjs.org', package-manager-cache: false } } # v7
-      - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { name: npm-staged } } # v8
-      - run: npm install -g npm@11.20.0 && mkdir -p dist/npm && tar -xf npm.tar -C dist/npm
-      - working-directory: dist/npm
+      - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { name: npm-packages, path: tarballs, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
+      - run: npm install -g npm@11.20.0
+      - working-directory: tarballs
         run: |
-          while read -r dir; do
-            [ -n "$dir" ] || continue
-            name="$(node -p "require('./$dir/package.json').name")"
+          while read -r name file; do
+            [ -n "$name" ] || continue
             if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then echo "$name@$VERSION is published"; continue; fi
-            npm publish "./$dir" --access public --tag "$NPM_TAG"
+            npm publish "./$file" --access public --tag "$NPM_TAG"
           done < publish-order.txt
   demo:
     needs: npm
