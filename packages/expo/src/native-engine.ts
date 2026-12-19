@@ -42,6 +42,7 @@ export function createExpoEngineHandle(module: IKizunaExpoModule): TUniffiHandle
 
 /** One engine owns its listener and waits for its native initialization. */
 class TExpoEngineHandle implements TUniffiHandle {
+  private readonly module: IKizunaExpoModule
   private readonly id: string
   private readonly observers = new Map<bigint, TUniffiEventObserver>()
   private nextObserver = 1n
@@ -50,7 +51,8 @@ class TExpoEngineHandle implements TUniffiHandle {
   private closed = false
   private subscription: { remove(): void } | null = null
 
-  constructor(private readonly module: IKizunaExpoModule) {
+  constructor(module: IKizunaExpoModule) {
+    this.module = module
     this.id = module.newEngineId()
   }
 

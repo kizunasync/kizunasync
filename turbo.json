@@ -1,6 +1,9 @@
 {
   "$schema": "https://v2-11-17.turborepo.dev/schema.json",
   "ui": "tui",
+  "globalDependencies": [
+    "tsconfig.base.json"
+  ],
   "tasks": {
     "build": {
       "dependsOn": [
@@ -8,6 +11,7 @@
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/build-package.ts",
         "$TURBO_ROOT$/.env",
         "$TURBO_ROOT$/.env.local"
       ],
