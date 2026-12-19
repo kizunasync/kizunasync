@@ -17,7 +17,7 @@ export function HeroSection() {
               Alpha · on npm, Swift Package Manager, and Maven Central
             </p>
           </Reveal>
-          <Reveal delay={0.08} className="w-full">
+          <Reveal delay={0.08} fades={false} className="w-full">
             <HeroShowcase />
           </Reveal>
           <Reveal delay={0.16}>

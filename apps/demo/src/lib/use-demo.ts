@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { EWireEntryKind } from 'kizunasync'
 import { createCaptchaGate, messageOf, resetOnIdentityChange } from '@kizunasync/utilities'
 import { runConflictScenario, runEditAndSoftDeleteScenario, type IRunConflictParams } from '@/lib/conflict'
+import { INITIAL_STATUS } from '@/lib/demo-status'
 import { stageForeignRow } from '@/lib/rls-probe'
 import { followPaneSession, signInPane } from '@/lib/session'
 import { openPaneKizunaSync, type IPaneClient } from '@/runtime/kizunasync'
@@ -51,8 +52,11 @@ const openDemoOnce = async (): Promise<IDemo> => {
   resetPaneOnIdentityChange(paneB, wireLog)
   await signInPane(paneA, TURNSTILE_SITE_KEY === '' ? {} : { captchaToken: () => captchaGate.request() })
   await followPaneSession({ owner: paneA, follower: paneB, wireLog })
-  await stageForeignRow(wireLog)
-  await Promise.all([paneA.sync(), paneB.sync()])
+  const [staged] = await Promise.all([stageForeignRow(wireLog), paneA.sync(), paneB.sync()])
+
+  if (staged) {
+    await Promise.all([paneA.sync(), paneB.sync()])
+  }
 
   return { paneA, paneB, wireLog }
 }
@@ -88,7 +92,7 @@ function resetPaneOnIdentityChange(pane: IPaneClient, wireLog: IWireLog): () => 
 export function useDemo(): IUseDemoResult {
   const [demo, setDemo] = useState<IDemo | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
-  const [status, setStatus] = useState('Two databases, one server. Type in either pane and watch the wire.')
+  const [status, setStatus] = useState<string>(INITIAL_STATUS)
   const [runningScenario, setRunningScenario] = useState(false)
 
   useEffect(() => {

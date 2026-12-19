@@ -39,7 +39,7 @@ export function SiteHeader() {
             aria-label="Kizuna Sync"
             className="flex items-baseline gap-1.5 font-semibold tracking-tight"
           >
-            <span className="text-site-accent font-display text-lg leading-none" aria-hidden="true">
+            <span className="text-site-accent font-[family-name:var(--font-geist-sans),serif] text-lg leading-none" aria-hidden="true">
               絆
             </span>
             <span className="whitespace-nowrap">Kizuna Sync</span>
