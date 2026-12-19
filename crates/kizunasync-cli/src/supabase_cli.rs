@@ -452,132 +452,115 @@ pub(crate) mod fake {
 mod tests {
     use std::path::Path;
 
+    use proptest::prelude::*;
+
     use super::*;
 
     const URL: &str = "postgresql://postgres:s3cr3t@db.example:5432/postgres";
-    const STRIPPED_URL: &str = "postgresql://postgres@db.example:5432/postgres";
-    const WORKDIR: &str = "/srv/app";
 
-    #[test]
-    fn a_push_names_its_target_and_workdir() {
-        assert_eq!(
-            build_push_args(&PushTarget::Linked, Path::new(WORKDIR), false),
-            ["db", "push", "--workdir", WORKDIR, "--linked", "--yes"]
-        );
-        assert_eq!(
-            build_push_args(&PushTarget::Local, Path::new(WORKDIR), false),
-            ["db", "push", "--workdir", WORKDIR, "--local", "--yes"]
-        );
-        assert_eq!(
-            build_push_args(
-                &PushTarget::DbUrl(URL.to_owned()),
-                Path::new(WORKDIR),
-                false
-            ),
-            [
-                "db",
-                "push",
-                "--workdir",
-                WORKDIR,
-                "--db-url",
-                STRIPPED_URL,
-                "--yes"
-            ]
-        );
+    const BARE_URL: &str = "postgresql://postgres@db.example:5432/postgres";
+
+    /// A target as generated, with what its command lines must say about it.
+    #[derive(Debug, Clone)]
+    struct Generated {
+        target: PushTarget,
+        flags: Vec<String>,
+        password: Option<String>,
+        secrets: Vec<String>,
     }
 
-    #[test]
-    fn a_dry_run_push_adds_the_flag_and_nothing_else() {
-        assert_eq!(
-            build_push_args(&PushTarget::Linked, Path::new(WORKDIR), true),
-            ["db", "push", "--workdir", WORKDIR, "--linked", "--dry-run"]
-        );
-        assert_eq!(
-            build_push_args(&PushTarget::DbUrl(URL.to_owned()), Path::new(WORKDIR), true),
-            [
-                "db",
-                "push",
-                "--workdir",
-                WORKDIR,
-                "--db-url",
-                STRIPPED_URL,
-                "--dry-run"
-            ]
-        );
+    fn percent_encode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
     }
 
-    #[test]
-    fn a_push_argv_never_carries_the_password() {
-        let args = build_push_args(
-            &PushTarget::DbUrl(URL.to_owned()),
-            Path::new(WORKDIR),
-            false,
-        );
+    fn database(password: String, in_the_query: bool) -> Generated {
+        let encoded = percent_encode(&password);
+        let (url, bare) = if in_the_query {
+            let bare = format!("{BARE_URL}?sslmode=require");
+            (format!("{bare}&password={encoded}"), bare)
+        } else {
+            let url = format!("postgresql://postgres:{encoded}@db.example:5432/postgres");
+            (url, BARE_URL.to_owned())
+        };
 
-        assert!(!args.iter().any(|arg| arg.contains("s3cr3t")), "{args:?}");
+        Generated {
+            target: PushTarget::DbUrl(url),
+            flags: vec!["--db-url".to_owned(), bare],
+            secrets: vec![password.clone(), encoded],
+            password: Some(password),
+        }
     }
 
-    #[test]
-    fn a_push_argv_built_from_a_query_string_password_never_carries_it() {
-        let target = PushTarget::DbUrl(
-            "postgresql://postgres@db.example:5432/postgres?sslmode=require&password=s3cr3t"
-                .to_owned(),
-        );
-        let args = build_push_args(&target, Path::new(WORKDIR), false);
+    fn generated_target() -> impl Strategy<Value = Generated> {
+        let keyed = |target: PushTarget, flag: &str| Generated {
+            target,
+            flags: vec![flag.to_owned()],
+            password: None,
+            secrets: Vec::new(),
+        };
+        let password = prop_oneof![
+            8 => "[A-Za-z0-9@:/%& ]{12,24}",
+            1 => Just("s3cr3t".to_owned()),
+        ];
 
-        assert_eq!(
-            args,
-            [
-                "db",
-                "push",
-                "--workdir",
-                WORKDIR,
-                "--db-url",
-                "postgresql://postgres@db.example:5432/postgres?sslmode=require",
-                "--yes"
-            ]
-        );
-        assert_eq!(target.pgpassword().as_deref(), Some("s3cr3t"));
+        prop_oneof![
+            1 => Just(keyed(PushTarget::Linked, "--linked")),
+            1 => Just(keyed(PushTarget::Local, "--local")),
+            4 => (password, any::<bool>())
+                .prop_map(|(password, in_the_query)| database(password, in_the_query)),
+        ]
     }
 
-    #[test]
-    fn a_repair_marks_every_version_reverted_on_the_target_and_workdir() {
-        let versions = ["20260925201900".to_owned(), "20260925201901".to_owned()];
+    fn command_line(head: &[&str], tail: &[&[String]]) -> Vec<String> {
+        head.iter()
+            .map(|word| (*word).to_owned())
+            .chain(tail.iter().flat_map(|part| part.iter().cloned()))
+            .collect()
+    }
 
-        assert_eq!(
-            build_repair_args(&PushTarget::Local, Path::new(WORKDIR), &versions),
-            [
-                "migration",
-                "repair",
-                "--workdir",
-                WORKDIR,
-                "--status",
-                "reverted",
-                "--yes",
-                "--local",
-                "20260925201900",
-                "20260925201901"
-            ]
-        );
-        assert_eq!(
-            build_repair_args(
-                &PushTarget::DbUrl(URL.to_owned()),
-                Path::new(WORKDIR),
-                &versions[..1]
-            ),
-            [
-                "migration",
-                "repair",
-                "--workdir",
-                WORKDIR,
-                "--status",
-                "reverted",
-                "--yes",
-                "--db-url",
-                STRIPPED_URL,
-                "20260925201900"
-            ]
-        );
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn a_supabase_write_is_approved_and_never_shows_its_password(
+            generated in generated_target(),
+            dry_run in any::<bool>(),
+            versions in proptest::collection::vec("[0-9]{14}", 1..=4),
+            workdir in "/srv/my apps/[a-z ]{0,8}x",
+        ) {
+            let push = build_push_args(&generated.target, Path::new(&workdir), dry_run);
+            let repair = build_repair_args(&generated.target, Path::new(&workdir), &versions);
+            let approval = [if dry_run { "--dry-run" } else { "--yes" }.to_owned()];
+            let directory = [workdir.clone()];
+
+            prop_assert_eq!(
+                &push,
+                &command_line(&["db", "push", "--workdir"], &[&directory, &generated.flags, &approval])
+            );
+            let status = ["--status", "reverted", "--yes"].map(str::to_owned);
+            prop_assert_eq!(
+                &repair,
+                &command_line(
+                    &["migration", "repair", "--workdir"],
+                    &[&directory, &status, &generated.flags, &versions]
+                )
+            );
+            for argument in push.iter().chain(&repair) {
+                for secret in &generated.secrets {
+                    prop_assert!(!argument.contains(secret.as_str()), "{}", argument);
+                }
+            }
+            prop_assert_eq!(generated.target.pgpassword(), generated.password);
+        }
     }
 
     #[test]

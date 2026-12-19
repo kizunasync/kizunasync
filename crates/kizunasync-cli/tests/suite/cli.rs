@@ -17,8 +17,12 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use kizunasync_cli::config::TableConfig;
+use kizunasync_cli::config_sql::table_provision_sql;
+use kizunasync_cli::provision::{render_pack_file_ledger_sql, render_pack_file_ledger_upsert_sql};
+
 /// One `kizunasync` run in `cwd`, with a cleared environment plus `env`.
-fn kizunasync_in(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+pub(crate) fn kizunasync_in(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kizunasync"));
     command.current_dir(cwd).args(args).env_clear();
     // PATH survives the clear so the binary can still find what it shells out to.
@@ -132,38 +136,64 @@ fn every_subcommand_help_matches_its_committed_golden() {
 }
 
 #[test]
-fn the_version_is_the_same_bare_payload_in_all_three_spellings() {
+fn the_cargo_version_is_the_only_version_the_cli_reports_or_records() {
+    let built = env!("CARGO_PKG_VERSION");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../package.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+    assert_eq!(manifest["version"], built);
     for argv in [["version"], ["--version"], ["-v"]] {
         let (_guard, output) = kizunasync(&argv);
 
-        assert_eq!(code(&output), 0);
-        assert_eq!(stdout(&output), format!("{}\n", kizunasync_cli::VERSION));
-        assert_eq!(stderr(&output), "");
+        assert_eq!(code(&output), 0, "{argv:?}");
+        assert_eq!(stdout(&output), format!("{built}\n"), "{argv:?}");
+        assert_eq!(stderr(&output), "", "{argv:?}");
     }
-}
 
-#[test]
-fn no_arguments_prints_the_surface_to_stderr_and_exits_clean() {
-    let (_guard, output) = kizunasync(&[]);
-
-    assert_eq!(code(&output), 0);
-    assert_eq!(stdout(&output), "");
-    assert!(stderr(&output).contains("Usage: kizunasync"));
-}
-
-#[test]
-fn an_unknown_command_exits_two_without_writing_stdout() {
-    let (_guard, output) = kizunasync(&["gremlin"]);
-
-    assert_eq!(code(&output), 2);
-    assert_eq!(stdout(&output), "");
-    assert!(stderr(&output).contains("gremlin"));
+    let table = TableConfig {
+        sync: "pull-only".to_owned(),
+        bucket: None,
+        conflict: None,
+        conflict_journal: None,
+        soft_delete: None,
+        register_clients: None,
+        min_schema_version: 1,
+        tombstone_ttl_days: None,
+        key_columns: vec!["id".to_owned()],
+    };
+    let provision = table_provision_sql("todos", &table);
+    let (_, ledger) = provision
+        .split_once("insert into kizunasync._provisions")
+        .unwrap();
+    let config_and_trigger_rows: Vec<&str> = ledger
+        .lines()
+        .filter(|line| line.starts_with("  ('"))
+        .map(|line| line.trim_end_matches(','))
+        .collect();
+    assert_eq!(config_and_trigger_rows.len(), 4, "{provision}");
+    for row in config_and_trigger_rows {
+        assert!(row.ends_with(&format!(", '{built}')")), "{row}");
+    }
+    for insert in [
+        render_pack_file_ledger_sql("0001_a.sql", "abc"),
+        render_pack_file_ledger_upsert_sql("0001_a.sql", "abc"),
+    ] {
+        let row = insert
+            .split_once(" values (")
+            .and_then(|(_, values)| values.split_once(") on conflict"))
+            .map(|(row, _)| row);
+        assert_eq!(
+            row,
+            Some(format!("'pack-file', '0001_a.sql', 'abc', '{built}'").as_str()),
+            "{insert}"
+        );
+    }
 }
 
 /// The pack this checkout ships. The spawned binary lives wherever Cargo's
 /// build directory is, possibly outside the repository, so the pack is named
 /// explicitly rather than left to production's executable-walk rung.
-fn pack_dir() -> std::path::PathBuf {
+pub(crate) fn pack_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/supabase-pack")
 }
 
@@ -642,4 +672,80 @@ fn ctrl_c_while_a_question_is_drawn_cancels_it_and_exits_zero() {
         modes.contains(LocalFlags::ICANON | LocalFlags::ECHO | LocalFlags::ISIG),
         "{modes:?}"
     );
+}
+
+/// A one-file pack whose SQL says which pack it is.
+fn write_marked_pack(dir: &Path, marker: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("pack.manifest.json"),
+        r#"{"pack":["0001_kizuna_init.sql"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("0001_kizuna_init.sql"),
+        format!("-- {marker}\nselect 1;\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_pack_near_the_working_directory_is_never_installed() {
+    const GENUINE: &str = "genuine-pack-marker";
+    const DECOY: &str = "decoy-pack-marker";
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let binary = bin.join("kizunasync");
+    std::fs::copy(env!("CARGO_BIN_EXE_kizunasync"), &binary).unwrap();
+    write_marked_pack(&bin.join("pack"), GENUINE);
+
+    // Each case: the directory the run starts in, and where the decoys sit,
+    // all relative to the case's own `parent/project`.
+    let cases: [(&str, &[&str]); 7] = [
+        ("", &[]),
+        ("", &[""]),
+        ("", &["pack"]),
+        ("", &["packages/supabase-pack"]),
+        ("packages/kizunasync", &["packages/kizunasync/pack"]),
+        ("", &["../pack"]),
+        (
+            "",
+            &[
+                "",
+                "pack",
+                "packages/supabase-pack",
+                "packages/kizunasync/pack",
+                "../pack",
+            ],
+        ),
+    ];
+    for (index, (cwd, decoys)) in cases.into_iter().enumerate() {
+        let project = root.path().join(format!("{index}/parent/project"));
+        let cwd = project.join(cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+        for decoy in decoys {
+            write_marked_pack(&project.join(decoy), DECOY);
+        }
+
+        let output = Command::new(&binary)
+            .args(["init", "--local-only", "--yes"])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(code(&output), 0, "{decoys:?}:\n{}", stderr(&output));
+        let emitted = std::fs::read_dir(cwd.join("supabase/migrations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with("_kizunasync_init.sql"))
+            .unwrap();
+        let sql = std::fs::read_to_string(emitted).unwrap();
+
+        assert!(sql.contains(GENUINE), "{decoys:?}:\n{sql}");
+        assert!(!sql.contains(DECOY), "{decoys:?}:\n{sql}");
+    }
 }

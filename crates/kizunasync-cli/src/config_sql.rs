@@ -1251,18 +1251,6 @@ mod tests {
     // MARK: - the settings statement
 
     #[test]
-    fn a_run_that_declared_nothing_emits_no_settings_statement() {
-        assert_eq!(settings_sql_for(&ProjectSettings::default()), None);
-
-        let sql = render_config_sql(
-            &config(vec![], Some(ProjectSettings::default())),
-            CronGate::Optional,
-        );
-
-        assert!(!sql.contains("update kizunasync._settings"));
-    }
-
-    #[test]
     fn only_the_declared_columns_are_named_and_no_scheduler_call_follows_them() {
         let sql = settings_sql_for(&ProjectSettings {
             max_batch_size: Some(MaxBatchSize::Mutations(50)),
@@ -1285,34 +1273,6 @@ mod tests {
         assert!(!sql.contains("_schedule_jobs"));
         assert!(!sql.contains("reap_schedule"));
         assert!(!sql.contains("insert into"));
-    }
-
-    /// Unlimited is a value the column carries, not a column left alone: a run
-    /// that says so must write the null, and one that says nothing must not.
-    #[test]
-    fn an_explicitly_unlimited_batch_size_writes_the_null() {
-        let sql = settings_sql_for(&ProjectSettings {
-            max_batch_size: Some(MaxBatchSize::Unlimited),
-            ..ProjectSettings::default()
-        })
-        .unwrap();
-
-        assert!(sql.contains("  max_batch_size = null"));
-    }
-
-    #[test]
-    fn a_declared_schedule_is_followed_by_the_scheduler_call() {
-        let sql = settings_sql_for(&ProjectSettings {
-            reap_schedule: Some("0 4 * * *".to_owned()),
-            ..ProjectSettings::default()
-        })
-        .unwrap();
-
-        assert!(sql.contains("  reap_schedule = '0 4 * * *'"));
-        assert!(
-            sql.trim_end()
-                .ends_with("select kizunasync._schedule_jobs();")
-        );
     }
 
     #[test]

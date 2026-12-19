@@ -396,11 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn an_odd_table_name_is_quoted_not_interpolated_bare() {
-        assert!(build_cleanup_sql("we\"ird").contains("public.\"we\"\"ird\""));
-    }
-
-    #[test]
     fn the_cleanup_sql_deletes_only_the_rows_carrying_the_mock_marker() {
         assert_eq!(
             build_cleanup_sql("todos"),

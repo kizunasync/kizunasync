@@ -819,6 +819,7 @@ pub(crate) mod fake {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use proptest::prelude::*;
     use serde_json::Value;
 
     use super::fake::changed_and_unrecorded;
@@ -1389,12 +1390,116 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_absent_ledger_reads_as_empty_not_as_a_failure() {
-        let applier = FakeApplier::new().answer("to_regclass", vec![text_row(&[("present", "f")])]);
+    /// What a probe answer says, decided from the generated rows alone: a
+    /// JSON boolean from the Management API, or `t`/`f` and `true`/`false`
+    /// text from Postgres, in exactly one row.
+    fn documented_presence(answer: &[Row]) -> Option<bool> {
+        let [row] = answer else {
+            return None;
+        };
+        match row.get("present")? {
+            Value::Bool(present) => Some(*present),
+            Value::String(text) => match text.as_str() {
+                "t" | "true" | "TRUE" => Some(true),
+                "f" | "false" | "FALSE" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 
-        assert_eq!(read_ledger_rows(&applier).unwrap(), Vec::<LedgerRow>::new());
-        assert_eq!(read_ledger_state(&applier).unwrap(), LedgerState::Absent);
+    fn probe_value() -> impl Strategy<Value = Value> {
+        let listed: Vec<Value> = vec![
+            true.into(),
+            false.into(),
+            "t".into(),
+            "f".into(),
+            "true".into(),
+            "false".into(),
+            "TRUE".into(),
+            "FALSE".into(),
+            Value::Null,
+            "".into(),
+            "no".into(),
+            0.into(),
+            1.into(),
+            serde_json::json!({ "present": true }),
+        ];
+
+        prop_oneof![
+            8 => proptest::sample::select(listed),
+            1 => "[ -~]{0,8}".prop_map(Value::from),
+        ]
+    }
+
+    fn probe_row() -> impl Strategy<Value = Row> {
+        let column = proptest::sample::select(vec!["present", "Present", "exists", "count"]);
+
+        proptest::collection::vec((column, probe_value()), 0..=3).prop_map(|columns| {
+            columns
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        })
+    }
+
+    fn probe_answer() -> impl Strategy<Value = Vec<Row>> {
+        let answered = |value: Value| vec![row(&[("present", value)])];
+        let two_valid_rows = vec![
+            row(&[("present", false.into())]),
+            row(&[("present", false.into())]),
+        ];
+
+        // The fixed arms are the shapes random rows seldom take.
+        prop_oneof![
+            1 => Just(Vec::new()),
+            1 => Just(two_valid_rows),
+            1 => Just(vec![row(&[("exists", false.into())])]),
+            1 => Just(answered(Value::Null)),
+            1 => Just(answered("maybe".into())),
+            4 => probe_value().prop_map(answered),
+            4 => proptest::collection::vec(probe_row(), 0..=3),
+        ]
+    }
+
+    fn assert_refused(answer: &[Row]) -> std::result::Result<(), TestCaseError> {
+        let named = if answer.len() == 1 {
+            "is not a boolean".to_owned()
+        } else {
+            format!("returned {} rows, expected exactly 1", answer.len())
+        };
+        let scripted = || FakeApplier::new().answer("to_regclass", answer.to_vec());
+        for refused in [
+            is_ledger_present(&scripted()).map(drop),
+            read_ledger_rows(&scripted()).map(drop),
+            read_ledger_state(&scripted()).map(drop),
+        ] {
+            prop_assert!(
+                matches!(&refused, Err(Error::Provision(message)) if message.contains(&named)),
+                "{refused:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn only_one_well_formed_false_reads_as_an_absent_ledger(answer in probe_answer()) {
+            let scripted = || FakeApplier::new().answer("to_regclass", answer.clone());
+            let Some(present) = documented_presence(&answer) else {
+                return assert_refused(&answer);
+            };
+            prop_assert!(matches!(is_ledger_present(&scripted()), Ok(read) if read == present));
+            if !present {
+                let rows = scripted();
+                prop_assert!(matches!(read_ledger_rows(&rows), Ok(ledger) if ledger.is_empty()));
+                prop_assert_eq!(rows.executed.borrow().len(), 1);
+                prop_assert!(matches!(read_ledger_state(&scripted()), Ok(LedgerState::Absent)));
+            }
+        }
     }
 
     #[test]
@@ -1416,30 +1521,6 @@ mod tests {
         assert!(applier.executed.borrow().iter().any(|sql| {
             sql.starts_with("select object_kind, object_name, content_hash, pack_version\n")
         }));
-    }
-
-    #[test]
-    fn the_presence_probe_refuses_a_shape_it_did_not_ask_for() {
-        let applier = FakeApplier::new().answer("to_regclass", Vec::new());
-        let Error::Provision(message) = read_ledger_rows(&applier).unwrap_err() else {
-            panic!("an unexpected probe shape is a provisioning failure");
-        };
-
-        assert!(
-            message.contains("returned 0 rows, expected exactly 1"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn parse_present_rejects_a_non_boolean_present_value() {
-        let applier =
-            FakeApplier::new().answer("to_regclass", vec![text_row(&[("present", "maybe")])]);
-        let Error::Provision(message) = read_ledger_rows(&applier).unwrap_err() else {
-            panic!("a non-boolean present column is a provisioning failure");
-        };
-
-        assert!(message.contains("is not a boolean"), "{message}");
     }
 
     #[test]
