@@ -59,6 +59,9 @@ const byCreatedAtThenRef = (left: TAttachmentEntry, right: TAttachmentEntry): nu
     ? left.ref.localeCompare(right.ref)
     : left.createdAt.localeCompare(right.createdAt)
 
+const hasNoTransfer = (state: TAttachmentState): boolean =>
+  state === EAttachmentState.synced || state === EAttachmentState.orphaned || state === EAttachmentState.evicted
+
 const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore => {
   const rows = new Map<string, TColumnValues>()
   const tombstones = new Set<string>()
@@ -209,6 +212,9 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
       if (entry === undefined) {
         return false
       }
+      if (hasNoTransfer(entry.state)) {
+        return true
+      }
       Object.assign(entry, {
         state: EAttachmentState.queued,
         permanent: false,
@@ -226,7 +232,10 @@ const freshStore = (budget = DEFAULT_ATTACHMENT_ATTEMPTS): ITestAttachmentStore 
       if (entry === undefined) {
         return false
       }
-      Object.assign(entry, { state: EAttachmentState.failed, inFlight: false, permanent: false })
+      if (hasNoTransfer(entry.state)) {
+        return true
+      }
+      Object.assign(entry, { state: EAttachmentState.failed, inFlight: false })
 
       return true
     },

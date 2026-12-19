@@ -6,7 +6,7 @@ use crate::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget,
+    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -149,20 +149,6 @@ impl Transfer for ConfirmWatcher {
         Ok(())
     }
 
-    async fn upload_resumable(
-        &self,
-        _target: &UploadTarget,
-        bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        Ok(UploadProgress {
-            bytes_uploaded: bytes.len() as u64,
-            bytes_total: bytes.len() as u64,
-            tus_url: None,
-        })
-    }
-
     async fn confirm(
         &self,
         _target: &ObjectTarget,
@@ -192,84 +178,6 @@ impl Transfer for ConfirmWatcher {
 
     async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
         Err(TransferError::Failed("the watcher never removes".into()))
-    }
-}
-
-/// Interrupts EVERY attempt at one offset, so `upload_with_policy` sees no
-/// progress and hands the engine the interrupt: the mid-flight network loss
-/// a real TUS session reports. [`Self::resume`] lets the inner fake finish
-/// from the session URL the first drive persisted.
-struct StuckAtOffset {
-    inner: FakeTransfer,
-    offset: u64,
-    session_url: String,
-    stuck: std::sync::Mutex<bool>,
-}
-
-impl StuckAtOffset {
-    fn resume(&self) {
-        if let Ok(mut stuck) = self.stuck.lock() {
-            *stuck = false;
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Transfer for StuckAtOffset {
-    fn supports_resumable(&self) -> bool {
-        true
-    }
-
-    fn single_shot_max_bytes(&self) -> u64 {
-        self.inner.max_single
-    }
-
-    async fn upload_single_shot(
-        &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-    ) -> Result<(), TransferError> {
-        self.inner.upload_single_shot(target, bytes).await
-    }
-
-    async fn upload_resumable(
-        &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-        start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        if self.stuck.lock().is_ok_and(|stuck| *stuck) {
-            return Err(TransferError::Interrupted {
-                offset: self.offset,
-                tus_url: Some(self.session_url.clone()),
-            });
-        }
-        self.inner
-            .upload_resumable(target, bytes, start_offset, existing_tus_url)
-            .await
-    }
-
-    async fn confirm(
-        &self,
-        target: &ObjectTarget,
-        meta: &ConfirmMeta,
-        table: &str,
-    ) -> Result<(), TransferError> {
-        self.inner.confirm(target, meta, table).await
-    }
-
-    async fn download(
-        &self,
-        target: &ObjectTarget,
-        to_local_path: &str,
-        sha256: Option<&str>,
-    ) -> Result<(), TransferError> {
-        self.inner.download(target, to_local_path, sha256).await
-    }
-
-    async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
-        self.inner.remove(target).await
     }
 }
 
@@ -315,21 +223,6 @@ impl Transfer for DownloadingTransfer {
     ) -> Result<(), TransferError> {
         self.uploads.lock().expect("lock").push(target.path.clone());
         Ok(())
-    }
-
-    async fn upload_resumable(
-        &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        self.uploads.lock().expect("lock").push(target.path.clone());
-        Ok(UploadProgress {
-            bytes_uploaded: bytes.len() as u64,
-            bytes_total: bytes.len() as u64,
-            tus_url: None,
-        })
     }
 
     async fn confirm(
@@ -683,63 +576,6 @@ async fn queue_resume_after_interrupt() {
     assert_eq!(transfer.uploaded.lock().expect("lock").len(), 20);
 }
 
-/// A mid-flight loss the retry cannot walk past must leave the row failed
-/// with the offset AND the transfer's own session URL, and the next drive
-/// must resume that session instead of re-uploading the object.
-#[tokio::test]
-async fn an_interrupt_without_progress_persists_the_real_session_url() {
-    const SESSION_URL: &str = "https://abc.storage.supabase.co/upload/resumable/session-1";
-    let mut inner = FakeTransfer::new();
-    inner.max_single = 4;
-    let transfer = Arc::new(StuckAtOffset {
-        inner,
-        offset: 12,
-        session_url: SESSION_URL.into(),
-        stuck: std::sync::Mutex::new(true),
-    });
-    let engine = engine_over(
-        LocalStore::open_in_memory().expect("store"),
-        transfer.clone(),
-    );
-    insert_photo_row(&engine, "u1/p1/big.bin");
-    let bytes = Arc::new(MapAttachmentBytes::new());
-    bytes.insert("/sandbox/big.bin", vec![4u8; 20]);
-    engine
-        .enqueue_upload(EnqueueUpload {
-            content_type: Some("application/octet-stream".into()),
-            ..upload_of("big", "bin", 20)
-        })
-        .expect("enqueue");
-
-    let n = engine
-        .drive_attachment_queue(bytes.clone(), 10)
-        .await
-        .expect("drive");
-    assert_eq!(n, 0);
-    let interrupted = engine
-        .get_attachment("u1/p1/big.bin")
-        .expect("get")
-        .expect("present");
-    assert_eq!(interrupted.state, AttachmentState::Failed);
-    assert!(!interrupted.in_flight);
-    assert_eq!(interrupted.chunk_offset, 12);
-    assert_eq!(interrupted.tus_url.as_deref(), Some(SESSION_URL));
-
-    transfer.resume();
-    let n = engine
-        .drive_attachment_queue(bytes, 10)
-        .await
-        .expect("second drive");
-    assert_eq!(n, 1);
-    let synced = engine
-        .get_attachment("u1/p1/big.bin")
-        .expect("get")
-        .expect("present");
-    assert_eq!(synced.state, AttachmentState::Synced);
-    assert_eq!(synced.tus_url.as_deref(), Some(SESSION_URL));
-    assert_eq!(transfer.inner.uploaded.lock().expect("lock").len(), 20);
-}
-
 #[tokio::test]
 async fn confirm_failure_does_not_mark_synced() {
     let transfer = Arc::new(FakeTransfer::new());
@@ -850,15 +686,7 @@ async fn queue_recovers_an_upload_killed_before_confirm() {
     );
     engine
         .store
-        .upsert_attachment_progress(
-            "u1/p1/up1.png",
-            9,
-            9,
-            Some("tus://media/u1/p1/up1.png"),
-            AttachmentState::Uploading,
-            true,
-            now,
-        )
+        .record_upload_progress("u1/p1/up1.png", 9, Some("tus://media/u1/p1/up1.png"), now)
         .expect("mid-flight progress");
     let stranded = engine
         .get_attachment("u1/p1/up1.png")
@@ -1435,19 +1263,6 @@ impl Transfer for SessionRefused {
         })
     }
 
-    async fn upload_resumable(
-        &self,
-        _target: &UploadTarget,
-        _bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        Err(TransferError::Http {
-            status: 401,
-            detail: "jwt expired".into(),
-        })
-    }
-
     async fn confirm(
         &self,
         _target: &ObjectTarget,
@@ -1542,17 +1357,16 @@ const SCRIPTED_SESSION: &str = "https://abc.storage.supabase.co/upload/resumable
 /// the next drive, which resumes it.
 struct ScriptedUpload {
     outcomes: std::sync::Mutex<std::collections::VecDeque<TransferError>>,
-    sessions_seen: std::sync::Mutex<Vec<Option<String>>>,
+    sessions_seen: std::sync::Mutex<Vec<String>>,
 }
 
 impl ScriptedUpload {
     fn failing_a_resume_with(failure: TransferError) -> Arc<Self> {
-        let interrupted = || TransferError::Interrupted {
-            offset: 4,
-            tus_url: Some(SCRIPTED_SESSION.into()),
-        };
+        let interrupted = || TransferError::Interrupted { offset: 4 };
+        // Twice, because the policy opens one new session for one the host dropped.
+        let outcomes = [interrupted(), interrupted(), failure.clone(), failure];
         Arc::new(Self {
-            outcomes: std::sync::Mutex::new([interrupted(), interrupted(), failure].into()),
+            outcomes: std::sync::Mutex::new(outcomes.into()),
             sessions_seen: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -1578,17 +1392,25 @@ impl Transfer for ScriptedUpload {
         ))
     }
 
+    async fn create_session(
+        &self,
+        _target: &UploadTarget,
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        Ok(SCRIPTED_SESSION.into())
+    }
+
     async fn upload_resumable(
         &self,
         _target: &UploadTarget,
         _bytes: &[u8],
-        _start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
+        url: &str,
+        _held: Option<u64>,
+    ) -> Result<(), TransferError> {
         self.sessions_seen
             .lock()
             .expect("lock")
-            .push(existing_tus_url.map(str::to_string));
+            .push(url.to_string());
         Err(self
             .outcomes
             .lock()
@@ -1656,7 +1478,7 @@ async fn resume_into(failure: TransferError) -> (AttachmentEntry, Arc<ScriptedUp
         .expect("second drive");
     assert_eq!(
         transfer.sessions_seen.lock().expect("lock").last(),
-        Some(&Some(SCRIPTED_SESSION.to_string())),
+        Some(&SCRIPTED_SESSION.to_string()),
         "the second drive resumes the persisted session"
     );
     let row = engine
@@ -1776,6 +1598,62 @@ async fn a_timed_out_download_carries_the_timeout_code() {
         error.starts_with("ATTACHMENT_TRANSFER_TIMEOUT: u2/p9/peer.png"),
         "{error}"
     );
+}
+
+/// A row that a drive leaves `failed` says why, whatever ended the transfer.
+#[tokio::test]
+async fn every_failed_upload_says_why() {
+    let detail = || "the host said no".to_string();
+    let answered = [400, 403, 500].into_iter().flat_map(|status| {
+        [
+            TransferError::Http {
+                status,
+                detail: detail(),
+            },
+            TransferError::SessionRefused {
+                status,
+                detail: detail(),
+            },
+        ]
+    });
+    let unanswered = [
+        TransferError::Failed(detail()),
+        TransferError::LocalIo { detail: detail() },
+        TransferError::Interrupted { offset: u64::MAX },
+        TransferError::NotYetAvailable,
+        TransferError::FilesystemUnavailable,
+        TransferError::LocalBytesMissing { path: detail() },
+        TransferError::Unauthorized,
+        TransferError::SessionExpired,
+        TransferError::TimedOut { detail: detail() },
+        TransferError::OriginMismatch,
+        TransferError::HashMismatch { path: detail() },
+        TransferError::TooLarge { limit: 8 },
+        TransferError::Protocol { detail: detail() },
+    ];
+
+    for failure in answered.chain(unanswered) {
+        let (row, _) = resume_into(failure.clone()).await;
+
+        if row.state == AttachmentState::Failed {
+            let message = row.error.as_deref().unwrap_or_default();
+            assert!(
+                message.contains(&failure.to_string()),
+                "{failure}: {message}"
+            );
+            assert_eq!(
+                row.error_code.as_deref(),
+                Some(super::failure_code(&failure)),
+                "{failure}"
+            );
+        } else {
+            assert_eq!(failure, TransferError::Unauthorized, "{:?}", row.state);
+        }
+        if let TransferError::Interrupted { .. } = failure {
+            assert_eq!((row.progress, row.chunk_offset), (i64::MAX, i64::MAX));
+            assert_eq!(row.tus_url.as_deref(), Some(SCRIPTED_SESSION));
+        }
+    }
 }
 
 #[tokio::test]

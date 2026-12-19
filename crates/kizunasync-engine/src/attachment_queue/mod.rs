@@ -2,7 +2,8 @@
 //! progress/synced|failed|orphaned|evicted.
 //!
 //! Bytes travel through the injected [`Transfer`] port; durable state lives in
-//! `_kizunasync_attachments` via [`LocalStore`]. Kill/resume uses `chunk_offset` + `tus_url`.
+//! `_kizunasync_attachments` via [`LocalStore`]. A kill resumes from the session in
+//! `tus_url`, at the offset the server reports.
 
 use crate::error_catalog::{
     ATTACHMENT_HASH_MISMATCH, ATTACHMENT_NOT_YET_AVAILABLE, ATTACHMENT_TRANSFER_TIMEOUT,
@@ -34,7 +35,7 @@ pub trait AttachmentBytes: Send + Sync {
     ///
     /// # Errors
     /// [`kizunasync_transfer::TransferError::LocalBytesMissing`] when nothing is at
-    /// that path, which the queue must never retry.
+    /// that path. The queue charges it an attempt like any other failure.
     fn read_local(&self, local_path: &str) -> Result<Vec<u8>, EngineError>;
 }
 
@@ -626,6 +627,11 @@ impl SyncEngine {
         error: &TransferError,
         now: &str,
     ) -> Result<(), EngineError> {
+        if let TransferError::Interrupted { offset } = error {
+            let confirmed = i64::try_from(*offset).unwrap_or(i64::MAX);
+            self.store
+                .record_upload_progress(&entry.reference, confirmed, None, now)?;
+        }
         if ends_the_session(error) {
             self.store.drop_attachment_session(&entry.reference, now)?;
         }
@@ -714,7 +720,9 @@ impl SyncEngine {
     }
 
     /// Hand one stopped reference back to the queue: the budget is forgiven and
-    /// the next drive picks the row up again. `false` when no row carries it.
+    /// the next drive picks the row up again. A `synced`, `orphaned` or
+    /// `evicted` row has no transfer to retry and stays as it is. `false` when
+    /// no row carries the reference.
     ///
     /// # Errors
     /// [`EngineError::Store`] when the row cannot be written.
@@ -723,15 +731,19 @@ impl SyncEngine {
         Ok(self.store.retry_attachment(reference, &now)?)
     }
 
-    /// Stop one transfer at the app's request. The row stays retryable, so a
-    /// later drive or an explicit retry can take it again. `false` when no row
-    /// carries the reference.
+    /// Stop one transfer at the app's request. A row that was retryable stays so,
+    /// a row stopped for good waits for a retry, and canceling costs no attempt.
+    /// A `synced`, `orphaned` or `evicted` row has no transfer to stop and stays
+    /// as it is. `false` when no row carries the reference.
     ///
     /// # Errors
     /// [`EngineError::Store`] when the row cannot be written.
     pub fn cancel_attachment(&self, reference: &str) -> Result<bool, EngineError> {
         let now = (self.deps.now)();
-        Ok(self.store.cancel_attachment(reference, &now)?)
+        // An engine with its own transfer port charged the attempt at the claim.
+        Ok(self
+            .store
+            .cancel_attachment(reference, self.transfer.is_some(), &now)?)
     }
 
     /// Forget one reference entirely and answer the sandbox path whose bytes the

@@ -19,8 +19,7 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget,
-    sha256_hex,
+    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
 use serde_json::{Map, json};
 use std::path::{Path, PathBuf};
@@ -158,20 +157,6 @@ impl Transfer for PeerStorage {
         _bytes: &[u8],
     ) -> Result<(), TransferError> {
         Ok(())
-    }
-
-    async fn upload_resumable(
-        &self,
-        _target: &UploadTarget,
-        bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        Ok(UploadProgress {
-            bytes_uploaded: bytes.len() as u64,
-            bytes_total: bytes.len() as u64,
-            tus_url: None,
-        })
     }
 
     async fn confirm(
@@ -801,17 +786,22 @@ impl Transfer for StuckUpload {
         Ok(())
     }
 
+    async fn create_session(
+        &self,
+        _target: &UploadTarget,
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        Ok("tus://media/resume".into())
+    }
+
     async fn upload_resumable(
         &self,
         _target: &UploadTarget,
         _bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        Err(TransferError::Interrupted {
-            offset: 4,
-            tus_url: Some("tus://media/resume".into()),
-        })
+        _url: &str,
+        _held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Interrupted { offset: 4 })
     }
 
     async fn confirm(

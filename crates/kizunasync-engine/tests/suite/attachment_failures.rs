@@ -19,7 +19,7 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
-    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget, sha256_hex,
+    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -86,20 +86,6 @@ impl Transfer for ScriptedFailures {
             .unwrap()
             .push((target.path.clone(), bytes.to_vec()));
         Ok(())
-    }
-
-    async fn upload_resumable(
-        &self,
-        _target: &UploadTarget,
-        bytes: &[u8],
-        _start_offset: u64,
-        _existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        Ok(UploadProgress {
-            bytes_uploaded: bytes.len() as u64,
-            bytes_total: bytes.len() as u64,
-            tus_url: None,
-        })
     }
 
     async fn confirm(

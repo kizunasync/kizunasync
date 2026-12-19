@@ -31,43 +31,25 @@ fn attachment_predicate(
 }
 
 impl LocalStore {
-    /// Records how far a transfer has moved, so a resumed one restarts from the
-    /// last chunk instead of from zero.
-    ///
-    /// `in_flight` is the claim the row keeps AFTER this write. A progress write
-    /// made mid-transfer must pass `true`: releasing the claim before the
-    /// transfer settles leaves a process kill in that window with a row no
-    /// candidate SELECT and no recovery arm would ever return to. A terminal
-    /// write ('synced', 'failed') passes `false`.
+    /// Record how many bytes of a claimed upload the server holds, and the URL of
+    /// the session it continues when `session` names a new one. The claim stays: a
+    /// process killed after this write leaves a row that crash recovery finds.
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlite`] when the row cannot be written.
-    // Each parameter is an independent column of the progress row; one struct
-    // parameter would only rename this same field count.
-    #[expect(clippy::too_many_arguments)]
-    pub fn upsert_attachment_progress(
+    pub fn record_upload_progress(
         &self,
         reference: &str,
-        progress: i64,
-        chunk_offset: i64,
-        tus_url: Option<&str>,
-        state: AttachmentState,
-        in_flight: bool,
+        sent: i64,
+        session: Option<&str>,
         now: &str,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE _kizunasync_attachments SET progress = ?1, chunk_offset = ?2, tus_url = COALESCE(?3, tus_url),
-             state = ?4, in_flight = ?5, updated_at = ?6 WHERE ref = ?7",
-            params![
-                progress,
-                chunk_offset,
-                tus_url,
-                state.as_str(),
-                i64::from(in_flight),
-                now,
-                reference
-            ],
+            "UPDATE _kizunasync_attachments
+             SET progress = ?1, chunk_offset = ?1, tus_url = COALESCE(?2, tus_url), updated_at = ?3
+             WHERE ref = ?4",
+            params![sent, session, now, reference],
         )?;
         Ok(())
     }
@@ -514,8 +496,9 @@ impl LocalStore {
     }
 
     /// Hand one row back to the queue by hand: the budget is forgiven, the
-    /// attempts start over and the row is `queued` again. `false` when no row
-    /// carries `reference`.
+    /// attempts start over and the row is `queued` again. A `synced`,
+    /// `orphaned` or `evicted` row has no transfer to retry and stays as it is.
+    /// `false` when no row carries `reference`.
     ///
     /// # Errors
     ///
@@ -525,27 +508,38 @@ impl LocalStore {
             "UPDATE _kizunasync_attachments
              SET state = 'queued', permanent = 0, attempts = 0, in_flight = 0, error = NULL,
                  error_code = NULL, updated_at = ?1
-             WHERE ref = ?2",
+             WHERE ref = ?2 AND state NOT IN ('orphaned', 'evicted', 'synced')",
             params![now, reference],
         )?;
-        Ok(n == 1)
+        Ok(n == 1 || self.attempts_consumed(reference)?.is_some())
     }
 
     /// Stop a transfer at the app's request: the row lands in `failed` with no
-    /// claim, and stays retryable, because cancelling is the app saying
-    /// "not now", never "never again". `false` when no row carries `reference`.
+    /// claim. `permanent` stays as it is: a row the budget left retryable is
+    /// taken again, because cancelling is the app saying "not now", and a row
+    /// stopped for good waits for a retry. With `refund`, a row in flight gets
+    /// back the attempt its claim charged. A `synced`, `orphaned` or `evicted`
+    /// row has no transfer to stop and stays as it is. `false` when no row
+    /// carries `reference`.
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlite`] when the row cannot be written.
-    pub fn cancel_attachment(&self, reference: &str, now: &str) -> Result<bool, StoreError> {
+    pub fn cancel_attachment(
+        &self,
+        reference: &str,
+        refund: bool,
+        now: &str,
+    ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE _kizunasync_attachments
-             SET state = 'failed', in_flight = 0, permanent = 0, updated_at = ?1
-             WHERE ref = ?2",
-            params![now, reference],
+             SET state = 'failed', updated_at = ?1,
+                 attempts = CASE WHEN ?3 AND in_flight = 1 THEN MAX(attempts - 1, 0) ELSE attempts END,
+                 in_flight = 0
+             WHERE ref = ?2 AND state NOT IN ('orphaned', 'evicted', 'synced')",
+            params![now, reference, i64::from(refund)],
         )?;
-        Ok(n == 1)
+        Ok(n == 1 || self.attempts_consumed(reference)?.is_some())
     }
 
     /// Delete one queue row and answer the sandbox path it held, which is the

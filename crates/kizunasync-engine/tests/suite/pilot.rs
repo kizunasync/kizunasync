@@ -11,7 +11,7 @@ use kizunasync_protocol::{Op, PushResponse, RowChange, Verdict};
 use kizunasync_query::{OrderBy, QueryPlan, QueryResult};
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadProgress, UploadTarget, sha256_hex,
+    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -288,16 +288,6 @@ impl Transfer for Objects {
                 .is_none()
         );
         Ok(())
-    }
-
-    async fn upload_resumable(
-        &self,
-        _: &UploadTarget,
-        _: &[u8],
-        _: u64,
-        _: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        panic!("small drawings fit in one request")
     }
 
     async fn confirm(

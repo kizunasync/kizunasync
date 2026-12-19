@@ -1,6 +1,9 @@
 use super::*;
 use crate::transport::{DEFAULT_BYTES_TIMEOUT, FakeTransport, HttpResponse, json_response};
 use kizunasync_transfer::upload_with_policy;
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use std::path::Path;
+use std::sync::Mutex;
 
 const UPLOAD_URL: &str = "https://abc.storage.supabase.co/upload/resumable/upload-1";
 const TARGET_METADATA: &str = "bucketName bWVkaWE=,objectName dTEvcDEuYmlu";
@@ -114,6 +117,19 @@ impl FakeTusServer {
     }
 }
 
+/// One upload as the engine drives it, keeping no session URL.
+async fn send(
+    transfer: &TusTransfer,
+    target: &UploadTarget,
+    bytes: &[u8],
+    session: Option<&str>,
+) -> Result<(), TransferError> {
+    upload_with_policy(transfer, target, bytes, session.map(str::to_string), |_| {
+        Ok(())
+    })
+    .await
+}
+
 /// The headers a HEAD on a live session answers with.
 fn session_head(offset: u64, length: u64) -> Vec<(String, String)> {
     vec![
@@ -220,7 +236,7 @@ proptest::proptest! {
             TusTransfer::head_outcome(&empty(200, headers), length)
         };
         let valid = offset.min(length);
-        proptest::prop_assert!(matches!(probe(Some(valid.to_string())), Ok(HeadOutcome::Offset(pos)) if pos == valid));
+        proptest::prop_assert_eq!(probe(Some(valid.to_string())), Ok(valid));
         for invalid in [None, Some(format!("x{offset}")), Some((length+1).to_string())] {
             let refused = matches!(probe(invalid), Err(TransferError::Protocol { .. }));
             proptest::prop_assert!(refused);
@@ -243,11 +259,10 @@ async fn a_small_payload_goes_single_shot() {
     let server = FakeTusServer::new(None);
     let (transfer, transport) = transfer_against(&server);
 
-    let progress = upload_with_policy(&transfer, &target(), b"small", 0, None)
+    send(&transfer, &target(), b"small", None)
         .await
         .expect("single shot");
 
-    assert!(progress.tus_url.is_none());
     let requests = transport.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(
@@ -264,13 +279,9 @@ async fn creation_sends_the_documented_tus_headers() {
     let (transfer, transport) = transfer_against(&server);
     let bytes = vec![7_u8; 64];
 
-    let progress = transfer
-        .upload_resumable(&target(), &bytes, 0, None)
+    send(&transfer, &target(), &bytes, None)
         .await
         .expect("upload");
-
-    assert_eq!(progress.bytes_uploaded, 64);
-    assert_eq!(progress.tus_url.as_deref(), Some(UPLOAD_URL));
 
     let requests = transport.requests();
 
@@ -310,8 +321,7 @@ async fn create_only_uploads_never_send_an_overwrite_header() {
     cfg.upsert = false;
     let transfer = TusTransfer::with_transport(cfg, transport.clone());
 
-    transfer
-        .upload_resumable(&target(), &[1; 64], 0, None)
+    send(&transfer, &target(), &[1; 64], None)
         .await
         .expect("upload");
     let requests = transport.requests();
@@ -327,8 +337,7 @@ async fn a_mid_chunk_kill_resumes_from_the_server_offset() {
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
 
-    let failure = transfer
-        .upload_resumable(&target(), &bytes, 0, None)
+    let failure = send(&transfer, &target(), &bytes, None)
         .await
         .expect_err("the server dies mid-chunk");
     assert!(
@@ -338,13 +347,10 @@ async fn a_mid_chunk_kill_resumes_from_the_server_offset() {
     assert_eq!(server.offset(), 40);
 
     // A fresh attempt reuses the session URL and continues from 40.
-    let progress = transfer
-        .upload_resumable(&target(), &bytes, 40, Some(UPLOAD_URL))
+    send(&transfer, &target(), &bytes, Some(UPLOAD_URL))
         .await
         .expect("resume");
 
-    assert_eq!(progress.bytes_uploaded, 100);
-    assert_eq!(progress.tus_url.as_deref(), Some(UPLOAD_URL));
     assert_eq!(
         server.received.lock().unwrap().as_slice(),
         bytes.as_slice(),
@@ -371,32 +377,6 @@ async fn a_mid_chunk_kill_resumes_from_the_server_offset() {
     assert_eq!(last_patch.header("x-upsert"), Some("true"));
 }
 
-/// The network change / process-kill case: no HTTP response at all, so the
-/// server-confirmed offset and the live session URL must reach the caller as
-/// resume state rather than a dead `Failed`.
-#[tokio::test]
-async fn a_transport_loss_mid_patch_is_a_resumable_interrupt() {
-    let transport = Arc::new(FakeTransport::new(|request| match request.method {
-        HttpMethod::Head => Ok(empty(200, session_head(40, 100))),
-        HttpMethod::Patch => Err(HttpError::Transport("connection reset by peer".into())),
-        HttpMethod::Get | HttpMethod::Post | HttpMethod::Delete => Ok(empty(500, Vec::new())),
-    }));
-    let transfer = TusTransfer::with_transport(config(), transport);
-
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 0, Some(UPLOAD_URL))
-        .await
-        .expect_err("the network goes away mid-PATCH");
-
-    assert_eq!(
-        error,
-        TransferError::Interrupted {
-            offset: 40,
-            tus_url: Some(UPLOAD_URL.to_string())
-        }
-    );
-}
-
 /// A status the server chose to answer with is a refusal the caller can read,
 /// carried as the status itself rather than as prose to parse.
 #[tokio::test]
@@ -411,51 +391,13 @@ async fn an_http_status_failure_mid_patch_carries_the_status() {
     }));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 0, Some(UPLOAD_URL))
+    let error = send(&transfer, &target(), &[1_u8; 100], Some(UPLOAD_URL))
         .await
         .expect_err("a 400 is the server refusing the chunk");
 
     assert!(
         matches!(&error, TransferError::Http { status: 400, .. }),
         "{error}"
-    );
-}
-
-/// A server that keeps refusing the very offset its own HEAD reports never
-/// converges. The budget ends the loop and hands the live session back as
-/// resume state, which is where the caller's durable offset belongs.
-#[tokio::test]
-async fn patch_all_returns_interrupted_after_repeated_409_without_progress() {
-    let transport = Arc::new(FakeTransport::new(|request| {
-        Ok(match request.method {
-            HttpMethod::Head => empty(200, session_head(0, 100)),
-            HttpMethod::Patch => empty(409, Vec::new()),
-            HttpMethod::Get | HttpMethod::Post | HttpMethod::Delete => empty(405, Vec::new()),
-        })
-    }));
-    let transfer = TusTransfer::with_transport(config(), transport.clone());
-
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 0, Some(UPLOAD_URL))
-        .await
-        .expect_err("the server's offset never moves");
-
-    assert_eq!(
-        error,
-        TransferError::Interrupted {
-            offset: 0,
-            tus_url: Some(UPLOAD_URL.to_string())
-        }
-    );
-    let patches = transport
-        .requests()
-        .iter()
-        .filter(|request| request.method == HttpMethod::Patch)
-        .count();
-    assert_eq!(
-        patches,
-        usize::try_from(TUS_MAX_OFFSET_CONFLICTS).unwrap_or(0) + 1
     );
 }
 
@@ -484,8 +426,7 @@ async fn patch_all_rejects_a_server_offset_beyond_the_total() {
     }));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 0, Some(UPLOAD_URL))
+    let error = send(&transfer, &target(), &[1_u8; 100], Some(UPLOAD_URL))
         .await
         .expect_err("a HEAD offset past the object's length breaks the protocol");
 
@@ -494,24 +435,6 @@ async fn patch_all_rejects_a_server_offset_beyond_the_total() {
             if detail.contains("150") && detail.contains("100")),
         "{error}"
     );
-}
-
-#[tokio::test]
-async fn a_stale_durable_offset_loses_to_the_server() {
-    let server = FakeTusServer::holding_a_session_of(50);
-    let (transfer, _) = transfer_against(&server);
-    let bytes = vec![3_u8; 50];
-
-    // Session exists and the server has nothing yet, but the caller claims 30.
-    transfer.remember_session(&TusTransfer::session_key(&target()), UPLOAD_URL);
-
-    let progress = transfer
-        .upload_resumable(&target(), &bytes, 30, None)
-        .await
-        .expect("upload");
-
-    assert_eq!(progress.bytes_uploaded, 50);
-    assert_eq!(server.received.lock().unwrap().len(), 50);
 }
 
 #[tokio::test]
@@ -534,17 +457,15 @@ async fn an_expired_session_restarts_from_zero() {
     }));
     let transfer = TusTransfer::with_transport(config(), transport.clone());
 
-    let progress = transfer
-        .upload_resumable(
-            &target(),
-            &[1_u8; 50],
-            40,
-            Some("https://abc.storage.supabase.co/upload/resumable/dead-session"),
-        )
-        .await
-        .expect("upload");
+    send(
+        &transfer,
+        &target(),
+        &[1_u8; 50],
+        Some("https://abc.storage.supabase.co/upload/resumable/dead-session"),
+    )
+    .await
+    .expect("upload");
 
-    assert_eq!(progress.bytes_uploaded, 50);
     assert_eq!(*created.lock().unwrap(), 1);
 
     let patch = transport
@@ -557,27 +478,22 @@ async fn an_expired_session_restarts_from_zero() {
 
 #[tokio::test]
 async fn a_relative_location_resolves_against_the_endpoint() {
-    let transport = Arc::new(FakeTransport::new(|request| {
-        Ok(match request.method {
-            HttpMethod::Post => empty(
-                201,
-                vec![("Location".into(), "/upload/resumable/relative-1".into())],
-            ),
-            HttpMethod::Get | HttpMethod::Head | HttpMethod::Patch | HttpMethod::Delete => {
-                empty(204, vec![("Upload-Offset".into(), "20".into())])
-            }
-        })
+    let transport = Arc::new(FakeTransport::new(|_| {
+        Ok(empty(
+            201,
+            vec![("Location".into(), "/upload/resumable/relative-1".into())],
+        ))
     }));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let progress = transfer
-        .upload_resumable(&target(), &[0_u8; 20], 0, None)
+    let url = transfer
+        .create_session(&target(), 20)
         .await
-        .expect("upload");
+        .expect("create");
 
     assert_eq!(
-        progress.tus_url.as_deref(),
-        Some("https://abc.storage.supabase.co/upload/resumable/relative-1")
+        url,
+        "https://abc.storage.supabase.co/upload/resumable/relative-1"
     );
 }
 
@@ -585,25 +501,20 @@ async fn a_relative_location_resolves_against_the_endpoint() {
 async fn a_path_relative_location_resolves_against_the_origin_like_the_ts_client() {
     // tus-client.ts: `new URL(location, base.origin)`. A Location with no
     // leading slash must NOT inherit the `/storage/v1/upload/` endpoint path.
-    let transport = Arc::new(FakeTransport::new(|request| {
-        Ok(match request.method {
-            HttpMethod::Post => empty(201, vec![("Location".into(), "sessions/relative-2".into())]),
-            HttpMethod::Get | HttpMethod::Head | HttpMethod::Patch | HttpMethod::Delete => {
-                empty(204, vec![("Upload-Offset".into(), "20".into())])
-            }
-        })
+    let transport = Arc::new(FakeTransport::new(|_| {
+        Ok(empty(
+            201,
+            vec![("Location".into(), "sessions/relative-2".into())],
+        ))
     }));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let progress = transfer
-        .upload_resumable(&target(), &[0_u8; 20], 0, None)
+    let url = transfer
+        .create_session(&target(), 20)
         .await
-        .expect("upload");
+        .expect("create");
 
-    assert_eq!(
-        progress.tus_url.as_deref(),
-        Some("https://abc.storage.supabase.co/sessions/relative-2")
-    );
+    assert_eq!(url, "https://abc.storage.supabase.co/sessions/relative-2");
 }
 
 #[tokio::test]
@@ -620,7 +531,7 @@ async fn the_single_shot_path_sends_the_apikey_when_configured() {
         transport.clone(),
     );
 
-    upload_with_policy(&transfer, &target(), b"small", 0, None)
+    send(&transfer, &target(), b"small", None)
         .await
         .expect("single shot");
 
@@ -637,12 +548,11 @@ async fn a_chunk_is_never_larger_than_the_tus_chunk_size() {
     let (transfer, transport) = transfer_against(&server);
     let bytes = vec![0_u8; usize::try_from(TUS_CHUNK_SIZE).unwrap_or(0) + 1];
 
-    let progress = transfer
-        .upload_resumable(&target(), &bytes, 0, None)
+    send(&transfer, &target(), &bytes, None)
         .await
         .expect("upload");
 
-    assert_eq!(progress.bytes_uploaded, TUS_CHUNK_SIZE + 1);
+    assert_eq!(server.offset(), TUS_CHUNK_SIZE + 1);
     let patches: Vec<usize> = transport
         .requests()
         .iter()
@@ -664,7 +574,7 @@ async fn set_access_token_replaces_the_bearer_on_the_next_upload() {
     }));
     let transfer = TusTransfer::with_transport(config(), transport.clone());
     transfer.set_access_token(Some("jwt-2".into()));
-    upload_with_policy(&transfer, &target(), b"small", 0, None)
+    send(&transfer, &target(), b"small", None)
         .await
         .expect("single shot");
     assert_eq!(
@@ -673,76 +583,11 @@ async fn set_access_token_replaces_the_bearer_on_the_next_upload() {
     );
 }
 
-/// A transfer whose session was signed out, plus a transport that would
-/// happily answer 200, so a recorded request proves the token check leaked.
-fn signed_out_transfer() -> (TusTransfer, Arc<FakeTransport>) {
-    let transport = Arc::new(FakeTransport::new(|_| {
-        Ok(HttpResponse {
-            status: 200,
-            headers: Vec::new(),
-            body: b"{}".to_vec(),
-        })
-    }));
-    let transfer = TusTransfer::with_transport(config(), transport.clone());
-    transfer.set_access_token(None);
-    (transfer, transport)
-}
-
-fn assert_missing_session(error: &TransferError, transport: &Arc<FakeTransport>) {
-    assert_eq!(error, &TransferError::Unauthorized);
-    assert!(
-        transport.requests().is_empty(),
-        "a cleared session must never reach the wire"
-    );
-}
-
 fn object_target() -> ObjectTarget {
     ObjectTarget {
         bucket: "media".into(),
         path: "u1/p1.bin".into(),
     }
-}
-
-#[tokio::test]
-async fn a_cleared_session_fails_loud_before_any_storage_request() {
-    let (transfer, transport) = signed_out_transfer();
-    let error = transfer
-        .upload_single_shot(&target(), b"small")
-        .await
-        .expect_err("no session");
-    assert_missing_session(&error, &transport);
-
-    let (transfer, transport) = signed_out_transfer();
-    let error = transfer
-        .confirm(
-            &object_target(),
-            &ConfirmMeta {
-                sha256: "abc".into(),
-                size: 4,
-                content_type: "image/png".into(),
-            },
-            "items",
-        )
-        .await
-        .expect_err("no session");
-    assert_missing_session(&error, &transport);
-
-    let (transfer, transport) = signed_out_transfer();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let dest = dir.path().join("p1.bin");
-    let error = transfer
-        .download(&object_target(), &dest.to_string_lossy(), None)
-        .await
-        .expect_err("no session");
-    assert_missing_session(&error, &transport);
-    assert!(!dest.exists(), "a refused download must not write bytes");
-
-    let (transfer, transport) = signed_out_transfer();
-    let error = transfer
-        .remove(&object_target())
-        .await
-        .expect_err("no session");
-    assert_missing_session(&error, &transport);
 }
 
 #[tokio::test]
@@ -764,70 +609,6 @@ async fn the_creation_token_is_sent_until_a_new_one_replaces_it() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].header("Authorization"), Some("Bearer tok"));
     assert_eq!(requests[1].header("Authorization"), Some("Bearer jwt-2"));
-}
-
-#[tokio::test]
-async fn storage_object_urls_percent_encode_every_path_segment() {
-    fn assert_encoded(url: &str) {
-        assert!(url.contains("/media/user%20a/p%231/img.png"), "{url}");
-        assert!(!url.contains(' ') && !url.contains('#'), "{url}");
-    }
-
-    let upload_target = UploadTarget {
-        bucket: "media".into(),
-        path: "user a/p#1/img.png".into(),
-        content_type: "image/png".into(),
-    };
-    let object = ObjectTarget {
-        bucket: upload_target.bucket.clone(),
-        path: upload_target.path.clone(),
-    };
-
-    let ok = || {
-        Arc::new(FakeTransport::new(|_| {
-            Ok(HttpResponse {
-                status: 200,
-                headers: Vec::new(),
-                // An empty signedURL sends `fetch_object_bytes` down the direct-GET fallback.
-                body: br#"{"signedURL":""}"#.to_vec(),
-            })
-        }))
-    };
-
-    let transport = ok();
-    TusTransfer::with_transport(config(), transport.clone())
-        .upload_single_shot(&upload_target, b"x")
-        .await
-        .expect("single shot");
-    assert_encoded(&transport.requests()[0].url);
-
-    let transport = ok();
-    TusTransfer::with_transport(config(), transport.clone())
-        .remove(&object)
-        .await
-        .expect("remove");
-    let deleted = transport
-        .requests()
-        .into_iter()
-        .find(|r| r.method == HttpMethod::Delete)
-        .expect("a DELETE");
-    assert_encoded(&deleted.url);
-
-    let transport = ok();
-    TusTransfer::with_transport(config(), transport.clone())
-        .fetch_object_bytes(&object, None)
-        .await
-        .expect("fetch");
-    let requests = transport.requests();
-    assert_eq!(requests[0].method, HttpMethod::Post);
-    assert!(
-        requests[0].url.contains("/object/sign/"),
-        "{}",
-        requests[0].url
-    );
-    assert_encoded(&requests[0].url);
-    assert_eq!(requests[1].method, HttpMethod::Get);
-    assert_encoded(&requests[1].url);
 }
 
 #[tokio::test]
@@ -1239,8 +1020,7 @@ async fn object_bytes_travel_under_the_bytes_deadline_and_control_requests_do_no
         .upload_single_shot(&target(), b"small")
         .await
         .expect("single shot");
-    transfer
-        .upload_resumable(&target(), &[5_u8; 64], 0, None)
+    send(&transfer, &target(), &[5_u8; 64], None)
         .await
         .expect("resumable");
 
@@ -1255,7 +1035,7 @@ async fn object_bytes_travel_under_the_bytes_deadline_and_control_requests_do_no
 }
 
 #[tokio::test]
-async fn a_refused_offset_probe_drops_the_persisted_session() {
+async fn a_refused_offset_probe_refuses_the_persisted_session() {
     let transport = Arc::new(FakeTransport::new(|request| {
         Ok(match request.method {
             HttpMethod::Head => json_response(403, r#"{"message":"forbidden"}"#),
@@ -1265,11 +1045,8 @@ async fn a_refused_offset_probe_drops_the_persisted_session() {
         })
     }));
     let transfer = TusTransfer::with_transport(config(), transport.clone());
-    let key = TusTransfer::session_key(&target());
-    transfer.remember_session(&key, UPLOAD_URL);
 
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 40, Some(UPLOAD_URL))
+    let error = send(&transfer, &target(), &[1_u8; 100], Some(UPLOAD_URL))
         .await
         .expect_err("the host refused the session");
 
@@ -1279,7 +1056,6 @@ async fn a_refused_offset_probe_drops_the_persisted_session() {
     );
     let methods: Vec<HttpMethod> = transport.requests().iter().map(|r| r.method).collect();
     assert_eq!(methods, vec![HttpMethod::Head]);
-    assert_eq!(transfer.remembered_session(&key), None);
 }
 
 #[tokio::test]
@@ -1287,8 +1063,7 @@ async fn a_server_error_on_the_offset_probe_carries_its_status() {
     let transport = Arc::new(FakeTransport::new(|_| Ok(empty(503, Vec::new()))));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 40, Some(UPLOAD_URL))
+    let error = send(&transfer, &target(), &[1_u8; 100], Some(UPLOAD_URL))
         .await
         .expect_err("the host is down");
 
@@ -1319,8 +1094,7 @@ async fn a_refused_re_probe_after_a_conflict_drops_the_session() {
     }));
     let transfer = TusTransfer::with_transport(config(), transport);
 
-    let error = transfer
-        .upload_resumable(&target(), &[1_u8; 100], 0, Some(UPLOAD_URL))
+    let error = send(&transfer, &target(), &[1_u8; 100], Some(UPLOAD_URL))
         .await
         .expect_err("the re-probe is refused");
 
@@ -1330,25 +1104,21 @@ async fn a_refused_re_probe_after_a_conflict_drops_the_session() {
     );
 }
 
-/// A session URL persisted on another origin would take the user's token
-/// there, so it is never probed: a fresh session replaces it.
 #[tokio::test]
 async fn a_persisted_session_on_another_origin_is_replaced_by_a_new_one() {
     let server = FakeTusServer::new(None);
     let (transfer, transport) = transfer_against(&server);
 
-    let progress = transfer
-        .upload_resumable(
-            &target(),
-            &[4_u8; 30],
-            10,
-            Some("https://evil.example/upload/resumable/stolen"),
-        )
-        .await
-        .expect("a new session");
+    send(
+        &transfer,
+        &target(),
+        &[4_u8; 30],
+        Some("https://evil.example/upload/resumable/stolen"),
+    )
+    .await
+    .expect("a new session");
 
-    assert_eq!(progress.tus_url.as_deref(), Some(UPLOAD_URL));
-    assert_eq!(progress.bytes_uploaded, 30);
+    assert_eq!(server.offset(), 30);
     assert!(
         transport
             .requests()
@@ -1381,78 +1151,34 @@ async fn an_overwrite_cannot_resume_a_session_for_another_key_of_the_same_length
                 _ => empty(405, Vec::new()),
             })
         }));
-        let transfer = TusTransfer::with_transport(config(), transport.clone());
-        let progress = transfer
-            .upload_resumable(&target(), &[1; 8], 0, Some(UPLOAD_URL))
+        let transfer =
+            TusTransfer::with_transport(config().with_single_shot_max_bytes(0), transport.clone());
+        send(&transfer, &target(), &[1; 8], Some(UPLOAD_URL))
             .await
             .unwrap();
-        assert_eq!(
-            progress.tus_url.as_deref(),
-            Some("https://abc.storage.supabase.co/fresh")
-        );
         let requests = transport.requests();
         assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].url, "https://abc.storage.supabase.co/fresh");
         assert_eq!(requests[2].body, [1; 8]);
     }
 }
 
 #[tokio::test]
-async fn an_impossible_offset_cannot_acknowledge_the_upload() {
-    for resume in [None, Some(UPLOAD_URL)] {
-        let transport = Arc::new(FakeTransport::new(|request| {
-            Ok(match request.method {
-                HttpMethod::Head => empty(200, session_head(9, 8)),
-                HttpMethod::Post => empty(201, vec![("Location".into(), UPLOAD_URL.into())]),
-                HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "9".into())]),
-                _ => empty(405, Vec::new()),
-            })
-        }));
-        let transfer = TusTransfer::with_transport(config(), transport);
-        let error = transfer
-            .upload_resumable(&target(), &[1; 8], 0, resume)
-            .await
-            .expect_err("the server acknowledged bytes we never sent");
-        assert!(matches!(error, TransferError::Protocol { .. }));
-    }
-}
-
-/// A session created for other bytes cannot take these: its declared length
-/// is the proof, so a mismatch starts a new session from zero.
-#[tokio::test]
 async fn a_persisted_session_of_another_length_is_replaced_by_a_new_one() {
     let server = FakeTusServer::holding_a_session_of(99);
     let (transfer, transport) = transfer_against(&server);
 
-    let progress = transfer
-        .upload_resumable(&target(), &[4_u8; 100], 0, Some(UPLOAD_URL))
+    send(&transfer, &target(), &[4_u8; 100], Some(UPLOAD_URL))
         .await
         .expect("a new session");
 
-    assert_eq!(progress.bytes_uploaded, 100);
+    assert_eq!(server.offset(), 100);
     let create = transport
         .requests()
         .into_iter()
         .find(|r| r.method == HttpMethod::Post)
         .expect("a new session is created");
     assert_eq!(create.header("Upload-Length"), Some("100"));
-}
-
-#[tokio::test]
-async fn a_persisted_session_that_declares_no_length_is_replaced_by_a_new_one() {
-    let server = FakeTusServer::new(None);
-    let (transfer, transport) = transfer_against(&server);
-
-    transfer
-        .upload_resumable(&target(), &[4_u8; 100], 0, Some(UPLOAD_URL))
-        .await
-        .expect("a new session");
-
-    assert!(
-        transport
-            .requests()
-            .iter()
-            .any(|r| r.method == HttpMethod::Post)
-    );
 }
 
 #[tokio::test]
@@ -1476,40 +1202,6 @@ async fn a_request_past_its_deadline_is_a_typed_timeout() {
         .expect_err("the confirm timed out");
 
     assert!(matches!(&error, TransferError::TimedOut { .. }), "{error}");
-}
-
-#[tokio::test]
-async fn a_finished_upload_forgets_its_session() {
-    let server = FakeTusServer::new(None);
-    let (transfer, _) = transfer_against(&server);
-
-    transfer
-        .upload_resumable(&target(), &[6_u8; 64], 0, None)
-        .await
-        .expect("upload");
-
-    assert_eq!(
-        transfer.remembered_session(&TusTransfer::session_key(&target())),
-        None
-    );
-}
-
-#[tokio::test]
-async fn an_interrupted_upload_keeps_its_session_for_the_retry() {
-    let server = FakeTusServer::new(Some(40));
-    let (transfer, _) = transfer_against(&server);
-
-    transfer
-        .upload_resumable(&target(), &[6_u8; 100], 0, None)
-        .await
-        .expect_err("the server dies mid-chunk");
-
-    assert_eq!(
-        transfer
-            .remembered_session(&TusTransfer::session_key(&target()))
-            .as_deref(),
-        Some(UPLOAD_URL)
-    );
 }
 
 #[test]
@@ -1615,7 +1307,7 @@ async fn a_body_carried_status_replaces_the_400_on_every_storage_refusal() {
         .await
         .expect_err("refused");
     let create = answering(storage_refusal("403", "AccessDenied"))
-        .upload_resumable(&target(), &[1_u8; 32], 0, None)
+        .create_session(&target(), 32)
         .await
         .expect_err("refused");
     let remove = answering(storage_refusal("403", "AccessDenied"))
@@ -1664,4 +1356,644 @@ async fn a_removal_of_an_object_already_gone_succeeds() {
 
     let methods: Vec<HttpMethod> = transport.requests().iter().map(|r| r.method).collect();
     assert_eq!(methods, vec![HttpMethod::Delete, HttpMethod::Post]);
+}
+
+// MARK: - Properties of a session
+
+/// A transport over one shared server state.
+fn transport_over<S: Send + 'static>(
+    state: &Arc<Mutex<S>>,
+    handle: impl Fn(&mut S, &HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync + 'static,
+) -> Arc<FakeTransport> {
+    let state = Arc::clone(state);
+    Arc::new(FakeTransport::new(move |request| {
+        handle(&mut state.lock().unwrap(), request)
+    }))
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn offset_of(request: &HttpRequest) -> u64 {
+    request
+        .header("Upload-Offset")
+        .and_then(|value| value.parse().ok())
+        .unwrap()
+}
+
+/// The `Upload-Offset` of a 204.
+#[derive(Debug, Clone, Copy)]
+enum Acknowledged {
+    Absent,
+    Garbage,
+    End,
+    Partial(u64),
+    Same,
+    Lower(u64),
+    PastEnd,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PatchAnswer {
+    Stored(Acknowledged),
+    Conflict,
+    ServerError,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeadOffset {
+    Zero,
+    Lower(u64),
+    Same,
+    Higher(u64),
+    Total,
+    PastTotal,
+    Max,
+    Absent,
+    Garbage,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeadLength {
+    Total,
+    PastTotal,
+    Absent,
+}
+
+type ServerAnswer = (PatchAnswer, HeadOffset, HeadLength);
+
+fn server_answer() -> impl Strategy<Value = ServerAnswer> {
+    let acknowledged = prop_oneof![
+        1 => Just(Acknowledged::Absent),
+        1 => Just(Acknowledged::Garbage),
+        4 => Just(Acknowledged::End),
+        6 => any::<u64>().prop_map(Acknowledged::Partial),
+        1 => Just(Acknowledged::Same),
+        1 => any::<u64>().prop_map(Acknowledged::Lower),
+        2 => Just(Acknowledged::PastEnd),
+        1 => Just(Acknowledged::Max),
+    ];
+    let patch = prop_oneof![
+        8 => acknowledged.prop_map(PatchAnswer::Stored),
+        4 => Just(PatchAnswer::Conflict),
+        1 => Just(PatchAnswer::ServerError),
+        1 => Just(PatchAnswer::Lost),
+    ];
+    let offset = prop_oneof![
+        2 => Just(HeadOffset::Zero),
+        2 => any::<u64>().prop_map(HeadOffset::Lower),
+        3 => Just(HeadOffset::Same),
+        4 => any::<u64>().prop_map(HeadOffset::Higher),
+        2 => Just(HeadOffset::Total),
+        2 => Just(HeadOffset::PastTotal),
+        1 => Just(HeadOffset::Max),
+        1 => Just(HeadOffset::Absent),
+        1 => Just(HeadOffset::Garbage),
+    ];
+    let length = prop_oneof![
+        8 => Just(HeadLength::Total),
+        1 => Just(HeadLength::PastTotal),
+        1 => Just(HeadLength::Absent),
+    ];
+    (patch, offset, length)
+}
+
+/// A server that answers from a script and keeps the last offset a well-formed
+/// answer of its own acknowledged.
+struct ScriptedServer {
+    object: Vec<u8>,
+    script: std::collections::VecDeque<ServerAnswer>,
+    acknowledged: u64,
+    broke_the_protocol: bool,
+    conflicted: bool,
+    /// A PATCH, or the HEAD that follows a 409, lost its connection.
+    lost: bool,
+    violations: Vec<String>,
+}
+
+impl ScriptedServer {
+    fn handle(&mut self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        if request.method == HttpMethod::Post {
+            return Ok(empty(201, vec![("Location".into(), UPLOAD_URL.into())]));
+        }
+        if request.method == HttpMethod::Patch {
+            self.check_chunk(request);
+        }
+        let Some((patch, offset, length)) = self.script.pop_front() else {
+            self.lost |= request.method == HttpMethod::Patch || self.conflicted;
+            return Err(HttpError::Transport("the script ran out".into()));
+        };
+        match request.method {
+            HttpMethod::Patch => self.answer_patch(request, patch),
+            _ => Ok(self.answer_head(offset, length)),
+        }
+    }
+
+    fn check_chunk(&mut self, request: &HttpRequest) {
+        let offset = offset_of(request);
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let expected = self
+            .object
+            .get(start..start.saturating_add(request.body.len()));
+        if offset != self.acknowledged
+            || request.body.is_empty()
+            || request.body.len() as u64 > TUS_CHUNK_SIZE
+            || expected != Some(request.body.as_slice())
+        {
+            self.violations.push(format!(
+                "{} bytes at offset {offset}, acknowledged {}",
+                request.body.len(),
+                self.acknowledged
+            ));
+        }
+    }
+
+    fn answer_patch(
+        &mut self,
+        request: &HttpRequest,
+        answer: PatchAnswer,
+    ) -> Result<HttpResponse, HttpError> {
+        let offset = offset_of(request);
+        let sent = request.body.len() as u64;
+        let end = offset + sent;
+        let value = match answer {
+            PatchAnswer::Conflict => {
+                self.conflicted = true;
+                return Ok(empty(409, Vec::new()));
+            }
+            PatchAnswer::ServerError => return Ok(empty(500, Vec::new())),
+            PatchAnswer::Lost => {
+                self.lost = true;
+                return Err(HttpError::Transport("connection lost".into()));
+            }
+            PatchAnswer::Stored(Acknowledged::Absent) => None,
+            PatchAnswer::Stored(Acknowledged::Garbage) => Some("x".to_string()),
+            PatchAnswer::Stored(kind) => {
+                let value = match kind {
+                    Acknowledged::End => end,
+                    Acknowledged::Partial(n) => offset + 1 + n % sent.max(1),
+                    Acknowledged::Same => offset,
+                    Acknowledged::Lower(n) => offset.saturating_sub(1 + n % (offset + 1)),
+                    Acknowledged::PastEnd => end + 1,
+                    Acknowledged::Max | Acknowledged::Absent | Acknowledged::Garbage => u64::MAX,
+                };
+                Some(value.to_string())
+            }
+        };
+        match value.as_deref().and_then(|text| text.parse::<u64>().ok()) {
+            Some(stored) if stored > offset && stored <= end => self.acknowledged = stored,
+            _ => self.broke_the_protocol = true,
+        }
+        let headers = value
+            .map(|value| vec![("Upload-Offset".into(), value)])
+            .unwrap_or_default();
+        Ok(empty(204, headers))
+    }
+
+    fn answer_head(&mut self, offset: HeadOffset, length: HeadLength) -> HttpResponse {
+        let total = self.object.len() as u64;
+        let held = self.acknowledged;
+        let value = match offset {
+            HeadOffset::Zero => Some(0),
+            HeadOffset::Lower(n) => Some(held.saturating_sub(1 + n % (held + 1))),
+            HeadOffset::Same => Some(held),
+            HeadOffset::Higher(n) => Some((held + 1 + n % (total - held).max(1)).min(total)),
+            HeadOffset::Total => Some(total),
+            HeadOffset::PastTotal => Some(total + 1),
+            HeadOffset::Max => Some(u64::MAX),
+            HeadOffset::Absent | HeadOffset::Garbage => None,
+        };
+        let mut headers = vec![("Upload-Metadata".into(), TARGET_METADATA.into())];
+        match (offset, value) {
+            (_, Some(value)) => headers.push(("Upload-Offset".into(), value.to_string())),
+            (HeadOffset::Garbage, None) => headers.push(("Upload-Offset".into(), "x".into())),
+            _ => {}
+        }
+        match length {
+            HeadLength::Total => headers.push(("Upload-Length".into(), total.to_string())),
+            HeadLength::PastTotal => {
+                headers.push(("Upload-Length".into(), (total + 1).to_string()));
+            }
+            HeadLength::Absent => {}
+        }
+        match (value, length) {
+            (None, _) => self.broke_the_protocol = true,
+            (Some(value), HeadLength::Total) if value > total => self.broke_the_protocol = true,
+            (Some(value), HeadLength::Total) => self.acknowledged = value,
+            (Some(_), _) => {}
+        }
+        empty(200, headers)
+    }
+}
+
+/// Which session a chunked upload runs against, and how it ends.
+fn run_scripted(
+    object: &[u8],
+    persisted: bool,
+    script: &[ServerAnswer],
+) -> (Result<(), TransferError>, Arc<Mutex<ScriptedServer>>) {
+    let server = Arc::new(Mutex::new(ScriptedServer {
+        object: object.to_vec(),
+        script: script.iter().copied().collect(),
+        acknowledged: 0,
+        broke_the_protocol: false,
+        conflicted: false,
+        lost: false,
+        violations: Vec::new(),
+    }));
+    let transfer =
+        TusTransfer::with_transport(config(), transport_over(&server, ScriptedServer::handle));
+    let settled = block_on(async {
+        let (url, held) = if persisted {
+            (UPLOAD_URL.to_string(), None)
+        } else {
+            let url = transfer
+                .create_session(&target(), object.len() as u64)
+                .await?;
+            (url, Some(0))
+        };
+        transfer
+            .upload_resumable(&target(), object, &url, held)
+            .await
+    });
+    (settled, server)
+}
+
+// MARK: - Properties of an upload that does not converge
+
+#[derive(Debug, Clone, Copy)]
+enum Turn {
+    Advance(u64),
+    Conflict(u64),
+}
+
+/// Requests after which the looping server gives up, so a failing run ends.
+const REQUEST_CAP: usize = 1000;
+
+struct LoopingServer {
+    total: u64,
+    turns: Vec<Turn>,
+    patches: usize,
+    requests: usize,
+    held: u64,
+    capped: bool,
+}
+
+impl LoopingServer {
+    fn handle(&mut self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests += 1;
+        if self.requests > REQUEST_CAP {
+            self.capped = true;
+            return Err(HttpError::Transport("request cap".into()));
+        }
+        if request.method == HttpMethod::Head {
+            return Ok(empty(200, session_head(self.held, self.total)));
+        }
+        let offset = offset_of(request);
+        let turn = self.turns[self.patches % self.turns.len()];
+        self.patches += 1;
+        Ok(match turn {
+            Turn::Advance(n) => {
+                let advanced = offset + 1 + n % (self.total - offset);
+                empty(204, vec![("Upload-Offset".into(), advanced.to_string())])
+            }
+            Turn::Conflict(reported) => {
+                self.held = reported % (self.total + 1);
+                empty(409, Vec::new())
+            }
+        })
+    }
+}
+
+fn turns() -> impl Strategy<Value = Vec<Turn>> {
+    let turn = prop_oneof![
+        any::<u64>().prop_map(Turn::Advance),
+        any::<u64>().prop_map(Turn::Conflict),
+    ];
+    prop_oneof![
+        1 => (0_u64..8).prop_map(|k| vec![Turn::Advance(k), Turn::Conflict(0)]),
+        1 => (1_u64..8).prop_map(|k| vec![Turn::Conflict(k), Turn::Conflict(0)]),
+        6 => proptest::collection::vec(turn, 1..=6),
+    ]
+}
+
+// MARK: - Properties of a Storage request
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    SingleShot,
+    Resumable,
+    Confirm,
+    Download,
+    Metadata,
+    Remove,
+    DownloadVersion,
+}
+
+impl Operation {
+    /// Whether the call addresses the object by a URL built from the bucket and
+    /// the key.
+    fn addresses_the_object(self) -> bool {
+        matches!(
+            self,
+            Self::SingleShot | Self::Download | Self::Remove | Self::DownloadVersion
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    SetToken(Option<String>),
+    Run(Operation),
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let token = prop_oneof![
+        1 => Just(None),
+        1 => Just(Some(String::new())),
+        2 => "[a-zA-Z0-9._-]{1,40}".prop_map(Some),
+    ];
+    let operation = proptest::sample::select(vec![
+        Operation::SingleShot,
+        Operation::Resumable,
+        Operation::Confirm,
+        Operation::Download,
+        Operation::Metadata,
+        Operation::Remove,
+        Operation::DownloadVersion,
+    ]);
+    proptest::collection::vec(
+        prop_oneof![
+            1 => token.prop_map(Step::SetToken),
+            3 => operation.prop_map(Step::Run),
+        ],
+        1..=12,
+    )
+}
+
+/// `base`, with `.` or `..` inserted among its segments when `dot` says where.
+fn dotted(mut segments: Vec<String>, dot: Option<(usize, bool)>) -> String {
+    if let Some((at, parent)) = dot {
+        let segment = if parent { ".." } else { "." };
+        segments.insert(at % (segments.len() + 1), segment.to_string());
+    }
+    segments.join("/")
+}
+
+fn key_segment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        8 => "[a-zA-Z ?#%+&=:@;é日😀]{0,16}".prop_filter("a plain segment", |s| s != "." && s != ".."),
+        1 => Just("%2F".to_string()),
+        1 => Just("?x#y".to_string()),
+        1 => Just(String::new()),
+        1 => Just("%2e%2e".to_string()),
+        1 => Just("..\\x".to_string()),
+        1 => Just("...".to_string()),
+    ]
+}
+
+fn storage_key() -> impl Strategy<Value = String> {
+    (
+        proptest::collection::vec(key_segment(), 1..=5),
+        proptest::option::weighted(0.4, (any::<usize>(), any::<bool>())),
+    )
+        .prop_map(|(segments, dot)| dotted(segments, dot))
+        .prop_filter("an object has a name", |key| !key.is_empty())
+}
+
+fn storage_bucket() -> impl Strategy<Value = String> {
+    prop_oneof![
+        9 => "[a-zA-Z ?#%+&=:@;é日😀/]{1,12}",
+        1 => proptest::sample::select(vec![".", "..", "a/..", "./b"]).prop_map(str::to_string),
+    ]
+}
+
+fn has_dot_segment(value: &str) -> bool {
+    value
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+}
+
+fn percent_decoded(segment: &str) -> String {
+    let mut decoded = Vec::new();
+    let mut bytes = segment.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            decoded.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).unwrap()
+}
+
+/// A project that accepts every request: an empty signed URL sends a download
+/// on to the authenticated GET.
+fn accepting(request: &HttpRequest) -> HttpResponse {
+    match request.method {
+        HttpMethod::Post if request.url.ends_with("/upload/resumable") => {
+            empty(201, vec![("Location".into(), UPLOAD_URL.into())])
+        }
+        HttpMethod::Patch => empty(204, vec![("Upload-Offset".into(), "4".into())]),
+        HttpMethod::Post if request.url.ends_with("/rpc/attachment_metadata") => {
+            json_response(200, "[]")
+        }
+        _ => json_response(200, r#"{"signedURL":""}"#),
+    }
+}
+
+async fn run_operation(
+    transfer: &TusTransfer,
+    operation: Operation,
+    bucket: &str,
+    key: &str,
+    directory: &Path,
+) -> Result<(), TransferError> {
+    let upload = UploadTarget {
+        bucket: bucket.to_string(),
+        path: key.to_string(),
+        content_type: "image/png".into(),
+    };
+    let object = ObjectTarget {
+        bucket: bucket.to_string(),
+        path: key.to_string(),
+    };
+    let file = directory.join("object");
+    match operation {
+        Operation::SingleShot => transfer.upload_single_shot(&upload, b"data").await,
+        Operation::Resumable => {
+            let url = transfer.create_session(&upload, 4).await?;
+            transfer
+                .upload_resumable(&upload, b"data", &url, Some(0))
+                .await
+        }
+        Operation::Confirm => {
+            let meta = ConfirmMeta {
+                sha256: "abc".into(),
+                size: 4,
+                content_type: "image/png".into(),
+            };
+            transfer.confirm(&object, &meta, "items").await
+        }
+        Operation::Download => {
+            transfer
+                .download(&object, file.to_str().unwrap(), None)
+                .await
+        }
+        Operation::Metadata => transfer.metadata(&object).await.map(|_| ()),
+        Operation::Remove => transfer.remove(&object).await,
+        Operation::DownloadVersion => {
+            transfer
+                .download_version(&object, &file, "v1", &"0".repeat(64))
+                .await
+        }
+    }
+}
+
+/// What one recorded request must say about who asks and which object it names.
+fn check_request(request: &HttpRequest, token: &str, bucket: &str, key: &str) {
+    assert_eq!(
+        request.header("Authorization"),
+        Some(format!("Bearer {token}").as_str())
+    );
+    let url = reqwest::Url::parse(&request.url).unwrap();
+    assert_eq!((url.scheme(), url.port()), ("https", None), "{url}");
+    assert_eq!((url.query(), url.fragment()), (None, None), "{url}");
+    if request.url.contains("/upload/resumable") {
+        assert_eq!(url.host_str(), Some("abc.storage.supabase.co"));
+        if let Some(metadata) = request.header("Upload-Metadata") {
+            assert!(
+                matches_metadata(metadata, "bucketName", bucket),
+                "{metadata}"
+            );
+            assert!(matches_metadata(metadata, "objectName", key), "{metadata}");
+        }
+        return;
+    }
+    assert_eq!(url.host_str(), Some("abc.supabase.co"));
+    let segments: Vec<String> = url.path_segments().unwrap().map(percent_decoded).collect();
+    if segments[0] != "storage" {
+        return;
+    }
+    let names: Vec<&str> = key.split('/').collect();
+    let route = segments.len() - names.len() - 1;
+    assert!(
+        segments[..route] == ["storage", "v1", "object"]
+            || segments[..route] == ["storage", "v1", "object", "sign"],
+        "{url}"
+    );
+    assert_eq!(segments[route], bucket, "{url}");
+    assert_eq!(segments[route + 1..], names, "{url}");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn every_chunk_carries_the_bytes_at_the_acknowledged_offset(
+        object in prop_oneof![
+            1 => proptest::collection::vec(any::<u8>(), 1),
+            9 => proptest::collection::vec(any::<u8>(), 1..=64),
+        ],
+        persisted in any::<bool>(),
+        script in proptest::collection::vec(server_answer(), 0..=24),
+    ) {
+        let (settled, server) = run_scripted(&object, persisted, &script);
+        let server = server.lock().unwrap();
+
+        proptest::prop_assert!(server.violations.is_empty(), "{:?}", server.violations);
+        if server.broke_the_protocol {
+            proptest::prop_assert!(matches!(settled, Err(TransferError::Protocol { .. })), "{settled:?}");
+        }
+        if server.lost {
+            proptest::prop_assert!(matches!(settled, Err(TransferError::Interrupted { .. })), "{settled:?}");
+        }
+        match settled {
+            Ok(()) => proptest::prop_assert_eq!(server.acknowledged, object.len() as u64),
+            Err(TransferError::Interrupted { offset }) => {
+                proptest::prop_assert_eq!(offset, server.acknowledged);
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn a_session_whose_offset_moves_back_never_loops(total in 1_u64..=8, turns in turns()) {
+        let server = Arc::new(Mutex::new(LoopingServer {
+            total,
+            turns,
+            patches: 0,
+            requests: 0,
+            held: 0,
+            capped: false,
+        }));
+        let transfer = TusTransfer::with_transport(
+            config(),
+            transport_over(&server, LoopingServer::handle),
+        );
+        let object = vec![1_u8; usize::try_from(total)?];
+
+        let settled = block_on(transfer.upload_resumable(&target(), &object, UPLOAD_URL, Some(0)));
+
+        let server = server.lock().unwrap();
+        proptest::prop_assert!(!server.capped, "the upload never stopped");
+        let bound = (total + 1) * u64::from(TUS_MAX_OFFSET_CONFLICTS + 1) * (total + 1);
+        proptest::prop_assert!(server.patches as u64 <= bound, "{} PATCH requests", server.patches);
+        proptest::prop_assert!(
+            matches!(settled, Ok(()) | Err(TransferError::Interrupted { .. })),
+            "{settled:?}"
+        );
+    }
+
+    #[test]
+    fn every_storage_request_carries_the_session_and_names_the_exact_object(
+        bucket in storage_bucket(),
+        key in storage_key(),
+        steps in steps(),
+    ) {
+        let transport = Arc::new(FakeTransport::new(|request| Ok(accepting(request))));
+        let transfer = TusTransfer::with_transport(config(), transport.clone());
+        let directory = tempfile::tempdir()?;
+        let mut token = Some("tok".to_string());
+        for step in steps {
+            let operation = match step {
+                Step::SetToken(next) => {
+                    transfer.set_access_token(next.clone());
+                    token = next.filter(|value| !value.is_empty());
+                    continue;
+                }
+                Step::Run(operation) => operation,
+            };
+            let before = transport.requests().len();
+
+            let settled = block_on(run_operation(&transfer, operation, &bucket, &key, directory.path()));
+
+            let sent = transport.requests().split_off(before);
+            let refused_session = operation == Operation::Resumable
+                && (has_dot_segment(&bucket) || has_dot_segment(&key));
+            let refused_url = operation.addresses_the_object()
+                && (has_dot_segment(&bucket) || has_dot_segment(&key));
+            if refused_session || (refused_url && token.is_some()) {
+                proptest::prop_assert!(matches!(settled, Err(TransferError::Failed(_))), "{operation:?} {settled:?}");
+                proptest::prop_assert!(sent.is_empty(), "{sent:?}");
+                continue;
+            }
+            let Some(token) = token.as_deref() else {
+                proptest::prop_assert_eq!(&settled, &Err(TransferError::Unauthorized));
+                proptest::prop_assert!(sent.is_empty(), "{sent:?}");
+                continue;
+            };
+            proptest::prop_assert!(!sent.is_empty(), "{operation:?} {settled:?}");
+            for request in &sent {
+                check_request(request, token, &bucket, &key);
+            }
+        }
+    }
 }

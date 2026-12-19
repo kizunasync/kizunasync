@@ -56,7 +56,7 @@ On an app client built with attachment ports, the call opens the engine when it 
 
 ## Notes
 
-`retry` clears the budget on every call, whether or not `permanent` was set. Calling it on a row that is only `queued` or already `synced` costs nothing beyond the write.
+`retry` clears the budget whether or not `permanent` was set. Calling it on a row that is only `queued` costs nothing beyond the write. A reference that is `synced`, `orphaned` or `evicted` has no transfer to retry and stays as it is.
 
 `retry` wakes the automatic loop once the row is written, so an upload goes out on that [sync](./sync.md) run, which drives the queue once the outbox has drained. On a web tab that is not running the engine, the retried upload goes out when the engine's tab next wakes or polls. A download is lazy: no run fetches its bytes, and the entry stays queued until something asks for it.
 

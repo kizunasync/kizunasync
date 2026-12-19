@@ -10,7 +10,7 @@ audience: app-developer
 
 # JavaScript: Cancel an attachment
 
-`attachments.cancel(ref)` stops a transfer at the app's own request. An in-flight upload handle is aborted first, then the row lands `failed` and retryable. Canceling says "not now," never "never again": the attempt is not charged against the transfer budget, so a person who backs out of an upload does not lose a retry to it.
+`attachments.cancel(ref)` stops a transfer at the app's own request. An in-flight upload handle is aborted first, then the row lands `failed` and keeps its `permanent` flag, so a retryable row stays retryable. Canceling says "not now," never "never again": the attempt is not charged against the transfer budget, so a person who backs out of an upload does not lose a retry to it.
 
 ## Examples
 
@@ -51,7 +51,7 @@ export function UploadRow({ imageRef }: { imageRef: string }) {
 
 ## Returns
 
-`Promise<void>` that settles once the row is written. A reference with no transfer in flight is still marked `failed`, so calling it on an already-queued row is not an error, and a reference the queue has never seen is a no-op.
+`Promise<void>` that settles once the row is written. A `queued` reference with no transfer in flight is still marked `failed`, so calling it on an already-queued row is not an error, and a reference the queue has never seen is a no-op. A reference that is `synced`, `orphaned` or `evicted` has no transfer to stop and stays as it is.
 
 ## Errors
 
@@ -59,7 +59,7 @@ On an app client built with attachment ports, the call opens the engine when it 
 
 ## Notes
 
-`cancel` and a genuine transfer failure both leave the reference in `failed`. `permanent` separates them. `cancel` never sets it, so the reference stays a candidate for the next drive or for an explicit [`retry`](./attachment-retry.md). `cancel` also leaves the queue's attempt count alone, so repeated cancelling never moves a reference toward the [transfer budget](./get-status.md#notes).
+`cancel` and a genuine transfer failure both leave the reference in `failed`. `permanent` separates them. `cancel` leaves it as it is, so a retryable reference stays a candidate for the next drive or for an explicit [`retry`](./attachment-retry.md), and a stopped one (`permanent`) stays stopped until `retry`. `cancel` also leaves the queue's attempt count alone, so repeated cancelling never moves a reference toward the [transfer budget](./get-status.md#notes).
 
 A cancel targets only the transfer, never the row or the reference. The queue entry, the sandbox bytes, and the object key stay exactly as they were; [Remove an attachment](./attachment-remove.md) is the method that forgets them.
 
