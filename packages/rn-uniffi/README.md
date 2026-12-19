@@ -13,7 +13,7 @@ This package stays separate from `@kizunasync/expo` because ubrn names the ObjC/
 
 The generated module is committed and exports `KizunaSyncEngine`. `isUniffiNativeAvailable`, `tryLoadUniffiNativeEngine`, and `requireUniffiNativeEngine` probe or require that constructor at runtime. A Bun process has no React Native Turbo Module, so the loader answers `not_linked` there. A registered Turbo Module whose generated module throws while it loads answers `install_failed`, with the thrown message as `cause`. Availability comes from an autolinked native build.
 
-A React Native host can supply this handle through `uniffiHandle` or a locator’s `loadNativeEngine`. The host needs a native build that links one of the [engine libraries](#engine-library). Expo SDK 58 uses its own `KizunaSyncExpo` module through Expo Modules API 2.0. Its drivers call `loadExpoNativeEngine`.
+A React Native host can supply this handle through `uniffiHandle` or a locator’s `loadNativeEngine`. The host needs a native build that links one of the [engine libraries](#engine-library). Expo SDK 58 and 59 use their own `KizunaSyncExpo` module through Expo Modules API 2.0. The Expo drivers call `loadExpoNativeEngine`.
 
 For a custom Android locator, get the app’s private directory from `context.filesDir` and check that the parent directory exists before opening the database. Android may create that directory on first access. A hard-coded path can fail even on a fresh install. If a known replica goes missing, follow the [recovery guide](../../docs/operations/turso-migration.md) before opening another store. The Expo driver already resolves its directory through the native module.
 

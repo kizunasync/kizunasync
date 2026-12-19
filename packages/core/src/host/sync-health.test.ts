@@ -241,7 +241,7 @@ const applyHealth = (model: THealthModel, input: THealthInput): void => {
 }
 
 describe('sync health: generated sequences', () => {
-  test('any sequence of tracker inputs yields the snapshot and the notifications of a small model', () => {
+  test('any sequence of tracker inputs yields the snapshot and the notifications of a small model', async () => {
     const input = fc.oneof(
       fc.constant<THealthInput>({ kind: 'start' }),
       fc.record({
@@ -261,7 +261,7 @@ describe('sync health: generated sequences', () => {
       fc.constantFrom<THealthInput>({ kind: 'online', online: false }, { kind: 'online', online: true }),
     )
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(input, { minLength: 1, maxLength: 40 }), (inputs) => {
         let nowMs = 1_000
         let online = true

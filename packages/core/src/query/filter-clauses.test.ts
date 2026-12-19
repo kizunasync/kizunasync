@@ -387,7 +387,7 @@ describe('PostgREST clause parser', () => {
     expect(() => parseNotArgs('rank', 'eq', { x: 1 })).toThrow()
   })
 
-  test('a printed clause list decodes to the nodes it was printed from', () => {
+  test('a printed clause list decodes to the nodes it was printed from', async () => {
     expect(parseFilterList('id.in.(p1,p3)')).toEqual([{ kind: 'in', column: 'id', values: ['p1', 'p3'] }])
     expect(parseFilterClause('tag.in.("a,b",c)')).toEqual({ kind: 'in', column: 'tag', values: ['a,b', 'c'] })
     expect(parseFilterClause('title.eq."say \\"hi\\""')).toEqual({ kind: 'eq', column: 'title', value: 'say "hi"' })
@@ -402,14 +402,14 @@ describe('PostgREST clause parser', () => {
     expect(parseFilterClause('title.not.eq.x')).toEqual({ kind: 'not', filter: { kind: 'eq', column: 'title', value: 'x' } })
     expect(parseFilterList('rank.not.in.(1,2),title.not.like.works*,email.not.eq.a.b@c.d')).toEqual([{ kind: 'not', filter: { kind: 'in', column: 'rank', values: [1, 2] } }, { kind: 'not', filter: { kind: 'like', column: 'title', pattern: 'works*' } }, { kind: 'not', filter: { kind: 'eq', column: 'email', value: 'a.b@c.d' } }])
 
-    fc.assert(
+    await fc.assert(
       fc.property(printedListArb, ({ printed, nodes, text }) => {
         expect(parseFilterList(text)).toEqual(nodes)
         expect(splitTopLevelCommas(text)).toEqual(printed)
       }),
       { seed: 10101, numRuns: 3000 },
     )
-    fc.assert(
+    await fc.assert(
       fc.property(fc.nat(), fc.constantFrom('n', '.0', '.50', 'e3', '+', '-0', 'NaN', 'Infinity', '0x10', '12345678901234567890', '1E+21', '1e+3'), (n, spelling) => {
         const token = spelling === 'n' ? `${n}n` : spelling === '.0' ? `${n}.0` : spelling === '.50' ? `${n}.50` : spelling === 'e3' ? `${n}e3` : spelling === '+' ? `+${n}` : spelling
 
@@ -419,7 +419,7 @@ describe('PostgREST clause parser', () => {
     )
   })
 
-  test('a bare token is a number only when the number prints back as the token', () => {
+  test('a bare token is a number only when the number prints back as the token', async () => {
     expect(parseFilterClause('rank.eq.-3')).toEqual({ kind: 'eq', column: 'rank', value: -3 })
     expect(parseFilterClause('rank.eq.1.5')).toEqual({ kind: 'eq', column: 'rank', value: 1.5 })
     expect(parseFilterClause('rank.eq.0')).toEqual({ kind: 'eq', column: 'rank', value: 0 })
@@ -436,7 +436,7 @@ describe('PostgREST clause parser', () => {
       fc.constantFrom('007', '1.50', '1.0', '-0', '1e3', '12345678901234567890', '1e-7', '1e+21', '.5', '5.', '0n', '1.0', '1.50', '1e3', '+1', 'NaN', 'Infinity', '0x10', '1E+21', '1e+3'),
     )
 
-    fc.assert(
+    await fc.assert(
       fc.property(tokenArb, (token) => {
         const decoded = parseFilterClause(`c.eq.${token}`)
         const numeric = Number(token)
@@ -448,11 +448,11 @@ describe('PostgREST clause parser', () => {
     )
   })
 
-  test('a group or a quoted column is refused anywhere in the list', () => {
+  test('a group or a quoted column is refused anywhere in the list', async () => {
     expect(() => parseFilterList('and (a.eq.1)')).toThrow()
     expect(() => parseFilterList('and(a.eq.1)')).toThrow()
     expect(() => parseFilterList('"done".is.null')).toThrow()
-    fc.assert(
+    await fc.assert(
       fc.property(fc.oneof(groupArb, quotedColumnArb), (text) => {
         expect(() => parseFilterList(text)).toThrow()
         const methods = createFilterMethods<'SELF'>([], () => 'SELF')
@@ -464,7 +464,7 @@ describe('PostgREST clause parser', () => {
     )
   })
 
-  test('any text decodes to well-formed nodes or throws a plain Error', () => {
+  test('any text decodes to well-formed nodes or throws a plain Error', async () => {
     const check = (text: string): void => {
       let nodes: TQueryFilter[] = []
 
@@ -481,7 +481,7 @@ describe('PostgREST clause parser', () => {
 
     check('.like.')
     check('c.cs.1')
-    fc.assert(fc.property(anyTextArb, check), { seed: 10303, numRuns: 9000 })
+    await fc.assert(fc.property(anyTextArb, check), { seed: 10303, numRuns: 9000 })
   })
 })
 

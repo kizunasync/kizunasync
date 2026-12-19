@@ -93,8 +93,8 @@ describe('cursor codec', () => {
   const position = fc.bigInt({ min: 0n, max: 2n ** 80n })
   const holes = fc.uniqueArray(fc.bigInt({ min: 1n, max: 2n ** 64n }), { maxLength: 12 })
 
-  test('accepted encodings round-trip with sorted holes without mutating the input', () => {
-    fc.assert(
+  test('accepted encodings round-trip with sorted holes without mutating the input', async () => {
+    await fc.assert(
       fc.property(fc.option(position), position, holes, (start, gap, input) => {
         const sorted = [...input].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
         const highWater = (sorted.at(-1) ?? 0n) + gap + 1n
@@ -108,8 +108,8 @@ describe('cursor codec', () => {
     )
   })
 
-  test('encode rejects negative positions and invalid or repeated holes', () => {
-    fc.assert(
+  test('encode rejects negative positions and invalid or repeated holes', async () => {
+    await fc.assert(
       fc.property(position, position, (a, b) => {
         const start = a
         const highWater = b + 3n

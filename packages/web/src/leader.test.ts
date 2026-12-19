@@ -14,7 +14,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { createKizunaSync, defineConfig, EEngineErrorCode, parseFailureEnvelope, TEngineError } from '@kizunasync/core'
 import type { IEngineTransport, IKizunaSync, IProtocolRemote } from '@kizunasync/core'
 import { createFollowerTransport } from './follower-transport'

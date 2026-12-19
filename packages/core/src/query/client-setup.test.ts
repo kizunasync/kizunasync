@@ -99,7 +99,7 @@ describe('createKizunaSync config refusals', () => {
     expect(error.message).toContain('pollIntervalMs')
   })
 
-  test('pollIntervalMs is accepted from 0 to 2147483647 and refused outside', () => {
+  test('pollIntervalMs is accepted from 0 to 2147483647 and refused outside', async () => {
     const limit = 2_147_483_647
     const listed = [
       Number.NEGATIVE_INFINITY,
@@ -146,7 +146,7 @@ describe('createKizunaSync config refusals', () => {
       check(value, 'config')
       check(value, 'options')
     }
-    fc.assert(
+    await fc.assert(
       fc.property(fc.double({ noNaN: false }), fc.constantFrom<'config' | 'options'>('config', 'options'), (pollIntervalMs, via) => {
         check(pollIntervalMs, via)
       }),
@@ -154,7 +154,7 @@ describe('createKizunaSync config refusals', () => {
     )
   })
 
-  test('a client id is accepted exactly when it has the uuid shape', () => {
+  test('a client id is accepted exactly when it has the uuid shape', async () => {
     const hex = fc.integer({ min: 0, max: 15 }).chain((n) => fc.constantFrom(n.toString(16), n.toString(16).toUpperCase()))
     const group = (length: number) => fc.array(hex, { minLength: length, maxLength: length }).map((digits) => digits.join(''))
     const validId = fc.tuple(group(8), group(4), group(4), group(4), group(12)).map(([a, b, c, d, e]) => `${a}-${b}-${c}-${d}-${e}`)
@@ -208,7 +208,7 @@ describe('createKizunaSync config refusals', () => {
       client.dispose()
       expect(wireTakes(clientId)).toBe(true)
     }
-    fc.assert(
+    await fc.assert(
       fc.property(validId, fc.integer({ min: 0, max: 13 }), (clientId, kind) => {
         const accepted = createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs: 0, clientId })
 

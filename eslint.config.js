@@ -1,6 +1,7 @@
 import stylistic from '@stylistic/eslint-plugin'
 import babelParser from '@babel/eslint-parser'
 import vueParser from 'vue-eslint-parser'
+import awaitedAssertion from './eslint/rules/awaited-assertion.js'
 import bodyCommentSingleLine from './eslint/rules/body-comment-single-line.js'
 import docCommentAttached from './eslint/rules/doc-comment-attached.js'
 import documentedMemberSpacing from './eslint/rules/documented-member-spacing.js'
@@ -8,11 +9,11 @@ import singleLineImport from './eslint/rules/single-line-import.js'
 
 /**
  * The repository's JavaScript and TypeScript style gate, run by `bun run lint:js`
- * and by `bun run check`. It carries the five mechanical rules of CONVENTIONS.md
+ * and by `bun run check`. It carries the six mechanical rules of CONVENTIONS.md
  * "TypeScript & code style", the four shape-limit rules of the same section
  * (complexity, max-depth, max-params, max-lines-per-function) on production code,
  * and nothing else: no recommended preset, so a report here is always one of
- * these nine rules, never a taste imported from a shared config. The shape-limit
+ * these ten rules, never a taste imported from a shared config. The shape-limit
  * rules are plain ESLint core rules, not `kizunasync/*` house rules, and are the only
  * ones exempt on test and harness files (SHAPE_EXEMPT_FILES). Rust keeps its own
  * gate in `bun run lint` (Clippy).
@@ -77,6 +78,7 @@ const PLUGINS = {
       'documented-member-spacing': documentedMemberSpacing,
       'body-comment-single-line': bodyCommentSingleLine,
       'single-line-import': singleLineImport,
+      'awaited-assertion': awaitedAssertion,
     },
   },
 }
@@ -93,6 +95,7 @@ const RULES = {
   'kizunasync/documented-member-spacing': 'error',
   'kizunasync/body-comment-single-line': 'error',
   'kizunasync/single-line-import': 'error',
+  'kizunasync/awaited-assertion': 'error',
 }
 
 /**

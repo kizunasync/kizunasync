@@ -1,7 +1,7 @@
 /// <reference types="bun" />
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { countTakenRanges, createTakenCalls } from './taken-calls'
 
 const SEED = 1
@@ -21,8 +21,8 @@ const otherShape = fc.oneof(
 )
 
 describe('taken calls', () => {
-  test('a call is taken once, whatever order the ids arrive in', () => {
-    fc.assert(
+  test('a call is taken once, whatever order the ids arrive in', async () => {
+    await fc.assert(
       fc.property(
         fc.array(fc.oneof(wellFormedId, wellFormedId, otherShape), { minLength: 1, maxLength: 80 }),
         fc.integer({ min: 1, max: 20 }),

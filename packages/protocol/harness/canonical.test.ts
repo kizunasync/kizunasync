@@ -114,7 +114,7 @@ describe('canonicalize', () => {
     expect(canonicalize('é')).toBe('"é"\n')
   })
 
-  test('canonical JSON equals a reference serializer and survives the disk', () => {
+  test('canonical JSON equals a reference serializer and survives the disk', async () => {
     expect(canonicalize({ b: 1, a: { z: 1, y: 2 } })).toBe('{\n  "a": {\n    "y": 2,\n    "z": 1\n  },\n  "b": 1\n}\n')
     expect(Object.keys(JSON.parse(canonicalize({ a: 1, _x: 1, $ref: 1, Z: 1 })) as object)).toEqual(['$ref', 'Z', '_x', 'a'])
     expect(canonicalize([2, 1, 0])).toBe('[\n  2,\n  1,\n  0\n]\n')
@@ -124,7 +124,7 @@ describe('canonicalize', () => {
     expect(canonicalize(2 ** 31 - 1)).toBe('2147483647\n')
     expect(canonicalize('a"b\\c\nd\u0001')).toBe('"a\\"b\\\\c\\nd\\u0001"\n')
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.oneof(canonicalValue, requiredKeys, fc.tuple(canonicalValue, requiredKeys).map(([value, keys]) => ({ extra: value, ...keys }))), (value) => {
         const text = canonicalize(value)
         const bytes = Buffer.from(text, 'utf8')
@@ -138,13 +138,13 @@ describe('canonicalize', () => {
       }),
       { seed: 11301, numRuns: 2000 },
     )
-    fc.assert(
+    await fc.assert(
       fc.property(nfcString, nfcString, (left, right) => {
         expect(Math.sign(compareUtf8(left, right))).toBe(Math.sign(Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))))
       }),
       { seed: 11302, numRuns: 2000 },
     )
-    fc.assert(
+    await fc.assert(
       fc.property(loneSurrogate(), fc.boolean(), (text, asKey) => {
         if (asKey) {
           expect(() => canonicalize({ [text]: 1 })).toThrow(/lone surrogate/)

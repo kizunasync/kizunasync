@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { EEngineErrorCode, TEngineError, type TEngineErrorCode } from '@kizunasync/core'
 import { createFollowerTransport } from './follower-transport'
 import { createTakenCalls } from './taken-calls'

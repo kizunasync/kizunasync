@@ -17,7 +17,7 @@ Kizuna Sync gives a Supabase app a local Turso database, so the app keeps readin
 npm install kizunasync @supabase/supabase-js
 ```
 
-Install the framework peers your app uses. For [Expo SDK 58](https://kizunasync.com/docs/reference/expo/installing), set the Android minimum SDK to API 26 or higher and rebuild the native app. Before upgrading an app with offline data, read [Turso migration and recovery](https://kizunasync.com/docs/turso-migration).
+Install the framework peers your app uses. For [Expo SDK 58 or 59](https://kizunasync.com/docs/reference/expo/installing), set the Android minimum SDK to API 26 or higher and rebuild the native app. Before upgrading an app with offline data, read [Turso migration and recovery](https://kizunasync.com/docs/turso-migration).
 
 ## Entry points
 

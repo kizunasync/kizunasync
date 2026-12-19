@@ -60,7 +60,7 @@ Neither port subscribes to NetInfo or `AppState` before the app client asks it t
 
 ## Errors
 
-On device the call opens nothing. A missing native module or unavailable database directory fails the first engine call with `ENGINE_UNAVAILABLE`, and the client preserves that failure on subsequent calls. Rebuild the app with Expo SDK 58 and the Turso engine. Existing databases are backed up before initialization; a failed backup or integrity check refuses the open. See [migration and recovery](../../operations/turso-migration.md).
+On device the call opens nothing. A missing native module or unavailable database directory fails the first engine call with `ENGINE_UNAVAILABLE`, and the client preserves that failure on subsequent calls. Rebuild the app with Expo SDK 58 or later and the Turso engine. Existing databases are backed up before initialization; a failed backup or integrity check refuses the open. See [migration and recovery](../../operations/turso-migration.md).
 
 On web nothing is opened here either. The worker starts on the client's first engine call, so an open failure surfaces there, and so does the asset URL. When Metro did not register the engine binary as an asset, the resolver throws `kizunasync/expo: Metro did not register kizunasync_wasm_bg.wasm as an asset; add "wasm" to resolver.assetExts in metro.config.js` as the worker starts, and the engine calls fail with `ENGINE_UNAVAILABLE`, whose message carries that text after `this tab's own promotion failed:`.
 

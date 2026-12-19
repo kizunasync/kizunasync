@@ -944,10 +944,10 @@ const toConfigInput = (input: TDeclaredConfig): Parameters<typeof defineConfig>[
 })
 
 describe('createKizunaSync engine config', () => {
-  test('every declared table option reaches the engine config', () => {
+  test('every declared table option reaches the engine config', async () => {
     const tables = { onlySoftDelete: 0, everyOption: 0, none: 0 }
 
-    fc.assert(
+    await fc.assert(
       fc.property(declaredConfigArb, (input) => {
         for (const table of Object.values(input.tables)) {
           const options = Object.keys(table).filter((name) => name !== 'sync')

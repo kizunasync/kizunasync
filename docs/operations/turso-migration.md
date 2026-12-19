@@ -80,11 +80,11 @@ The engine checks the digest before using a relocated file. If pending upload by
 
 On native clients, the HTTP adapter writes verified bytes into a private file that the queue has already opened. The queue checks that the transfer still belongs to the current session, verifies the file on disk and syncs it before renaming it into the cache. Existing Rust adapters can keep implementing `Transfer::download`. The default `download_staged` implementation delegates to that method.
 
-## Expo SDK 58 and Modules API 2.0
+## Expo SDK 58 and 59 with Modules API 2.0
 
 The native host, `KizunaSyncExpo`, uses Swift `@ExpoModule`, `@JS` and `@Event`, plus Android's Modules API 2.0 annotations and compiler plugin. It initializes the engine, handles asynchronous calls, forwards events in order and shuts the engine down. Native code uses 64-bit observer identifiers. JavaScript uses strings or bigints. Browser and SSR imports do not initialize JSI.
 
-The example uses Expo 58.1.2, React Native 0.88.2 and React 19.3.0. Rebuild the development client because Expo Go and an over-the-air JavaScript update cannot install the host or replace the engine binary. The host checks `store_kind.engine == "turso"` and rejects an old binary.
+The example uses Expo 58.1.4, React Native 0.88.2 and React 19.3.0. Rebuild the development client because Expo Go and an over-the-air JavaScript update cannot install the host or replace the engine binary. The host checks `store_kind.engine == "turso"` and rejects an old binary.
 
 Before the first Android build, [set the minimum SDK to API 26 or higher](../reference/expo/installing.md#set-the-android-minimum-sdk). If Gradle reports `minSdkVersion 24` at the manifest merge, check the generated project’s `android.minSdkVersion` and rebuild. This failure occurs before the app opens any database.
 

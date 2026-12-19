@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Kotlin bindings</span>
 </h1>
 
-This Gradle project runs the JVM tests and publishes two AARs. Add `com.kizunasync:kizunasync:0.3.0-alpha.1` to the app. Gradle resolves `com.kizunasync:kizunasync-engine` at the same version. The Expo SDK 58 host uses the client, and the separate React Native Turbo Module depends directly on the engine.
+This Gradle project runs the JVM tests and publishes two AARs. Add `com.kizunasync:kizunasync:0.3.0-alpha.1` to the app. Gradle resolves `com.kizunasync:kizunasync-engine` at the same version. The Expo SDK 58 and 59 host uses the client, and the separate React Native Turbo Module depends directly on the engine.
 
 ## Surfaces
 

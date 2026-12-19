@@ -13,7 +13,7 @@ Regenerate the [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings and build
 ## Before you begin
 
 - Clone [kizunasync/kizunasync](https://github.com/kizunasync/kizunasync) and set it up as [Contribute](./contribute.md#1-build-and-test) describes.
-- Install [Bun](https://bun.sh/docs/installation) `1.4.5`, the version the root `packageManager` field pins.
+- Install [Bun](https://bun.sh/docs/installation) `1.5.0`, the version the root `packageManager` field pins.
 - Install a [Rust](https://www.rust-lang.org/tools/install) toolchain matching the workspace `rust-version`.
 - Install Xcode for the Swift and iOS lanes, or the Android SDK and NDK for the Kotlin and AAR lanes. A lane you skip needs neither.
 - Install the [wasm](https://grokipedia.com/page/WebAssembly) toolchain for the npm lane only: a clang with a WebAssembly target exported as `CC_wasm32_unknown_unknown`, binaryen, and the pinned `wasm-bindgen` CLI, all recorded in [CI and CD](../operations/ci-cd.md#toolchain-recorded-by-the-repository). The npm rehearsal builds the browser glue, and its staging step stops without it.
@@ -92,7 +92,7 @@ The script cross-compiles `kizunasync-ffi` for arm64-v8a, armeabi-v7a, and x86_6
 
 ### React Native Turbo Module
 
-Expo SDK 58 uses the Expo Modules API 2.0 host and does not require regenerating the separate Turbo Module below. To run an app against a local engine build, build matching Turso native artifacts and use the local package and Maven overrides in [Turso migration and recovery](../operations/turso-migration.md).
+Expo SDK 58 and 59 use the Expo Modules API 2.0 host and do not require regenerating the separate Turbo Module below. To run an app against a local engine build, build matching Turso native artifacts and use the local package and Maven overrides in [Turso migration and recovery](../operations/turso-migration.md).
 
 From `packages/rn-uniffi`:
 

@@ -28,8 +28,8 @@ function computeSiteModified(): string {
 }
 
 /**
- * useTypeScriptCli: TypeScript 7 dropped the public compiler API (it returns in
- * 7.1), and Next.js type-checks through that API by default. This flag makes it
+ * useTypeScriptCli: TypeScript 7 dropped the public compiler API (7.1 brings back an API under new entry points
+ * (`typescript/sync`, `typescript/async`)), and Next.js type-checks through that API by default. This flag makes it
  * shell out to the tsc CLI instead, which is the escape hatch Next's own error
  * message names.
  */

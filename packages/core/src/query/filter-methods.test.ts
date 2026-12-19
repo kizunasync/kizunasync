@@ -191,7 +191,7 @@ describe('createFilterMethods', () => {
     }
   })
 
-  test('filter() reads its value with the clause grammar', () => {
+  test('filter() reads its value with the clause grammar', async () => {
     const columnArb = fc
       .tuple(
         fc.constantFrom(...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'.split('')),
@@ -207,7 +207,7 @@ describe('createFilterMethods', () => {
       fc.constantFrom('\t', ' a ', '"x"', 'it"s', '(1,2)', '1.50'),
     )
 
-    fc.assert(
+    await fc.assert(
       fc.property(columnArb, fc.constantFrom('eq', 'not.eq', 'gt', 'like', 'in', 'is', 'cs'), valueArb, (column, operator, value) => {
         const left = setup()
         const right = setup()
@@ -241,7 +241,7 @@ describe('createFilterMethods', () => {
     )
   })
 
-  test('an operator outside the clause list is refused with LOCAL_UNSUPPORTED and adds no filter', () => {
+  test('an operator outside the clause list is refused with LOCAL_UNSUPPORTED and adds no filter', async () => {
     const ten = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'is', 'in'] as const
     const operatorArb = fc.oneof(
       fc.constantFrom(...ten),
@@ -272,7 +272,7 @@ describe('createFilterMethods', () => {
       return 'x'
     }
 
-    fc.assert(
+    await fc.assert(
       fc.property(operatorArb, fc.boolean(), (operator, negated) => {
         const named = negated ? `not.${operator}` : operator
         const clauseOpSafe = !/[.",()]/.test(operator)
@@ -308,7 +308,7 @@ describe('createFilterMethods', () => {
       }),
       { seed: 50404, numRuns: 2000 },
     )
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)), { maxLength: 40 }).map((units) => units.join('')), (text) => {
         for (const call of [(self: ReturnType<typeof setup>['self']) => self.or(text), (self: ReturnType<typeof setup>['self']) => self.and(text)]) {
           const { filters, self } = setup()

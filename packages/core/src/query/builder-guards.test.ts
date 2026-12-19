@@ -85,11 +85,11 @@ describe.skipIf(!hasAddon)('local query builder id integrity', () => {
     expect((await kizunasync.from('items').select()).data).toHaveLength(1)
   })
 
-  test('unconfigured table names always fail with UNKNOWN_TABLE', () => {
+  test('unconfigured table names always fail with UNKNOWN_TABLE', async () => {
     const missing = fc.string({ maxLength: 32 }).filter((name) => name !== 'items')
 
     expect(() => kizunasync.from('items')).not.toThrow()
-    fc.assert(
+    await fc.assert(
       fc.property(missing, (name) => {
         expect(() => kizunasync.from(name)).toThrow(expect.objectContaining({ code: EEngineErrorCode.UNKNOWN_TABLE }))
       }),
