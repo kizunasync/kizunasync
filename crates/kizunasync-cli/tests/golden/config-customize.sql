@@ -31,6 +31,11 @@ create trigger kizunasync_track_delete
   after delete on public."notes"
   for each row execute function kizunasync.track_delete();
 
+drop trigger if exists kizunasync_track_truncate on public."notes";
+create trigger kizunasync_track_truncate
+  before truncate on public."notes"
+  for each statement execute function kizunasync.track_truncate();
+
 -- queue a changelog entry for every row the table already holds
 select kizunasync._seed_changelog('notes');
 
@@ -39,7 +44,8 @@ insert into kizunasync._provisions (object_kind, object_name, content_hash, pack
 values
   ('config',  'public.notes', md5('notes:pull-only:'), '0.3.0-alpha.1'),
   ('trigger', 'public.notes.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
-  ('trigger', 'public.notes.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1')
+  ('trigger', 'public.notes.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1'),
+  ('trigger', 'public.notes.kizunasync_track_truncate', md5('track_truncate'), '0.3.0-alpha.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- todos: config row + change-capture triggers
@@ -70,6 +76,11 @@ create trigger kizunasync_track_delete
   after delete on public."todos"
   for each row execute function kizunasync.track_delete();
 
+drop trigger if exists kizunasync_track_truncate on public."todos";
+create trigger kizunasync_track_truncate
+  before truncate on public."todos"
+  for each statement execute function kizunasync.track_truncate();
+
 -- queue a changelog entry for every row the table already holds
 select kizunasync._seed_changelog('todos');
 
@@ -78,7 +89,8 @@ insert into kizunasync._provisions (object_kind, object_name, content_hash, pack
 values
   ('config',  'public.todos', md5('todos:read-write:user_id'), '0.3.0-alpha.1'),
   ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1')
+  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1'),
+  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'), '0.3.0-alpha.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- project settings (kizunasync._settings, single row): only what this run declared

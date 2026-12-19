@@ -45,6 +45,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Sent a bucket set right after a refused one.
 - Refused a poll interval no timer can hold, and honoured request deadlines above 24 days.
 - Stopped `useRejections` and `useOverwrites` from reading the journal again after they were released.
+- Fixed rows that stayed on devices after a key change or a `TRUNCATE` made in SQL.
+- Fixed deleted rows that stayed on devices when the bucket value had gone through an empty text and null.
+- Fixed stale rows after a table was removed from sync and added again.
+- Fixed a delete missed by a pull that ran while old tombstones were being removed.
+- Fixed a delete missed when it followed a device's first insert into a table.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

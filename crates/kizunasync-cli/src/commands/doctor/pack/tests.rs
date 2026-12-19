@@ -123,7 +123,11 @@ fn ledger_rows() -> Vec<Row> {
         ("object_name", "public.todos"),
         ("object_args", ""),
     ]));
-    for trigger in [change_trigger_name("todos"), delete_trigger_name("todos")] {
+    for trigger in [
+        change_trigger_name("todos"),
+        delete_trigger_name("todos"),
+        truncate_trigger_name("todos"),
+    ] {
         rows.push(text_row(&[
             ("object_kind", "trigger"),
             ("object_name", &trigger),
@@ -236,6 +240,7 @@ fn database(overrides: Vec<(&str, Vec<Row>)>) -> FakeApplier {
             vec![
                 text_row(&[("name", &change_trigger_name("todos"))]),
                 text_row(&[("name", &delete_trigger_name("todos"))]),
+                text_row(&[("name", &truncate_trigger_name("todos"))]),
             ],
         )
         .answer(PRIMARY_KEYS, vec![key_row("todos", "id", "uuid")])

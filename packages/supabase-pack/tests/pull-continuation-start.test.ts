@@ -16,6 +16,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_pull_continuation_start'
 
@@ -40,7 +41,7 @@ const registeredClients: string[] = []
 
 /**
  * The fixture table, bucketed on user_id and registering clients, readable and
- * writable by every signed-in session, plus the two capture triggers exactly as
+ * writable by every signed-in session, plus the three capture triggers exactly as
  * `kizunasync init` attaches them. A table a crashed run left behind is dropped first.
  */
 async function provisionFixture(conn: SQL): Promise<void> {
@@ -55,14 +56,7 @@ async function provisionFixture(conn: SQL): Promise<void> {
     grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
     create policy pcs_all on public.${FIXTURE_TABLE} for all to authenticated
       using (true) with check (true);
-    drop trigger if exists kizunasync_track_change on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_change
-      after insert or update on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_delete
-      after delete on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(FIXTURE_TABLE)}
   `)
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)

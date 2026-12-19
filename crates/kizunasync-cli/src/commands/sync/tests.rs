@@ -675,8 +675,10 @@ fn remove_emits_the_ledger_exact_unwind() {
     let sql = migration_sql(dir.path());
     assert!(sql.contains("drop trigger if exists kizunasync_track_change on public.\"notes\";"));
     assert!(sql.contains("drop trigger if exists kizunasync_track_delete on public.\"notes\";"));
+    assert!(sql.contains("drop trigger if exists kizunasync_track_truncate on public.\"notes\";"));
     assert!(sql.contains("delete from kizunasync._config where table_name = 'notes';"));
     assert!(sql.contains("('trigger', 'public.notes.kizunasync_track_delete')"));
+    assert!(sql.contains("('trigger', 'public.notes.kizunasync_track_truncate')"));
     assert!(capture.stderr().contains("changelog and tombstone rows"));
 }
 
@@ -770,7 +772,7 @@ fn adding_an_already_synced_table_with_an_option_flag_updates_its_config_row() {
     assert!(sql.contains("  sync_mode = 'pull-only',"));
     assert!(sql.contains("  register_clients = true"));
     assert!(sql.contains("where table_name = 'todos';"));
-    // Only the options: the row, both triggers and the ledger rows are already
+    // Only the options: the row, its three triggers and the ledger rows are already
     // provisioned.
     assert!(!sql.contains("insert into kizunasync._config"));
     assert!(!sql.contains("create trigger"));

@@ -38,7 +38,7 @@ HLC mode changes the ordering key and nothing about authorization. A mutation th
 
 ## Deletes
 
-A delete removes the row and leaves a [tombstone](../resources/glossary.md#tombstone) keyed by table name, primary key, and the [bucket](../resources/glossary.md#bucket) value the row left. The tombstone check runs early in the per-mutation decision, right after the table's own configuration gate, so a later mutation for that same pair is rejected before the precondition and row-write steps run. The verdict it gets depends on what the caller already synced: `DELETE_WINS` with `server_row: null` when the caller had already pulled a live copy of that bucket, or `RLS_DENIED` with `server_row: null` otherwise, so a verdict never confirms a deleted primary key the caller never received. The client drops its optimistic row on either reason.
+A delete removes the row and leaves a [tombstone](../resources/glossary.md#tombstone) keyed by table name, primary key, and the [bucket](../resources/glossary.md#bucket) value the row left. The tombstone check runs early in the per-mutation decision, right after the table's own configuration gate, so a later mutation for that same pair is rejected before the precondition and row-write steps run. The verdict it gets depends on what the caller already synced: `DELETE_WINS` with `server_row: null` when the caller had pulled a live row of that bucket value, or the server had accepted the caller's insert of one the caller can read, or `RLS_DENIED` with `server_row: null` otherwise, so a verdict never confirms a deleted primary key to a caller who did neither. The client drops its optimistic row on either reason.
 
 Tombstones are kept for the table's retention window, 30 days by default. Once reaping removes them, a pull whose transfer started from a checkpoint below the reap watermark receives [`CHECKPOINT_EXPIRED`](../reference/protocol.md#lifecycle-signals) and rehydrates rather than continuing from a delete history reaping has already discarded. The server reads that start from the [cursor](../resources/glossary.md#cursor), so a transfer from the beginning always completes. The no-resurrection property holds for a device that syncs inside that window.
 
@@ -55,7 +55,7 @@ A rejected mutation comes back with one [reason code](../reference/protocol.md#r
 | `PRECONDITION` | At least one expected column value did not match the current policy-visible row |
 | `CONSTRAINT` | A class-23 integrity constraint, a class-22 data exception, or an app trigger's bare `RAISE EXCEPTION` raised while the mutation was applying |
 | `SUPERSEDED` | In HLC mode, every masked column lost its HLC comparison |
-| `DELETE_WINS` | The row's latest change is a removal, and the caller already synced a live copy of the bucket it was removed from |
+| `DELETE_WINS` | The row's latest change is a removal, and the caller pulled a live row of the bucket value it was removed from, or the server accepted the caller's insert of one the caller can read |
 
 `server_row` is read through the caller's SELECT policy. It carries a row when you may read it but not write it, narrowed to the columns you may read, and it is `null` when the row is deleted or hidden from you, `SUPERSEDED` included. The client replaces its local row with the columns it receives, and deletes that row when `server_row` is `null`. A rejected write therefore never becomes a way to read a row you are not allowed to see.
 

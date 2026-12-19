@@ -19,6 +19,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_change_stamp_recovery'
 const ARM_TRIGGER = 'kizunasync_arm_stamp'
@@ -74,7 +75,7 @@ create constraint trigger ${STAMP_TRIGGER}
 /**
  * A fixture table with the columns the push path writes, readable by every
  * signed-in session and insertable as yourself, bucketed by its owner so each
- * queued change carries a bucket label, with both capture triggers exactly as
+ * queued change carries a bucket label, with the three capture triggers exactly as
  * `kizunasync init` attaches them. A table a crashed run left behind is
  * dropped first, so its rows never reach this run's counts.
  */
@@ -90,14 +91,7 @@ async function provisionFixture(conn: SQL): Promise<void> {
     grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
     create policy csr_all on public.${FIXTURE_TABLE} for all to authenticated
       using (true) with check (user_id = (select auth.uid()));
-    drop trigger if exists kizunasync_track_change on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_change
-      after insert or update on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_delete
-      after delete on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(FIXTURE_TABLE)}
   `)
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
@@ -219,7 +213,7 @@ async function expectRecoveryDelivers(admin: TConn, recovery: IRecoveryCase): Pr
   ])
 }
 
-/** Provisions the fixture, runs one recovery case on its own reserved connection, and restores both triggers whatever happens. */
+/** Provisions the fixture, runs one recovery case on its own reserved connection, and restores the triggers whatever happens. */
 async function runRecoveryCase(recovery: IRecoveryCase): Promise<void> {
   const conn = db!
 

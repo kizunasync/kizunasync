@@ -24,6 +24,7 @@ import { SQL } from 'bun'
 import * as fc from 'fast-check'
 import { DB_URL, connectOrSkip } from './support/pg'
 import { inRolledBackTxn } from './support/transaction'
+import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_mutation_unit_strict'
 const SEED = { title: 'start', done: false, likes: 0, stock: 2 }
@@ -156,10 +157,7 @@ const provisionFixture = async (session: TConn, fixture: IFixture): Promise<void
     grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
     create policy mu_all on public.${FIXTURE_TABLE} for all to authenticated
       using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-    create trigger kizunasync_track_change after insert or update on public.${FIXTURE_TABLE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${FIXTURE_TABLE}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(FIXTURE_TABLE)}
   `)
   await session`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, conflict_mode, conflict_journal, min_schema_version, register_clients)
@@ -178,6 +176,7 @@ const dropFixture = async (session: TConn, actorId: string | null): Promise<void
   await session`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._row_hlc where table_name = ${FIXTURE_TABLE}`
+  await session`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._verdicts where mutation_id = any(${`{${[...pushedMutationIds].join(',')}}`}::uuid[])`
   pushedMutationIds.clear()

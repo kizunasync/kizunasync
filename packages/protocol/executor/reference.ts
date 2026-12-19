@@ -124,6 +124,7 @@ type TSnapshot = {
   columnHlc: Map<string, Record<string, string>>
   journal: TJournalEntry[]
   verdicts: Map<string, TRecordedVerdict>
+  grants: Set<string>
   nextSeq: bigint
   maxCommittedSeq: bigint
 }
@@ -369,7 +370,7 @@ export class ReferenceServer implements IProtocolServer {
 
   private journal: TJournalEntry[] = []
 
-  /** The (table, bucket value) pairs the subject's pulls delivered a live row from, like `_bucket_grants` (D-tombstone-delivery). */
+  /** The (table, bucket value) pairs the subject holds, because a pull delivered a live row of the pair or the server accepted the subject's insert of a readable one, like `_bucket_grants` (D-tombstone-delivery). */
   private grants = new Set<string>()
 
   /** The rows the push in progress deleted, like a delete queued in the pushing transaction: a later mutation of one answers DELETE_WINS without a grant. */
@@ -673,6 +674,12 @@ export class ReferenceServer implements IProtocolServer {
     // A mutation is one unit (P:verdict-completeness-transforms-and-conflict-rejection): a rejected verdict leaves no effect, so every write it made reverts before the verdict is recorded.
     if (verdict.verdict === EVerdictKind.rejected) {
       this.restore(before)
+    } else if (mutation.op === 'insert') {
+      const row = this.renderSubjectRow(mutation.table, mutation.pk)
+
+      if (row !== null) {
+        this.grants.add(grantKey(mutation.table, this.bucketOf(mutation.table, row) ?? ''))
+      }
     }
     // Record EVERY verdict (applied and rejected) for replay.
     this.verdicts.set(mutation.mutation_id, { verdict, table: mutation.table, pk: mutation.pk })
@@ -765,7 +772,7 @@ export class ReferenceServer implements IProtocolServer {
   }
 
   /**
-   * 2. Delete-wins, checked after the table config and before RLS: the deleted row has no owner left to evaluate (tombstones/002; D-rejection-reasons note: revert = local delete). A subject that never received the row gets RLS_DENIED instead (D-tombstone-delivery).
+   * 2. Delete-wins, checked after the table config and before RLS: the deleted row has no owner left to evaluate (tombstones/002; D-rejection-reasons note: revert = local delete). A subject that holds no grant for the row's bucket value gets RLS_DENIED instead (D-tombstone-delivery).
    * The key-column rules follow, as the pack decides them before any apply (D-row-key).
    */
   private rejectBeforeRls(mutation: TMutation): TVerdict | null {
@@ -1148,6 +1155,7 @@ export class ReferenceServer implements IProtocolServer {
       columnHlc,
       journal: this.journal.map((entry) => ({ ...entry })),
       verdicts: new Map(this.verdicts),
+      grants: new Set(this.grants),
       nextSeq: this.nextSeq,
       maxCommittedSeq: this.maxCommittedSeq,
     }
@@ -1160,6 +1168,7 @@ export class ReferenceServer implements IProtocolServer {
     this.columnHlc = s.columnHlc
     this.journal = s.journal
     this.verdicts = s.verdicts
+    this.grants = s.grants
     this.nextSeq = s.nextSeq
     this.maxCommittedSeq = s.maxCommittedSeq
   }

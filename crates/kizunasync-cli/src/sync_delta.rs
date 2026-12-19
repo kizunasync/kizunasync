@@ -6,8 +6,8 @@
 //! included. An update that moves a table to another bucket column is
 //! followed by [`crate::config_sql::relabel_changelog_sql`], and one that
 //! records a new key by [`crate::config_sql::rekey_changelog_sql`]. A removed table
-//! is unwound in the mirror image: both change-capture triggers, its
-//! `kizunasync._config` row, and the three `kizunasync._provisions` rows that
+//! is unwound in the mirror image: the three change-capture triggers, its
+//! `kizunasync._config` row, and the four `kizunasync._provisions` rows that
 //! recorded them, so `kizunasync deprovision` is never left holding an entry
 //! for a table this run unwound.
 //!
@@ -22,9 +22,10 @@ use crate::config_sql::{
     CronGate, DeclaredTableConfig, ResolvedTableConfig, change_trigger_name, delete_trigger_name,
     pg_cron_gate_sql, qualified_table, rekey_changelog_sql, relabel_changelog_sql,
     settings_sql_for, sql_string, table_provision_sql_resolved, table_update_sql_for,
+    truncate_trigger_name,
 };
 use crate::constants::{
-    INTERNAL_CONFIG, INTERNAL_PROVISIONS, SCHEMA, TRACKER_CHANGE, TRACKER_DELETE,
+    INTERNAL_CONFIG, INTERNAL_PROVISIONS, SCHEMA, TRACKER_CHANGE, TRACKER_DELETE, TRACKER_TRUNCATE,
 };
 use crate::db::strip_control_chars;
 
@@ -158,6 +159,7 @@ fn table_removal_sql(table: &str) -> String {
         ),
         format!("drop trigger if exists {SCHEMA}_{TRACKER_CHANGE} on {qualified};"),
         format!("drop trigger if exists {SCHEMA}_{TRACKER_DELETE} on {qualified};"),
+        format!("drop trigger if exists {SCHEMA}_{TRACKER_TRUNCATE} on {qualified};"),
         String::new(),
         format!(
             "delete from {SCHEMA}.{INTERNAL_CONFIG} where table_name = {};",
@@ -171,7 +173,14 @@ fn table_removal_sql(table: &str) -> String {
             "  ('trigger', {}),",
             sql_string(&change_trigger_name(table))
         ),
-        format!("  ('trigger', {})", sql_string(&delete_trigger_name(table))),
+        format!(
+            "  ('trigger', {}),",
+            sql_string(&delete_trigger_name(table))
+        ),
+        format!(
+            "  ('trigger', {})",
+            sql_string(&truncate_trigger_name(table))
+        ),
         ");".to_owned(),
     ]
     .join("\n")
@@ -240,7 +249,7 @@ mod tests {
     // MARK: - removed tables
 
     #[test]
-    fn a_removal_drops_both_triggers_then_the_config_row_then_the_ledger_rows() {
+    fn a_removal_drops_the_three_triggers_then_the_config_row_then_the_ledger_rows() {
         let sql = delta(&DeltaInput {
             removed: vec!["todos".to_owned()],
             ..DeltaInput::default()
@@ -251,18 +260,22 @@ mod tests {
         let delete = sql
             .find("drop trigger if exists kizunasync_track_delete on public.\"todos\";")
             .unwrap();
+        let truncate = sql
+            .find("drop trigger if exists kizunasync_track_truncate on public.\"todos\";")
+            .unwrap();
         let config = sql
             .find("delete from kizunasync._config where table_name = 'todos';")
             .unwrap();
         let ledger = sql.find("delete from kizunasync._provisions").unwrap();
 
         assert!(delete > change);
-        assert!(config > delete);
+        assert!(truncate > delete);
+        assert!(config > truncate);
         assert!(ledger > config);
     }
 
     #[test]
-    fn the_ledger_delete_names_exactly_the_three_rows_the_insert_wrote() {
+    fn the_ledger_delete_names_exactly_the_four_rows_the_insert_wrote() {
         let sql = delta(&DeltaInput {
             removed: vec!["todos".to_owned()],
             ..DeltaInput::default()
@@ -275,7 +288,8 @@ mod tests {
                     "where (object_kind, object_name) in (",
                     "  ('config',  'public.todos'),",
                     "  ('trigger', 'public.todos.kizunasync_track_change'),",
-                    "  ('trigger', 'public.todos.kizunasync_track_delete')",
+                    "  ('trigger', 'public.todos.kizunasync_track_delete'),",
+                    "  ('trigger', 'public.todos.kizunasync_track_truncate')",
                     ");",
                 ]
                 .join("\n")

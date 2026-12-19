@@ -16,6 +16,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const TABLE = '_rekey_rows'
 const OTHER_TABLE = '_rekey_other'
@@ -54,10 +55,7 @@ async function provision(): Promise<void> {
     alter table public.${TABLE} enable row level security;
     grant select, insert, update, delete on public.${TABLE} to authenticated;
     create policy r_all on public.${TABLE} for all to authenticated using (true) with check (true);
-    create trigger kizunasync_track_change after insert or update on public.${TABLE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${TABLE}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(TABLE)}
   `)
   await db!`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients, key_columns)

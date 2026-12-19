@@ -104,7 +104,7 @@ A test compatibility kit is a packaged suite a third-party implementation runs t
 
 ## Tombstone
 
-A [tombstone](https://grokipedia.com/page/Tombstone_%28data_store%29) is the retained record of a hard delete, carrying table, primary key, [bucket](#bucket) value, sequence, and deletion time. It propagates the deletion to a device that already pulled a live copy of the bucket the row left, and to no other. A later edit of the same row comes back rejected with [`DELETE_WINS`](../reference/protocol.md#rejection-reasons) for a caller who received it, and `RLS_DENIED` for one who did not. A cursor expires when the reaper removes the tombstones that cursor still needs. A client away longer than the retention window therefore rehydrates, instead of resuming from a delete history the server already reaped. [Deletes](../sync/conflict-resolution.md#deletes) covers the retention window.
+A [tombstone](https://grokipedia.com/page/Tombstone_%28data_store%29) is the retained record of a hard delete, carrying table, primary key, [bucket](#bucket) value, sequence, and deletion time. It propagates the deletion to a caller who pulled a live row of the bucket value the row left, or whose insert of one the server accepted while the caller could read it, and to no other. A later edit of the same row comes back rejected with [`DELETE_WINS`](../reference/protocol.md#rejection-reasons) for such a caller, and `RLS_DENIED` for any other. A cursor expires when the reaper removes the tombstones that cursor still needs. A client away longer than the retention window therefore rehydrates, instead of resuming from a delete history the server already reaped. [Deletes](../sync/conflict-resolution.md#deletes) covers the retention window.
 
 ## Verdict
 

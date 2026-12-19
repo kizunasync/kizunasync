@@ -23,7 +23,7 @@ A non-insert against a row that does not exist, or that the caller cannot see, r
 
 `CONSTRAINT` is an error raised while the mutation's row is applied: class 23, an integrity constraint the write breaks; class 22, a data exception such as a value its column type refuses, including a precondition value; `P0001`, which an app trigger raises when it calls `raise exception` without a SQLSTATE of its own; or `428C9`, which a value for a column generated always raises, such as an insert that names an identity key. Only that mutation is rejected. Its writes roll back, and the rest of a non-atomic batch still applies.
 
-`DELETE_WINS` means the row's latest change is a removal that the caller may know about: a delete the same push made, or a committed tombstone of a bucket value the caller received a live row of. A deleted row the caller never received reports `RLS_DENIED` with `server_row: null` for every op (`D-tombstone-delivery`).
+`DELETE_WINS` means the row's latest change is a removal that the caller may know about: a delete the same push made, or a committed tombstone of a bucket value the caller pulled a live row of, or had the server accept an insert of a readable row into. A deleted row of any other bucket value reports `RLS_DENIED` with `server_row: null` for every op (`D-tombstone-delivery`).
 
 `COLUMN_DENIED` means the row itself is writable under RLS, but the mutation names a column the caller's role may not `UPDATE` under Postgres's own column-level privileges. `server_row` carries the row narrowed to the columns the caller may read, the same rendering `RLS_DENIED` uses.
 

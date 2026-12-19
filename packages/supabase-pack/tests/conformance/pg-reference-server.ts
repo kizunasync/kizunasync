@@ -59,6 +59,7 @@ import { SQL } from 'bun'
  */
 import type { IProtocolServer, TServerChange, TServerRowChange, TServerSeed } from '../../../protocol/executor/server-contract'
 import type { TPullRequest, TPullResponse, TPushRequest, TPushResponse } from '../../../protocol/spec/wire-types'
+import { captureTriggersSql } from '../support/triggers'
 
 // MARK: - Typed unsupported-by-construction signal
 
@@ -926,12 +927,7 @@ export async function ensureCorpusFixture(db: SQL): Promise<void> {
       drop policy if exists corpus_owner_only on public.${live};
       create policy corpus_owner_only on public.${live} for all to authenticated
         using (${LIVE_BUCKET} = (select auth.uid())) with check (${LIVE_BUCKET} = (select auth.uid()));
-      drop trigger if exists kizunasync_track_change on public.${live};
-      drop trigger if exists kizunasync_track_delete on public.${live};
-      create trigger kizunasync_track_change after insert or update on public.${live}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${live}
-        for each row execute function kizunasync.track_delete();
+      ${captureTriggersSql(live)}
     `)
     await db.unsafe(
       `insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, conflict_mode, min_schema_version, register_clients)

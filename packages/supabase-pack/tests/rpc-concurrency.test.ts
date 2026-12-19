@@ -19,6 +19,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const ARRIVAL_TABLE = '_concurrency_arrival'
 const HLC_TABLE = '_concurrency_hlc'
@@ -98,10 +99,7 @@ const provisionTable = (table: TFixtureTable, conflictMode: 'arrival' | 'hlc'): 
   grant select, insert, update, delete on public.${table} to authenticated;
   create policy concurrency_owner on public.${table} for all to authenticated
     using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-  create trigger kizunasync_track_change after insert or update on public.${table}
-    for each row execute function kizunasync.track_change();
-  create trigger kizunasync_track_delete after delete on public.${table}
-    for each row execute function kizunasync.track_delete();
+  ${captureTriggersSql(table)}
   insert into kizunasync._config (table_name, sync_mode, bucket_column, conflict_mode, conflict_journal, min_schema_version, register_clients)
   values ('${table}', 'read-write', 'user_id', '${conflictMode}', false, 1, false);
 `

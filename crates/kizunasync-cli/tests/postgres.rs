@@ -640,7 +640,7 @@ fn the_db_first_commands_provision_a_table_against_a_live_database() {
     let lint = kizunasync(root, &["lint", "--db-url", &url], &env);
 
     // The inverse of the delta, rendered by the same owner `kizunasync sync --remove`
-    // uses: both triggers, the config row, the three ledger rows.
+    // uses: the three triggers, the config row, the four ledger rows.
     let undo = render_sync_delta_sql(&DeltaInput {
         removed: vec![SCENARIO_TABLE.to_owned()],
         ..DeltaInput::default()
@@ -806,7 +806,7 @@ fn jobs_list_reports_the_three_jobs_against_the_settings_schedules() {
 ///
 /// The `ledger` check reports what the database holds, so it fails while the
 /// pack suite is running on the same database: `rpc-authz-rls.test.ts`
-/// provisions `public._authz_*` into `kizunasync._config` with both triggers
+/// provisions `public._authz_*` into `kizunasync._config` with its triggers
 /// and no `_provisions` row, which is exactly the state that check is for. The
 /// report is true when it says that; the two suites are sequential lanes.
 #[test]

@@ -274,7 +274,7 @@ The journal keeps the replaced values the caller's policies let that caller see.
 
 ### Soft delete
 
-A hard delete on a bucketed table leaves a [tombstone](../resources/glossary.md#tombstone) that reaches only a caller who already pulled a live row of the bucket it left, and that receipt is never revoked for age alone: a caller later removed from the bucket keeps receiving that bucket's deletions, and every member who shares the bucket receives the deleted primary key even for a row their own policies never let them read. Prefer `softDelete` over a hard delete on a table whose Row Level Security is finer than its bucket column, so a removal travels as an ordinary row update decided by your own policies instead.
+A hard delete on a bucketed table leaves a [tombstone](../resources/glossary.md#tombstone) that reaches only a caller who pulled a live row of the bucket it left, or whose insert of a row of that bucket the server accepted while the caller could read it, and that grant is never revoked for age alone: a caller later removed from the bucket keeps receiving that bucket's deletions, and every member who shares the bucket receives the deleted primary key even for a row their own policies never let them read. Prefer `softDelete` over a hard delete on a table whose Row Level Security is finer than its bucket column, so a removal travels as an ordinary row update decided by your own policies instead.
 
 Set `softDelete` to the column name that marks a row as deleted at the application level:
 
