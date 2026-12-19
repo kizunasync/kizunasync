@@ -218,15 +218,14 @@ const KOTLIN_SCRIPTS: [&str; 4] = [
     "settings.gradle",
 ];
 
-/// Where a Kotlin dependency on Kizuna is looked for, in order.
-const KOTLIN_DEPENDENCY_FILES: [&str; 7] = [
+/// The Gradle scripts a Kotlin dependency on Kizuna is looked for in, in order.
+const KOTLIN_DEPENDENCY_SCRIPTS: [&str; 6] = [
     "settings.gradle.kts",
     "settings.gradle",
     "build.gradle.kts",
     "build.gradle",
     "app/build.gradle.kts",
     "app/build.gradle",
-    KOTLIN_VERSION_CATALOG,
 ];
 
 const KOTLIN_VERSION_CATALOG: &str = "gradle/libs.versions.toml";
@@ -642,10 +641,10 @@ fn is_kizuna_pin(pin: &ResolvedPin) -> bool {
 /// The patterns the Kotlin scan uses. They are fixed literals the tests
 /// exercise, so a compile failure degrades to "not found" rather than a panic.
 struct KotlinPatterns {
+    comment: Regex,
     versioned: Regex,
     present: Regex,
     local_project: Regex,
-    version_ref: Regex,
 }
 
 fn kotlin_patterns() -> Option<&'static KotlinPatterns> {
@@ -654,15 +653,13 @@ fn kotlin_patterns() -> Option<&'static KotlinPatterns> {
     PATTERNS
         .get_or_init(|| {
             Some(KotlinPatterns {
-                versioned: Regex::new(r"(com\.kizunasync:kizunasync):([0-9A-Za-z][0-9A-Za-z.+_-]*)")
+                // The `//` of a URL follows a colon, never a space or the start of a line.
+                comment: Regex::new(r"(?m)(?:^|\s)//.*$|(?s:/\*.*?\*/)").ok()?,
+                versioned: Regex::new(r"com\.kizunasync:kizunasync:([0-9A-Za-z][0-9A-Za-z.+_-]*)")
                     .ok()?,
-                present: Regex::new(r#"(com\.kizunasync:kizunasync)(?:[:"'\s)]|$)"#).ok()?,
+                present: Regex::new(r#"com\.kizunasync:kizunasync(?:[:"'\s)]|$)"#).ok()?,
                 local_project: Regex::new(
                     r#"project\(\s*":kizunasync"\s*\)|include\(\s*":kizunasync"\s*\)|include\s+':kizunasync'"#,
-                )
-                .ok()?,
-                version_ref: Regex::new(
-                    r#"module\s*=\s*"(com\.kizunasync:kizunasync)".*version\.ref\s*=\s*"([^"]+)""#,
                 )
                 .ok()?,
             })
@@ -670,77 +667,77 @@ fn kotlin_patterns() -> Option<&'static KotlinPatterns> {
         .as_ref()
 }
 
-/// `com.kizunasync:kizunasync` from the Gradle scripts or the version catalog: a
-/// literal coordinate's version first, then a catalog `version.ref`, else
-/// present without a version, which a local `:kizunasync` Gradle project also is.
-fn kotlin_kizuna_package(dir: &Path) -> Option<KizunaPackage> {
-    let patterns = kotlin_patterns()?;
-    let sources: Vec<(&str, String)> = KOTLIN_DEPENDENCY_FILES
-        .into_iter()
-        .filter_map(|file| {
-            std::fs::read_to_string(dir.join(file))
-                .ok()
-                .map(|body| (file, body))
-        })
-        .collect();
-
-    for (_, body) in &sources {
-        if let Some(found) = patterns.versioned.captures(body) {
-            return Some(KizunaPackage {
-                name: found.get(1)?.as_str().to_owned(),
-                version: Some(found.get(2)?.as_str().to_owned()),
-            });
-        }
-    }
-
-    for (file, body) in &sources {
-        if *file == KOTLIN_VERSION_CATALOG
-            && let Some(found) = patterns.version_ref.captures(body)
-        {
-            return Some(KizunaPackage {
-                name: found.get(1)?.as_str().to_owned(),
-                version: catalog_version(body, found.get(2)?.as_str()),
-            });
-        }
-    }
-
-    let coordinate = sources
-        .iter()
-        .find_map(|(_, body)| Some(patterns.present.captures(body)?.get(1)?.as_str()));
-    let name = coordinate.or_else(|| {
-        sources
-            .iter()
-            .any(|(_, body)| patterns.local_project.is_match(body))
-            .then_some(KOTLIN_PACKAGE)
-    })?;
-    Some(KizunaPackage {
-        name: name.to_owned(),
-        version: None,
-    })
+/// A Gradle version catalog.
+#[derive(Deserialize)]
+struct VersionCatalog {
+    #[serde(default)]
+    versions: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    libraries: BTreeMap<String, toml::Value>,
 }
 
-/// The `[versions]` value a catalog library entry for Kizuna references.
-fn catalog_version(catalog: &str, key: &str) -> Option<String> {
-    let mut in_versions = false;
-    for line in catalog.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_versions = line == "[versions]";
-            continue;
-        }
+/// `com.kizunasync:kizunasync` from the Gradle scripts or the version catalog: a
+/// literal coordinate's version first, then a catalog entry, else present
+/// without a version, which a local `:kizunasync` Gradle project also is.
+fn kotlin_kizuna_package(dir: &Path) -> Option<KizunaPackage> {
+    let patterns = kotlin_patterns()?;
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let package = |version| KizunaPackage {
+        name: KOTLIN_PACKAGE.to_owned(),
+        version,
+    };
+    let scripts: Vec<String> = KOTLIN_DEPENDENCY_SCRIPTS
+        .into_iter()
+        .filter_map(read)
+        .map(|body| patterns.comment.replace_all(&body, "").into_owned())
+        .collect();
 
-        if !in_versions {
-            continue;
-        }
+    scripts
+        .iter()
+        .find_map(|body| patterns.versioned.captures(body)?.get(1))
+        .map(|version| package(Some(version.as_str().to_owned())))
+        .or_else(|| {
+            read(KOTLIN_VERSION_CATALOG)
+                .and_then(|body| toml::from_str(&body).ok())
+                .and_then(|catalog| catalog_package(&catalog))
+        })
+        .or_else(|| {
+            scripts
+                .iter()
+                .any(|body| {
+                    patterns.present.is_match(body) || patterns.local_project.is_match(body)
+                })
+                .then(|| package(None))
+        })
+}
 
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
+/// Kizuna's library in `catalog`. A library is `"group:name:version"`, or a
+/// table naming its `module`, or its `group` and `name`, beside a `version` that
+/// is a text or a `ref` into `[versions]`. A version range counts as none.
+fn catalog_package(catalog: &VersionCatalog) -> Option<KizunaPackage> {
+    catalog.libraries.values().find_map(|library| {
+        let text = |key: &str| library.get(key).and_then(toml::Value::as_str);
+        let (module, version) = if let Some(coordinate) = library.as_str() {
+            let (module, version) = coordinate.rsplit_once(':')?;
+            (module.to_owned(), Some(version))
+        } else {
+            let module = match text("module") {
+                Some(module) => module.to_owned(),
+                None => format!("{}:{}", text("group")?, text("name")?),
+            };
+            let version = library.get("version");
+            let referenced = version
+                .and_then(|version| version.get("ref"))
+                .and_then(toml::Value::as_str)
+                .and_then(|key| catalog.versions.get(key));
+            (module, referenced.or(version).and_then(toml::Value::as_str))
         };
-        if name.trim().trim_matches('"') == key {
-            return Some(value.trim().trim_matches('"').to_owned());
-        }
-    }
 
-    None
+        (module == KOTLIN_PACKAGE).then(|| KizunaPackage {
+            name: module,
+            version: version.map(ToOwned::to_owned),
+        })
+    })
 }
 
 /// `packageManager` in the cwd manifest first, then the nearest lockfile up
@@ -1565,19 +1562,34 @@ mod tests {
         client: Option<(String, String)>,
     }
 
-    /// One dependency line in the notation `file` uses.
+    const PUBLISHED_COORDINATE: &str = "com.kizunasync:kizunasync";
+
+    /// How a dependency is written: the spaces around its tokens, and two
+    /// switches that pick a notation of the file.
+    type Notation = (usize, bool, bool);
+
+    /// One dependency in the notation `file` uses.
     fn gradle_line(
         file: &str,
         alias: &str,
         coordinate: &str,
         version: &str,
-        gaps: (usize, bool),
+        (gap, first, second): Notation,
     ) -> String {
-        let gap = " ".repeat(gaps.0);
+        let gap = " ".repeat(gap);
         if file == KOTLIN_VERSION_CATALOG {
-            return format!(
-                "{alias}{gap}={gap}{{{gap}module{gap}={gap}\"{coordinate}\"{gap},{gap}version.ref{gap}={gap}\"{alias}\"{gap}}}"
-            );
+            let (group, name) = coordinate.split_once(':').unwrap();
+            let library = if first {
+                format!("group{gap}={gap}\"{group}\"{gap},{gap}name{gap}={gap}\"{name}\"")
+            } else {
+                format!("module{gap}={gap}\"{coordinate}\"")
+            };
+            let version = if second {
+                format!("version{gap}={gap}\"{version}\"")
+            } else {
+                format!("version.ref{gap}={gap}\"{alias}\"")
+            };
+            return format!("{alias}{gap}={gap}{{{gap}{library}{gap},{gap}{version}{gap}}}");
         }
         if Path::new(file)
             .extension()
@@ -1585,9 +1597,20 @@ mod tests {
         {
             return format!("implementation{gap}({gap}\"{coordinate}:{version}\"{gap})");
         }
-        let quote = if gaps.1 { '"' } else { '\'' };
+        let quote = if first { '"' } else { '\'' };
 
         format!("implementation {gap}{quote}{coordinate}:{version}{quote}")
+    }
+
+    /// `line` as a comment of `file`.
+    fn commented(file: &str, line: &str, block: bool) -> String {
+        if file == KOTLIN_VERSION_CATALOG {
+            format!("# {line}")
+        } else if block {
+            format!("/* before\n{line}\n*/")
+        } else {
+            format!("maven {{ url = uri(\"https://example.com/maven\") }} // {line}")
+        }
     }
 
     fn gradle_project() -> impl Strategy<Value = GradleProject> {
@@ -1599,19 +1622,21 @@ mod tests {
             "com.kizunasync:kizunasyncx",
             "com.kizunasyncx:kizunasync",
         ];
-        let clients = ["com.kizunasync:kizunasync"];
         let versions = ["0.2.7", "0.2.7-turso.2", "1.0.0-alpha.3"];
+        let mut files = KOTLIN_DEPENDENCY_SCRIPTS.to_vec();
+        files.extend([KOTLIN_VERSION_CATALOG; 3]);
         (
-            prop::sample::select(KOTLIN_DEPENDENCY_FILES.to_vec()),
+            prop::sample::select(files),
             prop::collection::vec(prop::sample::select(unrelated.to_vec()), 0..=4),
             prop::option::of((
-                prop::sample::select(clients.to_vec()),
+                Just(PUBLISHED_COORDINATE),
                 prop::sample::select(versions.to_vec()),
                 any::<prop::sample::Index>(),
             )),
-            (0..=3_usize, any::<bool>()),
+            (0..=3_usize, any::<bool>(), any::<bool>()),
+            prop::option::of(any::<bool>()),
         )
-            .prop_map(|(file, unrelated, client, gaps)| {
+            .prop_map(|(file, unrelated, client, notation, comment)| {
                 let mut entries: Vec<(&str, &str)> =
                     unrelated.into_iter().map(|name| (name, "9.9.9")).collect();
                 if let Some((coordinate, version, at)) = client {
@@ -1619,10 +1644,14 @@ mod tests {
                 }
                 let mut lines = Vec::new();
                 let mut versions = Vec::new();
+                if let Some(block) = comment {
+                    let line = gradle_line(file, "off", PUBLISHED_COORDINATE, "0.0.1", notation);
+                    lines.push(commented(file, &line, block));
+                }
                 for (at, (coordinate, version)) in entries.into_iter().enumerate() {
                     let alias = format!("dep{at}");
                     versions.push(format!("{alias} = \"{version}\""));
-                    lines.push(gradle_line(file, &alias, coordinate, version, gaps));
+                    lines.push(gradle_line(file, &alias, coordinate, version, notation));
                 }
                 let body = if file == KOTLIN_VERSION_CATALOG {
                     format!(
@@ -1681,6 +1710,10 @@ mod tests {
                 KOTLIN_VERSION_CATALOG,
                 "[versions]\nks=\"0.2.7\"\n[libraries]\nks={module=\"com.kizunasync:kizunasync\",version.ref=\"ks\"}\n",
             ),
+            (
+                KOTLIN_VERSION_CATALOG,
+                "[libraries]\nks = \"com.kizunasync:kizunasync:0.2.7\"\n",
+            ),
         ] {
             let pinned = GradleProject {
                 file,
@@ -1699,25 +1732,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "catalog entries written with group and name, and commented-out lines"]
-    fn kotlin_detection_reads_group_and_name_entries_and_skips_comments() {
-        for (file, body, installed) in [
-            (
-                "gradle/libs.versions.toml",
-                "[versions]\nks = \"0.2.7\"\n[libraries]\nks = { group = \"com.kizunasync\", name = \"kizunasync\", version.ref = \"ks\" }\n",
-                vec![("com.kizunasync:kizunasync", Some("0.2.7"))],
-            ),
-            (
-                "app/build.gradle.kts",
-                "// implementation(\"com.kizunasync:kizunasync:0.2.7\")\n",
-                Vec::new(),
-            ),
-        ] {
-            let dir = project();
-            write(dir.path(), "settings.gradle.kts", "");
-            write(dir.path(), file, body);
+    fn a_catalog_entry_with_a_version_range_is_installed_at_no_version() {
+        let dir = project();
+        write(dir.path(), "settings.gradle.kts", "");
+        write(
+            dir.path(),
+            KOTLIN_VERSION_CATALOG,
+            "[libraries]\nks = { group = \"com.kizunasync\", name = \"kizunasync\", version = { strictly = \"[1.0, 2.0[\" } }\n",
+        );
 
-            assert_eq!(installed_names(&detect(dir.path())), installed, "{body}");
-        }
+        assert_eq!(
+            installed_names(&detect(dir.path())),
+            vec![("com.kizunasync:kizunasync", None)]
+        );
     }
 }
