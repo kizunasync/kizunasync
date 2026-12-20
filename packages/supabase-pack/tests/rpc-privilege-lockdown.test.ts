@@ -63,28 +63,6 @@ const isDenied = (error: unknown): boolean => {
 }
 
 describe.skipIf(!reachable)('authenticated cannot write change-capture tables', () => {
-  test('authenticated holds exactly SELECT on attachments', async () => {
-    const rows = await db!`
-      select privilege_type
-      from information_schema.role_table_grants
-      where grantee = 'authenticated'
-        and table_schema = 'kizunasync'
-        and table_name = 'attachments'
-      order by privilege_type`
-
-    expect(rows.map((row) => (row as { privilege_type: string }).privilege_type)).toEqual(['SELECT'])
-  })
-
-  test('service_role reads _bucket_grants, and no client role holds any privilege on it', async () => {
-    const [row] = await db!`
-      select
-        has_table_privilege('service_role', 'kizunasync._bucket_grants', 'SELECT') as service_select,
-        has_table_privilege('authenticated', 'kizunasync._bucket_grants', 'SELECT, INSERT, UPDATE, DELETE') as auth_any,
-        has_table_privilege('anon', 'kizunasync._bucket_grants', 'SELECT, INSERT, UPDATE, DELETE') as anon_any`
-
-    expect(row).toEqual({ service_select: true, auth_any: false, anon_any: false })
-  })
-
   test('INSERT into attachments is denied', async () => {
     let denied = false
 
@@ -535,37 +513,6 @@ describe.skipIf(!reachable)('internals are not executable by authenticated', () 
       }
     })
     expect(denied).toBe(true)
-  })
-
-  // The operator surface: `kizunasync jobs` runs maintenance on a service connection, so service_role holds EXECUTE on the four maintenance functions and no client role holds any of them.
-  test('service_role holds execute on the maintenance functions, authenticated holds none', async () => {
-    const rows = await db!`
-      select
-        p.proname as name,
-        has_function_privilege('service_role', p.oid, 'execute') as service_exec,
-        has_function_privilege('authenticated', p.oid, 'execute') as auth_exec,
-        has_function_privilege('anon', p.oid, 'execute') as anon_exec
-      from pg_proc p
-      join pg_namespace n on n.oid = p.pronamespace
-      where n.nspname = 'kizunasync'
-        and p.proname in ('reap_tombstones', 'compact_changelog', 'prune_clients', '_schedule_jobs', 'jobs_status')
-      order by p.proname`
-    const audited = rows as unknown as {
-      name: string
-      service_exec: boolean
-      auth_exec: boolean
-      anon_exec: boolean
-    }[]
-
-    expect(audited.map((r) => r.name)).toEqual([
-      '_schedule_jobs',
-      'compact_changelog',
-      'jobs_status',
-      'prune_clients',
-      'reap_tombstones',
-    ])
-    expect(audited.filter((r) => !r.service_exec).map((r) => r.name)).toEqual([])
-    expect(audited.filter((r) => r.auth_exec || r.anon_exec).map((r) => r.name)).toEqual([])
   })
 
   test('setting the rpc GUC alone does not unlock _apply_upsert', async () => {

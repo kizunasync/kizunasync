@@ -55,6 +55,18 @@ export async function inRolledBackTxn<T>(conn: SQL, body: (tx: TransactionSQL) =
   return captured
 }
 
+/** Runs `body` inside a savepoint of the open transaction on `conn`, and rolls back whatever it wrote. */
+export async function inSavepoint<T>(conn: SQL | TConn, body: () => Promise<T>): Promise<T> {
+  await conn`savepoint kz_case`
+
+  try {
+    return await body()
+  } finally {
+    await conn`rollback to savepoint kz_case`
+    await conn`release savepoint kz_case`
+  }
+}
+
 /** Sets the request JWT to `sub` and drops to the authenticated role. */
 export async function actAs(tx: SQL | TConn, sub: string): Promise<void> {
   await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub, role: 'authenticated' })}, true)`

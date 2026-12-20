@@ -19,7 +19,8 @@
  *       account's creation, sign-in, token refresh, and sync, so an open tab
  *       keeps its visitor. A write as a visitor still trips the write-cap
  *       trigger with its EXECUTE revoked (Helper reach), since Postgres checks
- *       EXECUTE at trigger creation, not trigger time.
+ *       EXECUTE at trigger creation, not trigger time. The example fixture's
+ *       reaper is held to its 24-hour limit by the same cases.
  *   Helper reach: EXECUTE on both cap trigger functions and on the reaper is
  *       revoked from anon and authenticated. The anonymity probe stays
  *       executable by `authenticated` alone: the shared-board UPDATE and DELETE
@@ -35,10 +36,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { exampleSection } from './support/example-sql'
 import { connectOrSkip } from './support/pg'
-import { becomeUser, closeAfterAll, inRolledBackTxn } from './support/transaction'
+import { becomeUser, closeAfterAll, inRolledBackTxn, inSavepoint } from './support/transaction'
 
 const MARY_ID = '11111111-1111-4111-8111-111111111111'
 
@@ -72,15 +75,6 @@ interface IPublicDemoTxn {
 
   /** A fresh REGISTERED (non-mary) auth.users row. */
   mintRegistered: () => Promise<string>
-
-  /** Set the visitor's last_sign_in_at to `ago` (an interval literal, e.g. '10 minutes') before now. */
-  stampSignIn: (visitorId: string, ago: string) => Promise<void>
-
-  /** Give the visitor a refresh token rotated `ago` before now, as a token refresh would. */
-  stampRefresh: (visitorId: string, ago: string) => Promise<void>
-
-  /** Give the visitor a kizunasync._clients row last seen `ago` before now, as a sync would. */
-  stampClientSeen: (visitorId: string, ago: string) => Promise<void>
 
   /** mary's seeded row, inserted only if 0002's seed did not land locally. */
   ensureMary: () => Promise<void>
@@ -133,19 +127,6 @@ async function inTxn<T>(conn: SQL, fn: (ctx: IPublicDemoTxn) => Promise<T>): Pro
       tx,
       mintVisitor: (age) => mint(true, age),
       mintRegistered: () => mint(false),
-      stampSignIn: async (visitorId, ago) => {
-        await tx`update auth.users set last_sign_in_at = now() - ${ago}::interval where id = ${visitorId}::uuid`
-      },
-      stampRefresh: async (visitorId, ago) => {
-        await tx`
-          insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
-          values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
-      },
-      stampClientSeen: async (visitorId, ago) => {
-        await tx`
-          insert into kizunasync._clients (client_id, user_id, last_seen)
-          values (gen_random_uuid(), ${visitorId}::uuid, now() - ${ago}::interval)`
-      },
       ensureMary: async () => {
         await tx`
           insert into auth.users (id, is_anonymous)
@@ -183,6 +164,91 @@ async function inTxn<T>(conn: SQL, fn: (ctx: IPublicDemoTxn) => Promise<T>): Pro
         }
       },
     })
+  })
+}
+
+// MARK: - Reaper cases
+
+/** Ages in minutes; `null` is an activity the visitor never had. */
+interface IAgedUser {
+  anonymous: boolean
+  hasTodo: boolean
+  created: number
+  signedIn: number | null
+  refreshed: number | null
+  synced: number | null
+}
+
+const HOUR = 60
+
+/** A minute under and a minute over each idle limit, drawn more often than any other age. */
+const ageArb = fc.oneof(
+  { weight: 2, arbitrary: fc.integer({ min: 0, max: 48 * HOUR }) },
+  { weight: 3, arbitrary: fc.constantFrom(HOUR - 1, HOUR + 1, 6 * HOUR - 1, 6 * HOUR + 1, 24 * HOUR - 1, 24 * HOUR + 1) },
+)
+const laterArb = fc.option(ageArb, { nil: null, freq: 2 })
+const userArb: fc.Arbitrary<IAgedUser> = fc.record({
+  anonymous: fc.oneof({ weight: 5, arbitrary: fc.constant(true) }, { weight: 1, arbitrary: fc.constant(false) }),
+  hasTodo: fc.boolean(),
+  created: ageArb,
+  signedIn: laterArb,
+  refreshed: laterArb,
+  synced: laterArb,
+})
+const usersArb = fc.array(userArb, { minLength: 10, maxLength: 30, size: 'max' })
+
+const smallestAge = (user: IAgedUser): number => Math.min(user.created, ...[user.signedIn, user.refreshed, user.synced].filter((age) => age !== null))
+
+/** Writes the users and their activity, runs the installed reaper, and reads who is left and what it returned. */
+async function reap(tx: SQL, users: IAgedUser[]): Promise<{ survivors: number[]; removed: number }> {
+  const rows = users.map((user, index) => ({ ...user, index, id: crypto.randomUUID() }))
+
+  // Whatever the database already holds and the reaper takes goes first, so the second count is of these users alone.
+  await tx`select public.reap_demo_visitors()`
+  await tx`
+    insert into auth.users (id, is_anonymous, created_at, last_sign_in_at)
+    select u.id, u.anonymous, now() - make_interval(mins => u.created), now() - make_interval(mins => u."signedIn")
+    from jsonb_to_recordset(${rows}::jsonb) as u (id uuid, anonymous boolean, created int, "signedIn" int)`
+  await tx`
+    insert into public.todos (id, user_id, title, done)
+    select gen_random_uuid(), u.id, 'seeded', false
+    from jsonb_to_recordset(${rows}::jsonb) as u (id uuid, "hasTodo" boolean)
+    where u."hasTodo"`
+  await tx`
+    insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
+    select u.id, false, now() - make_interval(mins => u.refreshed), now() - make_interval(mins => u.refreshed)
+    from jsonb_to_recordset(${rows}::jsonb) as u (id text, refreshed int)
+    where u.refreshed is not null`
+  await tx`
+    insert into kizunasync._clients (client_id, user_id, last_seen)
+    select gen_random_uuid(), u.id, now() - make_interval(mins => u.synced)
+    from jsonb_to_recordset(${rows}::jsonb) as u (id uuid, synced int)
+    where u.synced is not null`
+  const [reaped] = await tx`select public.reap_demo_visitors() as removed`
+  const left = await tx`
+    select u.index
+    from jsonb_to_recordset(${rows}::jsonb) as u (id uuid, index int)
+    where exists (select 1 from auth.users a where a.id = u.id)
+    order by u.index`
+
+  return { survivors: left.map((row: { index: number }) => row.index), removed: reaped.removed as number }
+}
+
+/** Installs one reaper in a rolled-back transaction and holds it to `limitOf` for every generated population. */
+async function checkReaper(conn: SQL, install: string, limitOf: (user: IAgedUser) => number): Promise<void> {
+  await inRolledBackTxn(conn, async (tx) => {
+    await tx.unsafe(install)
+    await fc.assert(
+      fc.asyncProperty(usersArb, async (users) => {
+        const outcome = await inSavepoint(tx, () => reap(tx, users))
+        const expected = users.flatMap((user, index) => (!user.anonymous || smallestAge(user) <= limitOf(user) ? [index] : []))
+
+        expect(outcome).toEqual({ survivors: expected, removed: users.length - expected.length })
+      }),
+      { seed: 9021, numRuns: 20 },
+    )
+
+    return true
   })
 }
 
@@ -383,68 +449,9 @@ describe.skipIf(!reachable)('demo fixture: public-demo hardening', () => {
     expect(state).toEqual({ idleEmpty: 0, idleWithTodo: 1, idleAncient: 0, writeCapFired: 1 })
   })
 
-  test('reap_demo_visitors keeps a visitor whose tab is still open, whatever its age', async () => {
-    const survivors = await inTxn(db!, async (ctx) => {
-      const refreshedEmpty = await ctx.mintVisitor('2 hours')
-
-      await ctx.stampRefresh(refreshedEmpty, '10 minutes')
-      const syncedEmpty = await ctx.mintVisitor('2 hours')
-
-      await ctx.stampClientSeen(syncedEmpty, '10 minutes')
-      const signedInEmpty = await ctx.mintVisitor('2 hours')
-
-      await ctx.stampSignIn(signedInEmpty, '10 minutes')
-      const activeAncient = await ctx.mintVisitor('7 hours')
-
-      await ctx.seedTodo(activeAncient, 'its owner is still here')
-      await ctx.stampRefresh(activeAncient, '10 minutes')
-      const syncedAncient = await ctx.mintVisitor('7 hours')
-
-      await ctx.stampClientSeen(syncedAncient, '10 minutes')
-
-      await ctx.tx`select public.reap_demo_visitors()`
-      const [remaining] = await ctx.tx`
-        select
-          count(*) filter (where id = ${refreshedEmpty}::uuid)::int as refreshed_empty,
-          count(*) filter (where id = ${syncedEmpty}::uuid)::int as synced_empty,
-          count(*) filter (where id = ${signedInEmpty}::uuid)::int as signed_in_empty,
-          count(*) filter (where id = ${activeAncient}::uuid)::int as active_ancient,
-          count(*) filter (where id = ${syncedAncient}::uuid)::int as synced_ancient
-        from auth.users`
-
-      return remaining
-    })
-
-    expect(survivors).toEqual({
-      refreshed_empty: 1,
-      synced_empty: 1,
-      signed_in_empty: 1,
-      active_ancient: 1,
-      synced_ancient: 1,
-    })
-  })
-
-  test('reap_demo_visitors drops a visitor whose last refresh and sync are older than the idle limits', async () => {
-    const remaining = await inTxn(db!, async (ctx) => {
-      const staleEmpty = await ctx.mintVisitor('3 hours')
-
-      await ctx.stampRefresh(staleEmpty, '2 hours')
-      await ctx.stampClientSeen(staleEmpty, '2 hours')
-      const staleWithTodo = await ctx.mintVisitor('9 hours')
-
-      await ctx.seedTodo(staleWithTodo, 'idle for seven hours')
-      await ctx.stampRefresh(staleWithTodo, '7 hours')
-      await ctx.stampClientSeen(staleWithTodo, '7 hours')
-
-      await ctx.tx`select public.reap_demo_visitors()`
-      const [row] = await ctx.tx`
-        select count(*)::int as n from auth.users
-        where id in (${staleEmpty}::uuid, ${staleWithTodo}::uuid)`
-
-      return row.n as number
-    })
-
-    expect(remaining).toBe(0)
+  test('the reaper keeps every visitor with recent activity and every registered user, whatever the other timestamps say', async () => {
+    await checkReaper(db!, FIXTURE_SQL, (user) => (user.hasTodo ? 6 * HOUR : HOUR))
+    await checkReaper(db!, exampleSection("Reaper: a visitor's rows die with the visitor", 'Reaper schedule'), () => 24 * HOUR)
   })
 
   // MARK: - Helper reach
