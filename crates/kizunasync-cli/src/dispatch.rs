@@ -72,10 +72,9 @@ struct Context<'a> {
     env_files: EnvFileValues,
 }
 
-/// The help text, rendered exactly as `--help` prints it. Exposed so the golden
-/// test can assert the surface without spawning the binary.
+/// The help text, rendered exactly as `--help` prints it.
 #[must_use]
-pub fn help_text() -> String {
+fn help_text() -> String {
     Cli::command().render_help().to_string()
 }
 
@@ -250,8 +249,8 @@ fn run_init(args: &InitArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
         local_only: args.local_only,
         schema: args.schema.clone(),
         project_ref: args.project_ref.clone(),
-        db_url: args.db_url.clone(),
-        access_token: args.access_token.clone(),
+        db_url: args.db_url.clone().map(String::from),
+        access_token: args.access_token.clone().map(String::from),
         options: table_options(
             &args.table_defaults,
             register_clients(args.register_clients, args.no_register_clients),
@@ -393,10 +392,10 @@ fn run_sync(args: &SyncArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
             max_pull_scan: args.max_pull_scan,
         },
         schema: args.schema.clone(),
-        db_url: args.db_url.clone(),
+        db_url: args.db_url.clone().map(String::from),
         connection: None,
         project_ref: args.project_ref.clone(),
-        access_token: args.access_token.clone(),
+        access_token: args.access_token.clone().map(String::from),
         allow_no_cron: args.allow_no_cron,
         allow_no_rls: args.allow_no_rls,
         dry_run: args.dry_run,
@@ -515,7 +514,7 @@ fn run_doctor(args: &DoctorArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
         url: args.url.clone(),
         publishable_key: args.publishable_key.clone(),
         project_ref: args.transport.project_ref.clone(),
-        access_token: args.transport.access_token.clone(),
+        access_token: args.transport.access_token.clone().map(String::from),
     };
     let resolved = resolve_transport(&args.transport, context);
     let unreachable = UnreachableApplier {
@@ -936,17 +935,12 @@ fn run_seed(args: &SeedArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
     if flags.dry_run || !mock::guard_allows(flags.yes, &session.env) {
         return mock::plan_and_seed(&flags, &session.env, &unreachable_executor, ui);
     }
-    let Some(url) = target.url.map_or_else(
-        || {
-            resolve_connection(
-                "kizunasync mock seed",
-                args.db_url.as_deref(),
-                context,
-                true,
-                ui,
-            )
-        },
-        Some,
+    let Some(url) = mock_connection(
+        "kizunasync mock seed",
+        target.url,
+        args.db_url.as_deref(),
+        context,
+        ui,
     ) else {
         return UNUSABLE;
     };
@@ -986,17 +980,12 @@ fn run_churn(args: &ChurnArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
             ui,
         );
     }
-    let Some(url) = target.url.map_or_else(
-        || {
-            resolve_connection(
-                "kizunasync mock churn",
-                args.db_url.as_deref(),
-                context,
-                true,
-                ui,
-            )
-        },
-        Some,
+    let Some(url) = mock_connection(
+        "kizunasync mock churn",
+        target.url,
+        args.db_url.as_deref(),
+        context,
+        ui,
     ) else {
         return UNUSABLE;
     };
@@ -1010,6 +999,18 @@ fn run_churn(args: &ChurnArgs, context: &Context<'_>, ui: &mut Ui) -> i32 {
         &std::thread::sleep,
         ui,
     )
+}
+
+/// The connection an applying mock run writes over: the one that read the table
+/// name, else one resolved here.
+fn mock_connection(
+    command: &str,
+    found: Option<String>,
+    db_url: Option<&str>,
+    context: &Context<'_>,
+    ui: &mut Ui,
+) -> Option<String> {
+    found.or_else(|| resolve_connection(command, db_url, context, true, ui))
 }
 
 /// A dry run, or a refused apply, returns before ever reaching an executor;
@@ -1227,6 +1228,7 @@ fn with_applier(
 mod tests {
     use super::*;
     use crate::ui::Capture;
+    use crate::ui::says::Says;
 
     fn drive(argv: &[&str], session: &Session) -> (i32, Capture) {
         let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
@@ -1263,11 +1265,7 @@ mod tests {
         }
         let (code, capture) = drive(&["init", "--yes", "--local-only"], &session);
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("both supabase/config.json and supabase/config.jsonc")
-        );
+        capture.says("both supabase/config.json and supabase/config.jsonc");
         assert!(!root.join("migrations").exists());
         assert_eq!(drive(&["version"], &session).0, OK);
         assert_eq!(drive(&["--help"], &session).0, OK);
@@ -1286,12 +1284,8 @@ mod tests {
             std::fs::write(root.join("config.json"), body).unwrap();
             let (code, capture) = drive(&["init", "--yes", "--local-only"], &session);
             assert_eq!(code, UNUSABLE);
-            assert!(
-                capture
-                    .stderr()
-                    .contains("supabase/config.json does not parse")
-            );
-            assert!(!capture.stderr().contains("do-not-print"));
+            capture.says("supabase/config.json does not parse");
+            capture.never_says("do-not-print");
             assert!(!root.join("migrations").exists());
             assert_eq!(
                 std::fs::read_to_string(root.join("config.json")).unwrap(),
@@ -1317,16 +1311,16 @@ mod tests {
         assert_eq!(code, OK);
         assert_eq!(capture.stdout(), "");
         assert_eq!(capture.stderr(), format!("{}\n", help_text().trim_end()));
-        assert!(capture.stderr().contains("Usage: kizunasync"));
-        assert!(capture.stderr().contains("deprovision"));
+        capture.says("Usage: kizunasync");
+        capture.says("deprovision");
     }
 
     #[test]
     fn the_help_says_what_a_bare_run_does() {
         let text = help_text();
 
-        assert!(text.contains("Run kizunasync with no command in a terminal"));
-        assert!(text.contains("prints this help"));
+        text.says("Run kizunasync with no command in a terminal");
+        text.says("prints this help");
     }
 
     #[test]
@@ -1335,7 +1329,7 @@ mod tests {
         let (code, capture) = drive(&["--help"], &session);
 
         assert_eq!(code, OK);
-        assert!(capture.stdout().contains("Usage: kizunasync"));
+        capture.stdout().says("Usage: kizunasync");
         assert_eq!(capture.stderr(), "");
     }
 
@@ -1375,7 +1369,7 @@ mod tests {
 
         assert_eq!(code, UNUSABLE);
         assert_eq!(capture.stdout(), "");
-        assert!(capture.stderr().contains("gremlin"));
+        capture.says("gremlin");
     }
 
     #[test]
@@ -1384,7 +1378,7 @@ mod tests {
         let (code, capture) = drive(&["lint", "--nope"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("--nope"));
+        capture.says("--nope");
     }
 
     #[test]
@@ -1396,7 +1390,7 @@ mod tests {
         );
 
         assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("cannot be used with"));
+        capture.says("cannot be used with");
     }
 
     /// `deprovision` and every `jobs` subcommand refuse both transports at
@@ -1544,12 +1538,8 @@ mod tests {
         );
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("--local-only has no ledger to read")
-        );
-        assert!(!capture.stderr().contains("Personal Access Token"));
+        capture.says("--local-only has no ledger to read");
+        capture.never_says("Personal Access Token");
     }
 
     #[test]
@@ -1559,7 +1549,7 @@ mod tests {
 
         assert_eq!(code, UNUSABLE);
         assert_eq!(capture.stdout(), "");
-        assert!(capture.stderr().contains("cannot be used with"));
+        capture.says("cannot be used with");
     }
 
     #[test]
@@ -1569,11 +1559,7 @@ mod tests {
 
         assert_eq!(code, UNUSABLE);
         assert_eq!(capture.stdout(), "");
-        assert!(
-            capture
-                .stderr()
-                .contains("--json cannot be combined with --format text")
-        );
+        capture.says("--json cannot be combined with --format text");
     }
 
     #[test]
@@ -1592,11 +1578,7 @@ mod tests {
         let (code, capture) = drive(&["init", "--local-only"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("refusing to write without confirmation")
-        );
+        capture.says("refusing to write without confirmation");
     }
 
     /// Nothing to script and no terminal: the usage line, and no connection is
@@ -1607,8 +1589,8 @@ mod tests {
         let (code, capture) = drive(&["sync"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("--add"));
-        assert!(!capture.stderr().contains("database"));
+        capture.says("--add");
+        capture.never_says("database");
     }
 
     /// One JSONL line per check, every one failing but the engine check: an
@@ -1652,22 +1634,14 @@ mod tests {
         let (code, capture) = drive(&["lint"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("could not resolve a database connection")
-        );
+        capture.says("could not resolve a database connection");
 
         // Without the migrations directory the answer is the other exit-2 sentence.
         let empty = tempfile::tempdir().unwrap();
         let (code, capture) = drive(&["lint"], &Session::new(empty.path(), Env::default()));
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("no supabase/migrations directory")
-        );
+        capture.says("no supabase/migrations directory");
     }
 
     #[test]
@@ -1700,7 +1674,7 @@ mod tests {
         );
 
         assert_eq!(code, OK);
-        assert!(first.stdout().contains("insert into public.\"todos\""));
+        first.stdout().says("insert into public.\"todos\"");
         assert_eq!(first.stdout(), second.stdout());
     }
 
@@ -1731,11 +1705,7 @@ mod tests {
         let (code, capture) = drive(&["deprovision", "--local-only"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("--local-only has no ledger to read")
-        );
+        capture.says("--local-only has no ledger to read");
     }
 
     #[test]
@@ -1744,12 +1714,8 @@ mod tests {
         let (code, capture) = drive(&["deprovision"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("could not resolve a database connection")
-        );
-        assert!(capture.stderr().contains("KSYNC_DB_URL"));
+        capture.says("could not resolve a database connection");
+        capture.says("KSYNC_DB_URL");
     }
 
     #[test]
@@ -1758,11 +1724,7 @@ mod tests {
         let (code, capture) = drive(&["status", "--project-ref", "abcd"], &session);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("no Supabase Personal Access Token")
-        );
+        capture.says("no Supabase Personal Access Token");
     }
 
     /// A ref becomes a host label and a URL path segment, so one that is not

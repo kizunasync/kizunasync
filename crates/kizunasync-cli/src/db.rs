@@ -703,6 +703,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::ui::says::Says;
 
     /// A project root that exists nowhere: every filesystem rung misses.
     fn nowhere() -> ProjectPaths {
@@ -852,9 +853,7 @@ mod tests {
         );
 
         assert!(url.contains(".pooler.supabase.com:5432/"), "{url}");
-        assert!(capture.stderr().contains(
-            "DATABASE_URL points at the transaction pooler (6543); using session mode on 5432 for catalog reads and DDL"
-        ));
+        capture.says("DATABASE_URL points at the transaction pooler (6543); using session mode on 5432 for catalog reads and DDL");
 
         let (mut ui, capture) = Ui::capture();
         let untouched = session_mode(
@@ -1003,7 +1002,7 @@ mod tests {
             panic!("an unresolvable database URL is a database failure");
         };
 
-        assert!(text.contains("--db-url flag"));
+        text.says("--db-url flag");
         for key in URL_KEYS {
             assert!(text.contains(key.name), "{text}");
         }
@@ -1011,7 +1010,7 @@ mod tests {
             text.contains(".env, .env.development, .env.local, .env.development.local"),
             "{text}"
         );
-        assert!(text.contains("config.toml"));
+        text.says("config.toml");
     }
 
     #[test]
@@ -1067,7 +1066,7 @@ mod tests {
         let url = "postgresql://postgres:hunter2@127.0.0.1:54322/postgres";
 
         assert_eq!(redact_with_pattern(None, url), REDACTION_UNAVAILABLE);
-        assert!(!redact_with_pattern(None, url).contains("hunter2"));
+        redact_with_pattern(None, url).never_says("hunter2");
     }
 
     #[test]
@@ -1282,25 +1281,17 @@ mod tests {
 
     #[test]
     fn the_query_builders_interpolate_the_validated_schema() {
-        assert!(
-            tables_query("reporting")
-                .unwrap()
-                .contains("table_schema = 'reporting'")
-        );
-        assert!(
-            columns_query("reporting")
-                .unwrap()
-                .contains("table_schema = 'reporting'")
-        );
-        assert!(
-            policies_query("reporting")
-                .unwrap()
-                .contains("schemaname = 'reporting'")
-        );
-        assert!(
-            auth_user_fk_query("reporting")
-                .unwrap()
-                .contains("src_ns.nspname = 'reporting'")
-        );
+        tables_query("reporting")
+            .unwrap()
+            .says("table_schema = 'reporting'");
+        columns_query("reporting")
+            .unwrap()
+            .says("table_schema = 'reporting'");
+        policies_query("reporting")
+            .unwrap()
+            .says("schemaname = 'reporting'");
+        auth_user_fk_query("reporting")
+            .unwrap()
+            .says("src_ns.nspname = 'reporting'");
     }
 }

@@ -65,6 +65,12 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 
+#[path = "suite/support.rs"]
+#[expect(dead_code, reason = "this program asserts presence only")]
+mod support;
+
+use support::Says;
+
 /// The database `SUPABASE_DB_URL` names, or the local Supabase stack's own.
 fn db_url() -> String {
     std::env::var("SUPABASE_DB_URL")
@@ -733,7 +739,7 @@ fn jobs_list_reports_the_three_jobs_against_the_settings_schedules() {
         stderr(&output)
     );
     assert_eq!(report["pgCron"], false);
-    assert!(stderr(&output).contains("pg_cron is not installed"));
+    stderr(&output).says("pg_cron is not installed");
 }
 
 /// Every check `doctor` runs against the pack, on a database the pack is
@@ -950,6 +956,20 @@ fn scratch_url() -> Option<String> {
     // drops it and provisions its own, so a database left behind by a purge or
     // by a half-finished run is all the same starting point.
     Some(url)
+}
+
+/// What a scratch scenario starts from: the database's URL, a connection to it,
+/// the pack copy, and that copy's path as [`property_env`] takes it.
+struct Scratch(String, PgApplier, tempfile::TempDir, String);
+
+/// [`Scratch`] over [`scratch_url`], skipped when that is.
+fn scratch() -> Option<Scratch> {
+    let url = scratch_url()?;
+    let applier = PgApplier::new(&url);
+    let pack = pack_copy();
+    let pack_path = pack.path().to_string_lossy().into_owned();
+
+    Some(Scratch(url, applier, pack, pack_path))
 }
 
 /// `url` with its password left to `PGPASSWORD`, the form the CLI prints.
@@ -1407,11 +1427,10 @@ fn peer_owned_by_the_role(scratch: &str) -> PeerDatabase {
 #[test]
 fn a_teardown_keeps_the_role_another_database_still_uses() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = install_scratch(&applier, &url, &env);
     let peer = peer_owned_by_the_role(&url);
 
@@ -1500,10 +1519,9 @@ fn wait_for(limit: std::time::Duration, what: &str, mut done: impl FnMut() -> bo
 #[test]
 fn ctrl_c_during_a_teardown_waiting_on_a_lock_leaves_the_pack_installed() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let project = install_scratch(&applier, &url, &[("KSYNC_PACK_DIR", pack_path.as_str())]);
     let count = |sql: &str| scalar(&applier, sql, "count");
     let ledger = "select count(*)::text as count from kizunasync._provisions;";
@@ -1599,10 +1617,9 @@ fn ctrl_c_during_a_push_removes_the_migration_it_never_applied() {
     use std::os::unix::fs::PermissionsExt;
 
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let project = install_scratch(&applier, &url, &[("KSYNC_PACK_DIR", pack_path.as_str())]);
     let batch_size =
         "select coalesce(max_batch_size::text, 'none') as count from kizunasync._settings;";
@@ -1830,11 +1847,10 @@ fn assert_pack_checks_pass_but(report: &DoctorReport, pg_cron: bool, when: &str,
 #[test]
 fn a_re_applied_pack_restores_what_was_broken_and_keeps_operator_data() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = install_scratch(&applier, &url, &env);
     let pg_cron = has_pg_cron(&url);
 
@@ -1908,11 +1924,10 @@ fn a_re_applied_pack_restores_what_was_broken_and_keeps_operator_data() {
 #[test]
 fn a_re_apply_script_rolls_back_when_the_ledger_changed_after_the_plan() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let _project = install_scratch(&applier, &url, &env);
     let files = read_pack_files(pack.path()).unwrap();
     let plan = plan_provision(&files, &read_ledger_rows(&applier).unwrap());
@@ -2091,11 +2106,10 @@ const SCRATCH_UNKEYED: [(&str, &str, &str); 2] = [
 #[test]
 fn add_refuses_a_table_the_pack_cannot_key_and_writes_nothing() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let _project = install_scratch(&applier, &url, &env);
     let create = SCRATCH_UNKEYED
         .iter()
@@ -2320,11 +2334,10 @@ fn pulled_pks(
 #[test]
 fn every_key_shape_is_recorded_and_pulled_by_the_key_it_records() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = install_scratch(&applier, &url, &env);
     applier
         .run_script(&format!(
@@ -2526,11 +2539,10 @@ fn recorded_schema_version(applier: &PgApplier, table: &str) -> String {
 #[test]
 fn an_init_re_run_never_lowers_a_recorded_schema_version() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let _project = install_scratch(&applier, &url, &env);
     let shape = &INIT_KEY_SHAPES[0];
     applier
@@ -2588,11 +2600,10 @@ fn changelog_labels(applier: &PgApplier) -> String {
 #[test]
 fn a_synced_table_is_seeded_then_relabeled_by_its_new_bucket_column() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let _project = install_scratch(&applier, &url, &env);
     applier
         .run_script(&format!(
@@ -2672,11 +2683,10 @@ fn a_synced_table_is_seeded_then_relabeled_by_its_new_bucket_column() {
 #[test]
 fn doctor_names_a_synced_table_without_row_level_security_and_an_unpinned_trigger() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = install_scratch(&applier, &url, &env);
     applier
         .run_script(&format!(
@@ -2832,10 +2842,9 @@ fn bare_kizunasync(
 #[test]
 fn the_control_panel_runs_the_health_check_and_a_re_apply_over_a_scratch_database() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, pack, pack_path)) = scratch() else {
+        return;
+    };
     let project = install_scratch(&applier, &url, &[("KSYNC_PACK_DIR", pack_path.as_str())]);
     let rows_before = read_ledger_rows(&applier).unwrap();
     let (code, stderr, scripted) = bare_kizunasync(
@@ -3010,11 +3019,10 @@ fn assert_the_drift_is_reported(status: &Output, doctor: &DoctorReport, pg_cron:
 #[test]
 fn an_earlier_install_is_reported_refused_for_writes_and_left_as_it_is_by_a_reapply() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = earlier_install(&applier, &url, &env);
     applier
         .run_script(&format!(
@@ -3119,10 +3127,9 @@ fn confirm_questions(prompter: &ScriptedPrompter) -> Vec<String> {
 #[test]
 fn the_panel_opens_on_remove_kizuna_once_a_reapply_fails_over_an_earlier_install() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let project = earlier_install(&applier, &url, &[("KSYNC_PACK_DIR", pack_path.as_str())]);
     let before = written_state(&applier);
 
@@ -3196,11 +3203,10 @@ fn the_panel_opens_on_remove_kizuna_once_a_reapply_fails_over_an_earlier_install
 #[test]
 fn a_ledger_recording_another_hash_over_current_tables_is_reapplied() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
-    let env = [("KSYNC_PACK_DIR", pack_path.as_str())];
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
     let project = install_scratch(&applier, &url, &env);
     record_the_earlier_hash(&applier);
     let doctor = doctor_report(project.path(), &url);
@@ -3915,10 +3921,9 @@ fn dry_run_commands(url: &str) -> Vec<Vec<String>> {
 #[test]
 fn no_dry_run_changes_the_database_or_the_directory() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
 
     for state in ["empty", "installed", "another-hash", "synced"] {
@@ -3983,10 +3988,9 @@ fn init_with_flags(project: &Path, url: &str, env: &[(&str, &str)], extra: &[&st
 /// and a second `init` leave the database as the first run did.
 fn assert_a_second_init_changes_nothing(rows: usize) {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
     let flag_sets: [&[&str]; 6] = [
         &[],
@@ -4069,10 +4073,9 @@ fn the_same_init_or_upgrade_twice_changes_nothing_the_second_time_over_three_row
 #[test]
 fn the_same_init_or_upgrade_twice_changes_nothing_the_second_time_when_reapplied() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
 
     reset_scratch(&applier, &url);
@@ -4153,10 +4156,9 @@ fn recorded_bucket(applier: &PgApplier, table: &str) -> String {
 #[test]
 fn an_init_re_run_refuses_to_move_a_synced_table_to_another_bucket_column() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
     let columns = [None, Some("team_id"), Some("owner_id")];
 
@@ -4374,10 +4376,9 @@ fn push_insert(
 #[test]
 fn add_refuses_a_deferrable_primary_key_and_every_accepted_key_takes_a_pushed_insert() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
     let _project = install_scratch(&applier, &url, &env);
     applier
@@ -4788,10 +4789,9 @@ fn assert_teardown_keeps_application_objects(
 #[test]
 fn a_purge_removes_the_pack_roles_and_no_application_object() {
     let _live = live_stack_guard();
-    let Some(url) = scratch_url() else { return };
-    let applier = PgApplier::new(&url);
-    let pack = pack_copy();
-    let pack_path = pack.path().to_string_lossy().into_owned();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
     let env = property_env(&pack_path);
 
     for case in &ROLE_CASES {
@@ -4809,11 +4809,15 @@ fn every_live_stack_test_takes_the_guard() {
         let body = segment
             .split_once("\n}\n")
             .map_or(segment, |(body, _)| body);
-        let Some(first_use) = ["provisioned_url()", "scenario_url()", "scratch_url()"]
-            .iter()
-            .filter_map(|call| body.find(call))
-            .min()
-        else {
+        let Some(first_use) = [
+            "provisioned_url()",
+            "scenario_url()",
+            "scratch_url()",
+            "scratch()",
+        ]
+        .iter()
+        .filter_map(|call| body.find(call))
+        .min() else {
             continue;
         };
         if body.contains("fn every_live_stack_test_takes_the_guard") {

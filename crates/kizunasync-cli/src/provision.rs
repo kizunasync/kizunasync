@@ -26,7 +26,7 @@ use crate::constants::{INTERNAL_PROVISIONS, SCHEMA};
 use crate::db::escape_literal;
 use crate::error::{Error, Result};
 use crate::pack::PackFile;
-use crate::row::{Row, require_bool, require_number, require_string};
+use crate::row::{Row, require_bool, require_number, require_string, single_row};
 use crate::version::Version;
 
 /// The ledger's `object_kind` for a per-file accounting row.
@@ -417,6 +417,35 @@ pub fn render_pack_file_ledger_upsert_sql(name: &str, content_hash: &str) -> Str
     )
 }
 
+/// `files` in one transaction under `header`: `guard` first, then each file
+/// followed by what `ledger` writes for it, then `tail`.
+pub(crate) fn render_pack_transaction(
+    header: &str,
+    guard: &str,
+    files: &[PlanFile],
+    ledger: impl Fn(&PlanFile) -> String,
+    tail: &str,
+) -> String {
+    let blocks: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let mut block = format!("\n-- {}\n{}\n", file.name, file.sql.trim_end());
+            let written = ledger(file);
+            if !written.is_empty() {
+                block.push_str(&written);
+                block.push('\n');
+            }
+
+            block
+        })
+        .collect();
+
+    format!(
+        "{header}begin;\n{guard}{}{tail}\ncommit;\n",
+        blocks.concat()
+    )
+}
+
 /// Every pack file re-applied, each followed by the upsert that records its
 /// hash, inside one `begin` … `commit` that opens with
 /// [`render_ledger_guard`].
@@ -426,23 +455,12 @@ pub fn render_pack_file_ledger_upsert_sql(name: &str, content_hash: &str) -> Str
 /// two different connections, and so would a lock taken by its own call.
 #[must_use]
 pub fn render_reconcile(plan: &Plan) -> String {
-    let blocks: Vec<String> = plan
-        .files()
-        .iter()
-        .map(|file| {
-            format!(
-                "\n-- {}\n{}\n{}\n",
-                file.name,
-                file.sql.trim_end(),
-                render_pack_file_ledger_upsert_sql(&file.name, &file.content_hash)
-            )
-        })
-        .collect();
-
-    format!(
-        "{RECONCILE_HEADER}begin;\n{}{}\ncommit;\n",
-        render_ledger_guard(plan),
-        blocks.concat()
+    render_pack_transaction(
+        RECONCILE_HEADER,
+        &render_ledger_guard(plan),
+        plan.files(),
+        |file| render_pack_file_ledger_upsert_sql(&file.name, &file.content_hash),
+        "",
     )
 }
 
@@ -533,24 +551,12 @@ pub fn reconcile_pack(plan: &Plan, applier: &dyn Applier) -> Result<()> {
 /// row. Sent as one script for the reason [`render_reconcile`] gives.
 #[must_use]
 pub fn render_install(plan: &Plan, config_sql: &str) -> String {
-    let blocks: Vec<String> = plan
-        .files()
-        .iter()
-        .map(|file| {
-            format!(
-                "\n-- {}\n{}\n{}\n",
-                file.name,
-                file.sql.trim_end(),
-                render_pack_file_ledger_sql(&file.name, &file.content_hash)
-            )
-        })
-        .collect();
-
-    format!(
-        "{INSTALL_HEADER}begin;\n{}{}\n{}\ncommit;\n",
-        render_empty_ledger_guard(),
-        blocks.concat(),
-        config_sql.trim_end()
+    render_pack_transaction(
+        INSTALL_HEADER,
+        &render_empty_ledger_guard(),
+        plan.files(),
+        |file| render_pack_file_ledger_sql(&file.name, &file.content_hash),
+        &format!("\n{}", config_sql.trim_end()),
     )
 }
 
@@ -733,19 +739,16 @@ pub fn read_missing_core_rpcs(applier: &dyn Applier) -> Result<Vec<String>> {
 
 /// Whether `pg_cron` is installed, which is what decides whether the pack's
 /// `_schedule_jobs()` has anything to write the three retention jobs into.
+/// A read of `cron.job` asks this first: without the extension the relation is
+/// missing, which is not an empty job list.
 ///
 /// # Errors
 /// Returns the transport's own failure. An unreadable catalog is never read as
 /// "absent": "no pg_cron" and "we could not ask" must not look alike.
 pub fn read_pg_cron_present(applier: &dyn Applier) -> Result<bool> {
     let rows = applier.run_query(PG_CRON_QUERY)?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the pg_cron probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
 
-    require_bool(row, "present")
+    require_bool(single_row(&rows, "the pg_cron probe")?, "present")
 }
 
 /// The one read behind [`read_pg_cron_present`].
@@ -762,18 +765,8 @@ pub const PG_CRON_QUERY: &str =
 /// does not answer exactly one boolean row.
 pub fn is_ledger_present(applier: &dyn Applier) -> Result<bool> {
     let rows = applier.run_query(&ledger_present_query())?;
-    if rows.len() != 1 {
-        return Err(Error::Provision(format!(
-            "the ledger-presence probe returned {} rows, expected exactly 1",
-            rows.len()
-        )));
-    }
-
-    let Some(row) = rows.first() else {
-        return Err(Error::Provision(
-            "the ledger-presence probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
+    let row = single_row(&rows, "the ledger-presence probe")
+        .map_err(|cause| Error::Provision(cause.to_string()))?;
 
     parse_present(row)
 }
@@ -825,6 +818,7 @@ mod tests {
     use super::fake::changed_and_unrecorded;
     use super::*;
     use crate::applier::fake::{FakeApplier, row, text_row};
+    use crate::ui::says::Says;
 
     fn pack(files: &[(&str, &str)]) -> Vec<PackFile> {
         files
@@ -1088,8 +1082,8 @@ mod tests {
     fn the_pack_file_ledger_insert_escapes_its_literals() {
         let sql = render_pack_file_ledger_sql("o'clock.sql", "abc");
 
-        assert!(sql.contains("'o''clock.sql'"));
-        assert!(sql.contains("on conflict (object_kind, object_name) do nothing;"));
+        sql.says("'o''clock.sql'");
+        sql.says("on conflict (object_kind, object_name) do nothing;");
     }
 
     #[test]
@@ -1097,7 +1091,7 @@ mod tests {
         let sql = render_pack_file_ledger_upsert_sql("o'clock.sql", "abc");
 
         assert!(sql.starts_with("insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version) "));
-        assert!(sql.contains("values ('pack-file', 'o''clock.sql', 'abc', "));
+        sql.says("values ('pack-file', 'o''clock.sql', 'abc', ");
         assert!(sql.ends_with(
             "on conflict (object_kind, object_name) do update set content_hash = excluded.content_hash, pack_version = excluded.pack_version;"
         ));
@@ -1205,11 +1199,8 @@ mod tests {
         };
         let guard = render_ledger_guard(&plan);
 
-        assert!(
-            guard.contains(
-                "is distinct from ('x' || chr(36) || '' || chr(36) || '; drop schema public; --''')\n"
-            ),
-            "{guard}"
+        guard.says(
+            "is distinct from ('x' || chr(36) || '' || chr(36) || '; drop schema public; --''')\n",
         );
         assert_eq!(
             guard.matches('$').count(),
@@ -1381,7 +1372,7 @@ mod tests {
             message.starts_with("installing the pack failed: "),
             "{message}"
         );
-        assert!(message.contains("boom"), "{message}");
+        message.says("boom");
         assert!(
             message.ends_with(
                 "the install ran inside one transaction, so nothing was applied and the ledger is unchanged"
@@ -1530,10 +1521,7 @@ mod tests {
             panic!("no row is not \"pg_cron absent\"");
         };
 
-        assert!(
-            message.contains("returned no row, expected exactly 1"),
-            "{message}"
-        );
+        message.says("returned 0 rows, expected exactly 1");
     }
 
     #[test]

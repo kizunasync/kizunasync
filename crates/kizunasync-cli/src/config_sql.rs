@@ -746,6 +746,7 @@ mod tests {
     use super::*;
     use crate::VERSION;
     use crate::config::{DEFAULT_REGISTER_CLIENTS, DEFAULT_TOMBSTONE_TTL_DAYS, MaxBatchSize};
+    use crate::ui::says::Says;
 
     fn table(sync: &str) -> TableConfig {
         TableConfig {
@@ -922,11 +923,9 @@ mod tests {
     fn an_undeclared_bucket_and_soft_delete_become_sql_nulls_with_the_default_conflict() {
         let sql = table_provision_sql("notes", &table("pull-only"));
 
-        assert!(
-            sql.contains("  'notes', 'pull-only', null, null, 'arrival', false, false, null, 1")
-        );
+        sql.says("  'notes', 'pull-only', null, null, 'arrival', false, false, null, 1");
         // An absent bucket still hashes deterministically: as an empty segment.
-        assert!(sql.contains("md5('notes:pull-only:')"));
+        sql.says("md5('notes:pull-only:')");
     }
 
     #[test]
@@ -939,10 +938,8 @@ mod tests {
             },
         );
 
-        assert!(
-            sql.contains("  'todos', 'read-write', null, null, 'arrival', true, false, null, 1")
-        );
-        assert!(sql.contains("  conflict_journal = excluded.conflict_journal,"));
+        sql.says("  'todos', 'read-write', null, null, 'arrival', true, false, null, 1");
+        sql.says("  conflict_journal = excluded.conflict_journal,");
     }
 
     /// A table that answered no retention of its own writes SQL `null`, which
@@ -958,8 +955,8 @@ mod tests {
             },
         );
 
-        assert!(inherited.contains("'arrival', false, false, null, 1"));
-        assert!(answered.contains("'arrival', false, false, 7, 1"));
+        inherited.says("'arrival', false, false, null, 1");
+        answered.says("'arrival', false, false, 7, 1");
     }
 
     /// A fresh table starts at the documented version, and one that carries a
@@ -975,8 +972,8 @@ mod tests {
             },
         );
 
-        assert!(fresh.contains("'arrival', false, false, null, 1"));
-        assert!(raised.contains("'arrival', false, false, null, 2"));
+        fresh.says("'arrival', false, false, null, 1");
+        raised.says("'arrival', false, false, null, 2");
     }
 
     /// The key is recorded in key order, and a re-run that finds another key
@@ -1226,9 +1223,9 @@ mod tests {
     fn an_odd_table_name_is_quoted_in_ddl_and_escaped_in_literals() {
         let sql = table_provision_sql("o'clock\"s", &table("pull-only"));
 
-        assert!(sql.contains("on public.\"o'clock\"\"s\";"));
-        assert!(sql.contains("'o''clock\"s'"));
-        assert!(sql.contains("select kizunasync._seed_changelog('o''clock\"s');"));
+        sql.says("on public.\"o'clock\"\"s\";");
+        sql.says("'o''clock\"s'");
+        sql.says("select kizunasync._seed_changelog('o''clock\"s');");
     }
 
     /// Rows a table held before its triggers existed have no changelog entry,
@@ -1270,9 +1267,9 @@ mod tests {
             ]
             .join("\n")
         );
-        assert!(!sql.contains("_schedule_jobs"));
-        assert!(!sql.contains("reap_schedule"));
-        assert!(!sql.contains("insert into"));
+        sql.never_says("_schedule_jobs");
+        sql.never_says("reap_schedule");
+        sql.never_says("insert into");
     }
 
     #[test]
@@ -1290,23 +1287,21 @@ mod tests {
         })
         .unwrap();
 
-        assert!(
-            sql.contains(
-                &[
-                    "update kizunasync._settings set",
-                    "  max_batch_size = 1,",
-                    "  require_atomic = false,",
-                    "  reap_schedule = '16 3 * * *',",
-                    "  compact_schedule = '47 3 * * *',",
-                    "  client_prune_schedule = '31 3 * * *',",
-                    "  client_ttl_days = 90,",
-                    "  hlc_max_skew_ms = 5000,",
-                    "  tombstone_ttl_days = 30,",
-                    "  max_pull_scan = 2500",
-                    "where id;",
-                ]
-                .join("\n")
-            )
+        sql.says(
+            &[
+                "update kizunasync._settings set",
+                "  max_batch_size = 1,",
+                "  require_atomic = false,",
+                "  reap_schedule = '16 3 * * *',",
+                "  compact_schedule = '47 3 * * *',",
+                "  client_prune_schedule = '31 3 * * *',",
+                "  client_ttl_days = 90,",
+                "  hlc_max_skew_ms = 5000,",
+                "  tombstone_ttl_days = 30,",
+                "  max_pull_scan = 2500",
+                "where id;",
+            ]
+            .join("\n"),
         );
     }
 
@@ -1331,7 +1326,7 @@ mod tests {
         let notes = sql.find("-- notes:").unwrap();
         let todos = sql.find("-- todos:").unwrap();
         assert!(notes < todos);
-        assert!(sql.contains("update kizunasync._settings set"));
+        sql.says("update kizunasync._settings set");
         assert!(sql.ends_with(";\n"));
     }
 
@@ -1339,8 +1334,8 @@ mod tests {
     fn a_config_with_no_tables_and_no_settings_provisions_nothing() {
         let sql = render_config_sql(&config(vec![], None), CronGate::Optional);
 
-        assert!(!sql.contains("insert into kizunasync._config"));
-        assert!(!sql.contains("update kizunasync._settings"));
+        sql.never_says("insert into kizunasync._config");
+        sql.never_says("update kizunasync._settings");
     }
 
     #[test]
@@ -1376,7 +1371,7 @@ mod tests {
             CronGate::Required,
         );
 
-        assert!(sql.contains("pg_cron is not enabled"));
+        sql.says("pg_cron is not enabled");
         let gate = sql.find("pg_cron is not enabled").unwrap();
         let first_upsert = sql.find("insert into kizunasync._config").unwrap();
         assert!(gate < first_upsert);
@@ -1395,6 +1390,6 @@ mod tests {
             CronGate::Optional,
         );
 
-        assert!(!sql.contains("pg_extension"));
+        sql.never_says("pg_extension");
     }
 }

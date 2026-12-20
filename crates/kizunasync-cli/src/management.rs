@@ -541,59 +541,65 @@ pub fn redact_access_token(text: &str, token: &str) -> String {
     text.replace(token, REDACTED)
 }
 
-// Test assertions: an unwrap, expect, or panic here reports a broken test,
-// not a runtime fault.
+/// The HTTP fake the tests of this crate share.
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod fake {
     use std::cell::RefCell;
 
-    use super::*;
-    use proptest::prelude::*;
+    use super::{HttpResponse, HttpTransport, Result};
 
-    struct FakeTransport {
+    /// Records every request and answers by URL ending, else with an empty 404.
+    #[derive(Default)]
+    pub(crate) struct RecordingHttp {
         answers: Vec<(String, HttpResponse)>,
         /// The method every call of which is answered with this response,
         /// whatever its URL.
         refused: Option<(String, HttpResponse)>,
-        seen: RefCell<Vec<(String, String, Option<String>)>>,
-        bearer: RefCell<Vec<String>>,
+        /// The only bearer token a request may carry, when a test names one.
+        expected_token: Option<&'static str>,
+        /// Method, URL, and body of each request.
+        pub(crate) seen: RefCell<Vec<(String, String, Option<String>)>>,
+        pub(crate) bearer: RefCell<Vec<String>>,
     }
 
-    impl FakeTransport {
-        fn new() -> Self {
-            Self {
-                answers: Vec::new(),
-                refused: None,
-                seen: RefCell::new(Vec::new()),
-                bearer: RefCell::new(Vec::new()),
-            }
+    impl RecordingHttp {
+        pub(crate) fn new() -> Self {
+            Self::default()
         }
 
-        fn refusing(mut self, method: &str, status: u16, body: &str) -> Self {
-            self.refused = Some((
-                method.to_owned(),
-                HttpResponse {
-                    status,
-                    body: body.to_owned(),
-                },
-            ));
+        pub(crate) fn expecting(mut self, token: &'static str) -> Self {
+            self.expected_token = Some(token);
             self
         }
 
-        fn answer(mut self, needle: &str, status: u16, body: &str) -> Self {
-            self.answers.push((
-                needle.to_owned(),
-                HttpResponse {
-                    status,
-                    body: body.to_owned(),
-                },
-            ));
+        pub(crate) fn refusing(mut self, method: &str, status: u16, body: &str) -> Self {
+            self.refused = Some((method.to_owned(), response(status, body)));
             self
+        }
+
+        pub(crate) fn answer(mut self, ending: &str, status: u16, body: &str) -> Self {
+            self.answers
+                .push((ending.to_owned(), response(status, body)));
+            self
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.seen
+                .borrow()
+                .iter()
+                .map(|(method, url, _)| format!("{method} {url}"))
+                .collect()
         }
     }
 
-    impl HttpTransport for FakeTransport {
+    fn response(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: body.to_owned(),
+        }
+    }
+
+    impl HttpTransport for RecordingHttp {
         fn send(
             &self,
             method: &str,
@@ -601,31 +607,40 @@ mod tests {
             token: &str,
             body: Option<&str>,
         ) -> Result<HttpResponse> {
+            if let Some(expected) = self.expected_token {
+                assert_eq!(token, expected);
+            }
             self.seen.borrow_mut().push((
                 method.to_owned(),
                 url.to_owned(),
                 body.map(ToOwned::to_owned),
             ));
             self.bearer.borrow_mut().push(token.to_owned());
-            if let Some((refused, response)) = &self.refused
+            if let Some((refused, answer)) = &self.refused
                 && refused == method
             {
-                return Ok(response.clone());
-            }
-            for (needle, response) in &self.answers {
-                if url.contains(needle.as_str()) {
-                    return Ok(response.clone());
-                }
+                return Ok(answer.clone());
             }
 
-            Ok(HttpResponse {
-                status: 404,
-                body: String::new(),
-            })
+            Ok(self
+                .answers
+                .iter()
+                .find(|(ending, _)| url.ends_with(ending.as_str()))
+                .map_or_else(|| response(404, ""), |(_, answer)| answer.clone()))
         }
     }
+}
 
-    fn api(transport: FakeTransport) -> ManagementApi<FakeTransport> {
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::fake::RecordingHttp;
+    use super::*;
+    use proptest::prelude::*;
+
+    fn api(transport: RecordingHttp) -> ManagementApi<RecordingHttp> {
         ManagementApi::new(
             transport,
             "pat-secret",
@@ -637,7 +652,7 @@ mod tests {
     #[test]
     fn endpoints_are_built_under_the_project_and_the_base_url_is_trimmed() {
         let client =
-            api(FakeTransport::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
+            api(RecordingHttp::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
 
         assert_eq!(client.exposed_schemas().unwrap(), ["public"]);
         assert_eq!(
@@ -649,7 +664,7 @@ mod tests {
     #[test]
     fn the_token_travels_as_the_bearer_and_nowhere_else() {
         let client =
-            api(FakeTransport::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
+            api(RecordingHttp::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
         client.exposed_schemas().unwrap();
 
         assert_eq!(client.transport.bearer.borrow().as_slice(), ["pat-secret"]);
@@ -658,7 +673,7 @@ mod tests {
 
     #[test]
     fn a_comma_list_is_split_and_trimmed() {
-        let client = api(FakeTransport::new().answer(
+        let client = api(RecordingHttp::new().answer(
             "/postgrest",
             200,
             r#"{"db_schema":"public, graphql_public , "}"#,
@@ -672,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_config_without_db_schema_fails_instead_of_reading_as_empty() {
-        let client = api(FakeTransport::new().answer("/postgrest", 200, "{}"));
+        let client = api(RecordingHttp::new().answer("/postgrest", 200, "{}"));
         let Error::Transport(message) = client.exposed_schemas().unwrap_err() else {
             panic!("a config without db_schema is a transport failure");
         };
@@ -682,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_non_2xx_carries_the_status_and_the_body() {
-        let client = api(FakeTransport::new().answer("/postgrest", 403, "forbidden"));
+        let client = api(RecordingHttp::new().answer("/postgrest", 403, "forbidden"));
         let Error::Transport(message) = client.exposed_schemas().unwrap_err() else {
             panic!("a non-2xx is a transport failure");
         };
@@ -693,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_token_echoing_body_is_masked_before_it_reaches_an_error() {
-        let client = api(FakeTransport::new().answer("/postgrest", 401, "bad token pat-secret"));
+        let client = api(RecordingHttp::new().answer("/postgrest", 401, "bad token pat-secret"));
         let Error::Transport(message) = client.exposed_schemas().unwrap_err() else {
             panic!("a rejected call is a transport failure");
         };
@@ -704,7 +719,7 @@ mod tests {
 
     #[test]
     fn exposing_an_already_listed_schema_patches_nothing() {
-        let client = api(FakeTransport::new().answer(
+        let client = api(RecordingHttp::new().answer(
             "/postgrest",
             200,
             r#"{"db_schema":"public,kizunasync"}"#,
@@ -720,7 +735,7 @@ mod tests {
     #[test]
     fn exposing_a_missing_schema_patches_the_whole_list() {
         let client =
-            api(FakeTransport::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
+            api(RecordingHttp::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
 
         assert_eq!(
             client.expose_schema("kizunasync").unwrap(),
@@ -736,7 +751,7 @@ mod tests {
 
     #[test]
     fn unexposing_a_listed_schema_patches_the_list_without_it() {
-        let client = api(FakeTransport::new().answer(
+        let client = api(RecordingHttp::new().answer(
             "/postgrest",
             200,
             r#"{"db_schema":"public, kizunasync,graphql_public"}"#,
@@ -758,7 +773,7 @@ mod tests {
     #[test]
     fn unexposing_a_schema_that_is_not_listed_patches_nothing() {
         let client =
-            api(FakeTransport::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
+            api(RecordingHttp::new().answer("/postgrest", 200, r#"{"db_schema":"public"}"#));
 
         assert_eq!(
             client.unexpose_schema("kizunasync").unwrap(),
@@ -772,7 +787,7 @@ mod tests {
     #[test]
     fn unexposing_the_only_exposed_schema_patches_nothing() {
         let client =
-            api(FakeTransport::new().answer("/postgrest", 200, r#"{"db_schema":"kizunasync"}"#));
+            api(RecordingHttp::new().answer("/postgrest", 200, r#"{"db_schema":"kizunasync"}"#));
 
         assert_eq!(
             client.unexpose_schema("kizunasync").unwrap(),
@@ -783,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_refused_unexpose_patch_is_a_transport_failure() {
-        let client = api(FakeTransport::new()
+        let client = api(RecordingHttp::new()
             .answer("/postgrest", 200, r#"{"db_schema":"public,kizunasync"}"#)
             .refusing("PATCH", 403, "forbidden"));
         let Error::Transport(message) = client.unexpose_schema("kizunasync").unwrap_err() else {
@@ -797,7 +812,7 @@ mod tests {
     #[test]
     fn the_query_endpoint_reads_an_array_of_row_objects() {
         let client =
-            api(FakeTransport::new().answer("/database/query", 201, r#"[{"a":1,"b":"x"}]"#));
+            api(RecordingHttp::new().answer("/database/query", 201, r#"[{"a":1,"b":"x"}]"#));
         let rows = client.run_query("select 1;").unwrap();
 
         assert_eq!(rows.len(), 1);
@@ -807,7 +822,7 @@ mod tests {
 
     #[test]
     fn an_empty_body_is_a_legitimate_ddl_answer_not_a_parse_failure() {
-        let client = api(FakeTransport::new().answer("/database/query", 201, ""));
+        let client = api(RecordingHttp::new().answer("/database/query", 201, ""));
 
         assert_eq!(
             client.run_query("create table t();").unwrap(),
@@ -821,7 +836,7 @@ mod tests {
 
     #[test]
     fn a_refused_query_carries_the_sqlstate_its_message_names() {
-        let client = api(FakeTransport::new().answer("/database/query", 400, REFUSED_QUERY));
+        let client = api(RecordingHttp::new().answer("/database/query", 400, REFUSED_QUERY));
         let Error::Sql { sqlstate, text } = client.run_query("select 1;").unwrap_err() else {
             panic!("a statement the database refused is an SQL failure");
         };
@@ -840,7 +855,7 @@ mod tests {
             r#"{"message":"ERROR:  4270: too short"}"#,
             "ERROR:  42703: not a JSON body",
         ] {
-            let client = api(FakeTransport::new().answer("/database/query", 400, body));
+            let client = api(RecordingHttp::new().answer("/database/query", 400, body));
 
             assert!(
                 matches!(client.run_query("select 1;"), Err(Error::Transport(_))),
@@ -851,7 +866,7 @@ mod tests {
 
     #[test]
     fn a_config_read_the_database_refused_names_the_reapply() {
-        let client = api(FakeTransport::new().answer("/database/query", 400, REFUSED_QUERY));
+        let client = api(RecordingHttp::new().answer("/database/query", 400, REFUSED_QUERY));
         let Error::Config(message) = crate::config::load_config_from_db(&client).unwrap_err()
         else {
             panic!("an unreadable config is a config failure");
@@ -870,7 +885,7 @@ mod tests {
 
     #[test]
     fn a_non_json_2xx_body_is_reported() {
-        let client = api(FakeTransport::new().answer("/database/query", 200, "<html>"));
+        let client = api(RecordingHttp::new().answer("/database/query", 200, "<html>"));
         let Error::Transport(message) = client.run_query("select 1;").unwrap_err() else {
             panic!("a non-JSON body is a transport failure");
         };
@@ -887,7 +902,7 @@ mod tests {
 
     #[test]
     fn the_project_list_maps_id_name_and_region_in_the_order_the_api_returned() {
-        let transport = FakeTransport::new().answer("/v1/projects", 200, PROJECT_LIST);
+        let transport = RecordingHttp::new().answer("/v1/projects", 200, PROJECT_LIST);
         let projects = list_projects(&transport, "pat-secret", Some("https://api.test/")).unwrap();
 
         assert_eq!(
@@ -918,7 +933,7 @@ mod tests {
 
     #[test]
     fn an_account_with_no_projects_is_an_empty_list_not_a_failure() {
-        let transport = FakeTransport::new().answer("/v1/projects", 200, "[]");
+        let transport = RecordingHttp::new().answer("/v1/projects", 200, "[]");
 
         assert_eq!(
             list_projects(&transport, "pat-secret", Some("https://api.test")).unwrap(),
@@ -928,7 +943,7 @@ mod tests {
 
     #[test]
     fn an_entry_without_a_ref_is_dropped_and_a_missing_name_falls_back_to_it() {
-        let transport = FakeTransport::new().answer(
+        let transport = RecordingHttp::new().answer(
             "/v1/projects",
             200,
             r#"[{"name":"no ref"},{"id":"cccccccccccccccccccc"}]"#,
@@ -947,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_rejected_token_says_so_instead_of_echoing_a_status_line() {
-        let transport = FakeTransport::new().answer(
+        let transport = RecordingHttp::new().answer(
             "/v1/projects",
             401,
             r#"{"message":"Unauthorized. pat-secret"}"#,
@@ -965,7 +980,7 @@ mod tests {
 
     #[test]
     fn a_non_json_body_is_reported_as_not_a_project_list() {
-        let transport = FakeTransport::new().answer("/v1/projects", 200, "<html>nope</html>");
+        let transport = RecordingHttp::new().answer("/v1/projects", 200, "<html>nope</html>");
         let Error::Transport(message) =
             list_projects(&transport, "pat-secret", Some("https://api.test")).unwrap_err()
         else {
@@ -977,14 +992,14 @@ mod tests {
 
     #[test]
     fn a_json_object_is_not_a_project_list_either() {
-        let transport = FakeTransport::new().answer("/v1/projects", 200, r#"{"projects":[]}"#);
+        let transport = RecordingHttp::new().answer("/v1/projects", 200, r#"{"projects":[]}"#);
 
         assert!(list_projects(&transport, "pat-secret", Some("https://api.test")).is_err());
     }
 
     #[test]
     fn a_non_2xx_that_is_not_401_carries_the_status_and_the_masked_body() {
-        let transport = FakeTransport::new().answer("/v1/projects", 500, "boom for pat-secret");
+        let transport = RecordingHttp::new().answer("/v1/projects", 500, "boom for pat-secret");
         let Error::Transport(message) =
             list_projects(&transport, "pat-secret", Some("https://api.test")).unwrap_err()
         else {
@@ -1108,13 +1123,8 @@ mod tests {
         Ok(())
     }
 
-    fn echoing(status: u16, body: &str) -> FakeTransport {
-        ["GET", "POST", "PATCH"]
-            .into_iter()
-            .fold(FakeTransport::new(), |transport, method| {
-                transport.answer(method, status, body)
-            })
-            .answer("https://", status, body)
+    fn echoing(status: u16, body: &str) -> RecordingHttp {
+        RecordingHttp::new().answer("", status, body)
     }
 
     proptest! {

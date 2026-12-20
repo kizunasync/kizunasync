@@ -80,7 +80,7 @@ mod wizard_theme;
 pub mod workdir;
 
 pub use crate::ui::Ui;
-pub use dispatch::{Session, help_text, run};
+pub use dispatch::{Session, run};
 
 /// The version reported by `--version`: the crate version from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -35,17 +35,6 @@ pub enum Severity {
     Breaking,
 }
 
-impl Severity {
-    /// The label printed in the report.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Additive => "additive",
-            Self::Breaking => "BREAKING",
-        }
-    }
-}
-
 /// One classified statement, without the file it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {

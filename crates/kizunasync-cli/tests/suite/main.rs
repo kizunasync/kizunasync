@@ -5,3 +5,4 @@ mod cli;
 mod management_e2e;
 mod properties;
 mod supabase_cli;
+mod support;

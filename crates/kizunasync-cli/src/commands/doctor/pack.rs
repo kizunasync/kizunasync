@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::applier::Applier;
 use crate::commands::deprovision::read_ledger;
-use crate::commands::jobs::{Job, JobsReport, has_pg_cron, read_jobs};
+use crate::commands::jobs::{JobsReport, job_names_sql, read_jobs};
 use crate::commands::reconcile::describe_offenders;
 use crate::commands::table_checks::key_reason;
 use crate::config::{TableConfig, config_query, load_config_from_db, settings_query};
@@ -32,8 +32,10 @@ use crate::error::{Error, Result};
 use crate::ledger::{ObjectKind, ProvisionRow};
 use crate::pack::PackFile;
 use crate::proposals::{PrimaryKey, SyncMode, describe_key_columns, listed, read_primary_keys};
-use crate::provision::{ledger_newer, plan_provision, read_ledger_rows};
-use crate::row::{optional_bool, optional_string, require_bool, require_number, require_string};
+use crate::provision::{ledger_newer, plan_provision, read_ledger_rows, read_pg_cron_present};
+use crate::row::{
+    optional_bool, optional_string, require_bool, require_number, require_string, single_row,
+};
 
 use super::{Check, CheckLevel, under_the_arrow};
 
@@ -738,12 +740,7 @@ fn sequence_cache_faults(applier: &dyn Applier) -> Result<Vec<String>> {
 /// without a number.
 fn queued_changes_faults(applier: &dyn Applier) -> Result<Vec<String>> {
     let rows = applier.run_query(&queued_changes_query())?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the queue count returned no row, expected exactly 1".to_owned(),
-        ));
-    };
-    let queued = require_number(row, "queued")?;
+    let queued = require_number(single_row(&rows, "the queue count")?, "queued")?;
     if queued == 0 {
         return Ok(Vec::new());
     }
@@ -805,13 +802,8 @@ fn realtime_policy_query() -> String {
 
 fn read_present(applier: &dyn Applier, sql: &str) -> Result<bool> {
     let rows = applier.run_query(sql)?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "an existence probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
 
-    require_bool(row, "present")
+    require_bool(single_row(&rows, "an existence probe")?, "present")
 }
 
 fn check_realtime_policy(applier: &dyn Applier) -> Check {
@@ -892,12 +884,9 @@ fn check_role_and_grants(applier: &dyn Applier) -> Check {
         Ok(rows) => rows,
         Err(cause) => return unreadable(id, &label, &cause),
     };
-    let Some(row) = rows.first() else {
-        return unreadable(
-            id,
-            &label,
-            &Error::Boundary("the role probe returned no row, expected exactly 1".to_owned()),
-        );
+    let row = match single_row(&rows, "the role probe") {
+        Ok(row) => row,
+        Err(cause) => return unreadable(id, &label, &cause),
     };
     let mut faults = Vec::new();
     for (column, fault) in [
@@ -1142,16 +1131,9 @@ fn check_require_atomic(applier: &dyn Applier) -> Check {
     match applier.run_query(&settings_query()) {
         Err(cause) => unreadable(id, label, &cause),
         Ok(rows) => {
-            let Some(row) = rows.first() else {
-                return unreadable(
-                    id,
-                    label,
-                    &Error::Boundary(
-                        "the settings probe returned no row, expected exactly 1".to_owned(),
-                    ),
-                );
-            };
-            let on = match optional_bool(row, "require_atomic") {
+            let on = match single_row(&rows, "the settings probe")
+                .and_then(|row| optional_bool(row, "require_atomic"))
+            {
                 Ok(on) => on.unwrap_or(false),
                 Err(cause) => return unreadable(id, label, &cause),
             };
@@ -1184,11 +1166,7 @@ fn roles_query() -> String {
 /// `kizunasync-%` prefix: a job someone else scheduled is not a pack object the
 /// ledger promised to record.
 fn cron_jobs_query() -> String {
-    let names = Job::ALL
-        .iter()
-        .map(|job| format!("'{}'", job.job_name()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = job_names_sql();
 
     format!("select jobname as name from cron.job where jobname in ({names}) order by 1;")
 }
@@ -1222,7 +1200,7 @@ fn config_object_name(table: &str) -> String {
 }
 
 fn read_objects(applier: &dyn Applier) -> Result<Objects> {
-    let cron_jobs = if has_pg_cron(applier)? {
+    let cron_jobs = if read_pg_cron_present(applier)? {
         Some(read_names(applier, &cron_jobs_query(), "name")?)
     } else {
         None

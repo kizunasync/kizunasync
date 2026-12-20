@@ -435,7 +435,7 @@ mod tests {
     use proptest::test_runner::TestRunner;
 
     use super::*;
-    use crate::management::HttpResponse;
+    use crate::management::fake::RecordingHttp;
 
     const REF: &str = "abcdefghijklmnopqrst";
 
@@ -450,55 +450,11 @@ mod tests {
         {"database_type":"PRIMARY","connection_string":"postgresql://postgres.abcdefghijklmnopqrst:[YOUR-PASSWORD]@aws-0-eu-central-1.pooler.supabase.com:6543/postgres"}
     ]"#;
 
-    /// Answers by URL fragment and records every request.
-    struct FakeTransport {
-        answers: Vec<(&'static str, u16, &'static str)>,
-        seen: RefCell<Vec<(String, String, Option<String>)>>,
-    }
-
-    impl FakeTransport {
-        fn new(answers: &[(&'static str, u16, &'static str)]) -> Self {
-            Self {
-                answers: answers.to_vec(),
-                seen: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.seen
-                .borrow()
-                .iter()
-                .map(|(method, url, _)| format!("{method} {url}"))
-                .collect()
-        }
-    }
-
-    impl HttpTransport for FakeTransport {
-        fn send(
-            &self,
-            method: &str,
-            url: &str,
-            token: &str,
-            body: Option<&str>,
-        ) -> Result<HttpResponse> {
-            assert_eq!(token, TOKEN);
-            self.seen.borrow_mut().push((
-                method.to_owned(),
-                url.to_owned(),
-                body.map(ToOwned::to_owned),
-            ));
-            let (_, status, body) = self
-                .answers
-                .iter()
-                .find(|(needle, _, _)| url.ends_with(needle))
-                .copied()
-                .unwrap_or(("", 404, ""));
-
-            Ok(HttpResponse {
-                status,
-                body: body.to_owned(),
-            })
-        }
+    fn http(answers: &[(&str, u16, &str)]) -> RecordingHttp {
+        answers.iter().fold(
+            RecordingHttp::new().expecting(TOKEN),
+            |transport, &(ending, status, body)| transport.answer(ending, status, body),
+        )
     }
 
     fn project(root: &Path) -> ProjectPaths {
@@ -514,7 +470,7 @@ mod tests {
     /// Runs [`linked_connection`] with the direct host answering or not, and
     /// the pooler connect failing `failures` times first.
     struct Run {
-        transport: FakeTransport,
+        transport: RecordingHttp,
         direct_reachable: bool,
         failures: usize,
         connects: RefCell<Vec<String>>,
@@ -525,7 +481,7 @@ mod tests {
     impl Run {
         fn new(answers: &[(&'static str, u16, &'static str)], direct_reachable: bool) -> Self {
             Self {
-                transport: FakeTransport::new(answers),
+                transport: http(answers),
                 direct_reachable,
                 failures: 0,
                 connects: RefCell::new(Vec::new()),
@@ -864,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_pooler_list_without_a_primary_is_reported() {
-        let transport = FakeTransport::new(&[(
+        let transport = http(&[(
             "/config/database/pooler",
             200,
             r#"[{"database_type":"READ_REPLICA","connection_string":"postgresql://x@h:6543/postgres"}]"#,
@@ -881,7 +837,7 @@ mod tests {
 
     #[test]
     fn a_login_answer_without_a_password_is_reported() {
-        let transport = FakeTransport::new(&[("/cli/login-role", 201, r#"{"role":"r"}"#)]);
+        let transport = http(&[("/cli/login-role", 201, r#"{"role":"r"}"#)]);
         let Error::Transport(message) =
             create_login_role(&transport, TOKEN, &project_ref(), true, None)
                 .err()
@@ -899,7 +855,7 @@ mod tests {
 
     #[test]
     fn the_minted_ttl_is_kept() {
-        let transport = FakeTransport::new(&[("/cli/login-role", 201, MINTED)]);
+        let transport = http(&[("/cli/login-role", 201, MINTED)]);
         let login = create_login_role(&transport, TOKEN, &project_ref(), true, None).unwrap();
 
         assert_eq!(login.role, "cli_login_postgres");

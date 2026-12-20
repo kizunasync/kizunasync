@@ -3,6 +3,7 @@ use crate::applier::fake::{FakeApplier, text_row};
 use crate::commands::jobs::Job;
 use crate::provision::hash_pack_file;
 use crate::row::Row;
+use crate::ui::says::Says;
 
 const PG_CRON: &str = "extname = 'pg_cron'";
 const SETTINGS: &str = "select * from kizunasync._settings;";
@@ -432,19 +433,9 @@ fn a_synced_table_without_a_key_the_pack_can_key_by_fails_the_primary_key_check(
         let check = check_named(&checks, "table-primary-key");
 
         assert_eq!(check.level, CheckLevel::Error, "{named}");
-        assert!(check.hint.contains(named), "{}", check.hint);
-        assert!(
-            check
-                .hint
-                .contains("kizunasync sync --remove <table> --yes"),
-            "{}",
-            check.hint
-        );
-        assert!(
-            !check.hint.contains("uuid primary key named id"),
-            "{}",
-            check.hint
-        );
+        check.hint.says(named);
+        check.hint.says("kizunasync sync --remove <table> --yes");
+        check.hint.never_says("uuid primary key named id");
     }
 }
 
@@ -474,7 +465,7 @@ fn a_recorded_key_that_is_not_the_primary_key_fails_the_sync_key_check() {
         let check = check_named(&checks, "sync-key");
 
         assert_eq!(check.level, CheckLevel::Error, "{named}");
-        assert!(check.hint.contains(named), "{}", check.hint);
+        check.hint.says(named);
         assert!(
             check.hint.ends_with(
                 "`kizunasync sync --add <table> --min-schema-version <n> --yes` records the current key, with <n> above the table's current schema version: devices hold its rows under the recorded key, pull-only or read-write, so every device has to bootstrap the table again"
@@ -482,7 +473,7 @@ fn a_recorded_key_that_is_not_the_primary_key_fails_the_sync_key_check() {
             "{}",
             check.hint
         );
-        assert!(!check.hint.contains("read-write table,"), "{}", check.hint);
+        check.hint.never_says("read-write table,");
     }
 }
 
@@ -495,11 +486,9 @@ fn a_config_row_without_key_columns_records_id() {
         vec![key_row("todos", "slug", "text")],
     )]));
 
-    assert!(
-        check_named(&checks, "sync-key")
-            .hint
-            .contains("todos: kizunasync._config records id, and its primary key is slug")
-    );
+    check_named(&checks, "sync-key")
+        .hint
+        .says("todos: kizunasync._config records id, and its primary key is slug");
 }
 
 /// `require_atomic` comes from the whole settings row: on fails the check, and
@@ -562,11 +551,9 @@ fn without_the_extension_only_pg_cron_is_an_error() {
     assert_eq!(check_named(&checks, "pg-cron").level, CheckLevel::Error);
     assert_eq!(check_named(&checks, "jobs").level, CheckLevel::Warn);
     assert_eq!(check_named(&checks, "job-runs").level, CheckLevel::Warn);
-    assert!(
-        check_named(&checks, "pg-cron")
-            .hint
-            .contains("kizunasync jobs run all")
-    );
+    check_named(&checks, "pg-cron")
+        .hint
+        .says("kizunasync jobs run all");
 }
 
 #[test]
@@ -581,8 +568,8 @@ fn a_job_running_on_an_undeclared_schedule_fails_the_jobs_check() {
     let jobs = check_named(&checks, "jobs");
 
     assert_eq!(jobs.level, CheckLevel::Error);
-    assert!(jobs.hint.contains("does not declare"));
-    assert!(jobs.hint.contains("kizunasync jobs schedule"));
+    jobs.hint.says("does not declare");
+    jobs.hint.says("kizunasync jobs schedule");
 }
 
 #[test]
@@ -594,10 +581,8 @@ fn a_job_that_is_not_scheduled_at_all_fails_the_jobs_check() {
     let jobs = check_named(&checks, "jobs");
 
     assert_eq!(jobs.level, CheckLevel::Error);
-    assert!(
-        jobs.hint
-            .contains("not scheduled: kizunasync-compact-changelog")
-    );
+    jobs.hint
+        .says("not scheduled: kizunasync-compact-changelog");
 }
 
 #[test]
@@ -623,7 +608,7 @@ fn a_job_that_never_ran_is_a_warning_and_a_failed_one_is_an_error() {
     let runs = check_named(&checks, "job-runs");
 
     assert_eq!(runs.level, CheckLevel::Warn);
-    assert!(runs.hint.contains("never ran yet"));
+    runs.hint.says("never ran yet");
 
     let mut failed = cron_job_rows();
     failed[0] = text_row(&[
@@ -637,10 +622,7 @@ fn a_job_that_never_ran_is_a_warning_and_a_failed_one_is_an_error() {
     let runs = check_named(&checks, "job-runs");
 
     assert_eq!(runs.level, CheckLevel::Error);
-    assert!(
-        runs.hint
-            .contains("permission denied for table _tombstones")
-    );
+    runs.hint.says("permission denied for table _tombstones");
 }
 
 #[test]
@@ -653,7 +635,7 @@ fn a_missing_rpc_and_a_moved_signature_both_fail_core_rpcs() {
     let rpcs = check_named(&checks, "core-rpcs");
 
     assert_eq!(rpcs.level, CheckLevel::Error);
-    assert!(rpcs.hint.contains("kizunasync.pull is missing"));
+    rpcs.hint.says("kizunasync.pull is missing");
 
     let moved: Vec<Row> = function_rows()
         .into_iter()
@@ -675,10 +657,8 @@ fn a_missing_rpc_and_a_moved_signature_both_fail_core_rpcs() {
     let rpcs = check_named(&checks, "core-rpcs");
 
     assert_eq!(rpcs.level, CheckLevel::Error);
-    assert!(
-        rpcs.hint
-            .contains("the pack creates kizunasync.push(batch jsonb")
-    );
+    rpcs.hint
+        .says("the pack creates kizunasync.push(batch jsonb");
 }
 
 /// The line every failing `change-stamp` hint closes on.
@@ -811,11 +791,8 @@ fn a_disabled_transaction_trigger_that_fires_early_reports_both_lines() {
     let (level, hint) = stamp_hint(stamp_triggers(Some(("f", "f", "t")), Some(("t", "f", "f"))));
 
     assert_eq!(level, CheckLevel::Error);
-    assert!(hint.contains("is disabled: run `alter table"), "{hint}");
-    assert!(
-        hint.contains("is not deferrable and initially deferred"),
-        "{hint}"
-    );
+    hint.says("is disabled: run `alter table");
+    hint.says("is not deferrable and initially deferred");
     assert!(hint.ends_with(STAMP_WHY), "{hint}");
 }
 
@@ -884,12 +861,10 @@ fn a_synced_table_missing_a_tracker_fails_the_triggers_check() {
     let triggers = check_named(&checks, "triggers");
 
     assert_eq!(triggers.level, CheckLevel::Error);
-    assert!(
-        triggers
-            .hint
-            .contains("missing: public.todos.kizunasync_track_delete")
-    );
-    assert!(triggers.hint.contains("kizunasync sync --add"));
+    triggers
+        .hint
+        .says("missing: public.todos.kizunasync_track_delete");
+    triggers.hint.says("kizunasync sync --add");
 }
 
 #[test]
@@ -904,18 +879,10 @@ fn a_synced_table_without_row_level_security_fails_the_rls_check() {
     let rls = check_named(&checks, "rls-enabled");
 
     assert_eq!(rls.level, CheckLevel::Error);
-    assert!(
-        rls.hint
-            .contains("row level security is disabled on: notes, todos"),
-        "{}",
-        rls.hint
-    );
-    assert!(
-        rls.hint
-            .contains("alter table public.<table> enable row level security;"),
-        "{}",
-        rls.hint
-    );
+    rls.hint
+        .says("row level security is disabled on: notes, todos");
+    rls.hint
+        .says("alter table public.<table> enable row level security;");
 }
 
 #[test]
@@ -930,20 +897,12 @@ fn a_trigger_function_without_a_fixed_search_path_fails_its_check() {
     let search_path = check_named(&checks, "trigger-search-path");
 
     assert_eq!(search_path.level, CheckLevel::Error);
-    assert!(
-        search_path.hint.contains(
-            "public.todos.touch_updated_at runs touch_updated_at() without a fixed search_path"
-        ),
-        "{}",
-        search_path.hint
-    );
-    assert!(
-        search_path
-            .hint
-            .contains("alter function <function> set search_path = '';"),
-        "{}",
-        search_path.hint
-    );
+    search_path
+        .hint
+        .says("public.todos.touch_updated_at runs touch_updated_at() without a fixed search_path");
+    search_path
+        .hint
+        .says("alter function <function> set search_path = '';");
 }
 
 #[test]
@@ -981,7 +940,7 @@ fn an_absent_wakeup_policy_is_an_error() {
     let policy = check_named(&checks, "realtime-policy");
 
     assert_eq!(policy.level, CheckLevel::Error);
-    assert!(policy.label.contains("kizunasync wakeup receive"));
+    policy.label.says("kizunasync wakeup receive");
 }
 
 #[test]
@@ -998,13 +957,11 @@ fn the_grants_check_names_a_missing_grant_an_over_grant_and_a_missing_role() {
     let grants = check_named(&checks, "role-and-grants");
 
     assert_eq!(grants.level, CheckLevel::Error);
-    assert!(grants.hint.contains("the role kizunasync_rls is missing"));
-    assert!(grants.hint.contains("service_role has no usage"));
-    assert!(
-        grants
-            .hint
-            .contains("service_role cannot select kizunasync.attachments")
-    );
+    grants.hint.says("the role kizunasync_rls is missing");
+    grants.hint.says("service_role has no usage");
+    grants
+        .hint
+        .says("service_role cannot select kizunasync.attachments");
 
     let mut over = grant_rows();
     over.push(text_row(&[
@@ -1015,11 +972,9 @@ fn the_grants_check_names_a_missing_grant_an_over_grant_and_a_missing_role() {
     let grants = check_named(&checks, "role-and-grants");
 
     assert_eq!(grants.level, CheckLevel::Error);
-    assert!(
-        grants
-            .hint
-            .contains("authenticated can execute more than the public RPCs: _apply_upsert")
-    );
+    grants
+        .hint
+        .says("authenticated can execute more than the public RPCs: _apply_upsert");
 
     let without_service: Vec<Row> = grant_rows()
         .into_iter()
@@ -1031,11 +986,9 @@ fn the_grants_check_names_a_missing_grant_an_over_grant_and_a_missing_role() {
     let grants = check_named(&checks, "role-and-grants");
 
     assert_eq!(grants.level, CheckLevel::Error);
-    assert!(
-        grants
-            .hint
-            .contains("service_role cannot execute: reap_tombstones")
-    );
+    grants
+        .hint
+        .says("service_role cannot execute: reap_tombstones");
 }
 
 /// The two grants the sync inspector's operator panels depend on: without
@@ -1050,11 +1003,7 @@ fn the_grants_check_names_the_operator_rpc_and_the_attachments_read() {
     let grants = check_named(&checks, "role-and-grants");
 
     assert_eq!(grants.level, CheckLevel::Error);
-    assert!(
-        grants
-            .hint
-            .contains("service_role cannot execute: jobs_status")
-    );
+    grants.hint.says("service_role cannot execute: jobs_status");
 
     let checks = run_pack_checks(&database(vec![(
         ROLE_PROBE,
@@ -1068,11 +1017,9 @@ fn the_grants_check_names_the_operator_rpc_and_the_attachments_read() {
     let grants = check_named(&checks, "role-and-grants");
 
     assert_eq!(grants.level, CheckLevel::Error);
-    assert!(
-        grants
-            .hint
-            .contains("service_role cannot select kizunasync.attachments")
-    );
+    grants
+        .hint
+        .says("service_role cannot select kizunasync.attachments");
 }
 
 /// A column that is neither `id` nor the bucket column, hidden from both
@@ -1092,12 +1039,8 @@ fn a_hidden_non_critical_column_is_a_warning_naming_it_unreadable_and_unwritable
     let privileges = check_named(&checks, "column-privileges");
 
     assert_eq!(privileges.level, CheckLevel::Warn);
-    assert!(
-        privileges.hint.contains(
-            "todos: likes is not readable by authenticated; likes is not writable by authenticated"
-        ),
-        "{}",
-        privileges.hint
+    privileges.hint.says(
+        "todos: likes is not readable by authenticated; likes is not writable by authenticated",
     );
 }
 
@@ -1116,12 +1059,8 @@ fn an_unreadable_id_column_fails_the_check_naming_kzl02() {
     let privileges = check_named(&checks, "column-privileges");
 
     assert_eq!(privileges.level, CheckLevel::Error);
-    assert!(
-        privileges
-            .hint
-            .contains("id is not readable by authenticated")
-    );
-    assert!(privileges.hint.contains("KZL02"));
+    privileges.hint.says("id is not readable by authenticated");
+    privileges.hint.says("KZL02");
 }
 
 /// The bucket column is exactly as critical as `id`: losing it fails the same
@@ -1139,12 +1078,10 @@ fn an_unreadable_bucket_column_fails_the_check_naming_kzl02() {
     let privileges = check_named(&checks, "column-privileges");
 
     assert_eq!(privileges.level, CheckLevel::Error);
-    assert!(
-        privileges
-            .hint
-            .contains("user_id is not readable by authenticated")
-    );
-    assert!(privileges.hint.contains("KZL02"));
+    privileges
+        .hint
+        .says("user_id is not readable by authenticated");
+    privileges.hint.says("KZL02");
 }
 
 /// A critical fact (an unreadable `id` or bucket column) still surfaces a
@@ -1163,16 +1100,10 @@ fn a_critical_and_a_non_critical_fact_both_appear_when_id_is_unreadable() {
     let privileges = check_named(&checks, "column-privileges");
 
     assert_eq!(privileges.level, CheckLevel::Error);
-    assert!(
-        privileges
-            .hint
-            .contains("id is not readable by authenticated")
-    );
-    assert!(
-        privileges
-            .hint
-            .contains("likes is not readable by authenticated")
-    );
+    privileges.hint.says("id is not readable by authenticated");
+    privileges
+        .hint
+        .says("likes is not readable by authenticated");
 }
 
 /// Every key column is what a pull selects to key a row, so any one of them
@@ -1201,20 +1132,12 @@ fn an_unreadable_key_column_fails_the_check_and_id_outside_the_key_warns() {
     let privileges = check_named(&checks, "column-privileges");
 
     assert_eq!(privileges.level, CheckLevel::Error);
-    assert!(
-        privileges
-            .hint
-            .contains("todos: seat is not readable by authenticated (the pull fails with KZL02)"),
-        "{}",
-        privileges.hint
-    );
-    assert!(
-        privileges
-            .hint
-            .contains("todos: id is not readable by authenticated\n"),
-        "{}",
-        privileges.hint
-    );
+    privileges
+        .hint
+        .says("todos: seat is not readable by authenticated (the pull fails with KZL02)");
+    privileges
+        .hint
+        .says("todos: id is not readable by authenticated\n");
 }
 
 /// A `pull-only` table never pushes, so a column `authenticated` cannot
@@ -1255,8 +1178,8 @@ fn a_ledger_row_whose_object_is_gone_fails_the_ledger_check() {
     let ledger = check_named(&checks, "ledger");
 
     assert_eq!(ledger.level, CheckLevel::Error);
-    assert!(ledger.hint.contains("ledgered but absent"));
-    assert!(ledger.hint.contains("[function] kizunasync.prune_clients"));
+    ledger.hint.says("ledgered but absent");
+    ledger.hint.says("[function] kizunasync.prune_clients");
 }
 
 #[test]
@@ -1267,8 +1190,8 @@ fn an_object_the_ledger_does_not_record_fails_the_ledger_check() {
     let ledger = check_named(&checks, "ledger");
 
     assert_eq!(ledger.level, CheckLevel::Error);
-    assert!(ledger.hint.contains("present but unledgered"));
-    assert!(ledger.hint.contains("kizunasync._apply_ghost"));
+    ledger.hint.says("present but unledgered");
+    ledger.hint.says("kizunasync._apply_ghost");
 }
 
 /// The pack ledgers the cross-schema realtime policy only. The policies it
@@ -1393,22 +1316,14 @@ fn a_ledger_that_records_another_pack_fails_the_ledger_check() {
     let ledger = check_named(&checks, "ledger");
 
     assert_eq!(ledger.level, CheckLevel::Error, "{}", ledger.hint);
-    assert!(
-        ledger
-            .hint
-            .contains("this build's pack differs from the one the ledger records"),
-        "{}",
-        ledger.hint
-    );
-    assert!(
-        ledger.hint.contains(&format!(
-            "0001_kizuna_init.sql: ledger md5 recorded, pack md5 {}",
-            hash_pack_file("select 1;\n")
-        )),
-        "{}",
-        ledger.hint
-    );
-    assert!(ledger.hint.contains(REAPPLY_HINT), "{}", ledger.hint);
+    ledger
+        .hint
+        .says("this build's pack differs from the one the ledger records");
+    ledger.hint.says(&format!(
+        "0001_kizuna_init.sql: ledger md5 recorded, pack md5 {}",
+        hash_pack_file("select 1;\n")
+    ));
+    ledger.hint.says(REAPPLY_HINT);
     for check in checks.iter().filter(|check| check.id != "ledger") {
         assert!(check.passed(), "{}: {}", check.id, check.hint);
     }
@@ -1429,18 +1344,10 @@ fn a_pack_file_the_ledger_does_not_record_fails_the_ledger_check() {
     let ledger = check_named(&checks, "ledger");
 
     assert_eq!(ledger.level, CheckLevel::Error, "{}", ledger.hint);
-    assert!(
-        ledger
-            .hint
-            .contains("0002_later.sql: not recorded in the ledger"),
-        "{}",
-        ledger.hint
-    );
-    assert!(
-        !ledger.hint.contains("0001_kizuna_init.sql:"),
-        "{}",
-        ledger.hint
-    );
+    ledger
+        .hint
+        .says("0002_later.sql: not recorded in the ledger");
+    ledger.hint.never_says("0001_kizuna_init.sql:");
 }
 
 #[test]
@@ -1466,13 +1373,9 @@ fn a_ledger_a_newer_build_wrote_is_not_also_reported_as_a_differing_pack() {
     );
     let ledger = check_named(&checks, "ledger");
 
-    assert!(
-        ledger.hint.contains("newer than this build"),
-        "{}",
-        ledger.hint
-    );
-    assert!(!ledger.hint.contains("differs"), "{}", ledger.hint);
-    assert!(!ledger.hint.contains("--reapply"), "{}", ledger.hint);
+    ledger.hint.says("newer than this build");
+    ledger.hint.never_says("differs");
+    ledger.hint.never_says("--reapply");
 }
 
 /// A ledger a newer build wrote fails the ledger check with the update it
@@ -1487,15 +1390,11 @@ fn a_ledger_a_newer_build_wrote_fails_the_ledger_check_and_names_the_update() {
     let ledger = check_named(&checks, "ledger");
 
     assert_eq!(ledger.level, CheckLevel::Error, "{}", ledger.hint);
-    assert!(
-        ledger
-            .hint
-            .contains("0001_kizuna_init.sql: recorded by kizunasync 99.0.0, newer than this build"),
-        "{}",
-        ledger.hint
-    );
-    assert!(ledger.hint.contains("update kizunasync"), "{}", ledger.hint);
-    assert!(!ledger.hint.contains("--reapply"), "{}", ledger.hint);
+    ledger
+        .hint
+        .says("0001_kizuna_init.sql: recorded by kizunasync 99.0.0, newer than this build");
+    ledger.hint.says("update kizunasync");
+    ledger.hint.never_says("--reapply");
     for check in checks.iter().filter(|check| check.id != "ledger") {
         assert!(check.passed(), "{}: {}", check.id, check.hint);
     }

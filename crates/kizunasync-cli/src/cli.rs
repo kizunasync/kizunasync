@@ -1,22 +1,76 @@
+use std::convert::Infallible;
 use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use crate::db::redact_db_url;
 use crate::project_ref::ProjectRef;
 
-/// `value`'s connection string with its password segment masked; `None`
-/// stays `None`. Every manual `Debug` below uses this so a `--db-url` flag
-/// never prints its password.
-fn redacted_db_url(value: Option<&String>) -> Option<String> {
-    value.map(|url| redact_db_url(url))
+/// A connection string given as a flag; `Debug` prints it with the password masked.
+#[derive(Clone)]
+pub(crate) struct DbUrl(String);
+
+impl fmt::Debug for DbUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&redact_db_url(&self.0), formatter)
+    }
 }
 
-/// `value` replaced by a fixed placeholder so a manual `Debug` below never
-/// prints an access token, while still showing whether one was given.
-fn redacted_secret(value: Option<&String>) -> Option<&'static str> {
-    value.map(|_| "***")
+impl FromStr for DbUrl {
+    type Err = Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl Deref for DbUrl {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<DbUrl> for String {
+    fn from(url: DbUrl) -> Self {
+        url.0
+    }
+}
+
+/// A credential given as a flag; `Debug` shows that it was given and nothing of it.
+#[derive(Clone)]
+pub(crate) struct Secret(String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt("***", formatter)
+    }
+}
+
+impl FromStr for Secret {
+    type Err = Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl Deref for Secret {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Secret> for String {
+    fn from(secret: Secret) -> Self {
+        secret.0
+    }
 }
 
 /// Offline-first sync for Supabase.
@@ -70,33 +124,22 @@ pub(crate) enum Command {
 
 /// The connection a DB-backed command uses. `--project-ref` picks the
 /// Management API; everything else resolves a direct Postgres connection.
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct TransportArgs {
     /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
+    pub(crate) db_url: Option<DbUrl>,
     /// Drive the Supabase Management API against this project instead
     #[arg(long, value_name = "REF", conflicts_with = "db_url", value_parser = ProjectRef::parse)]
     pub(crate) project_ref: Option<ProjectRef>,
     /// Personal Access Token for --project-ref (else SUPABASE_ACCESS_TOKEN)
     #[arg(long, value_name = "TOKEN")]
-    pub(crate) access_token: Option<String>,
-}
-
-impl fmt::Debug for TransportArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TransportArgs")
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .field("project_ref", &self.project_ref)
-            .field("access_token", &redacted_secret(self.access_token.as_ref()))
-            .finish()
-    }
+    pub(crate) access_token: Option<Secret>,
 }
 
 // A clap flag surface is a bag of switches; a state machine would only hide which flag the user typed.
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct InitArgs {
     /// Show the plan and change nothing
     #[arg(long)]
@@ -115,10 +158,10 @@ pub(crate) struct InitArgs {
     pub(crate) project_ref: Option<ProjectRef>,
     /// Postgres connection string for introspection
     #[arg(long, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
+    pub(crate) db_url: Option<DbUrl>,
     /// Personal Access Token for --project-ref
     #[arg(long, value_name = "TOKEN")]
-    pub(crate) access_token: Option<String>,
+    pub(crate) access_token: Option<Secret>,
     /// Largest push the server accepts (default: 500)
     #[arg(long, value_name = "N", conflicts_with = "no_max_batch_size")]
     pub(crate) max_batch_size: Option<i64>,
@@ -171,38 +214,6 @@ pub(crate) struct InitArgs {
     pub(crate) allow_no_rls: bool,
 }
 
-impl fmt::Debug for InitArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("InitArgs")
-            .field("dry_run", &self.dry_run)
-            .field("yes", &self.yes)
-            .field("local_only", &self.local_only)
-            .field("schema", &self.schema)
-            .field("project_ref", &self.project_ref)
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .field("access_token", &redacted_secret(self.access_token.as_ref()))
-            .field("max_batch_size", &self.max_batch_size)
-            .field("no_max_batch_size", &self.no_max_batch_size)
-            .field("require_atomic", &self.require_atomic)
-            .field("no_require_atomic", &self.no_require_atomic)
-            .field("table_defaults", &self.table_defaults)
-            .field("register_clients", &self.register_clients)
-            .field("no_register_clients", &self.no_register_clients)
-            .field("min_schema_version", &self.min_schema_version)
-            .field("tombstone_ttl_days", &self.tombstone_ttl_days)
-            .field("reap_schedule", &self.reap_schedule)
-            .field("compact_schedule", &self.compact_schedule)
-            .field("client_prune_schedule", &self.client_prune_schedule)
-            .field("client_ttl_days", &self.client_ttl_days)
-            .field("hlc_max_skew_ms", &self.hlc_max_skew_ms)
-            .field("max_pull_scan", &self.max_pull_scan)
-            .field("allow_no_cron", &self.allow_no_cron)
-            .field("allow_no_rls", &self.allow_no_rls)
-            .finish()
-    }
-}
-
 /// `sync_mode` as `kizunasync._config` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum SyncModeArg {
@@ -244,7 +255,7 @@ pub(crate) struct TableDefaultsArgs {
 
 // A clap flag surface is a bag of switches; a state machine would only hide which flag the user typed.
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct SyncArgs {
     /// Tables to start syncing (repeatable)
     #[arg(long, action = ArgAction::Append, value_name = "TABLE")]
@@ -307,13 +318,13 @@ pub(crate) struct SyncArgs {
     pub(crate) schema: String,
     /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
+    pub(crate) db_url: Option<DbUrl>,
     /// Configure the hosted project over the Management API
     #[arg(long, value_name = "REF", conflicts_with_all = ["db_url", "local_only"], value_parser = ProjectRef::parse)]
     pub(crate) project_ref: Option<ProjectRef>,
     /// Personal Access Token for --project-ref
     #[arg(long, value_name = "TOKEN")]
-    pub(crate) access_token: Option<String>,
+    pub(crate) access_token: Option<Secret>,
     /// Show the plan and the SQL; write nothing
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -323,40 +334,6 @@ pub(crate) struct SyncArgs {
     /// Write the migration but do not apply it
     #[arg(long)]
     pub(crate) local_only: bool,
-}
-
-impl fmt::Debug for SyncArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SyncArgs")
-            .field("add", &self.add)
-            .field("remove", &self.remove)
-            .field("table_defaults", &self.table_defaults)
-            .field("register_clients", &self.register_clients)
-            .field("no_register_clients", &self.no_register_clients)
-            .field("min_schema_version", &self.min_schema_version)
-            .field("tombstone_ttl_days", &self.tombstone_ttl_days)
-            .field("max_batch_size", &self.max_batch_size)
-            .field("no_max_batch_size", &self.no_max_batch_size)
-            .field("require_atomic", &self.require_atomic)
-            .field("no_require_atomic", &self.no_require_atomic)
-            .field("reap_schedule", &self.reap_schedule)
-            .field("compact_schedule", &self.compact_schedule)
-            .field("client_prune_schedule", &self.client_prune_schedule)
-            .field("client_ttl_days", &self.client_ttl_days)
-            .field("hlc_max_skew_ms", &self.hlc_max_skew_ms)
-            .field("max_pull_scan", &self.max_pull_scan)
-            .field("allow_no_cron", &self.allow_no_cron)
-            .field("allow_no_rls", &self.allow_no_rls)
-            .field("schema", &self.schema)
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .field("project_ref", &self.project_ref)
-            .field("access_token", &redacted_secret(self.access_token.as_ref()))
-            .field("dry_run", &self.dry_run)
-            .field("yes", &self.yes)
-            .field("local_only", &self.local_only)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -429,7 +406,7 @@ pub(crate) struct UpgradeArgs {
 
 // A clap flag surface is a bag of switches; a state machine would only hide which flag the user typed.
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct DeprovisionArgs {
     /// Show the plan and change nothing
     #[arg(long)]
@@ -450,51 +427,24 @@ pub(crate) struct DeprovisionArgs {
     pub(crate) transport: TransportArgs,
 }
 
-impl fmt::Debug for DeprovisionArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DeprovisionArgs")
-            .field("dry_run", &self.dry_run)
-            .field("yes", &self.yes)
-            .field("purge", &self.purge)
-            .field("confirm", &self.confirm)
-            .field("local_only", &self.local_only)
-            .field("transport", &self.transport)
-            .finish()
-    }
-}
-
 /// The [`TransportArgs`] flags, declared one by one because each is global:
 /// accepted on either side of the `jobs` subcommand.
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct JobsArgs {
     /// Print one JSON object on stdout instead of the human report
     #[arg(long, global = true)]
     pub(crate) json: bool,
     /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, global = true, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
+    pub(crate) db_url: Option<DbUrl>,
     /// Drive the Supabase Management API against this project instead
     #[arg(long, global = true, value_name = "REF", conflicts_with = "db_url", value_parser = ProjectRef::parse)]
     pub(crate) project_ref: Option<ProjectRef>,
     /// Personal Access Token for --project-ref (else SUPABASE_ACCESS_TOKEN)
     #[arg(long, global = true, value_name = "TOKEN")]
-    pub(crate) access_token: Option<String>,
+    pub(crate) access_token: Option<Secret>,
     #[command(subcommand)]
     pub(crate) command: JobsCommand,
-}
-
-impl fmt::Debug for JobsArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("JobsArgs")
-            .field("json", &self.json)
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .field("project_ref", &self.project_ref)
-            .field("access_token", &redacted_secret(self.access_token.as_ref()))
-            .field("command", &self.command)
-            .finish()
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -541,7 +491,7 @@ pub(crate) enum MockCommand {
     Churn(ChurnArgs),
 }
 
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct SeedArgs {
     /// Target table (else the lone table in kizunasync._config)
     #[arg(long, value_name = "NAME")]
@@ -569,27 +519,10 @@ pub(crate) struct SeedArgs {
     pub(crate) yes: bool,
     /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
+    pub(crate) db_url: Option<DbUrl>,
 }
 
-impl fmt::Debug for SeedArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SeedArgs")
-            .field("table", &self.table)
-            .field("rows", &self.rows)
-            .field("users", &self.users)
-            .field("images", &self.images)
-            .field("seed", &self.seed)
-            .field("clean", &self.clean)
-            .field("dry_run", &self.dry_run)
-            .field("yes", &self.yes)
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .finish()
-    }
-}
-
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct ChurnArgs {
     /// Target table (else the lone table in kizunasync._config)
     #[arg(long, value_name = "NAME")]
@@ -611,22 +544,7 @@ pub(crate) struct ChurnArgs {
     pub(crate) yes: bool,
     /// Postgres connection string (else KSYNC_DB_URL, DIRECT_URL, POSTGRES_URL_NON_POOLING, DATABASE_URL, POSTGRES_URL, local Supabase config)
     #[arg(long, value_name = "URL")]
-    pub(crate) db_url: Option<String>,
-}
-
-impl fmt::Debug for ChurnArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ChurnArgs")
-            .field("table", &self.table)
-            .field("iterations", &self.iterations)
-            .field("interval_ms", &self.interval_ms)
-            .field("seed", &self.seed)
-            .field("dry_run", &self.dry_run)
-            .field("yes", &self.yes)
-            .field("db_url", &redacted_db_url(self.db_url.as_ref()))
-            .finish()
-    }
+    pub(crate) db_url: Option<DbUrl>,
 }
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
@@ -641,9 +559,9 @@ mod tests {
 
     fn transport() -> TransportArgs {
         TransportArgs {
-            db_url: Some(DB_URL.to_owned()),
+            db_url: DB_URL.parse().ok(),
             project_ref: None,
-            access_token: Some(ACCESS_TOKEN.to_owned()),
+            access_token: ACCESS_TOKEN.parse().ok(),
         }
     }
 
@@ -659,9 +577,9 @@ mod tests {
         };
         let jobs = JobsArgs {
             json: false,
-            db_url: Some(DB_URL.to_owned()),
+            db_url: DB_URL.parse().ok(),
             project_ref: None,
-            access_token: Some(ACCESS_TOKEN.to_owned()),
+            access_token: ACCESS_TOKEN.parse().ok(),
             command: JobsCommand::List,
         };
         for rendered in [
@@ -690,7 +608,7 @@ mod tests {
             clean: false,
             dry_run: false,
             yes: false,
-            db_url: Some(DB_URL.to_owned()),
+            db_url: DB_URL.parse().ok(),
         };
 
         assert!(!format!("{seed:?}").contains("hunter2"));

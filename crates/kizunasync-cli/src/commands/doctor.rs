@@ -33,7 +33,6 @@ use std::path::{Path, PathBuf};
 mod pack;
 mod target;
 
-pub use pack::PUBLIC_RPCS;
 pub use target::{ProbeInputs, ProbeResolution, ProbeTarget, resolve_probe_target};
 
 /// How loud a check's verdict is.
@@ -715,6 +714,7 @@ mod tests {
     use super::*;
     use crate::applier::fake::{FakeApplier, text_row};
     use crate::ui::Capture;
+    use crate::ui::says::Says;
 
     struct FakeProbe {
         answer: Result<(u16, String)>,
@@ -876,8 +876,8 @@ mod tests {
         let check = check_config_tables(&unreachable_db());
 
         assert!(!check.passed());
-        assert!(check.hint.contains("connection refused"));
-        assert!(check.hint.contains("kizunasync init"));
+        check.hint.says("connection refused");
+        check.hint.says("kizunasync init");
     }
 
     /// Every check that needs the database fails, and the five that stat the
@@ -1134,13 +1134,9 @@ mod tests {
         let check = check_macos(dir.path());
 
         assert!(check.passed(), "{}", check.hint);
-        assert!(
-            check
-                .label
-                .contains(".pnpm/kizunasync@0.2.6/node_modules/@kizunasync/darwin-arm64"),
-            "{}",
-            check.label
-        );
+        check
+            .label
+            .says(".pnpm/kizunasync@0.2.6/node_modules/@kizunasync/darwin-arm64");
     }
 
     #[test]
@@ -1222,8 +1218,8 @@ mod tests {
         let check = check_engine_artifact(&paths_for(dir.path()), "freebsd", "x86_64");
 
         assert!(!check.passed());
-        assert!(check.label.contains("freebsd-x86_64"), "{}", check.label);
-        assert!(check.hint.contains("freebsd-x86_64"), "{}", check.hint);
+        check.label.says("freebsd-x86_64");
+        check.hint.says("freebsd-x86_64");
     }
 
     /// An empty directory has no `package.json`, so no app client names an
@@ -1266,7 +1262,7 @@ mod tests {
         let paths = paths_for(dir.path());
         let check = check_api_schemas(&paths);
         assert!(!check.passed());
-        assert!(check.hint.contains("api.schemas in supabase/config.jsonc"));
+        check.hint.says("api.schemas in supabase/config.jsonc");
         std::fs::write(&file, r#"{"api":{"schemas":["kizunasync"]}}"#).unwrap();
         assert!(check_api_schemas(&paths).passed());
     }
@@ -1283,7 +1279,7 @@ mod tests {
         let check = check_api_schemas(&paths_for(dir.path()));
 
         assert!(!check.passed());
-        assert!(check.hint.contains("[api].schemas in supabase/config.toml"));
+        check.hint.says("[api].schemas in supabase/config.toml");
     }
 
     #[test]
@@ -1329,7 +1325,7 @@ mod tests {
             "{}",
             check.hint
         );
-        assert!(check.hint.contains(", column "), "{}", check.hint);
+        check.hint.says(", column ");
     }
 
     #[test]
@@ -1365,15 +1361,9 @@ mod tests {
             .lines()
             .find(|line| line.contains("api-schemas-live"))
             .unwrap();
-        assert!(
-            live.contains("NEXT_PUBLIC_SUPABASE_URL from .env.local"),
-            "{live}"
-        );
-        assert!(
-            live.contains("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY from .env.local"),
-            "{live}"
-        );
-        assert!(!stdout.contains("file-secret-key"));
+        live.says("NEXT_PUBLIC_SUPABASE_URL from .env.local");
+        live.says("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY from .env.local");
+        stdout.never_says("file-secret-key");
     }
 
     #[test]
@@ -1420,7 +1410,7 @@ mod tests {
         );
 
         assert!(probe.seen.borrow().is_empty());
-        assert!(!capture.stdout().contains("api-schemas-live"));
+        capture.stdout().never_says("api-schemas-live");
         let stderr = capture.stderr();
         let skipped: Vec<&str> = stderr
             .lines()
@@ -1430,7 +1420,7 @@ mod tests {
             skipped,
             ["⚠ live Data API probe skipped: could not read the project's API keys (HTTP 401)"]
         );
-        assert!(!stderr.contains(token));
+        stderr.never_says(token);
     }
 
     fn target(url: &str, key: &str) -> ProbeTarget {
@@ -1483,7 +1473,7 @@ mod tests {
             probe_api_schemas_live(&target("https://p.example", "k"), &FakeProbe::ok(401, ""));
 
         assert!(!check.passed());
-        assert!(check.hint.contains("answered 401"));
+        check.hint.says("answered 401");
     }
 
     #[test]
@@ -1506,7 +1496,7 @@ mod tests {
             &FakeProbe::ok(401, "super-secret"),
         );
 
-        assert!(!format!("{} {}", check.label, check.hint).contains("super-secret"));
+        format!("{} {}", check.label, check.hint).never_says("super-secret");
     }
 
     /// Inside the control panel's frame every report line fits the terminal,
@@ -1574,12 +1564,8 @@ mod tests {
         )];
 
         assert_eq!(report(&checks, false, &mut ui), OK);
-        assert!(capture.stderr().contains("⚠ never ran"));
-        assert!(
-            capture
-                .stderr()
-                .contains("all checks passed, 1 with a warning")
-        );
+        capture.says("⚠ never ran");
+        capture.says("all checks passed, 1 with a warning");
     }
 
     #[test]
@@ -1593,7 +1579,7 @@ mod tests {
         );
 
         assert_eq!(code, FAILURE);
-        assert!(capture.stdout().contains("\"level\":\"error\""));
+        capture.stdout().says("\"level\":\"error\"");
     }
 
     #[test]
@@ -1607,12 +1593,8 @@ mod tests {
         );
 
         assert_eq!(capture.stdout(), "");
-        assert!(
-            capture
-                .stderr()
-                .contains("kizunasync doctor: project checks")
-        );
-        assert!(capture.stderr().contains("supabase/ project directory"));
+        capture.says("kizunasync doctor: project checks");
+        capture.says("supabase/ project directory");
     }
 
     #[test]
@@ -1621,7 +1603,7 @@ mod tests {
         let checks = [Check::new("a", "the one check", "hint", true)];
 
         assert_eq!(report(&checks, false, &mut ui), OK);
-        assert!(capture.stderr().contains("all checks passed"));
+        capture.says("all checks passed");
     }
 
     #[test]
@@ -1650,7 +1632,7 @@ mod tests {
         let without_probe = run_checks(&provisioned(), &paths_for(&root), None).len();
 
         assert_eq!(capture.stdout().lines().count(), without_probe + 1);
-        assert!(capture.stdout().contains("api-schemas-live"));
+        capture.stdout().says("api-schemas-live");
     }
 
     #[test]
@@ -1662,10 +1644,7 @@ mod tests {
         };
         let rendered = format!("{flags:?}");
 
-        assert!(!rendered.contains(token), "{rendered}");
-        assert!(
-            rendered.contains("access_token: Some(\"***\")"),
-            "{rendered}"
-        );
+        rendered.never_says(token);
+        rendered.says("access_token: Some(\"***\")");
     }
 }

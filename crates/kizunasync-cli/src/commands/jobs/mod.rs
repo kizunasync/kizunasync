@@ -31,8 +31,17 @@ mod render;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
 
-pub use read::{apply_schedules, has_pg_cron, read_jobs, run_jobs};
+pub use read::{apply_schedules, read_jobs, run_jobs};
 pub use render::{report_list, report_run, report_schedule};
+
+/// The three jobs' names as a quoted SQL list, for an `in (…)`.
+pub(crate) fn job_names_sql() -> String {
+    Job::ALL
+        .iter()
+        .map(|job| format!("'{}'", job.job_name()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// One of the three jobs `kizunasync._schedule_jobs()` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
