@@ -332,7 +332,7 @@ fn decide_unasked<T: crate::management::HttpTransport>(
     ui: &mut Ui,
 ) -> crate::error::Result<std::result::Result<(Decided, String), i32>> {
     let catalog = introspect_catalog(api, &flags.schema)?;
-    let mut decided = decide_from_flags(flags, &catalog);
+    let mut decided = decide_from_flags(flags, &catalog, synced);
     describe_config_plan(&decided, ui);
     let tables = || {
         decided

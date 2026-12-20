@@ -80,12 +80,21 @@ pub(crate) fn recorded_contract(
 }
 
 /// The flag path: the RLS policies `catalog` read propose the tables, each
-/// keyed as `catalog` holds it, the per-table flags answer their contract,
+/// keyed as `catalog` holds it, answered with the contract `recorded` holds
+/// for a table it already has, the per-table flags answer their contract,
 /// and the settings flags declare whatever they name.
-pub(crate) fn decide_from_flags(flags: &InitFlags, catalog: &SchemaCatalog) -> Decided {
+pub(crate) fn decide_from_flags(
+    flags: &InitFlags,
+    catalog: &SchemaCatalog,
+    recorded: &KizunaSyncConfig,
+) -> Decided {
     let proposals = proposals_from_rows(&catalog.policies)
         .into_iter()
-        .map(|proposal| flags.options.apply(proposal.keyed_from(catalog)))
+        .map(|proposal| {
+            flags
+                .options
+                .apply(proposal.keyed_from(catalog).recorded_in(recorded))
+        })
         .collect();
 
     Decided {
@@ -144,7 +153,10 @@ impl<'a> InteractiveDecision<'a> {
         ui: &mut Ui,
     ) -> Result<Self, i32> {
         let catalog = read_catalog(&flags.schema, introspection, prompter, ui)?;
-        let offered = proposals_from_catalog(&catalog);
+        let offered: Vec<TableProposal> = proposals_from_catalog(&catalog)
+            .into_iter()
+            .map(|proposal| proposal.recorded_in(introspection.recorded))
+            .collect();
         if offered.is_empty() {
             ui.warn(&format!(
                 "  no tables found in schema \"{}\", nothing to configure.",
@@ -316,5 +328,198 @@ fn read_catalog(
 
             Err(UNUSABLE)
         }
+    }
+}
+
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::commands::sync::TableOptions;
+    use crate::config::{BucketSpec, TableConfig};
+    use crate::config_sql::ResolvedTableConfig;
+    use crate::proposals::{ConflictMode, PolicyRow, SyncMode};
+
+    fn flags_with(options: TableOptions) -> InitFlags {
+        InitFlags {
+            dry_run: false,
+            yes: true,
+            local_only: false,
+            schema: "public".to_owned(),
+            project_ref: None,
+            db_url: None,
+            access_token: None,
+            options,
+            settings: crate::commands::sync::SettingsOptions::default(),
+            allow_no_cron: false,
+            allow_no_rls: false,
+        }
+    }
+
+    fn catalog(qual: &str) -> SchemaCatalog {
+        SchemaCatalog {
+            tables: vec!["todos".to_owned()],
+            policies: vec![PolicyRow {
+                table: "todos".to_owned(),
+                qual: qual.to_owned(),
+            }],
+            ..Default::default()
+        }
+        .keyed_by_uuid_id()
+    }
+
+    fn recorded_table(config: TableConfig) -> KizunaSyncConfig {
+        KizunaSyncConfig {
+            tables: std::collections::BTreeMap::from([("todos".to_owned(), config)]),
+            settings: None,
+        }
+    }
+
+    /// Any contract `_config` can hold for the table: its bucket none, the
+    /// column the policy names as its owner, or another one.
+    fn recorded_contracts() -> impl Strategy<Value = TableConfig> {
+        (
+            prop::sample::select(vec!["pull-only", "read-write"]),
+            prop::sample::select(vec![None, Some("user_id"), Some("team_id")]),
+            prop::sample::select(vec!["arrival", "hlc"]),
+            any::<(bool, bool)>(),
+            prop::option::of(Just("deleted_at".to_owned())),
+            1_i64..4,
+            prop::option::of(1_i64..30),
+        )
+            .prop_map(
+                |(sync, bucket, conflict, switches, soft_delete, version, ttl)| TableConfig {
+                    sync: sync.to_owned(),
+                    bucket: bucket.map(|column| BucketSpec {
+                        column: column.to_owned(),
+                    }),
+                    conflict: Some(conflict.to_owned()),
+                    conflict_journal: Some(switches.0),
+                    soft_delete,
+                    register_clients: Some(switches.1),
+                    min_schema_version: version,
+                    tombstone_ttl_days: ttl,
+                    key_columns: vec!["id".to_owned()],
+                },
+            )
+    }
+
+    /// Any set of per-table flags, none among them.
+    fn per_table_flags() -> impl Strategy<Value = TableOptions> {
+        (
+            prop::option::of(prop::sample::select(vec![
+                SyncMode::PullOnly,
+                SyncMode::ReadWrite,
+            ])),
+            prop::option::of(prop::sample::select(vec!["user_id", "team_id"])),
+            prop::option::of(prop::sample::select(vec![
+                ConflictMode::Arrival,
+                ConflictMode::Hlc,
+            ])),
+            any::<bool>(),
+            prop::option::of(any::<bool>()),
+            prop::option::of(1_i64..6),
+            prop::option::of(1_i64..30),
+            prop::option::of(Just("gone_at".to_owned())),
+        )
+            .prop_map(
+                |(sync, bucket, conflict, journal, clients, version, ttl, soft_delete)| {
+                    TableOptions {
+                        sync,
+                        bucket_column: bucket.map(ToOwned::to_owned),
+                        conflict,
+                        conflict_journal: journal,
+                        register_clients: clients,
+                        min_schema_version: version,
+                        tombstone_ttl_days: ttl,
+                        soft_delete,
+                    }
+                },
+            )
+    }
+
+    /// `live` with the options a flag names replaced.
+    fn expected_after(live: &TableConfig, options: &TableOptions) -> TableConfig {
+        let mut expected = live.clone();
+        if let Some(mode) = options.sync {
+            mode.as_str().clone_into(&mut expected.sync);
+        }
+        if let Some(column) = options.bucket_column.clone() {
+            expected.bucket = Some(BucketSpec { column });
+        }
+        if let Some(mode) = options.conflict {
+            expected.conflict = Some(mode.as_str().to_owned());
+        }
+        expected.conflict_journal = Some(options.conflict_journal || live.conflict_journal());
+        expected.register_clients = options.register_clients.or(live.register_clients);
+        expected.min_schema_version = options
+            .min_schema_version
+            .unwrap_or(live.min_schema_version);
+        expected.tombstone_ttl_days = options.tombstone_ttl_days.or(live.tombstone_ttl_days);
+        expected.soft_delete = options.soft_delete.clone().or(expected.soft_delete);
+
+        expected
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn a_re_run_changes_only_what_a_flag_names(
+            live in recorded_contracts(),
+            options in per_table_flags(),
+        ) {
+            let decided = decide_from_flags(
+                &flags_with(options.clone()),
+                &catalog("(auth.uid() = user_id)"),
+                &recorded_table(live.clone()),
+            );
+            let resolved = ResolvedTableConfig::from_proposal(&decided.proposals[0]).as_table_config();
+            let expected = expected_after(&live, &options);
+
+            prop_assert_eq!(&resolved.sync, &expected.sync);
+            prop_assert_eq!(resolved.bucket_column(), expected.bucket_column());
+            prop_assert_eq!(resolved.conflict(), expected.conflict());
+            prop_assert_eq!(resolved.conflict_journal(), expected.conflict_journal());
+            prop_assert_eq!(resolved.register_clients(), expected.register_clients());
+            prop_assert_eq!(resolved.min_schema_version, expected.min_schema_version);
+            prop_assert_eq!(resolved.tombstone_ttl_days, expected.tombstone_ttl_days);
+            prop_assert_eq!(&resolved.soft_delete, &expected.soft_delete);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_takes_the_bucket_column_away_is_refused_with_both_commands() {
+        let recorded = recorded_table(TableConfig {
+            sync: "read-write".to_owned(),
+            bucket: Some(BucketSpec {
+                column: "user_id".to_owned(),
+            }),
+            conflict: None,
+            conflict_journal: None,
+            soft_delete: None,
+            register_clients: None,
+            min_schema_version: 1,
+            tombstone_ttl_days: None,
+            key_columns: vec!["id".to_owned()],
+        });
+        let unbucketed = proposals_from_catalog(&catalog("true"));
+        let (mut ui, capture) = Ui::capture();
+
+        let refused =
+            crate::commands::table_checks::rekeyed_proposals(&unbucketed, &recorded, &mut ui);
+
+        assert_eq!(refused.err(), Some(crate::commands::UNUSABLE));
+        assert!(
+            capture.stderr().contains(
+                "refusing to take the bucket column user_id from todos: every label its changelog carries names it. Run `kizunasync sync --remove todos`, then `kizunasync sync --add todos --min-schema-version 2`, which records its rows again."
+            ),
+            "{}",
+            capture.stderr()
+        );
     }
 }

@@ -25,13 +25,13 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::applier::Applier;
-use crate::config::default_key_columns;
+use crate::config::{KizunaSyncConfig, default_key_columns};
 use crate::db::{
     auth_user_fk_query, columns_query, is_valid_schema_name, policies_query, primary_keys_query,
     rls_disabled_query, tables_query,
 };
 use crate::error::{Error, Result};
-use crate::row::{Row, optional_string, require_string};
+use crate::row::{Row, optional_string, require_bool, require_string};
 
 // MARK: - the proposal vocabulary
 
@@ -53,6 +53,17 @@ impl SyncMode {
             Self::ReadWrite => "read-write",
         }
     }
+
+    /// The mode `kizunasync._config.sync_mode` recorded, `None` for a literal
+    /// this version does not know.
+    #[must_use]
+    pub fn from_recorded(value: &str) -> Option<Self> {
+        match value {
+            "pull-only" => Some(Self::PullOnly),
+            "read-write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
 }
 
 /// One table's conflict resolution mode.
@@ -71,6 +82,17 @@ impl ConflictMode {
         match self {
             Self::Arrival => "arrival",
             Self::Hlc => "hlc",
+        }
+    }
+
+    /// The mode `kizunasync._config.conflict_mode` recorded, `None` for a
+    /// literal this version does not know.
+    #[must_use]
+    pub fn from_recorded(value: &str) -> Option<Self> {
+        match value {
+            "arrival" => Some(Self::Arrival),
+            "hlc" => Some(Self::Hlc),
+            _ => None,
         }
     }
 }
@@ -167,6 +189,37 @@ impl TableProposal {
     pub fn keyed_from(self, catalog: &SchemaCatalog) -> Self {
         Self {
             key: catalog.primary_keys.get(&self.table).cloned(),
+            ..self
+        }
+    }
+
+    /// The same proposal answered with the contract `recorded` holds for its
+    /// table, so a run over an installed project changes only what a flag or an
+    /// answer of that run names. A table `recorded` does not hold stays as the
+    /// policies propose it.
+    #[must_use]
+    pub fn recorded_in(self, recorded: &KizunaSyncConfig) -> Self {
+        let Some(live) = recorded.tables.get(&self.table) else {
+            return self;
+        };
+        let bucket = match live.bucket_column() {
+            None => BucketAnswer::Omitted,
+            Some(column) if self.owner_column.as_deref() == Some(column) => {
+                BucketAnswer::Answered(Bucket::ByOwner(column.to_owned()))
+            }
+            Some(column) => BucketAnswer::Answered(Bucket::ByColumn(column.to_owned())),
+        };
+
+        Self {
+            provenance: "[recorded] contract kept from kizunasync._config".to_owned(),
+            sync: SyncMode::from_recorded(&live.sync).or(self.sync),
+            bucket,
+            conflict: ConflictMode::from_recorded(live.conflict()).or(self.conflict),
+            conflict_journal: live.conflict_journal(),
+            register_clients: live.register_clients(),
+            min_schema_version: Some(live.min_schema_version),
+            tombstone_ttl_days: live.tombstone_ttl_days,
+            soft_delete: live.soft_delete.clone(),
             ..self
         }
     }
@@ -335,6 +388,8 @@ impl KeyColumn {
 pub struct PrimaryKey {
     /// The constraint's name.
     pub constraint: String,
+    /// Whether Postgres may postpone its check, which `on conflict` does not accept.
+    pub deferrable: bool,
     /// The key's columns in key order.
     pub columns: Vec<KeyColumn>,
 }
@@ -460,6 +515,7 @@ impl PrimaryKey {
     pub(crate) fn over(constraint: &str, columns: Vec<KeyColumn>) -> Self {
         Self {
             constraint: constraint.to_owned(),
+            deferrable: false,
             columns,
         }
     }
@@ -584,6 +640,7 @@ pub fn read_primary_keys(
     for row in &rows {
         let table = refuse_control_chars(require_string(row, "table_name")?)?;
         let constraint = require_string(row, "constraint_name")?;
+        let deferrable = require_bool(row, "deferrable")?;
         let column = KeyColumn {
             name: require_string(row, "column_name")?,
             data_type: require_string(row, "data_type")?,
@@ -594,6 +651,7 @@ pub fn read_primary_keys(
         keys.entry(table)
             .or_insert_with(|| PrimaryKey {
                 constraint,
+                deferrable,
                 columns: Vec::new(),
             })
             .columns
@@ -1030,6 +1088,7 @@ mod tests {
             text_row(&[
                 ("table_name", table),
                 ("constraint_name", &format!("{table}_pkey")),
+                ("deferrable", "f"),
                 ("column_name", column),
                 ("data_type", data_type),
                 ("base_type", base_type),
@@ -1118,6 +1177,7 @@ mod tests {
             vec![text_row(&[
                 ("table_name", "todos"),
                 ("constraint_name", "todos_pkey"),
+                ("deferrable", "f"),
                 ("column_name", "id"),
                 ("data_type", "bigint"),
                 ("base_type", "bigint"),

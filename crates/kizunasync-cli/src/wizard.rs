@@ -384,7 +384,7 @@ impl Ladder {
             .map(proposal_summary)
             .collect::<Vec<_>>()
             .join("\n");
-        prompter.note("Inferred settings", &summary)?;
+        prompter.note("Recommended settings", &summary)?;
         let Some(mode) = answer(prompter.select_mode(self.mode))? else {
             return Ok(Moved::Back);
         };
