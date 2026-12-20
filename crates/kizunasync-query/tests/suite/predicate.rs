@@ -215,11 +215,7 @@ fn overlaps_refused(value: &Value) -> bool {
     match value {
         Value::Null | Value::Array(_) => false,
         Value::String(text) => {
-            let trimmed = text.trim();
-            if serde_json::from_str::<Value>(trimmed).is_ok_and(|parsed| parsed.is_array()) {
-                return false;
-            }
-            true
+            !serde_json::from_str::<Value>(text.trim()).is_ok_and(|parsed| parsed.is_array())
         }
         Value::Bool(_) | Value::Number(_) | Value::Object(_) => true,
     }
