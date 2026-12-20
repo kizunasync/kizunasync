@@ -421,7 +421,9 @@ export enum FfiEngineEvent_Tags {
 export const FfiEngineEvent = (() => {
 
     type LocalChanged__interface = {
-        tag: FfiEngineEvent_Tags.LocalChanged
+        tag: FfiEngineEvent_Tags.LocalChanged;
+        inner: 
+Readonly<{tables?: Array<string>}>
     };
     /**
      * The local store changed; re-read what is on screen.
@@ -433,12 +435,17 @@ export const FfiEngineEvent = (() => {
          */
         readonly [uniffiTypeNameSymbol] = "FfiEngineEvent";
         readonly tag = FfiEngineEvent_Tags.LocalChanged;
-        constructor() {
+        readonly inner: 
+Readonly<{tables?: Array<string>}>;
+        constructor(
+inner: {tables?: Array<string> }) {
             super("FfiEngineEvent", "LocalChanged");
-        }
 
-        static new(): LocalChanged_ {
-            return new LocalChanged_();
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {tables?: Array<string> }): LocalChanged_ {
+            return new LocalChanged_(inner);
         }
 
         static instanceOf(obj: any): obj is LocalChanged_ {
@@ -709,7 +716,7 @@ const FfiConverterTypeFfiEngineEvent = (() => {
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         readFromCursor(c: UniffiCursor): TypeName {
             switch (c.readI32()) {
-                case 1: return new FfiEngineEvent.LocalChanged();
+                case 1: return new FfiEngineEvent.LocalChanged({tables: FfiConverterOptionalSequenceString.readFromCursor(c) });
                 case 2: return new FfiEngineEvent.MutationRejected({mutationId: FfiConverterString.readFromCursor(c), reason: FfiConverterString.readFromCursor(c) });
                 case 3: return new FfiEngineEvent.QueueDepth({depth: FfiConverterUInt32.readFromCursor(c) });
                 case 4: return new FfiEngineEvent.ResetRequired({reason: FfiConverterOptionalString.readFromCursor(c) });
@@ -724,6 +731,8 @@ const FfiConverterTypeFfiEngineEvent = (() => {
             switch (value.tag) {
                 case FfiEngineEvent_Tags.LocalChanged: {
                     c.writeI32(1);
+                    const inner = value.inner;
+                    FfiConverterOptionalSequenceString.writeIntoCursor(inner.tables, c);
                     return;
                 }
                 case FfiEngineEvent_Tags.MutationRejected: {
@@ -782,7 +791,10 @@ const FfiConverterTypeFfiEngineEvent = (() => {
         allocationSize(value: TypeName): number {
             switch (value.tag) {
                 case FfiEngineEvent_Tags.LocalChanged: {
-                    return 4;
+                    const inner = value.inner;
+                    let size = 4;
+                    size += FfiConverterOptionalSequenceString.allocationSize(inner.tables);
+                    return size;
                 }
                 case FfiEngineEvent_Tags.MutationRejected: {
                     const inner = value.inner;
@@ -2427,6 +2439,9 @@ const FfiConverterOptionalString = new FfiConverterOptional(FfiConverterString);
 
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
+
+// FfiConverter for Array<string> | undefined
+const FfiConverterOptionalSequenceString = new FfiConverterOptional(FfiConverterSequenceString);
 
 // FfiConverter for FfiAttachmentStatus | undefined
 const FfiConverterOptionalTypeFfiAttachmentStatus = new FfiConverterOptional(FfiConverterTypeFfiAttachmentStatus);

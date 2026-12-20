@@ -79,7 +79,7 @@ These options are set once on `createSupabaseKizunaSync` or `createKizunaSync`; 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `QUEUE_DEPTH` | `{ type: 'QUEUE_DEPTH'; depth: number }` | — | Raised by `apply()` after each local write, not by a run, so the depth it reports is the one the next run drains. |
-| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED' }` | — | Raised when a pull boundary commits rows or replays the outbox over them, and when a dead-letter reverts optimistic rows. |
+| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED'; tables?: readonly string[] }` | — | Raised when a pull boundary commits rows or replays the outbox over them, and when a dead-letter reverts optimistic rows. `tables` names the tables it touched. |
 | `MUTATION_REJECTED` | `{ type: 'MUTATION_REJECTED'; mutationId: TUuid; reason: TRejectReason }` | — | Raised once per rejected verdict, after the revert and the journal row land. |
 | `BATCH_ABORTED` | `{ type: 'BATCH_ABORTED'; offenderMutationId: TUuid; reason: TRejectReason }` | — | Raised once for an atomic batch the server refused, naming the offender; the other members revert as a consequence. |
 | `DEAD_LETTER` | `{ type: 'DEAD_LETTER'; mutationId: TUuid; reason: string }` | — | Raised once per dropped entry: after five consecutive permanent failures naming it, with reason `PERMANENT_TRANSPORT`, or at once when the server refuses an atomic batch's size (`KZP02`), with the server's own message. |

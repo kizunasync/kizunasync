@@ -853,7 +853,7 @@ fn ring_buffer_keeps_only_the_last_events() {
     let remote = Arc::new(ScriptedRemote::new());
     let engine = pinned_engine(remote);
     for _ in 0..(RECENT_EVENT_CAPACITY + 10) {
-        engine.emit(&EngineEvent::LocalChanged);
+        engine.emit(&EngineEvent::LocalChanged { tables: None });
     }
     engine.emit(&EngineEvent::ResetRequired { reason: None });
     let names = engine.recent_event_names();

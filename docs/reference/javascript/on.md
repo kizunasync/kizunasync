@@ -66,7 +66,7 @@ const stop = kizunasync.on((event) => {
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED' }` | — | The local row store changed: a local write applied, a pull boundary committed rows or replayed the outbox over them, a dead letter reverted rows, or [Reset](./reset.md) wiped everything. It carries no payload, so a subscriber re-reads. |
+| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED'; tables?: readonly string[] }` | — | The local row store changed: a local write applied, a pull boundary committed rows or replayed the outbox over them, a dead letter reverted rows, or [Reset](./reset.md) wiped everything. `tables` names the tables whose rows may have changed, so a subscriber re-reads only what it shows. It is absent when every table may have, as after a reset. |
 | `QUEUE_DEPTH` | `{ type: 'QUEUE_DEPTH'; depth: number }` | — | Raised after every local write with the new [Outbox depth](./outbox-depth.md). It is raised by the write, not by a run. |
 | `MUTATION_REJECTED` | `{ type: 'MUTATION_REJECTED'; mutationId: TUuid; reason: TRejectReason }` | — | One mutation was refused. Raised after the revert and the journal row land, so [List rejections](./rejections.md) already holds it. |
 | `BATCH_ABORTED` | `{ type: 'BATCH_ABORTED'; offenderMutationId: TUuid; reason: TRejectReason }` | — | An atomic batch was refused, naming the offender. The other members reverted as a consequence. |
@@ -83,7 +83,7 @@ Attachment progress comes from a per-reference subscription on [Watch an attachm
 
 `COLUMN_OVERWRITTEN` is fire-and-forget like every event here. [List overwrites](./overwrites.md) reads the same information back from the durable journal, for a handler that was not mounted when it fired.
 
-Handlers run after the engine's own operations, once the event crosses the bridge. React and [Vue](https://vuejs.org) wrap the same stream for you: [React: useQuery](../react/use-query.md) re-runs its local read on every event, so a component that only needs fresh rows never subscribes by hand.
+Handlers run after the engine's own operations, once the event crosses the bridge. React and [Vue](https://vuejs.org) wrap the same stream for you: [React: useQuery](../react/use-query.md) re-runs its local read when its table changes, so a component that only needs fresh rows never subscribes by hand.
 
 Keep a handler cheap and move real work to a microtask or a state update. [Subscribe to engine events](../../sync/offline-writes.md#4-subscribe-to-engine-events) shows the pattern in a running app.
 

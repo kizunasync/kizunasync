@@ -35,7 +35,7 @@ export { createAttachmentSession, type IAttachmentSession, type IAttachmentSessi
 export { toAttachmentBudgetFields, toAttachmentDisplayFields, type IAttachmentBudgetFields, type IAttachmentDisplayFields } from './util/attachment-status'
 export { createJournalSession, isOverwriteEvent, isRejectionEvent, type IJournalSession, type IJournalSessionOptions } from './util/journal'
 export { createSyncStatusSession, initialSyncStatusState, type ISyncStatusSession, type ISyncStatusSessionOptions, type ISyncStatusState } from './util/sync-status'
-export { reReadsRows } from './util/re-reads-rows'
+export { reReadsBuild, reReadsRows } from './util/re-reads-rows'
 export { createEmptyQueryData, isSingleRow, isSingleRowBuild, resolveDataAfterFailure, type TQuery, type TQueryBuild, type TQueryData, type TSingleRowQuery } from './util/query-cardinality'
 export { createConsoleLogger, createLogger, noopLogger, type ILogger, type ILoggerOptions, type TLogLevel } from './util/logger'
 export { type IAttachmentClient, type TAttachmentStatus, type TFromFileArgs, type TFromFileResult } from './host/attachment-queue'

@@ -130,7 +130,7 @@ function addTodo(): void {
 </template>
 ```
 
-The read answers from [local SQLite](https://grokipedia.com/page/SQLite) and runs again on every engine event that can change a row, so a local write and a pulled row both reach the list without a refetch call. The write commits to the local database at once and waits in the [outbox](../resources/glossary.md#outbox) until the app client pushes it.
+The read answers from [local SQLite](https://grokipedia.com/page/SQLite) and runs again on every engine event that can change its table, so a local write and a pulled row both reach the list without a refetch call. The write commits to the local database at once and waits in the [outbox](../resources/glossary.md#outbox) until the app client pushes it.
 
 The insert leaves out `id`, which [`insert`](../reference/javascript/insert-data.md) mints, and `user_id`, which the engine fills with the signed-in user's id because the table uses `byOwner`. An insert made before any user has signed in on this browser keeps only the columns you gave it. Pass `created_at` yourself: a row that omits it has no value locally until the server answers, so it sorts to the wrong end of this list. `error` carries a read that failed, including a local database the browser could not open.
 

@@ -13,7 +13,7 @@
  * string literals here; the runtime values are the same strings.
  */
 export type TKizunaSyncEngineEvent =
-  | { tag: 'LocalChanged' }
+  | { tag: 'LocalChanged'; inner: { tables?: string[] } }
   | { tag: 'MutationRejected'; inner: { mutationId: string; reason: string } }
   | { tag: 'QueueDepth'; inner: { depth: number } }
   | { tag: 'ResetRequired'; inner: { reason?: string } }

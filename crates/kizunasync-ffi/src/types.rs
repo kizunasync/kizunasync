@@ -168,7 +168,10 @@ impl From<FromFileResult> for FfiFromFileResult {
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiEngineEvent {
     /// The local store changed; re-read what is on screen.
-    LocalChanged,
+    LocalChanged {
+        /// The tables whose rows may have changed, in name order. `None` when every table may have, as after a reset.
+        tables: Option<Vec<String>>,
+    },
     /// The server refused one mutation, which is now in the journal.
     MutationRejected {
         /// The refused mutation.
@@ -224,7 +227,9 @@ pub enum FfiEngineEvent {
 impl From<EngineEvent> for FfiEngineEvent {
     fn from(event: EngineEvent) -> Self {
         match event {
-            EngineEvent::LocalChanged => Self::LocalChanged,
+            EngineEvent::LocalChanged { tables } => Self::LocalChanged {
+                tables: tables.map(|tables| tables.into_iter().collect()),
+            },
             EngineEvent::MutationRejected {
                 mutation_id,
                 reason,

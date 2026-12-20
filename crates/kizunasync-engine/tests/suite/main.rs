@@ -13,6 +13,7 @@ mod attachment_model;
 mod attachment_paths;
 mod bridge;
 mod bucket_keys;
+mod changed_tables;
 mod client_identity;
 mod conflict_journal;
 mod conflict_vectors;

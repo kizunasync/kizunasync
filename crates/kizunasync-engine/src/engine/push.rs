@@ -226,7 +226,7 @@ impl SyncEngine {
             offender_mutation_id: offender.mutation_id.clone(),
             reason: reason.to_string(),
         });
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(entries.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 
@@ -261,7 +261,7 @@ impl SyncEngine {
             });
         }
 
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(entries.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 

@@ -16,7 +16,7 @@ use kizunasync_store::{CLIENT_ID_KEY, LocalRow, LocalStore, RejectionRecord, Sto
 use kizunasync_transfer::Transfer;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -360,6 +360,15 @@ impl SyncEngine {
             .clone();
         for handler in handlers {
             handler(event.clone());
+        }
+    }
+
+    /// Announce the tables an operation touched, once it is durable. An operation that touched none is silent.
+    fn emit_changed(&self, tables: BTreeSet<String>) {
+        if !tables.is_empty() {
+            self.emit(&EngineEvent::LocalChanged {
+                tables: Some(tables),
+            });
         }
     }
 
@@ -937,7 +946,7 @@ impl SyncEngine {
         self.unset_owner_buckets();
 
         self.with_budget(|budget| *budget = DeadLetterBudget::default());
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit(&EngineEvent::LocalChanged { tables: None });
         Ok(paths)
     }
 
@@ -1071,7 +1080,7 @@ pub(crate) mod tests {
         });
         assert!(listeners.is_poisoned());
 
-        engine.emit(&EngineEvent::LocalChanged);
+        engine.emit(&EngineEvent::LocalChanged { tables: None });
 
         assert_eq!(*seen.lock().unwrap(), vec!["LOCAL_CHANGED"]);
     }
@@ -1185,7 +1194,7 @@ pub(crate) mod tests {
         };
         let (shared, failed) = (Arc::clone(registry), Arc::clone(errors));
         let handler: EventHandler = Arc::new(move |event: EngineEvent| {
-            if !matches!(event, EngineEvent::LocalChanged) {
+            if !matches!(event, EngineEvent::LocalChanged { .. }) {
                 return;
             }
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -3,6 +3,7 @@ package com.kizunasync.kizunasync
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.logging.Level
@@ -353,11 +354,27 @@ class KizunaSyncClientSurfaceTest {
         val observer = assertNotNull(engine.observer, "the client never subscribed")
 
         capturingClientLog { capture ->
-            observer.onEvent(FfiEngineEvent.LocalChanged)
+            observer.onEvent(FfiEngineEvent.LocalChanged(listOf("items")))
             val record = capture.records.single()
             assertEquals(Level.WARNING, record.level)
             assertSame(failure, record.thrown)
         }
+    }
+
+    @Test
+    fun aWriteThroughTheClientDeliversTheChangeEventWithItsTable() = runTest {
+        val client = client(Files.createTempDirectory("kizunasync-surface-"))
+        val delivered = CompletableFuture<List<String>?>()
+        val unsubscribe =
+            client.on { event ->
+                if (event is FfiEngineEvent.LocalChanged) {
+                    delivered.complete(event.tables)
+                }
+            }
+        client.from("items").insert(mapOf("title" to "alpha", "user_id" to "u1"))
+        assertEquals(listOf("items"), delivered.get(5, TimeUnit.SECONDS))
+        unsubscribe()
+        client.dispose()
     }
 
     @Test

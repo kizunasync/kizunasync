@@ -103,11 +103,11 @@ Switching accounts on the same device takes a [`reset()`](../reference/javascrip
 
 ## 6. Read and write
 
-Render with DOM APIs and render again on `LOCAL_CHANGED`, which the engine raises after an optimistic write and after a pull commits rows. [`on`](../reference/javascript/on.md) returns the unsubscribe function, which `mountTodoList` returns so a view that goes away can stop listening.
+Render with DOM APIs and render again when `reReadsRows(event, 'todos')` says the event can change the list: after an optimistic write, after a pull changes the table, and after a reset. [`on`](../reference/javascript/on.md) returns the unsubscribe function, which `mountTodoList` returns so a view that goes away can stop listening.
 
 ```ts
 // src/todo-list.ts
-import { EEngineEventType } from 'kizunasync'
+import { reReadsRows } from 'kizunasync'
 import { kizunasync } from './kizunasync'
 
 export function mountTodoList(root: HTMLElement): () => void {
@@ -141,7 +141,7 @@ export function mountTodoList(root: HTMLElement): () => void {
   void render()
 
   return kizunasync.on((event) => {
-    if (event.type === EEngineEventType.LOCAL_CHANGED) {
+    if (reReadsRows(event, 'todos')) {
       void render()
     }
   })

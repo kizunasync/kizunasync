@@ -33,7 +33,7 @@ The Playwright demo lane (`bun run --filter @kizunasync/web test:browser:demo`) 
 
 **Add, mark done, archive, restore, delete for good** (per row). Ordinary write paths. Add inserts through `kizunasync.from('todos')`. The checkbox flips `done`. Archive sets `archived_at`. Restore clears `archived_at`. Delete-for-good issues a real `DELETE`.
 
-Archive is an ordinary update rather than a tombstone, so the row survives, keeps merging under column-LWW, and stays editable. Every write lands locally first and reaches the other pane through the server. `useQuery` re-reads on every event that can change a row: a committed local write or pull, or a reset/rehydration signal.
+Archive is an ordinary update rather than a tombstone, so the row survives, keeps merging under column-LWW, and stays editable. Every write lands locally first and reaches the other pane through the server. `useQuery` re-reads on every event that can change its table: a committed local write or pull, or a reset/rehydration signal.
 
 **Sync now** (per pane). Pushes the pane's outbox, then pulls: the same round trip the next scheduled sync would run.
 

@@ -11,7 +11,12 @@
 import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { createSyncStatusSession, type ISyncStatusSessionOptions, type ISyncStatusState } from './sync-status'
+import { defineConfig } from '../config/config'
 import { IDLE_HEALTH } from '../fakes/health-client'
+import { createManualTimers } from '../fakes/manual-timers'
+import { MEMORY_STORE } from '../fakes/memory-store'
+import { createRecordingRemote, EMPTY_PULL } from '../fakes/remotes'
+import { createKizunaSync } from '../query/kizunasync'
 import { ESyncPhase, type ISyncHealth } from '../host/sync-health'
 import { EConflictMode, EEngineEventType, ERejectReason, INITIAL_CHECKPOINT_STATE, type TCheckpointState, type TEngineEvent } from '../wire/types'
 
@@ -139,6 +144,63 @@ describe('createSyncStatusSession refresh gating', () => {
     await flush()
     expect(fake.refreshCalls()).toBe(beforeRefreshCalls)
     session.dispose()
+  })
+
+  test('a new lastSuccessAt re-reads without an engine event, and the same one does not', async () => {
+    const fake = makeClient()
+    const { onChange } = record()
+    const session = createSyncStatusSession({ client: fake.client, onChange })
+
+    await flush()
+    const beforeRefreshCalls = fake.refreshCalls()
+
+    fake.publish({ ...IDLE_HEALTH, lastSuccessAt: 20_000 })
+    await flush()
+    expect(fake.refreshCalls()).toBe(beforeRefreshCalls + 1)
+
+    fake.publish({ ...IDLE_HEALTH, lastSuccessAt: 20_000, nextAttemptAt: 35_000 })
+    await flush()
+    expect(fake.refreshCalls()).toBe(beforeRefreshCalls + 1)
+    session.dispose()
+  })
+})
+
+// MARK: - A pull that changes no row
+
+describe('createSyncStatusSession over a client', () => {
+  // The client reads its store off the loop, so a re-read settles some turns after the sync that caused it.
+  const settle = async (isSettled: () => boolean): Promise<void> => {
+    for (let turn = 0; turn < 200 && !isSettled(); turn += 1) {
+      await flush()
+    }
+  }
+
+  test('an empty pull that advances the cursor reaches checkpoint.cursor', async () => {
+    let cursor = '7'
+    let tick = 0
+    const events: TEngineEvent['type'][] = []
+    const timers = createManualTimers()
+    const remote = createRecordingRemote(undefined, async () => ({ ...EMPTY_PULL, cursor }))
+    const client = createKizunaSync(MEMORY_STORE, remote, defineConfig({ tables: { todos: { sync: 'read-write' } } }), {
+      now: () => new Date((tick += 1)).toISOString(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    })
+    const { onChange } = record()
+    const session = createSyncStatusSession({ client, onChange })
+
+    await client.sync()
+    await settle(() => session.getState().checkpoint.cursor === '7')
+    expect(session.getState().checkpoint.cursor).toBe('7')
+
+    client.on((event) => events.push(event.type))
+    cursor = '8'
+    await client.sync()
+    await settle(() => session.getState().checkpoint.cursor === '8')
+    expect(session.getState().checkpoint.cursor).toBe('8')
+    expect(events).toEqual([])
+    session.dispose()
+    client.dispose()
   })
 })
 

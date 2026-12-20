@@ -112,7 +112,7 @@ impl SyncEngine {
         let kept = origin.as_ref().map(OriginClock::to_meta);
         let meta = kept.as_deref().map(|value| (ORIGIN_HLC_KEY, value));
         self.store.apply(&mutation, &mutation_id, &now, meta)?;
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(BTreeSet::from([mutation.table]));
         let depth = self.store.outbox_depth()?;
         self.emit(&EngineEvent::QueueDepth { depth });
         Ok(())

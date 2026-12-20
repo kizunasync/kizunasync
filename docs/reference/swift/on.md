@@ -57,7 +57,7 @@ struct BoardView: View {
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `.localChanged` | — | — | Raised after every local write, after a pull boundary commits rows or replays the outbox over them, after a rejected verdict reverts a row, after a dead letter reverts optimistic rows, and after [Reset](./reset.md). |
+| `.localChanged(tables:)` | `tables: [String]?` | — | Raised after every local write, after a pull boundary commits rows or replays the outbox over them, after a rejected verdict reverts a row, after a dead letter reverts optimistic rows, and after [Reset](./reset.md). `tables` names the tables whose rows may have changed, and is `nil` after a reset. |
 | `.queueDepth` | `depth: UInt32` | — | Raised by each local write with the depth the next run will drain, the same number [Outbox depth](./outbox-depth.md) reports. The [Host scheduler](./scheduler.md) wakes a run on a depth above zero. |
 | `.mutationRejected` | `mutationId: String`, `reason: String` | — | Raised once per refused write, after the revert and the journal entry land. |
 | `.batchAborted` | `offenderMutationId: String`, `reason: String` | — | Raised once for an atomic batch the server refused, naming the member that caused it. |

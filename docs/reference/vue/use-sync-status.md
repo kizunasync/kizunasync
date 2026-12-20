@@ -10,7 +10,7 @@ audience: app-developer
 
 # Vue: useSyncStatus
 
-`useSyncStatus` reports what the engine is doing: how many writes wait in the outbox, where the durable pull cursor stands, whether the device is online, and what the automatic sync loop is up to. It re-reads on every engine event and returns one action, `syncNow`, for a button.
+`useSyncStatus` reports what the engine is doing: how many writes wait in the outbox, where the durable pull cursor stands, whether the device is online, and what the automatic sync loop is up to. It re-reads on every engine event and after every successful sync, and returns one action, `syncNow`, for a button.
 
 ## Examples
 
