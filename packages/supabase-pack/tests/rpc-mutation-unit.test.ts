@@ -1042,6 +1042,8 @@ const provisionAny = async (session: TConn): Promise<void> => {
       frozen text
     );
     alter table public.${ANY_TABLE} enable row level security;
+    -- Supabase's default privileges grant every column of a new table.
+    revoke all on public.${ANY_TABLE} from authenticated;
     grant select, insert, delete on public.${ANY_TABLE} to authenticated;
     grant update (user_id, title, code, stock, likes) on public.${ANY_TABLE} to authenticated;
     create policy ma_own on public.${ANY_TABLE} for all to authenticated
