@@ -91,6 +91,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Read the token `supabase login` stores on Windows.
 - Fixed the types of the npm package in TypeScript projects on `nodenext` module resolution, where its exports came out as `any`.
 - Kept a cached attachment file that a queued row still needs when its path was spelled another way.
+- Refused an unusable `regexMatch` pattern on every read and write, even when no row reached it.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

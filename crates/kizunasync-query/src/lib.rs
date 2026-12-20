@@ -7,9 +7,9 @@
 //! conjunct names ([`conjunct_keys`]) or the first matches of an unordered plan
 //! ([`QueryPlan::decisive_matches`]). Filter-targeted writes select their rows
 //! through [`validate_filters`] and [`matches_filters`]. A caller that evaluates
-//! one filter list over many rows holds one [`Predicate`], which builds each
-//! `like` regex and `textSearch` term list once for all of them. Nothing here
-//! reaches the network.
+//! one filter list over many rows holds one [`Predicate`], which builds its
+//! patterns and terms when it is made and then answers for any row without
+//! failing. Nothing here reaches the network.
 //!
 //! # Allocation
 //!

@@ -573,13 +573,13 @@ impl SyncEngine {
                 return Ok(targets?);
             }
         }
-        let predicate = Predicate::new(&request.filters);
+        let predicate = Predicate::new(&request.filters)?;
         let mut targets = Vec::new();
         for (pk, row) in self.read_targets(&request.table, &request.filters)? {
             if hidden_by.is_some_and(|column| Self::is_soft_deleted(&row, column)) {
                 continue;
             }
-            if predicate.matches(&row)? {
+            if predicate.matches(&row) {
                 targets.push((pk, row));
             }
         }

@@ -61,7 +61,7 @@ In the three platform columns, Yes means the client runs the method locally. No 
 | `rangeLt` | No | — | — | `LOCAL_UNSUPPORTED`: Postgres range types have no local representation. |
 | `rangeLte` | No | — | — | `LOCAL_UNSUPPORTED`: Postgres range types have no local representation. |
 | [`regexIMatch`](./javascript/using-filters.md#parameters) | Yes | Yes | Yes | Postgres `~*`, the case-insensitive `regexMatch`. A line break is a character like any other, so `.` matches it. Swift `imatch`. |
-| [`regexMatch`](./javascript/using-filters.md#parameters) | Yes | Yes | Yes | Postgres `~`, evaluated by the Rust `regex` crate. A line break is a character like any other, so `.` matches it. A pattern it cannot compile, such as one with a backreference or a lookaround, throws `LOCAL_UNSUPPORTED` naming the pattern. Swift `match(_:pattern:)`. |
+| [`regexMatch`](./javascript/using-filters.md#parameters) | Yes | Yes | Yes | Postgres `~`, evaluated by the Rust `regex` crate. A line break is a character like any other, so `.` matches it. A pattern it cannot compile, such as one with a backreference or a lookaround, throws `LOCAL_UNSUPPORTED` naming the pattern, whatever rows the table holds. Swift `match(_:pattern:)`. |
 | [`retry`](./javascript/fetch-data.md#parameters) | Yes | Yes | Yes | No effect, because a local read or write makes no network attempt to retry. |
 | [`returns`](./javascript/fetch-data.md#parameters) | Yes | — | — | Changes the static type only. An update or a delete refuses it until `select()` follows, because a write without select() has no rows to type. |
 | `rollback` | No | No | No | `LOCAL_UNSUPPORTED`: there is no server transaction to roll back; local writes enter the outbox. Swift and Kotlin `dryRun`. |

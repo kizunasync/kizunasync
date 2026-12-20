@@ -39,7 +39,7 @@ The select builder and the write builder also chain the supabase-kt operators be
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `regexMatch(column, pattern)` | `(String, String)` | Both | Postgres `~`: the regular expression matches somewhere in the cell's text unless it anchors itself. A line break is a character like any other, so `.` matches it. A backreference, lookaround, or invalid syntax throws `LOCAL_UNSUPPORTED` naming the pattern when the read or write runs. An array or object cell does not match. |
+| `regexMatch(column, pattern)` | `(String, String)` | Both | Postgres `~`: the regular expression matches somewhere in the cell's text unless it anchors itself. A line break is a character like any other, so `.` matches it. A backreference, lookaround, or invalid syntax throws `LOCAL_UNSUPPORTED` naming the pattern when the read or write runs, whatever rows the table holds. An array or object cell does not match. |
 | `regexIMatch(column, pattern)` | `(String, String)` | Both | Postgres `~*`, the same match without case. A line break is a character like any other, so `.` matches it. |
 | `match(query)` | `(Map<String, Any?>)` | Yes | `eq` on every key, combined with `and`. An empty map keeps every row on a read; a write refuses it, because it names no rows. |
 | `likeAll(column, patterns)`, `likeAny(column, patterns)` | `(String, List<String>)` | Both | `like` against every pattern (`and`) or any pattern (`or`). An empty list matches every row, or no row, on a read. |

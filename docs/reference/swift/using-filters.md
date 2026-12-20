@@ -39,7 +39,7 @@ The select builder and the write builder also chain the supabase-swift operators
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `match(_:pattern:)` | `(String, pattern: String)` | Both | Postgres `~`, wire kind `regexMatch`: the regular expression matches somewhere in the cell's text unless it anchors itself. A line break is a character like any other, so `.` matches it. A backreference, lookaround, or invalid syntax throws `LOCAL_UNSUPPORTED` naming the pattern when the read or write runs. An array or object cell does not match. |
+| `match(_:pattern:)` | `(String, pattern: String)` | Both | Postgres `~`, wire kind `regexMatch`: the regular expression matches somewhere in the cell's text unless it anchors itself. A line break is a character like any other, so `.` matches it. A backreference, lookaround, or invalid syntax throws `LOCAL_UNSUPPORTED` naming the pattern when the read or write runs, whatever rows the table holds. An array or object cell does not match. |
 | `imatch(_:pattern:)` | `(String, pattern: String)` | Both | Postgres `~*`, wire kind `regexIMatch`, the same match without case. A line break is a character like any other, so `.` matches it. |
 | `match(_:)` | `([String: Any?])` | Yes | `eq` on every key, combined with `and`. An empty dictionary keeps every row on a read; a write refuses it, because it names no rows. |
 | `likeAllOf(_:patterns:)`, `likeAnyOf(_:patterns:)` | `(String, patterns: [String])` | Both | `like` against every pattern (`and`) or any pattern (`or`). An empty list matches every row, or no row, on a read. |

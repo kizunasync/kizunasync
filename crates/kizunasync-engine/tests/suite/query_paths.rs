@@ -110,6 +110,121 @@ fn ids(result: &QueryResult) -> Vec<String> {
     }
 }
 
+// MARK: - A refusal reads no row
+
+/// Padding that puts 300 rows past the bytes a store keeps decoded.
+const OVER_BUDGET_PADDING: usize = 120_000;
+
+/// A store of `count` rows whose `title` is the given cell, each padded with
+/// `padding` bytes.
+fn titled(count: usize, title: &Value, padding: usize) -> LocalStore {
+    let store = LocalStore::open_in_memory().unwrap();
+    let note = "x".repeat(padding);
+    let rows: Vec<_> = (0..count)
+        .map(|index| {
+            let pk = format!("p{index:03}");
+            let row = json!({"id": pk, "user_id": "u1", "title": title, "note": note});
+            (pk, columns(&row))
+        })
+        .collect();
+    seed(&store, &rows);
+    store
+}
+
+fn held_in_memory(store: &LocalStore) -> bool {
+    store
+        .with_image(TABLE, Some("id"), |_| ())
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn an_unusable_pattern_is_refused_whatever_the_table_holds() {
+    let held = titled(300, &json!("alpha"), 0);
+    assert!(held_in_memory(&held));
+    let from_file = titled(300, &json!("alpha"), OVER_BUDGET_PADDING);
+    assert!(!held_in_memory(&from_file));
+    let stores = [
+        ("an empty table", titled(0, &Value::Null, 0)),
+        ("a null column", titled(3, &Value::Null, 0)),
+        ("held in memory", held),
+        ("answered by the file", from_file),
+    ];
+
+    let unusable = Filter::RegexMatch {
+        column: "title".into(),
+        pattern: "(a)\\1".into(),
+    };
+    let plain = filtered(vec![unusable.clone()]);
+    let reads = [
+        ("a plain read", plain.clone()),
+        (
+            "limit(0)",
+            QueryPlan {
+                limit: Some(0),
+                ..plain.clone()
+            },
+        ),
+        (
+            "limit(1)",
+            QueryPlan {
+                limit: Some(1),
+                ..plain.clone()
+            },
+        ),
+        (
+            "single",
+            QueryPlan {
+                cardinality: "single".into(),
+                ..plain.clone()
+            },
+        ),
+        (
+            "count",
+            QueryPlan {
+                count: true,
+                ..plain.clone()
+            },
+        ),
+        (
+            "a key no row has",
+            filtered(vec![eq("id", json!("absent")), unusable.clone()]),
+        ),
+        (
+            "after an equality no row satisfies",
+            filtered(vec![eq("user_id", json!("nobody")), unusable.clone()]),
+        ),
+    ];
+    let writes = [("update", Op::Update), ("delete", Op::Delete)];
+
+    let mut messages = std::collections::BTreeSet::new();
+    let mut refused = |result: Result<(), EngineError>, context: String| match result {
+        Err(EngineError::Query(QueryError::Unsupported(message))) => {
+            messages.insert(message);
+        }
+        other => panic!("{context}: {other:?}"),
+    };
+    for (table, store) in stores {
+        let engine = engine_over(store, false);
+        let rows = engine.read_all_rows(TABLE).unwrap();
+        for (request, plan) in &reads {
+            let answer = engine.query(TABLE, plan).map(drop);
+            refused(answer, format!("{table}, {request}"));
+        }
+        for (request, op) in writes {
+            let write = ApplyWhere {
+                op,
+                ..touch_where(vec![unusable.clone()], false)
+            };
+            let answer = engine.apply_where(write).map(drop);
+            refused(answer, format!("{table}, {request}"));
+        }
+        assert_eq!(engine.read_all_rows(TABLE).unwrap(), rows, "{table}");
+        assert_eq!(engine.get_outbox_depth().unwrap(), 0, "{table}");
+    }
+    assert_eq!(messages.len(), 1, "{messages:?}");
+}
+
 // MARK: - Short paths read no other row
 
 /// A file-backed engine over three live rows, beside rows whose stored JSON

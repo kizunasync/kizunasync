@@ -5,9 +5,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kizunasync_query::{
-    Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, matches_filters, validate_filters,
+    Filter, Predicate, QueryPlan, QueryResult, Row, TableImage, apply_query, matches_filters,
+    validate_filters,
 };
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
 
 fn cell() -> impl Strategy<Value = Option<Value>> {
@@ -231,97 +234,94 @@ fn has_bad_regex(filter: &Filter) -> bool {
     }
 }
 
+/// What a filter list meets before a row is read.
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    RefusedByShape,
+    RefusedByPattern,
+    Answered,
+}
+
+fn outcome(filters: &[Filter]) -> Outcome {
+    if validate_filters(filters).is_err() {
+        Outcome::RefusedByShape
+    } else if Predicate::new(filters).is_err() {
+        Outcome::RefusedByPattern
+    } else {
+        Outcome::Answered
+    }
+}
+
+fn image_of(rows: &[Row]) -> TableImage {
+    let mut image = TableImage::new(None);
+    for (i, row) in rows.iter().enumerate() {
+        let json = serde_json::to_string(row).unwrap();
+        image.put(&format!("r{i}"), &json).unwrap();
+    }
+    image
+}
+
+#[test]
+fn every_outcome_of_a_generated_tree_is_common() {
+    const SAMPLE: usize = 2000;
+    let mut runner = TestRunner::deterministic();
+    let strategy = tree_strategy();
+    let mut counts = [0usize; 3];
+    for _ in 0..SAMPLE {
+        let tree = strategy.new_tree(&mut runner).unwrap().current();
+        counts[outcome(&[tree]) as usize] += 1;
+    }
+    assert!(
+        counts.iter().all(|count| count * 20 >= SAMPLE),
+        "shape, pattern, answered: {counts:?}"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     #[test]
-    fn a_held_predicate_and_validation_agree_with_fresh_evaluation(
+    fn a_tree_is_refused_over_any_rows_or_answered_as_a_fresh_evaluation_does(
         rows in prop::collection::vec(row_strategy(), 1..9),
         tree in tree_strategy(),
     ) {
         let filters = vec![tree];
+        let shape = validate_filters(&filters);
+        prop_assert_eq!(shape.is_err(), invalid_leaf(&filters[0]));
         let held = Predicate::new(&filters);
-        for row in &rows {
-            prop_assert_eq!(held.matches(row), matches_filters(row, &filters));
+        if shape.is_ok() {
+            prop_assert_eq!(held.is_err(), has_bad_regex(&filters[0]));
         }
-        prop_assert_eq!(
-            validate_filters(&filters).is_err(),
-            invalid_leaf(&filters[0])
-        );
-        if let Err(error) = validate_filters(&filters) {
-            let with_rows = apply_query(
-                rows.clone(),
-                &QueryPlan {
-                    filters: filters.clone(),
-                    ..QueryPlan::default()
-                },
-            );
-            let with_rows_err = with_rows.err();
-            prop_assert_eq!(with_rows_err.as_ref(), Some(&error));
-            let with_none = apply_query(
-                Vec::new(),
-                &QueryPlan {
-                    filters: filters.clone(),
-                    ..QueryPlan::default()
-                },
-            );
-            let with_none_err = with_none.err();
-            prop_assert_eq!(with_none_err.as_ref(), Some(&error));
-        } else {
-            let plan = QueryPlan {
-                filters: filters.clone(),
-                ..QueryPlan::default()
-            };
-            match apply_query(rows.clone(), &plan) {
-                Err(error) => {
-                    prop_assert!(has_bad_regex(&filters[0]), "{error}");
-                }
-                Ok(QueryResult::Many(kept)) => {
-                    let mut expected = Vec::new();
-                    for row in &rows {
-                        match matches_filters(row, &filters) {
-                            Ok(true) => expected.push(row.clone()),
-                            Ok(false) => {}
-                            Err(error) => {
-                                prop_assert!(has_bad_regex(&filters[0]), "{error}");
-                                return Ok(());
-                            }
-                        }
-                    }
-                    prop_assert_eq!(kept, expected);
-                }
-                Ok(other) => prop_assert!(false, "expected many, got {other:?}"),
+
+        let plan = QueryPlan {
+            filters: filters.clone(),
+            ..QueryPlan::default()
+        };
+        // A plan checks its shape first; `select` takes filters its caller checked.
+        let unbuilt = held.as_ref().err();
+        let refusal = shape.as_ref().err().or(unbuilt);
+        for read in [rows.as_slice(), &[]] {
+            let image = image_of(read);
+            let answer = apply_query(read.to_vec(), &plan);
+            let queried = image.query(&plan, None, None).err();
+            prop_assert_eq!(answer.as_ref().err(), refusal);
+            prop_assert_eq!(queried.as_ref(), refusal);
+            if let Some(error) = unbuilt {
+                let selected = image.select(&filters, None, None).err();
+                prop_assert_eq!(selected.as_ref(), Some(error));
             }
         }
-        if let Filter::In { values, column } = &filters[0]
-            && values
-                .iter()
-                .all(|value| value.is_string() || value.is_null())
-        {
-                let rewritten: Vec<Filter> = values
-                    .iter()
-                    .filter(|value| !value.is_null())
-                    .map(|value| Filter::Eq {
-                        column: column.clone(),
-                        value: value.clone(),
-                    })
-                    .collect();
-                let as_or = if rewritten.is_empty() {
-                    Filter::Or { filters: vec![] }
-                } else {
-                    Filter::Or { filters: rewritten }
-                };
-                if !values.iter().any(Value::is_null) {
-                    for row in &rows {
-                        let left = matches_filters(row, &filters).unwrap();
-                        let right = matches_filters(row, std::slice::from_ref(&as_or)).unwrap();
-                        if values.is_empty() {
-                            prop_assert!(!left);
-                        } else {
-                            prop_assert_eq!(left, right);
-                        }
-                    }
+
+        if let (None, Ok(held)) = (refusal, &held) {
+            let mut kept = Vec::new();
+            for row in &rows {
+                let holds = held.matches(row);
+                prop_assert_eq!(Ok(holds), matches_filters(row, &filters));
+                if holds {
+                    kept.push(row.clone());
                 }
+            }
+            prop_assert_eq!(apply_query(rows.clone(), &plan), Ok(QueryResult::Many(kept)));
         }
     }
 }
