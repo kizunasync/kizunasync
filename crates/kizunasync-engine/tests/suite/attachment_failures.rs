@@ -12,6 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::attachment_fixtures::{NOW, Setup, engine, page, sign_in};
+use crate::support::property::{check_cases, drive as drive_property};
 use async_trait::async_trait;
 use kizunasync_engine::{
     DEFAULT_ATTACHMENT_ATTEMPTS, MapAttachmentBytes, ScriptedRemote, SyncEngine, rpc,
@@ -21,6 +22,8 @@ use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
     ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestCaseResult};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -35,12 +38,13 @@ const DOWNLOAD: &str = "u2/p9/peer.png";
 const LOCAL_PATH: &str = "/sandbox/up.png";
 const PAYLOAD: &[u8] = b"png-bytes";
 
-/// A transfer whose uploads and downloads fail with the errors a test
+/// A transfer whose uploads, confirms and downloads fail with the errors a test
 /// scripts, one per call and in order, and succeed once the script is spent.
 #[derive(Default)]
 struct ScriptedFailures {
     uploads: Mutex<VecDeque<TransferError>>,
     downloads: Mutex<VecDeque<TransferError>>,
+    confirms: Mutex<VecDeque<TransferError>>,
     upload_calls: AtomicUsize,
     download_calls: AtomicUsize,
     metadata_calls: AtomicUsize,
@@ -95,7 +99,12 @@ impl Transfer for ScriptedFailures {
         _table: &str,
     ) -> Result<(), TransferError> {
         self.confirm_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        tokio::task::yield_now().await;
+        self.confirms
+            .lock()
+            .unwrap()
+            .pop_front()
+            .map_or(Ok(()), Err)
     }
 
     async fn download(
@@ -668,4 +677,323 @@ async fn an_opaque_token_cannot_borrow_the_previous_upload_session() {
     drive(&engine).await;
     assert_eq!(transfer.confirm_calls.load(Ordering::SeqCst), 1);
     assert_eq!(row(&engine, UPLOAD).state, AttachmentState::Synced);
+}
+
+// MARK: - A late answer
+
+/// Which call of an upload is still waiting when the app acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    Upload,
+    Confirm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppCall {
+    Nothing,
+    Cancel,
+    Retry,
+    PutAgain,
+    Recover,
+    SignOut,
+    Remove,
+}
+
+fn act(engine: &SyncEngine, call: AppCall) {
+    match call {
+        AppCall::Nothing => {}
+        AppCall::Cancel => assert!(engine.cancel_attachment(UPLOAD).unwrap()),
+        AppCall::Retry => assert!(engine.retry_attachment(UPLOAD).unwrap()),
+        AppCall::PutAgain => {
+            let mut replacement = queued_row(UPLOAD, "upload", Some(LOCAL_PATH));
+            replacement.upload_id = "different".into();
+            engine.put_attachment(&replacement).unwrap();
+        }
+        AppCall::Recover => engine.recover_in_flight_attachments().unwrap(),
+        AppCall::SignOut => engine.set_remote_access_token(None),
+        AppCall::Remove => {
+            engine.remove_attachment(UPLOAD).unwrap();
+        }
+    }
+}
+
+async fn answer_late(waiting: Waiting, call: AppCall, answer: Option<TransferError>) {
+    let case = format!("{waiting:?}, {call:?}, {answer:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(ScriptedFailures::default());
+    let script = match waiting {
+        Waiting::Upload => &transfer.uploads,
+        Waiting::Confirm => &transfer.confirms,
+    };
+    script.lock().unwrap().extend(answer.clone());
+    let engine = signed_in(transfer.clone(), dir.path());
+    with_queued_upload(&engine, Some(LOCAL_PATH));
+    let still_claimed = |engine: &SyncEngine| {
+        let held = row(engine, UPLOAD);
+        assert_eq!(
+            (held.in_flight, held.state),
+            (true, AttachmentState::Uploading),
+            "{case}"
+        );
+    };
+
+    let mut late = pin!(drive(&engine));
+    assert_pending(late.as_mut()).await;
+    still_claimed(&engine);
+    if waiting == Waiting::Confirm {
+        assert_pending(late.as_mut()).await;
+        assert_eq!(transfer.confirm_calls.load(Ordering::SeqCst), 1, "{case}");
+        still_claimed(&engine);
+    }
+    act(&engine, call);
+    let after_call = engine.get_attachment(UPLOAD).unwrap();
+    late.await;
+
+    match call {
+        AppCall::Nothing => {
+            let settled = row(&engine, UPLOAD);
+            let (state, permanent) = match &answer {
+                None => (AttachmentState::Synced, false),
+                Some(error) => (AttachmentState::Failed, error.status() == Some(400)),
+            };
+            assert_eq!(
+                (settled.state, settled.permanent, settled.in_flight),
+                (state, permanent, false),
+                "{case}"
+            );
+        }
+        AppCall::SignOut => {
+            let released = row(&engine, UPLOAD);
+            assert_eq!(
+                (released.state, released.in_flight, released.attempts),
+                (AttachmentState::Queued, false, 0),
+                "{case}"
+            );
+        }
+        AppCall::Cancel
+        | AppCall::Retry
+        | AppCall::PutAgain
+        | AppCall::Recover
+        | AppCall::Remove => {
+            assert_eq!(engine.get_attachment(UPLOAD).unwrap(), after_call, "{case}");
+        }
+    }
+    if call != AppCall::Nothing && waiting == Waiting::Upload {
+        assert_eq!(transfer.confirm_calls.load(Ordering::SeqCst), 0, "{case}");
+    }
+
+    sign_in(&engine, "u1");
+    drive(&engine).await;
+    if let Some(held) = engine.get_attachment(UPLOAD).unwrap()
+        && !held.permanent
+    {
+        assert_eq!(held.state, AttachmentState::Synced, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_answer_never_settles_a_job_that_changed() {
+    for waiting in [Waiting::Upload, Waiting::Confirm] {
+        for call in [
+            AppCall::Nothing,
+            AppCall::Cancel,
+            AppCall::Retry,
+            AppCall::PutAgain,
+            AppCall::Recover,
+            AppCall::SignOut,
+            AppCall::Remove,
+        ] {
+            for answer in [
+                None,
+                Some(http(500)),
+                Some(http(400)),
+                Some(TransferError::Interrupted { offset: 1 }),
+            ] {
+                answer_late(waiting, call, answer).await;
+            }
+        }
+    }
+}
+
+// MARK: - The budget and the final refusals
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Ok,
+    Connection,
+    Status(u16),
+    NotYetAvailable,
+}
+
+impl Answer {
+    fn error(self) -> Option<TransferError> {
+        match self {
+            Self::Ok => None,
+            Self::Connection => Some(TransferError::Failed("network down".into())),
+            Self::Status(status) => Some(http(status)),
+            Self::NotYetAvailable => Some(TransferError::NotYetAvailable),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Turn {
+    Drive(Answer),
+    Retry,
+    Cancel,
+    Remove,
+}
+
+/// What the adapter saw and what was charged since the last retry.
+#[derive(Default)]
+struct Charged {
+    calls: i64,
+    failures: i64,
+    stopped: bool,
+    synced: bool,
+    removed: bool,
+}
+
+async fn spend_budget(downloads: bool, budget: i64, turns: &[Turn]) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let transfer = Arc::new(ScriptedFailures::default());
+    let engine = engine(Setup {
+        remote: Arc::new(ScriptedRemote::new()),
+        transfer: transfer.clone(),
+        root: Some(dir.path().to_path_buf()),
+        attachment_attempts: budget,
+    });
+    sign_in(&engine, "u1");
+    let (reference, script, calls) = if downloads {
+        engine.put_attachment(&queued_row(DOWNLOAD, "download", None))?;
+        (DOWNLOAD, &transfer.downloads, &transfer.download_calls)
+    } else {
+        with_queued_upload(&engine, Some(LOCAL_PATH));
+        (UPLOAD, &transfer.uploads, &transfer.upload_calls)
+    };
+    let mut model = Charged::default();
+
+    for turn in turns {
+        let before = calls.load(Ordering::SeqCst);
+        let mut sends = false;
+        match *turn {
+            Turn::Drive(answer) => {
+                let answer = if !downloads && answer == Answer::NotYetAvailable {
+                    Answer::Connection
+                } else {
+                    answer
+                };
+                {
+                    let mut script = script.lock().unwrap();
+                    script.clear();
+                    script.extend(answer.error());
+                }
+                if model.removed || model.synced || model.stopped {
+                } else if model.failures >= budget {
+                    model.stopped = true;
+                } else {
+                    sends = true;
+                    match answer {
+                        Answer::Ok => model.synced = true,
+                        Answer::Status(401) => {}
+                        Answer::Status(400 | 404 | 422) => {
+                            model.failures += 1;
+                            model.stopped = true;
+                        }
+                        Answer::Status(_) | Answer::Connection | Answer::NotYetAvailable => {
+                            model.failures += 1;
+                        }
+                    }
+                    if answer != Answer::Status(401) {
+                        model.calls += 1;
+                    }
+                }
+                if downloads {
+                    engine.resolve_download(reference).await?;
+                } else {
+                    drive(&engine).await;
+                }
+            }
+            Turn::Retry => {
+                engine.retry_attachment(reference)?;
+                if !model.synced {
+                    (model.calls, model.failures, model.stopped) = (0, 0, false);
+                }
+            }
+            Turn::Cancel => {
+                engine.cancel_attachment(reference)?;
+            }
+            Turn::Remove => {
+                engine.remove_attachment(reference)?;
+                model.removed = true;
+            }
+        }
+
+        let made = calls.load(Ordering::SeqCst) - before;
+        prop_assert_eq!(made, usize::from(sends), "{:?}", turn);
+        prop_assert!(model.calls <= budget);
+        let held = engine.get_attachment(reference)?;
+        if model.removed {
+            prop_assert_eq!(held, None);
+            continue;
+        }
+        let held = held.ok_or_else(|| TestCaseError::fail("no row"))?;
+        prop_assert!((0..=budget).contains(&held.attempts), "{:?}", held.attempts);
+        if model.synced {
+            prop_assert_eq!(held.state, AttachmentState::Synced);
+            prop_assert_eq!(held.error_code, None);
+        } else if model.stopped {
+            prop_assert!(held.permanent, "{:?}", turn);
+        } else if model.failures < budget {
+            prop_assert!(!held.permanent, "{:?}", turn);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_transfer_never_outlives_its_budget_or_a_final_refusal() {
+    let answer = prop_oneof![
+        1 => Just(Answer::Ok),
+        3 => Just(Answer::Connection),
+        3 => Just(Answer::Status(500)),
+        1 => prop::sample::select(vec![400_u16, 404, 422]).prop_map(Answer::Status),
+        2 => Just(Answer::Status(401)),
+        2 => Just(Answer::NotYetAvailable),
+    ];
+    let turn = prop_oneof![
+        8 => answer.prop_map(Turn::Drive),
+        1 => Just(Turn::Retry),
+        1 => Just(Turn::Cancel),
+        1 => prop::bool::weighted(0.3).prop_map(|remove| {
+            if remove { Turn::Remove } else { Turn::Retry }
+        }),
+    ];
+    let (fail, ok) = (Turn::Drive(Answer::Status(500)), Turn::Drive(Answer::Ok));
+    let refused = Turn::Drive(Answer::Status(401));
+    let mut pinned = Vec::new();
+    for downloads in [false, true] {
+        pinned.push((downloads, 1, vec![fail, fail]));
+        pinned.push((downloads, 3, vec![fail, fail, fail, fail]));
+        pinned.push((downloads, 2, vec![fail, refused, ok]));
+        pinned.push((downloads, 2, vec![fail, fail, ok, Turn::Retry, ok]));
+        for status in [400, 404, 422] {
+            let stop = Turn::Drive(Answer::Status(status));
+            pinned.push((
+                downloads,
+                3,
+                vec![stop, ok, Turn::Cancel, ok, Turn::Retry, ok],
+            ));
+        }
+    }
+    check_cases(
+        64,
+        pinned,
+        &(
+            any::<bool>(),
+            1_i64..=5,
+            prop::collection::vec(turn, 1..=30),
+        ),
+        |(downloads, budget, turns)| drive_property(spend_budget(downloads, budget, &turns)),
+    );
 }

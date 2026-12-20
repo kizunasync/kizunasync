@@ -19,6 +19,7 @@
 use crate::attachment_fixtures::{
     self, Setup, engine, page, pull, server_row, sign_in, signal, state_of, tombstone,
 };
+use crate::support::property::{check_cases, drive};
 use async_trait::async_trait;
 use kizunasync_engine::{DEFAULT_ATTACHMENT_ATTEMPTS, EnqueueUpload, ScriptedRemote, SyncEngine};
 use kizunasync_protocol::{Op, PushResponse, Verdict};
@@ -26,9 +27,11 @@ use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
     ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
 };
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestCaseResult};
 use serde_json::{Map, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const OWN: &str = "u1/p1/own.png";
@@ -265,204 +268,6 @@ async fn a_store_without_a_recorded_user_only_evicts() {
     .await;
 
     assert_eq!(state_of(&engine, OWN), Some(AttachmentState::Evicted));
-}
-
-// MARK: - A removal Storage refuses
-
-/// Delegates everything to a recording fake except `remove`, which fails with
-/// the error `refusal` builds and counts every attempt.
-struct RefusingRemoval {
-    inner: FakeTransfer,
-    refusal: fn() -> TransferError,
-    removals: AtomicUsize,
-    last_path: Mutex<Option<String>>,
-}
-
-impl RefusingRemoval {
-    fn new(refusal: fn() -> TransferError) -> Self {
-        Self {
-            inner: FakeTransfer::new(),
-            refusal,
-            removals: AtomicUsize::new(0),
-            last_path: Mutex::new(None),
-        }
-    }
-}
-
-#[async_trait]
-impl Transfer for RefusingRemoval {
-    fn supports_resumable(&self) -> bool {
-        false
-    }
-
-    async fn upload_single_shot(
-        &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-    ) -> Result<(), TransferError> {
-        self.inner.upload_single_shot(target, bytes).await
-    }
-
-    async fn confirm(
-        &self,
-        target: &ObjectTarget,
-        meta: &ConfirmMeta,
-        table: &str,
-    ) -> Result<(), TransferError> {
-        self.inner.confirm(target, meta, table).await
-    }
-
-    async fn download(
-        &self,
-        target: &ObjectTarget,
-        to_local_path: &str,
-        sha256: Option<&str>,
-    ) -> Result<(), TransferError> {
-        self.inner.download(target, to_local_path, sha256).await
-    }
-
-    async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
-        self.removals.fetch_add(1, Ordering::SeqCst);
-        *self.last_path.lock().expect("lock") = Some(target.path.clone());
-        Err((self.refusal)())
-    }
-}
-
-/// The row a removal Storage refused ends in: evicted, its cached bytes
-/// deleted, its hash kept.
-fn assert_evicted_without_bytes(engine: &SyncEngine, cached: &Path) {
-    let evicted = engine
-        .get_attachment(OWN)
-        .expect("read")
-        .expect("the evicted row stays");
-    assert_eq!(evicted.state, AttachmentState::Evicted);
-    assert_eq!(evicted.local_path, None);
-    assert_eq!(evicted.sha256.as_deref(), Some(OWN_SHA256));
-    assert!(!cached.exists(), "the sandbox bytes are deleted");
-}
-
-/// An orphaned own object whose bytes this device caches under `root`.
-fn orphaned_with_bytes(
-    refusal: fn() -> TransferError,
-    attempts: i64,
-    root: &Path,
-) -> (SyncEngine, Arc<RefusingRemoval>, PathBuf) {
-    let transfer = Arc::new(RefusingRemoval::new(refusal));
-    let engine = engine(Setup {
-        remote: Arc::new(ScriptedRemote::new()),
-        transfer: transfer.clone(),
-        root: Some(root.to_path_buf()),
-        attachment_attempts: attempts,
-    });
-    sign_in(&engine, "u1");
-    let cached = root.join("content").join("own-bytes");
-    std::fs::create_dir_all(cached.parent().expect("parent")).expect("content dir");
-    std::fs::write(&cached, b"png-bytes").expect("cache the bytes");
-    engine
-        .put_attachment(&AttachmentEntry {
-            reference: OWN.into(),
-            upload_id: "own".into(),
-            table: "todos".into(),
-            pk: "p1".into(),
-            column: "photo".into(),
-            bucket: "media".into(),
-            owner: "u1".into(),
-            sha256: Some(OWN_SHA256.into()),
-            content_type: None,
-            size: Some(9),
-            local_path: Some(cached.to_string_lossy().into_owned()),
-            direction: "upload".into(),
-            state: AttachmentState::Synced,
-            in_flight: false,
-            fingerprint: None,
-            progress: 0,
-            attempts: 0,
-            permanent: false,
-            chunk_offset: 0,
-            tus_url: None,
-            error: None,
-            created_at: attachment_fixtures::NOW.into(),
-            updated_at: attachment_fixtures::NOW.into(),
-            error_code: None,
-        })
-        .expect("put");
-    engine.orphan_attachment(OWN).expect("orphan");
-    (engine, transfer, cached)
-}
-
-#[tokio::test]
-async fn a_removal_refused_with_401_ends_as_a_local_eviction_after_one_attempt() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, transfer, cached) = orphaned_with_bytes(
-        || TransferError::Http {
-            status: 401,
-            detail: "jwt expired".into(),
-        },
-        DEFAULT_ATTACHMENT_ATTEMPTS,
-        dir.path(),
-    );
-
-    engine.vacuum_attachments().await.expect("vacuum");
-
-    assert_eq!(transfer.removals.load(Ordering::SeqCst), 1);
-    assert_evicted_without_bytes(&engine, &cached);
-
-    engine.vacuum_attachments().await.expect("second vacuum");
-    assert_eq!(transfer.removals.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn a_removal_refused_with_403_ends_as_a_local_eviction_after_one_attempt() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, transfer, cached) = orphaned_with_bytes(
-        || TransferError::Http {
-            status: 403,
-            detail: "new row violates row-level security policy".into(),
-        },
-        DEFAULT_ATTACHMENT_ATTEMPTS,
-        dir.path(),
-    );
-
-    engine.vacuum_attachments().await.expect("vacuum");
-
-    assert_eq!(transfer.removals.load(Ordering::SeqCst), 1);
-    assert_evicted_without_bytes(&engine, &cached);
-}
-
-#[tokio::test]
-async fn a_failing_removal_is_retried_within_the_budget_then_evicted() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, transfer, cached) = orphaned_with_bytes(
-        || TransferError::Http {
-            status: 503,
-            detail: "unavailable".into(),
-        },
-        2,
-        dir.path(),
-    );
-
-    engine.vacuum_attachments().await.expect("first vacuum");
-
-    let kept = engine
-        .get_attachment(OWN)
-        .expect("read")
-        .expect("the row waits for the next vacuum");
-    assert_eq!(kept.state, AttachmentState::Orphaned);
-    assert_eq!(kept.attempts, 1);
-    assert_eq!(
-        kept.error.as_deref(),
-        Some("transfer failed with HTTP 503: unavailable")
-    );
-    assert!(cached.exists());
-
-    engine.vacuum_attachments().await.expect("second vacuum");
-
-    assert_eq!(transfer.removals.load(Ordering::SeqCst), 2);
-    assert_evicted_without_bytes(&engine, &cached);
-    assert_eq!(
-        transfer.last_path.lock().expect("lock").as_deref(),
-        Some(OWN)
-    );
 }
 
 // MARK: - Evicted rows
@@ -712,4 +517,618 @@ async fn a_ref_the_row_carries_again_survives_the_verdict_that_replaced_it() {
 
     assert_eq!(state_of(&engine, OWN), Some(AttachmentState::Queued));
     assert_eq!(vacuumed(&engine, &transfer).await, Vec::<String>::new());
+}
+
+// MARK: - A removal Storage refuses
+
+/// The failure the second segment of a reference names, as in `u1/503/own.png`.
+fn failure_named(reference: &str) -> TransferError {
+    let name = reference.split('/').nth(1).unwrap_or_default();
+    match name {
+        "unauthorized" => TransferError::Unauthorized,
+        "timed-out" => TransferError::TimedOut {
+            detail: "removal".into(),
+        },
+        "failed" => TransferError::Failed("network down".into()),
+        "interrupted" => TransferError::Interrupted { offset: 0 },
+        status => TransferError::Http {
+            status: status.parse().expect("a status"),
+            detail: "refused".into(),
+        },
+    }
+}
+
+/// Refuses every removal the way the reference says, and counts the calls.
+#[derive(Default)]
+struct RefusingByName {
+    inner: FakeTransfer,
+    calls: Mutex<BTreeMap<String, u32>>,
+}
+
+#[async_trait]
+impl Transfer for RefusingByName {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        target: &UploadTarget,
+        bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        self.inner.upload_single_shot(target, bytes).await
+    }
+
+    async fn confirm(
+        &self,
+        target: &ObjectTarget,
+        meta: &ConfirmMeta,
+        table: &str,
+    ) -> Result<(), TransferError> {
+        self.inner.confirm(target, meta, table).await
+    }
+
+    async fn download(
+        &self,
+        target: &ObjectTarget,
+        to_local_path: &str,
+        sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        self.inner.download(target, to_local_path, sha256).await
+    }
+
+    async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
+        *self
+            .calls
+            .lock()
+            .expect("lock")
+            .entry(target.path.clone())
+            .or_default() += 1;
+        Err(failure_named(&target.path))
+    }
+}
+
+/// A synced queue row of `u1` for `reference`, caching `local_path`.
+fn synced_row(reference: &str, sha256: &str, local_path: Option<&Path>) -> AttachmentEntry {
+    AttachmentEntry {
+        reference: reference.into(),
+        upload_id: "own".into(),
+        table: "todos".into(),
+        pk: "p1".into(),
+        column: "photo".into(),
+        bucket: "media".into(),
+        owner: "u1".into(),
+        sha256: Some(sha256.into()),
+        content_type: None,
+        size: Some(9),
+        local_path: local_path.map(|path| path.to_string_lossy().into_owned()),
+        direction: "upload".into(),
+        state: AttachmentState::Synced,
+        in_flight: false,
+        fingerprint: None,
+        progress: 0,
+        attempts: 0,
+        permanent: false,
+        chunk_offset: 0,
+        tus_url: None,
+        error: None,
+        created_at: attachment_fixtures::NOW.into(),
+        updated_at: attachment_fixtures::NOW.into(),
+        error_code: None,
+    }
+}
+
+#[tokio::test]
+async fn every_removal_failure_ends_evicted_after_its_own_number_of_attempts() {
+    const BUDGET: u32 = 3;
+    let names: Vec<String> = (300..=599)
+        .map(|status| status.to_string())
+        .chain(["unauthorized", "timed-out", "failed", "interrupted"].map(String::from))
+        .collect();
+    let transfer = Arc::new(RefusingByName::default());
+    let engine = engine(Setup {
+        remote: Arc::new(ScriptedRemote::new()),
+        transfer: transfer.clone(),
+        root: None,
+        attachment_attempts: i64::from(BUDGET),
+    });
+    sign_in(&engine, "u1");
+    let refused = |name: &str| ["401", "403", "unauthorized"].contains(&name);
+    let reference_of = |name: &str| format!("u1/{name}/own.png");
+    for name in &names {
+        let reference = reference_of(name);
+        engine
+            .put_attachment(&synced_row(&reference, OWN_SHA256, None))
+            .expect("put");
+        engine.orphan_attachment(&reference).expect("orphan");
+    }
+
+    for vacuum in 1..=4 {
+        engine.vacuum_attachments().await.expect("vacuum");
+
+        for name in &names {
+            let row = engine
+                .get_attachment(&reference_of(name))
+                .expect("read")
+                .expect("the row stays");
+            let expected = match (refused(name), vacuum < BUDGET) {
+                (true, _) => (AttachmentState::Evicted, 0),
+                (false, true) => (AttachmentState::Orphaned, i64::from(vacuum)),
+                (false, false) => (AttachmentState::Evicted, i64::from(BUDGET - 1)),
+            };
+            assert_eq!((row.state, row.attempts), expected, "{name} after {vacuum}");
+            assert_eq!(row.sha256.as_deref(), Some(OWN_SHA256), "{name}");
+        }
+    }
+    let calls = transfer.calls.lock().expect("lock");
+    for name in &names {
+        let expected = if refused(name) { 1 } else { BUDGET };
+        assert_eq!(calls.get(&reference_of(name)), Some(&expected), "{name}");
+    }
+}
+
+// MARK: - Removals and shared files
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Removed,
+    Status(u16),
+    Network,
+}
+
+impl Outcome {
+    fn answer(self) -> Result<(), TransferError> {
+        match self {
+            Self::Removed => Ok(()),
+            Self::Status(status) => Err(TransferError::Http {
+                status,
+                detail: "unavailable".into(),
+            }),
+            Self::Network => Err(TransferError::Failed("network down".into())),
+        }
+    }
+
+    /// The text a failed removal records on its row.
+    fn recorded_failure(self) -> Option<String> {
+        match self {
+            Self::Removed => None,
+            Self::Status(status) => {
+                Some(format!("transfer failed with HTTP {status}: unavailable"))
+            }
+            Self::Network => Some("transfer failed: network down".into()),
+        }
+    }
+}
+
+/// Answers removals in the scripted order, then succeeds.
+#[derive(Default)]
+struct ScriptedRemoval {
+    inner: FakeTransfer,
+    script: Mutex<VecDeque<Outcome>>,
+    calls: Mutex<Vec<(String, Outcome)>>,
+}
+
+#[async_trait]
+impl Transfer for ScriptedRemoval {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        target: &UploadTarget,
+        bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        self.inner.upload_single_shot(target, bytes).await
+    }
+
+    async fn confirm(
+        &self,
+        target: &ObjectTarget,
+        meta: &ConfirmMeta,
+        table: &str,
+    ) -> Result<(), TransferError> {
+        self.inner.confirm(target, meta, table).await
+    }
+
+    async fn download(
+        &self,
+        target: &ObjectTarget,
+        to_local_path: &str,
+        sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        self.inner.download(target, to_local_path, sha256).await
+    }
+
+    async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
+        let outcome = self
+            .script
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or(Outcome::Removed);
+        self.calls
+            .lock()
+            .expect("lock")
+            .push((target.path.clone(), outcome));
+        outcome.answer()
+    }
+}
+
+/// The contents the generated rows share, one sandbox file each.
+const SHARED: [&[u8]; 3] = [b"first file", b"second file", b"third file"];
+
+#[derive(Debug, Clone)]
+struct Purge {
+    /// Per row: the content it caches, and whether it starts orphaned.
+    rows: Vec<(usize, bool)>,
+    budget: i64,
+    /// Per vacuum round: a live row orphaned before it.
+    rounds: Vec<Option<usize>>,
+    script: Vec<Outcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Expected {
+    Live,
+    Orphaned {
+        attempts: i64,
+        failure: Option<(String, &'static str)>,
+    },
+    Evicted,
+    Purged,
+}
+
+/// What one removal answer leaves of an orphaned row.
+fn after_removal(row: &Expected, outcome: Outcome, budget: i64) -> Result<Expected, TestCaseError> {
+    let Expected::Orphaned { attempts, .. } = row else {
+        return Err(TestCaseError::fail(format!("a removal for a {row:?} row")));
+    };
+    let attempts = attempts + 1;
+    Ok(match outcome.recorded_failure() {
+        None => Expected::Purged,
+        Some(_) if matches!(outcome, Outcome::Status(401 | 403)) || attempts >= budget => {
+            Expected::Evicted
+        }
+        Some(text) => Expected::Orphaned {
+            attempts,
+            failure: Some((text, "TRANSFER")),
+        },
+    })
+}
+
+fn check_queue(
+    engine: &SyncEngine,
+    purge: &Purge,
+    model: &[Expected],
+    files: &[PathBuf],
+) -> TestCaseResult {
+    for (index, expected) in model.iter().enumerate() {
+        let content = purge.rows[index].0;
+        let held = engine.get_attachment(&format!("u1/p{index}/own.png"))?;
+        let Some(held) = held else {
+            prop_assert_eq!(expected, &Expected::Purged, "row {} left the queue", index);
+            continue;
+        };
+        let digest = kizunasync_transfer::sha256_hex(SHARED[content]);
+        prop_assert_eq!(held.sha256.as_deref(), Some(digest.as_str()));
+        let cached = files[content].to_string_lossy().into_owned();
+        match expected {
+            Expected::Live => {
+                prop_assert_eq!(held.state, AttachmentState::Synced);
+                prop_assert_eq!(held.local_path, Some(cached));
+            }
+            Expected::Orphaned { attempts, failure } => {
+                prop_assert_eq!(held.state, AttachmentState::Orphaned);
+                prop_assert_eq!(held.attempts, *attempts);
+                prop_assert_eq!(held.error, failure.as_ref().map(|(text, _)| text.clone()));
+                prop_assert_eq!(
+                    held.error_code.as_deref(),
+                    failure.as_ref().map(|(_, code)| *code)
+                );
+            }
+            Expected::Evicted => {
+                prop_assert_eq!(held.state, AttachmentState::Evicted);
+                prop_assert_eq!(held.local_path, None);
+            }
+            Expected::Purged => return Err(TestCaseError::fail(format!("row {index} stayed"))),
+        }
+    }
+    for (content, file) in files.iter().enumerate() {
+        let used = purge.rows.iter().any(|(used, _)| *used == content);
+        let named = model.iter().zip(&purge.rows).any(|(row, (used, _))| {
+            *used == content && matches!(row, Expected::Live | Expected::Orphaned { .. })
+        });
+        prop_assert_eq!(file.exists(), used && named, "file {}", content);
+    }
+    Ok(())
+}
+
+async fn purge_rounds(purge: &Purge) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let transfer = Arc::new(ScriptedRemoval {
+        script: Mutex::new(purge.script.iter().copied().collect()),
+        ..ScriptedRemoval::default()
+    });
+    let engine = engine(Setup {
+        remote: Arc::new(ScriptedRemote::new()),
+        transfer: transfer.clone(),
+        root: Some(dir.path().to_path_buf()),
+        attachment_attempts: purge.budget,
+    });
+    sign_in(&engine, "u1");
+    std::fs::create_dir_all(dir.path().join("content"))?;
+    let files: Vec<PathBuf> = SHARED
+        .iter()
+        .map(|bytes| {
+            dir.path()
+                .join("content")
+                .join(kizunasync_transfer::sha256_hex(bytes))
+        })
+        .collect();
+    let mut model = Vec::new();
+    for (index, (content, orphaned)) in purge.rows.iter().enumerate() {
+        std::fs::write(&files[*content], SHARED[*content])?;
+        let reference = format!("u1/p{index}/own.png");
+        let digest = kizunasync_transfer::sha256_hex(SHARED[*content]);
+        engine.put_attachment(&synced_row(&reference, &digest, Some(&files[*content])))?;
+        model.push(if *orphaned {
+            engine.orphan_attachment(&reference)?;
+            Expected::Orphaned {
+                attempts: 0,
+                failure: None,
+            }
+        } else {
+            Expected::Live
+        });
+    }
+
+    for orphaned in &purge.rounds {
+        if let Some(index) = orphaned.map(|index| index % model.len())
+            && model[index] == Expected::Live
+        {
+            engine.orphan_attachment(&format!("u1/p{index}/own.png"))?;
+            model[index] = Expected::Orphaned {
+                attempts: 0,
+                failure: None,
+            };
+        }
+        let due: BTreeSet<String> = (0..model.len())
+            .filter(|index| matches!(model[*index], Expected::Orphaned { .. }))
+            .map(|index| format!("u1/p{index}/own.png"))
+            .collect();
+
+        engine.vacuum_attachments().await?;
+
+        let calls: Vec<(String, Outcome)> =
+            transfer.calls.lock().expect("lock").drain(..).collect();
+        let mut called = BTreeSet::new();
+        for (reference, outcome) in calls {
+            prop_assert!(called.insert(reference.clone()), "{} twice", reference);
+            let index = (0..model.len())
+                .find(|index| reference == format!("u1/p{index}/own.png"))
+                .ok_or_else(|| TestCaseError::fail("an unknown reference"))?;
+            model[index] = after_removal(&model[index], outcome, purge.budget)?;
+        }
+        prop_assert_eq!(called, due);
+        check_queue(&engine, purge, &model, &files)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_vacuum_purges_only_removed_objects_and_only_unshared_files() {
+    let outcome = prop_oneof![
+        3 => Just(Outcome::Removed),
+        1 => prop::sample::select(vec![401_u16, 403, 404, 500, 503]).prop_map(Outcome::Status),
+        1 => Just(Outcome::Network),
+    ];
+    let strategy = (
+        prop::collection::vec((0_usize..3, any::<bool>()), 1..=6),
+        1_i64..=4,
+        prop::collection::vec(prop::option::of(0_usize..6), 1..=5),
+        prop::collection::vec(outcome, 0..=30),
+    )
+        .prop_map(|(rows, budget, rounds, script)| Purge {
+            rows,
+            budget,
+            rounds,
+            script,
+        });
+    let purge = |rows: Vec<(usize, bool)>, budget, rounds: usize, script: Vec<Outcome>| Purge {
+        rows,
+        budget,
+        rounds: vec![None; rounds],
+        script,
+    };
+    let alone = vec![(0, true)];
+    let unavailable = Outcome::Status(503);
+    check_cases(
+        96,
+        vec![
+            purge(vec![(0, false), (0, true)], 3, 2, vec![]),
+            purge(vec![(0, true), (0, true)], 3, 2, vec![]),
+            purge(alone.clone(), 3, 2, vec![unavailable, Outcome::Removed]),
+            purge(
+                alone.clone(),
+                DEFAULT_ATTACHMENT_ATTEMPTS,
+                2,
+                vec![Outcome::Status(401)],
+            ),
+            purge(
+                alone.clone(),
+                DEFAULT_ATTACHMENT_ATTEMPTS,
+                2,
+                vec![Outcome::Status(403)],
+            ),
+            purge(alone, 2, 2, vec![unavailable, unavailable]),
+            purge(
+                vec![(0, false), (0, true)],
+                1,
+                1,
+                vec![Outcome::Status(403)],
+            ),
+        ],
+        &strategy,
+        |purge| drive(purge_rounds(&purge)),
+    );
+}
+
+// MARK: - A reference back on a live row
+
+const KEYS: [&str; 3] = ["p1", "p2", "p3"];
+const REFERENCES: [&str; 3] = [OWN, OWN_NEXT, PEER];
+
+#[derive(Debug, Clone, Copy)]
+enum Delivered {
+    Row(Option<usize>),
+    Deleted,
+}
+
+#[derive(Debug, Clone)]
+enum Life {
+    Pull(Vec<(usize, Delivered)>),
+    Change(usize, Option<usize>),
+    Orphan(usize),
+    Vacuum,
+}
+
+/// The reference the local row `pk` names.
+fn named_by(engine: &SyncEngine, pk: &str) -> Result<Option<String>, TestCaseError> {
+    Ok(engine.read_row("todos", pk)?.and_then(|row| {
+        row.columns
+            .get("photo")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }))
+}
+
+/// The references the local rows name.
+fn live_references(engine: &SyncEngine) -> Result<BTreeSet<String>, TestCaseError> {
+    let mut named = BTreeSet::new();
+    for pk in KEYS {
+        named.extend(named_by(engine, pk)?);
+    }
+    Ok(named)
+}
+
+fn change_photo(
+    engine: &SyncEngine,
+    pk: &str,
+    photo: Option<usize>,
+    step: usize,
+) -> TestCaseResult {
+    let exists = engine.read_row("todos", pk)?.is_some();
+    let mut columns = Map::new();
+    columns.insert("photo".into(), json!(photo.map(|index| REFERENCES[index])));
+    if !exists {
+        columns.insert("owner_id".into(), json!("u1"));
+    }
+    let written = engine.apply(LocalMutation {
+        table: "todos".into(),
+        pk: pk.into(),
+        op: if exists { Op::Update } else { Op::Insert },
+        columns,
+        transforms: None,
+        precondition: None,
+        batch_id: None,
+        hlc: None,
+        mutation_id: Some(format!("change-{step}")),
+    });
+    // A deleted row refuses an attachment write.
+    match written {
+        Ok(()) | Err(kizunasync_engine::EngineError::LocalConstraint(_)) => Ok(()),
+        Err(error) => Err(TestCaseError::fail(error.to_string())),
+    }
+}
+
+async fn references_come_back(steps: &[Life]) -> TestCaseResult {
+    let (engine, remote, transfer) = signed_in();
+    for (step, life) in steps.iter().enumerate() {
+        match life {
+            Life::Pull(changes) => {
+                let seq = (step + 1).to_string();
+                let mut rows = Vec::new();
+                let mut tombstones = Vec::new();
+                let mut seen = BTreeSet::new();
+                let mut delivered = Vec::new();
+                for (key, change) in changes.iter().filter(|(key, _)| seen.insert(*key)) {
+                    match change {
+                        Delivered::Deleted => tombstones.push(tombstone(KEYS[*key], &seq)),
+                        Delivered::Row(photo) => {
+                            let reference = photo.map_or("", |index| REFERENCES[index]);
+                            rows.push(server_row(KEYS[*key], "u1", reference, &seq));
+                            if !reference.is_empty() {
+                                delivered.push(reference);
+                            }
+                        }
+                    }
+                }
+                pull(&engine, &remote, page(&seq, rows, tombstones)).await;
+
+                let named = live_references(&engine)?;
+                for reference in delivered {
+                    if !named.contains(reference) {
+                        continue;
+                    }
+                    let state = state_of(&engine, reference);
+                    prop_assert!(
+                        !matches!(
+                            state,
+                            None | Some(AttachmentState::Orphaned | AttachmentState::Evicted)
+                        ),
+                        "step {}: {} is {:?}",
+                        step,
+                        reference,
+                        state
+                    );
+                }
+            }
+            Life::Change(key, photo) => change_photo(&engine, KEYS[*key], *photo, step)?,
+            Life::Orphan(index) => engine.orphan_attachment(REFERENCES[*index])?,
+            Life::Vacuum => {
+                let named = live_references(&engine)?;
+                let before = transfer.removed.lock().expect("lock").len();
+                engine.vacuum_attachments().await?;
+                for target in transfer.removed.lock().expect("lock").iter().skip(before) {
+                    prop_assert!(
+                        !named.contains(&target.path),
+                        "step {}: {}",
+                        step,
+                        target.path
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_back_on_a_live_row_is_downloadable_again() {
+    let delivered = prop_oneof![
+        3 => prop::option::weighted(0.8, 0_usize..3).prop_map(Delivered::Row),
+        1 => Just(Delivered::Deleted),
+    ];
+    let life = prop_oneof![
+        4 => prop::collection::vec((0_usize..3, delivered), 1..=3).prop_map(Life::Pull),
+        1 => (0_usize..3, prop::option::of(0_usize..3))
+            .prop_map(|(key, photo)| Life::Change(key, photo)),
+        1 => (0_usize..3).prop_map(Life::Orphan),
+        2 => Just(Life::Vacuum),
+    ];
+    let put = |key, reference| Life::Pull(vec![(key, Delivered::Row(Some(reference)))]);
+    let delete = |key| Life::Pull(vec![(key, Delivered::Deleted)]);
+    check_cases(
+        128,
+        vec![
+            vec![put(0, 0), delete(0), put(1, 0)],
+            vec![put(0, 0), delete(0), Life::Vacuum, put(1, 0), Life::Vacuum],
+            vec![put(0, 0), put(1, 0), delete(0), Life::Vacuum],
+            vec![put(2, 2), delete(2), put(2, 2)],
+            vec![put(2, 2), delete(2), Life::Vacuum, put(0, 2)],
+        ],
+        &prop::collection::vec(life, 1..=12),
+        |steps| drive(references_come_back(&steps)),
+    );
 }

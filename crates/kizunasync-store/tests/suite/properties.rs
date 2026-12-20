@@ -10,6 +10,7 @@ use kizunasync_store::{
     apply_transforms,
 };
 use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestRunner};
 use serde_json::{Value, json};
 
 fn columns(n: i64) -> ColumnValues {
@@ -1284,4 +1285,284 @@ proptest! {
             }
         }
     }
+}
+
+// MARK: - Recovery
+
+const PATHS: [&str; 3] = ["sandbox/a", "sandbox/b", "sandbox/c"];
+const BUDGET: i64 = 5;
+
+/// One queue row as generated, on one of [`PATHS`] or on none.
+#[derive(Debug, Clone)]
+struct Seeded {
+    state: AttachmentState,
+    in_flight: bool,
+    permanent: bool,
+    attempts: i64,
+    progress: i64,
+    chunk_offset: i64,
+    tus_url: Option<String>,
+    failure: Option<(String, String)>,
+    path: Option<usize>,
+}
+
+impl Seeded {
+    fn plain(state: AttachmentState, in_flight: bool, path: usize) -> Self {
+        Self {
+            state,
+            in_flight,
+            permanent: false,
+            attempts: 1,
+            progress: 3,
+            chunk_offset: 4,
+            tus_url: Some("tus://media/u1".into()),
+            failure: None,
+            path: Some(path),
+        }
+    }
+
+    fn entry(&self, index: usize) -> AttachmentEntry {
+        AttachmentEntry {
+            reference: format!("u1/p1/{index}.bin"),
+            in_flight: self.in_flight,
+            permanent: self.permanent,
+            attempts: self.attempts,
+            progress: self.progress,
+            chunk_offset: self.chunk_offset,
+            tus_url: self.tus_url.clone(),
+            error: self.failure.as_ref().map(|(message, _)| message.clone()),
+            error_code: self.failure.as_ref().map(|(_, code)| code.clone()),
+            local_path: self.path.map(|path| PATHS[path].into()),
+            sha256: Some("0".repeat(64)),
+            size: Some(9),
+            ..entry(0, self.state)
+        }
+    }
+}
+
+/// The row recovery leaves in place of `seeded`: a claimed or running row is
+/// queued at `now`, and any other row is what it was.
+fn recovered(seeded: &AttachmentEntry, now: &str) -> AttachmentEntry {
+    let running = matches!(
+        seeded.state,
+        AttachmentState::Uploading | AttachmentState::Downloading
+    );
+    if !seeded.in_flight && !running {
+        return seeded.clone();
+    }
+    AttachmentEntry {
+        state: AttachmentState::Queued,
+        in_flight: false,
+        updated_at: now.into(),
+        ..seeded.clone()
+    }
+}
+
+fn seed(store: &LocalStore, rows: &[AttachmentEntry]) -> Result<(), StoreError> {
+    store.transaction(|| {
+        rows.iter()
+            .try_for_each(|row| store.enqueue_attachment(row))
+    })
+}
+
+fn read_back(
+    store: &LocalStore,
+    rows: &[AttachmentEntry],
+) -> Result<Vec<Option<AttachmentEntry>>, StoreError> {
+    rows.iter()
+        .map(|row| store.get_attachment(&row.reference))
+        .collect()
+}
+
+fn seeded_row() -> impl Strategy<Value = Seeded> {
+    let claimable = [
+        AttachmentState::Queued,
+        AttachmentState::Uploading,
+        AttachmentState::Downloading,
+        AttachmentState::Failed,
+    ];
+    (
+        (
+            prop::sample::select(STORED_STATES.to_vec()),
+            any::<bool>(),
+            any::<bool>(),
+            0..6_i64,
+        ),
+        (
+            0..100_i64,
+            0..100_i64,
+            prop::option::of("tus://[a-z]{1,8}"),
+            prop::option::of(("[a-z ]{1,8}", "[A-Z_]{1,8}")),
+            prop::option::of(0..PATHS.len()),
+        ),
+    )
+        .prop_map(
+            move |(
+                (state, in_flight, permanent, attempts),
+                (progress, chunk_offset, tus_url, failure, path),
+            )| Seeded {
+                state,
+                in_flight: in_flight && claimable.contains(&state),
+                permanent,
+                attempts,
+                progress,
+                chunk_offset,
+                tus_url,
+                failure,
+                path,
+            },
+        )
+}
+
+fn check_recovery(seeded: &[Seeded]) -> Result<(), TestCaseError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("queue.db");
+    let rows: Vec<AttachmentEntry> = seeded
+        .iter()
+        .enumerate()
+        .map(|(index, row)| row.entry(index))
+        .collect();
+    seed(&LocalStore::open_path(&path)?, &rows)?;
+
+    let store = LocalStore::open_path(&path)?;
+    store.recover_in_flight_attachments("t1")?;
+    let expected: Vec<Option<AttachmentEntry>> =
+        rows.iter().map(|row| Some(recovered(row, "t1"))).collect();
+    let after = read_back(&store, &rows)?;
+    for row in after.iter().flatten() {
+        prop_assert!(!row.in_flight, "{:?}", row);
+        prop_assert!(
+            !matches!(
+                row.state,
+                AttachmentState::Uploading | AttachmentState::Downloading
+            ),
+            "{:?}",
+            row
+        );
+    }
+    prop_assert_eq!(&after, &expected);
+    store.recover_in_flight_attachments("t2")?;
+    prop_assert_eq!(&read_back(&store, &rows)?, &expected);
+
+    let excluded = rows.iter().map(|row| Some(row.reference.as_str()));
+    for excluded in excluded.chain([None]) {
+        for at in PATHS.into_iter().chain(["sandbox/other"]) {
+            let live = expected
+                .iter()
+                .flatten()
+                .filter(|row| row.local_path.as_deref() == Some(at))
+                .filter(|row| {
+                    !matches!(
+                        row.state,
+                        AttachmentState::Orphaned | AttachmentState::Evicted
+                    )
+                })
+                .filter(|row| excluded != Some(row.reference.as_str()))
+                .count();
+            prop_assert_eq!(
+                store.count_live_attachments_at_local_path(at, excluded)?,
+                u64::try_from(live)?,
+                "{} without {:?}",
+                at,
+                excluded
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic,
+    reason = "a failed property names the rows that broke it"
+)]
+fn recovery_releases_claims_and_live_counts_match_the_rows() {
+    use AttachmentState::{Downloading, Evicted, Orphaned, Synced, Uploading};
+    let pinned = vec![
+        vec![
+            Seeded::plain(Uploading, true, 0),
+            Seeded::plain(Downloading, true, 0),
+            Seeded::plain(Uploading, false, 1),
+            Seeded::plain(Downloading, false, 1),
+        ],
+        vec![
+            Seeded::plain(Synced, false, 0),
+            Seeded::plain(Orphaned, false, 0),
+            Seeded::plain(Evicted, false, 0),
+        ],
+    ];
+    for rows in &pinned {
+        if let Err(error) = check_recovery(rows) {
+            panic!("pinned case {rows:?}: {error}");
+        }
+    }
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(64));
+    let rows = prop::collection::vec(seeded_row(), 0..8);
+    if let Err(error) = runner.run(&rows, |rows| check_recovery(&rows)) {
+        panic!("{error}");
+    }
+}
+
+#[test]
+fn recovery_frees_every_running_row_and_touches_no_other() -> Result<(), TestCaseError> {
+    let mut rows = Vec::new();
+    for state in STORED_STATES {
+        for in_flight in [false, true] {
+            for permanent in [false, true] {
+                for direction in ["upload", "download"] {
+                    for attempts in [0, 1, BUDGET] {
+                        let seeded = Seeded {
+                            permanent,
+                            attempts,
+                            ..Seeded::plain(state, in_flight, 0)
+                        };
+                        let mut row = seeded.entry(rows.len());
+                        row.direction = direction.into();
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+    }
+    let store = LocalStore::open_in_memory()?;
+    seed(&store, &rows)?;
+
+    store.recover_in_flight_attachments("t1")?;
+    let expected: Vec<Option<AttachmentEntry>> =
+        rows.iter().map(|row| Some(recovered(row, "t1"))).collect();
+    let after = read_back(&store, &rows)?;
+    for row in after.iter().flatten() {
+        prop_assert!(!row.in_flight, "{:?}", row);
+        prop_assert!(
+            !matches!(
+                row.state,
+                AttachmentState::Uploading | AttachmentState::Downloading
+            ),
+            "{:?}",
+            row
+        );
+    }
+    prop_assert_eq!(&after, &expected);
+    store.recover_in_flight_attachments("t2")?;
+    prop_assert_eq!(&read_back(&store, &rows)?, &expected);
+
+    let freed: Vec<&AttachmentEntry> = rows
+        .iter()
+        .filter(|row| recovered(row, "t1") != **row && !row.permanent)
+        .collect();
+    for direction in ["upload", "download"] {
+        let pending = store.list_pending_attachments(direction, rows.len())?;
+        for row in freed.iter().filter(|row| row.direction == direction) {
+            prop_assert!(
+                pending.iter().any(|held| held.reference == row.reference),
+                "{:?}",
+                row
+            );
+        }
+    }
+    for row in freed {
+        let claimed = store.claim_attachment(&row.reference, AttachmentState::Uploading, "t3")?;
+        prop_assert_eq!(claimed, Some(row.attempts), "{:?}", row);
+    }
+    Ok(())
 }

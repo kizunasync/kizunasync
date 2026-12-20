@@ -388,6 +388,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// One value of every [`TransferError`] variant, for the tests that decide
+/// something per variant. The match names them all, so a new variant does not
+/// compile until it is listed here.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn every_transfer_error() -> Vec<TransferError> {
+    use TransferError as E;
+
+    let text = || "x".to_string();
+    let after = |error: &TransferError| match error {
+        E::Failed(_) => Some(E::LocalIo { detail: text() }),
+        E::LocalIo { .. } => Some(E::Interrupted { offset: 1 }),
+        E::Interrupted { .. } => Some(E::NotYetAvailable),
+        E::NotYetAvailable => Some(E::FilesystemUnavailable),
+        E::FilesystemUnavailable => Some(E::LocalBytesMissing { path: text() }),
+        E::LocalBytesMissing { .. } => Some(E::Unauthorized),
+        E::Unauthorized => Some(E::SessionExpired),
+        E::SessionExpired => Some(E::SessionRefused {
+            status: 404,
+            detail: text(),
+        }),
+        E::SessionRefused { .. } => Some(E::TimedOut { detail: text() }),
+        E::TimedOut { .. } => Some(E::OriginMismatch),
+        E::OriginMismatch => Some(E::HashMismatch { path: text() }),
+        E::HashMismatch { .. } => Some(E::TooLarge { limit: 1 }),
+        E::TooLarge { .. } => Some(E::Protocol { detail: text() }),
+        E::Protocol { .. } => Some(E::Http {
+            status: 503,
+            detail: text(),
+        }),
+        E::Http { .. } => None,
+    };
+    std::iter::successors(Some(E::Failed(text())), after).collect()
+}
+
 /// In-memory fake for tests: can interrupt once at a configured offset.
 #[cfg(any(test, feature = "test-support"))]
 pub struct FakeTransfer {

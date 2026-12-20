@@ -973,51 +973,22 @@ impl SyncEngine {
             .update_attachment(&entry.reference, &patch, now)?)
     }
 
-    /// Whether some other queue row still names the managed file `stored`
-    /// points at, so deleting that file would strand it.
+    /// Whether a queue row besides `entry` still keeps the file `target`, so
+    /// deleting it would strand that row: by the same path, `.` components
+    /// aside, or as the same managed file recorded under any root.
     #[cfg(not(target_arch = "wasm32"))]
     fn sandbox_file_is_shared(
         &self,
-        stored: &str,
         target: &Path,
         entry: &AttachmentEntry,
     ) -> Result<bool, EngineError> {
-        if self
-            .store
-            .count_live_attachments_at_local_path(stored, Some(&entry.reference))?
-            > 0
-        {
-            return Ok(true);
-        }
+        let managed = managed_tail(target);
+        let kept = self.store.kept_attachment_paths(&entry.reference)?;
 
-        let target_text = target.to_string_lossy();
-        if target_text.as_ref() != stored
-            && self.store.count_live_attachments_at_local_path(
-                target_text.as_ref(),
-                Some(&entry.reference),
-            )? > 0
-        {
-            return Ok(true);
-        }
-
-        let Some((directory, digest)) = managed_tail(Path::new(stored)) else {
-            return Ok(false);
-        };
-        let mut skipped_self = false;
-        for path in self.store.attachment_local_paths()? {
-            let Some((other_directory, other_digest)) = managed_tail(Path::new(&path)) else {
-                continue;
-            };
-            if other_directory != directory || other_digest != digest {
-                continue;
-            }
-            if !skipped_self && path == stored {
-                skipped_self = true;
-                continue;
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(kept
+            .iter()
+            .map(Path::new)
+            .any(|path| path == target || (managed.is_some() && managed_tail(path) == managed)))
     }
 
     /// Import a host-picked filesystem path into the content-addressed sandbox,

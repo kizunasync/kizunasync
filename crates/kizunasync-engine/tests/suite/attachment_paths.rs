@@ -11,6 +11,7 @@
 use crate::attachment_fixtures::{
     self, Setup, engine, page, pull, server_row, sign_in, state_of, tombstone,
 };
+use crate::support::property::{check_cases, drive};
 use async_trait::async_trait;
 use kizunasync_engine::{
     AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
@@ -21,6 +22,8 @@ use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalSto
 use kizunasync_transfer::{
     ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestCaseResult};
 use serde_json::{Map, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -209,27 +212,6 @@ async fn with_peer_ref(root: &Path, storage: Arc<PeerStorage>, reference: &str) 
     )
     .await;
     engine
-}
-
-#[tokio::test]
-async fn an_off_shape_peer_ref_registers_and_downloads_under_the_root_by_its_hash() {
-    const OFF_SHAPE: &str = "../../outside/evil.png";
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().join("sandbox");
-    let storage = Arc::new(PeerStorage::new(Some(sha256_hex(PAYLOAD))));
-    let engine = with_peer_ref(&root, storage.clone(), OFF_SHAPE).await;
-
-    assert_eq!(state_of(&engine, OFF_SHAPE), Some(AttachmentState::Queued));
-    let resolved = engine
-        .resolve_download(OFF_SHAPE)
-        .await
-        .expect("resolve")
-        .expect("the bytes are local");
-
-    let expected = root.join("downloads").join(sha256_hex(PAYLOAD));
-    assert_eq!(PathBuf::from(&resolved), expected);
-    assert_eq!(std::fs::read(&expected).expect("read"), PAYLOAD);
-    assert!(!dir.path().join("outside").exists());
 }
 
 #[tokio::test]
@@ -1296,67 +1278,6 @@ async fn the_vacuum_keeps_a_relocated_file_a_live_row_still_names() {
 }
 
 #[tokio::test]
-async fn the_vacuum_keeps_a_relocated_file_whose_bytes_do_not_match() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let old = dir.path().join("old-container");
-    let sha = sha256_hex(IMPORT);
-    {
-        let engine = open_support(&old, Arc::new(FakeTransfer::new()));
-        let cached = content_file(&attachment_root(&old), &sha);
-        std::fs::create_dir_all(cached.parent().expect("parent")).expect("content");
-        std::fs::write(&cached, IMPORT).expect("write");
-        engine
-            .put_attachment(&queued_managed(
-                "u1/p1/own.png",
-                "upload",
-                &cached,
-                &sha,
-                AttachmentState::Orphaned,
-            ))
-            .expect("orphan");
-    }
-    let new = dir.path().join("new-container");
-    copy_tree(&old, &new);
-    let relocated = content_file(&attachment_root(&new), &sha);
-    std::fs::write(&relocated, b"someone-elses-bytes").expect("replace");
-
-    let engine = open_support(&new, Arc::new(FakeTransfer::new()));
-    sign_in(&engine, "u1");
-    engine.vacuum_attachments().await.expect("vacuum");
-
-    assert_eq!(
-        std::fs::read(&relocated).expect("kept"),
-        b"someone-elses-bytes"
-    );
-    assert_eq!(
-        std::fs::read(content_file(&attachment_root(&old), &sha)).expect("old"),
-        IMPORT
-    );
-}
-
-#[tokio::test]
-async fn vacuum_does_not_delete_changed_bytes_under_the_original_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let sha = sha256_hex(IMPORT);
-    let cached = content_file(&attachment_root(dir.path()), &sha);
-    let engine = open_support(dir.path(), Arc::new(FakeTransfer::new()));
-    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-    std::fs::write(&cached, b"other-file").unwrap();
-    engine
-        .put_attachment(&queued_managed(
-            "u1/p1/own.png",
-            "upload",
-            &cached,
-            &sha,
-            AttachmentState::Orphaned,
-        ))
-        .unwrap();
-    sign_in(&engine, "u1");
-    engine.vacuum_attachments().await.unwrap();
-    assert_eq!(std::fs::read(cached).unwrap(), b"other-file");
-}
-
-#[tokio::test]
 async fn changed_bytes_under_the_original_digest_are_not_returned_or_confirmed() {
     let dir = tempfile::tempdir().unwrap();
     let transfer = Arc::new(FakeTransfer::new());
@@ -1408,4 +1329,931 @@ fn importing_a_file_does_not_adopt_damaged_content_with_the_same_name() {
         engine.pending_attachments("upload").unwrap(),
         Vec::<kizunasync_store::AttachmentEntry>::new()
     );
+}
+
+// MARK: - What the vacuum keeps
+
+/// The contents the managed files of the generated rows are named after.
+const CACHED: [&[u8]; 3] = [b"first cached", b"second cached", b"third cached"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copy {
+    None,
+    Intact,
+    Damaged,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Cached {
+    /// `content/<digest>` or `downloads/<digest>`, under the current root or an
+    /// older one, with the copy the current root holds of an older path.
+    Managed {
+        older: bool,
+        downloads: bool,
+        digest: usize,
+        moved: Copy,
+    },
+    Host(usize),
+    Outside,
+    DotDot,
+    NoFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hash {
+    Right,
+    Another,
+    None,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Naming {
+    state: AttachmentState,
+    cached: Cached,
+    hash: Hash,
+    damaged: bool,
+}
+
+/// Where a row's path lies, and the digest index its bytes are written from.
+fn naming_path(temp: &Path, index: usize, naming: &Naming) -> (PathBuf, usize) {
+    let root = temp.join("root");
+    match naming.cached {
+        Cached::Managed {
+            older,
+            downloads,
+            digest,
+            ..
+        } => {
+            let under = if older { temp.join("older") } else { root };
+            let file = if downloads {
+                download_file
+            } else {
+                content_file
+            };
+            (file(&under, &sha256_hex(CACHED[digest])), digest)
+        }
+        Cached::Host(number) => (root.join(format!("host-{number}.bin")), number),
+        Cached::Outside => (temp.join(format!("outside-{}.bin", index % 3)), index % 3),
+        Cached::DotDot => (root.join("..").join("outside.bin"), 0),
+        Cached::NoFile => (root.join(format!("absent-{index}.bin")), 0),
+    }
+}
+
+/// The file at the current root a managed path stands for.
+fn current_copy(temp: &Path, naming: &Naming) -> Option<PathBuf> {
+    let Cached::Managed {
+        downloads, digest, ..
+    } = naming.cached
+    else {
+        return None;
+    };
+    let file = if downloads {
+        download_file
+    } else {
+        content_file
+    };
+    Some(file(&temp.join("root"), &sha256_hex(CACHED[digest])))
+}
+
+fn write_named_files(temp: &Path, rows: &[Naming]) {
+    let mut files = std::collections::BTreeMap::new();
+    for (index, naming) in rows.iter().enumerate() {
+        let (path, digest) = naming_path(temp, index, naming);
+        if !matches!(naming.cached, Cached::NoFile) {
+            *files.entry(path).or_insert((digest, false)) = (digest, naming.damaged);
+        }
+        if let Cached::Managed {
+            older: true, moved, ..
+        } = naming.cached
+            && moved != Copy::None
+        {
+            let current = current_copy(temp, naming).expect("managed");
+            files
+                .entry(current)
+                .or_insert((digest, moved == Copy::Damaged));
+        }
+    }
+    std::fs::create_dir_all(temp.join("root")).expect("root");
+    for (path, (digest, damaged)) in files {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        let bytes: &[u8] = if damaged { b"damaged" } else { CACHED[digest] };
+        std::fs::write(path, bytes).expect("write");
+    }
+}
+
+fn every_file(directory: &Path, into: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.expect("entry").path();
+        if path.symlink_metadata().expect("metadata").is_dir() {
+            every_file(&path, into);
+        } else {
+            into.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+}
+
+fn every_directory(directory: &Path, into: &mut std::collections::BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.expect("entry").path();
+        if path.symlink_metadata().expect("metadata").is_dir() {
+            every_directory(&path, into);
+            into.insert(path);
+        }
+    }
+}
+
+async fn vacuum_keeps(rows: &[Naming]) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let temp = dir.path();
+    let root = temp.join("root");
+    write_named_files(temp, rows);
+    let (engine, _) = vacuuming(Some(root.clone()));
+    for (index, naming) in rows.iter().enumerate() {
+        let (path, digest) = naming_path(temp, index, naming);
+        let sha = match naming.hash {
+            Hash::Right => Some(sha256_hex(CACHED[digest])),
+            Hash::Another => Some(sha256_hex(CACHED[(digest + 1) % 3])),
+            Hash::None => None,
+        };
+        let reference = format!("u1/p{index}/f.bin");
+        let mut entry = queued_managed(&reference, "upload", &path, "", naming.state);
+        entry.sha256 = sha;
+        engine.put_attachment(&entry)?;
+    }
+    let mut before = std::collections::BTreeMap::new();
+    every_file(temp, &mut before);
+
+    let live = |naming: &Naming| {
+        !matches!(
+            naming.state,
+            AttachmentState::Orphaned | AttachmentState::Evicted
+        )
+    };
+    let mut kept = Vec::new();
+    let mut gone = Vec::new();
+    for (index, naming) in rows.iter().enumerate() {
+        if live(naming) {
+            kept.push(match current_copy(temp, naming) {
+                Some(current) => current,
+                None => naming_path(temp, index, naming).0.components().collect(),
+            });
+        }
+    }
+    for (path, bytes) in &before {
+        let older_or_outside = !path.starts_with(&root);
+        let managed = path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("content") || parent.ends_with("downloads"));
+        let damaged = managed && bytes == b"damaged";
+        if older_or_outside || damaged {
+            kept.push(path.clone());
+        }
+        let naming: Vec<&Naming> = rows
+            .iter()
+            .filter(|naming| current_copy(temp, naming).as_ref() == Some(path))
+            .collect();
+        if !damaged
+            && !naming.is_empty()
+            && naming
+                .iter()
+                .all(|naming| !live(naming) && naming.hash == Hash::Right)
+        {
+            gone.push(path.clone());
+        }
+    }
+
+    engine.vacuum_attachments().await?;
+
+    let mut after = std::collections::BTreeMap::new();
+    every_file(temp, &mut after);
+    for path in kept {
+        // A `..` path resolves to the file the walk lists without it.
+        let path = if path.ends_with("outside.bin") {
+            temp.join("outside.bin")
+        } else {
+            path
+        };
+        prop_assert_eq!(after.get(&path), before.get(&path), "kept: {:?}", path);
+    }
+    for path in gone {
+        prop_assert!(!after.contains_key(&path), "stays: {:?}", path);
+    }
+    Ok(())
+}
+
+fn naming() -> impl Strategy<Value = Naming> {
+    let state = prop::sample::select(vec![
+        AttachmentState::Synced,
+        AttachmentState::Queued,
+        AttachmentState::Failed,
+        AttachmentState::Orphaned,
+        AttachmentState::Orphaned,
+        AttachmentState::Evicted,
+    ]);
+    let copy = prop::sample::select(vec![Copy::None, Copy::Intact, Copy::Intact, Copy::Damaged]);
+    let cached = prop_oneof![
+        6 => (any::<bool>(), any::<bool>(), 0_usize..3, copy).prop_map(
+            |(older, downloads, digest, moved)| Cached::Managed {
+                older,
+                downloads,
+                digest,
+                moved,
+            }
+        ),
+        1 => (0_usize..3).prop_map(Cached::Host),
+        1 => Just(Cached::Outside),
+        1 => Just(Cached::DotDot),
+        1 => Just(Cached::NoFile),
+    ];
+    let hash = prop_oneof![
+        4 => Just(Hash::Right),
+        1 => Just(Hash::Another),
+        1 => Just(Hash::None),
+    ];
+    (state, cached, hash, prop::bool::weighted(0.2)).prop_map(|(state, cached, hash, damaged)| {
+        Naming {
+            state,
+            cached,
+            hash,
+            damaged,
+        }
+    })
+}
+
+#[test]
+fn the_vacuum_keeps_every_live_and_every_outside_file() {
+    let content = |older, moved| Cached::Managed {
+        older,
+        downloads: false,
+        digest: 0,
+        moved,
+    };
+    let row = |state, cached| Naming {
+        state,
+        cached,
+        hash: Hash::Right,
+        damaged: false,
+    };
+    let orphaned = |cached| row(AttachmentState::Orphaned, cached);
+    let queued = |cached| row(AttachmentState::Queued, cached);
+    let here = content(false, Copy::None);
+    let moved = content(true, Copy::Intact);
+    check_cases(
+        64,
+        vec![
+            vec![orphaned(here), queued(here)],
+            vec![orphaned(here), queued(moved)],
+            vec![queued(here), orphaned(content(true, Copy::None))],
+            vec![orphaned(here), orphaned(here)],
+            vec![orphaned(here), orphaned(moved)],
+            vec![Naming {
+                damaged: true,
+                ..orphaned(here)
+            }],
+            vec![orphaned(content(true, Copy::Damaged))],
+            vec![orphaned(Cached::Outside), orphaned(Cached::DotDot)],
+        ],
+        &prop::collection::vec(naming(), 1..=8),
+        |rows| drive(vacuum_keeps(&rows)),
+    );
+}
+
+// MARK: - What a download publishes
+
+/// What a download leaves at the path it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Whole,
+    Prefix,
+    Longer,
+    Flipped,
+    Nothing,
+    Deleted,
+    Linked,
+    Other,
+}
+
+impl Delivery {
+    /// The bytes left in a regular file, `None` when none is left.
+    fn left(self, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut bytes = payload.to_vec();
+        match self {
+            Self::Whole => {}
+            Self::Prefix => bytes.truncate(payload.len() / 2),
+            Self::Longer => bytes.push(0),
+            Self::Flipped => match bytes.first_mut() {
+                Some(first) => *first ^= 1,
+                None => bytes.push(1),
+            },
+            Self::Nothing => bytes.clear(),
+            Self::Other => bytes.insert(0, b'!'),
+            Self::Deleted | Self::Linked => return None,
+        }
+        Some(bytes)
+    }
+}
+
+/// Answers the metadata lookup and the download as scripted.
+struct ScriptedDownload {
+    metadata: Result<Option<String>, TransferError>,
+    delivery: Delivery,
+    answer: Result<(), TransferError>,
+    payload: Vec<u8>,
+    /// Holds the payload, for a link to stand in for the download.
+    elsewhere: PathBuf,
+    lookups: std::sync::atomic::AtomicUsize,
+    downloads: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedDownload {
+    fn new(payload: &[u8], delivery: Delivery, elsewhere: PathBuf) -> Self {
+        Self {
+            metadata: Ok(Some(sha256_hex(payload))),
+            delivery,
+            answer: Ok(()),
+            payload: payload.to_vec(),
+            elsewhere,
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+            downloads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> (usize, usize) {
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        (self.lookups.load(ordering), self.downloads.load(ordering))
+    }
+}
+
+#[async_trait]
+impl Transfer for ScriptedDownload {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn confirm(
+        &self,
+        _target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.metadata.clone()
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        self.downloads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.delivery.left(&self.payload) {
+            Some(_) if self.delivery == Delivery::Nothing => {}
+            Some(bytes) => std::fs::write(to_local_path, bytes).expect("write the download"),
+            None => std::fs::remove_file(to_local_path).expect("drop the staged file"),
+        }
+        #[cfg(unix)]
+        if self.delivery == Delivery::Linked {
+            std::os::unix::fs::symlink(&self.elsewhere, to_local_path).expect("link");
+        }
+        self.answer.clone()
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Ok(())
+    }
+}
+
+const PEER_REFERENCE: &str = "u2/p9/peer.png";
+
+/// A signed-in engine over `root` holding one queued download of `reference`,
+/// whose row keeps `kept` as its digest.
+fn downloading(
+    root: &Path,
+    storage: Arc<ScriptedDownload>,
+    reference: &str,
+    kept: Option<&str>,
+) -> Result<SyncEngine, EngineError> {
+    let engine = engine(Setup {
+        remote: Arc::new(ScriptedRemote::new()),
+        transfer: storage,
+        root: Some(root.to_path_buf()),
+        attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+    });
+    sign_in(&engine, "u1");
+    let mut entry = queued_managed(reference, "download", root, "", AttachmentState::Queued);
+    entry.local_path = None;
+    entry.sha256 = kept.map(str::to_owned);
+    engine.put_attachment(&entry)?;
+    Ok(engine)
+}
+
+/// The names of the entries of `root/downloads`.
+fn downloaded_names(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root.join("downloads"))
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    Absent,
+    Right,
+    Damaged,
+}
+
+async fn published_matches(
+    payload: &[u8],
+    delivery: Delivery,
+    answer: Result<(), TransferError>,
+    before: Before,
+) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("sandbox");
+    let hash = sha256_hex(payload);
+    let published = download_file(&root, &hash);
+    std::fs::create_dir_all(root.join("downloads"))?;
+    let held: Option<&[u8]> = match before {
+        Before::Absent => None,
+        Before::Right => Some(payload),
+        Before::Damaged => Some(b"damaged"),
+    };
+    if let Some(held) = held {
+        std::fs::write(&published, held)?;
+    }
+    let elsewhere = dir.path().join("elsewhere.bin");
+    std::fs::write(&elsewhere, payload)?;
+    let mut storage = ScriptedDownload::new(payload, delivery, elsewhere);
+    let right = answer.is_ok() && delivery.left(payload).as_deref() == Some(payload);
+    storage.answer = answer;
+    let engine = downloading(&root, Arc::new(storage), PEER_REFERENCE, None)?;
+
+    let resolved = engine.resolve_download(PEER_REFERENCE).await?;
+
+    prop_assert_eq!(
+        resolved.map(PathBuf::from),
+        right.then(|| published.clone())
+    );
+    prop_assert_eq!(
+        state_of(&engine, PEER_REFERENCE) == Some(AttachmentState::Synced),
+        right
+    );
+    let expected = if right { Some(payload) } else { held };
+    let now = std::fs::read(&published).ok();
+    prop_assert_eq!(now.as_deref(), expected);
+    let names: Vec<String> = expected.iter().map(|_| hash.clone()).collect();
+    prop_assert_eq!(downloaded_names(&root), names);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_published_download_always_matches_its_name() {
+    let delivery = prop::sample::select(vec![
+        Delivery::Whole,
+        Delivery::Whole,
+        Delivery::Prefix,
+        Delivery::Longer,
+        Delivery::Flipped,
+        Delivery::Nothing,
+        Delivery::Deleted,
+        Delivery::Linked,
+    ]);
+    let interrupted = TransferError::Interrupted { offset: 1 };
+    let failed = TransferError::Http {
+        status: 500,
+        detail: "unavailable".into(),
+    };
+    let answer = prop_oneof![
+        3 => Just(Ok(())),
+        1 => Just(Err(interrupted)),
+        1 => Just(Err(failed)),
+    ];
+    let before = prop::sample::select(vec![Before::Absent, Before::Right, Before::Damaged]);
+    let mut pinned = Vec::new();
+    for payload in [Vec::new(), vec![3_u8; 9_000]] {
+        for delivery in [Delivery::Whole, Delivery::Prefix, Delivery::Linked] {
+            pinned.push((payload.clone(), delivery, Ok(()), Before::Damaged));
+        }
+    }
+    check_cases(
+        96,
+        pinned,
+        &(
+            prop::collection::vec(any::<u8>(), 0..=300),
+            delivery,
+            answer,
+            before,
+        ),
+        |(payload, delivery, answer, before)| {
+            drive(published_matches(&payload, delivery, answer, before))
+        },
+    );
+}
+
+// MARK: - Where a peer's download lands
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReferenceShape {
+    WellFormed,
+    Absolute,
+    DotDot,
+    Spaces,
+    Unicode,
+    NoSlash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Digest {
+    None,
+    Right,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Right,
+    Other,
+    Malformed,
+    None,
+    Refused(u16),
+    Network,
+}
+
+#[derive(Debug, Clone)]
+struct Landing {
+    shape: ReferenceShape,
+    payload: Vec<u8>,
+    kept: Digest,
+    lookup: Lookup,
+    /// `None` is a transfer that fails.
+    delivery: Option<Delivery>,
+}
+
+async fn lands_at_its_hash(case: &Landing) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let temp = dir.path();
+    let root = temp.join("one").join("root");
+    let reference = match case.shape {
+        ReferenceShape::WellFormed => PEER_REFERENCE.to_string(),
+        ReferenceShape::Absolute => temp.join("absolute.png").to_string_lossy().into_owned(),
+        ReferenceShape::DotDot => "../../escaped.png".into(),
+        ReferenceShape::Spaces => "u2/p9/my holiday photo.png".into(),
+        ReferenceShape::Unicode => "u2/p9/фото-é.png".into(),
+        ReferenceShape::NoSlash => "peer".into(),
+    };
+    let right = sha256_hex(&case.payload);
+    let other_bytes = Delivery::Other.left(&case.payload).expect("bytes");
+    let other = sha256_hex(&other_bytes);
+    let kept = match case.kept {
+        Digest::None => None,
+        Digest::Right => Some(right.clone()),
+        Digest::Other => Some(other.clone()),
+    };
+    let delivery = case.delivery.unwrap_or(Delivery::Nothing);
+    let mut storage = ScriptedDownload::new(&case.payload, delivery, temp.to_path_buf());
+    storage.metadata = match case.lookup {
+        Lookup::Right => Ok(Some(right.clone())),
+        Lookup::Other => Ok(Some(other.clone())),
+        Lookup::Malformed => Ok(Some("../../escape".into())),
+        Lookup::None => Ok(None),
+        Lookup::Refused(status) => Err(TransferError::Http {
+            status,
+            detail: "refused".into(),
+        }),
+        Lookup::Network => Err(TransferError::Failed("network down".into())),
+    };
+    if case.delivery.is_none() {
+        storage.answer = Err(TransferError::Failed("network down".into()));
+    }
+    let server = match case.lookup {
+        Lookup::Right => Some(right.clone()),
+        Lookup::Other => Some(other),
+        _ => None,
+    };
+    let answered = !matches!(case.lookup, Lookup::Refused(_) | Lookup::Network);
+    let digest = server.clone().or_else(|| kept.clone());
+    let storage = Arc::new(storage);
+    let engine = downloading(&root, storage.clone(), &reference, kept.as_deref())?;
+
+    let resolved = engine.resolve_download(&reference).await?;
+
+    if let Some(path) = &resolved {
+        prop_assert!(answered, "published without a metadata answer");
+        let digest = digest.ok_or_else(|| TestCaseError::fail("published with no digest"))?;
+        prop_assert_eq!(Path::new(path), download_file(&root, &digest));
+        prop_assert_eq!(sha256_hex(&std::fs::read(path)?), digest);
+    }
+    if !answered {
+        prop_assert_eq!(storage.calls().1, 0);
+        let held = engine
+            .get_attachment(&reference)?
+            .ok_or_else(|| TestCaseError::fail("no row"))?;
+        prop_assert!(!held.in_flight && !held.permanent);
+        if case.lookup == Lookup::Refused(401) {
+            prop_assert_eq!((held.state, held.attempts), (AttachmentState::Queued, 0));
+        } else {
+            prop_assert_eq!(held.state, AttachmentState::Failed);
+        }
+    }
+    let whole = case
+        .delivery
+        .and_then(|delivery| delivery.left(&case.payload));
+    if case.lookup == Lookup::Right && whole.as_ref() == Some(&case.payload) {
+        prop_assert!(resolved.is_some(), "a good download is not published");
+    }
+    if resolved.is_some() {
+        let calls = storage.calls();
+        prop_assert_eq!(engine.resolve_download(&reference).await?, resolved);
+        prop_assert_eq!(storage.calls(), calls);
+    }
+    let mut files = std::collections::BTreeMap::new();
+    every_file(temp, &mut files);
+    for (path, bytes) in files {
+        let downloads = root.join("downloads");
+        prop_assert_eq!(path.parent(), Some(downloads.as_path()));
+        prop_assert_eq!(path, download_file(&root, &sha256_hex(&bytes)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_download_lands_at_its_hash_or_not_at_all() {
+    let shape = prop::sample::select(vec![
+        ReferenceShape::WellFormed,
+        ReferenceShape::Absolute,
+        ReferenceShape::DotDot,
+        ReferenceShape::Spaces,
+        ReferenceShape::Unicode,
+        ReferenceShape::NoSlash,
+    ]);
+    let kept = prop::sample::select(vec![Digest::None, Digest::Right, Digest::Other]);
+    let lookup = prop::sample::select(vec![
+        Lookup::Right,
+        Lookup::Right,
+        Lookup::Right,
+        Lookup::Other,
+        Lookup::Malformed,
+        Lookup::None,
+        Lookup::Refused(401),
+        Lookup::Refused(403),
+        Lookup::Refused(500),
+        Lookup::Network,
+    ]);
+    let delivery = prop::sample::select(vec![
+        Some(Delivery::Whole),
+        Some(Delivery::Whole),
+        Some(Delivery::Prefix),
+        Some(Delivery::Other),
+        None,
+    ]);
+    let strategy = (
+        shape,
+        prop::collection::vec(any::<u8>(), 0..=2048),
+        kept,
+        lookup,
+        delivery,
+    )
+        .prop_map(|(shape, payload, kept, lookup, delivery)| Landing {
+            shape,
+            payload,
+            kept,
+            lookup,
+            delivery,
+        });
+    let landing = |shape, kept, lookup| Landing {
+        shape,
+        payload: PAYLOAD.to_vec(),
+        kept,
+        lookup,
+        delivery: Some(Delivery::Whole),
+    };
+    let mut pinned: Vec<Landing> = [
+        Lookup::Refused(401),
+        Lookup::Refused(403),
+        Lookup::Refused(500),
+        Lookup::Network,
+    ]
+    .map(|lookup| landing(ReferenceShape::WellFormed, Digest::Right, lookup))
+    .into();
+    for shape in [
+        ReferenceShape::DotDot,
+        ReferenceShape::Absolute,
+        ReferenceShape::NoSlash,
+    ] {
+        pinned.push(landing(shape, Digest::None, Lookup::Right));
+    }
+    pinned.push(landing(
+        ReferenceShape::WellFormed,
+        Digest::None,
+        Lookup::Malformed,
+    ));
+    check_cases(96, pinned, &strategy, |case| {
+        drive(lands_at_its_hash(&case))
+    });
+}
+
+// MARK: - A verified file, never the Storage key
+
+const SEGMENTS: [&str; 6] = [
+    "peer.png",
+    "фото é",
+    "my photo",
+    "back\\slash",
+    "..",
+    "outside",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerDigest {
+    Right,
+    None,
+    Uppercase,
+    Path,
+}
+
+#[derive(Debug, Clone)]
+struct Resolution {
+    reference: String,
+    bytes: Vec<u8>,
+    server: ServerDigest,
+    kept: Digest,
+    delivery: Delivery,
+}
+
+async fn resolves_to_a_verified_file(case: &Resolution) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(dir.path().join("neighbour.bin"), b"neighbour")?;
+    let digest = sha256_hex(&case.bytes);
+    let kept = match case.kept {
+        Digest::None => None,
+        Digest::Right => Some(digest.clone()),
+        Digest::Other => Some(sha256_hex(b"another object")),
+    };
+    let server = match case.server {
+        ServerDigest::Right => Some(digest.clone()),
+        ServerDigest::None => None,
+        ServerDigest::Uppercase => Some(digest.to_ascii_uppercase()),
+        ServerDigest::Path => Some("../x".into()),
+    };
+    let mut storage = ScriptedDownload::new(&case.bytes, case.delivery, dir.path().to_path_buf());
+    storage.metadata = Ok(server.clone());
+    let remote = Arc::new(ScriptedRemote::new());
+    let engine = engine(Setup {
+        remote: remote.clone(),
+        transfer: Arc::new(storage),
+        root: Some(root.clone()),
+        attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+    });
+    sign_in(&engine, "u1");
+    let reference = case.reference.as_str();
+    pull(
+        &engine,
+        &remote,
+        page("1", vec![server_row("p9", "u2", reference, "1")], vec![]),
+    )
+    .await;
+    prop_assert_eq!(state_of(&engine, reference), Some(AttachmentState::Queued));
+    let mut patch = Map::new();
+    patch.insert("sha256".into(), json!(kept));
+    engine.patch_attachment(reference, &patch)?;
+    let neighbours = || {
+        let mut files = std::collections::BTreeMap::new();
+        every_file(dir.path(), &mut files);
+        files.retain(|path, _| !path.starts_with(&root));
+        let mut directories = std::collections::BTreeSet::new();
+        every_directory(dir.path(), &mut directories);
+        directories.retain(|path| !path.starts_with(&root));
+        (files, directories)
+    };
+    let before = neighbours();
+
+    let resolved = engine.resolve_download(reference).await?;
+
+    // A digest is usable when it is 64 lowercase hex characters.
+    let usable =
+        |sha: &String| sha.len() == 64 && sha.chars().all(|c| "0123456789abcdef".contains(c));
+    let wanted = server.filter(usable).or(kept);
+    let written = case
+        .delivery
+        .left(&case.bytes)
+        .map(|bytes| sha256_hex(&bytes));
+    let held = engine
+        .get_attachment(reference)?
+        .ok_or_else(|| TestCaseError::fail("no row"))?;
+    if let Some(sha) = wanted.filter(|sha| written.as_ref() == Some(sha)) {
+        let expected = download_file(&root, &sha);
+        let resolved = resolved.ok_or_else(|| TestCaseError::fail("nothing resolved"))?;
+        prop_assert_eq!(Path::new(&resolved), &expected);
+        prop_assert_eq!(held.local_path.as_deref(), Some(resolved.as_str()));
+        prop_assert_ne!(resolved.as_str(), reference);
+        prop_assert_eq!(sha256_hex(&std::fs::read(&expected)?), sha);
+    } else {
+        prop_assert_eq!(resolved, None);
+        prop_assert_eq!(downloaded_names(&root), Vec::<String>::new());
+        prop_assert_ne!(held.state, AttachmentState::Synced);
+    }
+    prop_assert_eq!(neighbours(), before);
+    Ok(())
+}
+
+#[test]
+fn a_resolved_download_is_a_verified_file_named_by_its_hash() {
+    let reference = (
+        any::<bool>(),
+        prop::collection::vec(prop::sample::select(SEGMENTS.to_vec()), 1..=6),
+    )
+        .prop_map(|(leading, segments)| {
+            let joined = segments.join("/");
+            if leading {
+                format!("/{joined}")
+            } else {
+                joined
+            }
+        });
+    let server = prop::sample::select(vec![
+        ServerDigest::Right,
+        ServerDigest::Right,
+        ServerDigest::Right,
+        ServerDigest::None,
+        ServerDigest::Uppercase,
+        ServerDigest::Path,
+    ]);
+    let kept = prop::sample::select(vec![Digest::Right, Digest::Other, Digest::None]);
+    let delivery = prop::sample::select(vec![
+        Delivery::Whole,
+        Delivery::Whole,
+        Delivery::Whole,
+        Delivery::Prefix,
+        Delivery::Longer,
+        Delivery::Flipped,
+        Delivery::Nothing,
+    ]);
+    let strategy = (
+        reference,
+        prop::collection::vec(any::<u8>(), 0..=4096),
+        server,
+        kept,
+        delivery,
+    )
+        .prop_map(|(reference, bytes, server, kept, delivery)| Resolution {
+            reference,
+            bytes,
+            server,
+            kept,
+            delivery,
+        });
+    let resolution = |reference: &str, bytes: &[u8], delivery| Resolution {
+        reference: reference.into(),
+        bytes: bytes.to_vec(),
+        server: ServerDigest::Right,
+        kept: Digest::None,
+        delivery,
+    };
+    let mut pinned = vec![
+        resolution("../../outside/evil.png", PAYLOAD, Delivery::Whole),
+        resolution("/etc/peer.png", PAYLOAD, Delivery::Whole),
+        resolution(PEER_REFERENCE, b"", Delivery::Whole),
+    ];
+    for delivery in [
+        Delivery::Prefix,
+        Delivery::Longer,
+        Delivery::Flipped,
+        Delivery::Nothing,
+    ] {
+        pinned.push(resolution(PEER_REFERENCE, PAYLOAD, delivery));
+    }
+    check_cases(96, pinned, &strategy, |case| {
+        drive(resolves_to_a_verified_file(&case))
+    });
 }

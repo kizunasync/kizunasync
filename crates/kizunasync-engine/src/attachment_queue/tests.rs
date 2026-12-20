@@ -722,31 +722,6 @@ async fn queue_recovers_an_upload_killed_before_confirm() {
     assert_eq!(transfer.confirmed.lock().expect("lock").len(), 1);
 }
 
-/// A row that never recorded a positive size must confirm the bytes it
-/// actually sent: a 0 would make the server's integrity record a lie.
-#[tokio::test]
-async fn confirm_records_payload_length_when_the_row_has_no_size() {
-    let transfer = Arc::new(FakeTransfer::new());
-    let engine = engine_with_transfer(transfer.clone());
-    insert_photo_row(&engine, "u1/p1/up1.png");
-    let bytes = bytes_with("/sandbox/up1.png", b"png-bytes".to_vec());
-    engine
-        .enqueue_upload(EnqueueUpload {
-            size: 0,
-            ..png_upload()
-        })
-        .expect("enqueue");
-
-    let n = engine
-        .drive_attachment_queue(bytes, 10)
-        .await
-        .expect("drive");
-    assert_eq!(n, 1);
-    let confirmed = transfer.confirmed.lock().expect("lock");
-    assert_eq!(confirmed.len(), 1);
-    assert_eq!(confirmed[0].1.size, 9);
-}
-
 /// The pk a host names an import by is lowercased the way a write's is, so
 /// an uppercase spelling of a uuid finds the stored row and the reference
 /// and queued job carry the lowercase form the server keeps.
@@ -785,108 +760,6 @@ async fn from_file_lowercases_an_uppercase_uuid_pk() {
         .expect("read")
         .expect("row");
     assert_eq!(row.columns["photo"], json!(imported.reference));
-}
-
-/// `from_file` enqueues before it applies the ref, so an apply that never
-/// lands must not leave the job behind: the ref no row carries would claim
-/// and release on every drive forever. Resurrection is a local constraint:
-/// `apply` errors after evicting the ref, which no server ever saw.
-#[tokio::test]
-async fn from_file_evicts_the_job_when_the_row_is_tombstoned() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let source = dir.path().join("photo.bin");
-    std::fs::write(&source, b"png-bytes").expect("write source");
-    let transfer = Arc::new(FakeTransfer::new());
-    let engine = engine_with_attachment_column(
-        LocalStore::open_in_memory().expect("store"),
-        transfer.clone(),
-        dir.path().join("sandbox"),
-    );
-
-    // A peer's delete leaves the no-resurrection shadow; the local write
-    // that follows restores the row WITHOUT clearing it.
-    engine
-        .seed_tombstone("todos", IMPORT_PK, "7")
-        .expect("seed tombstone");
-    insert_import_row(&engine, Op::Update, "m1");
-
-    let error = engine
-        .from_file(
-            "todos",
-            "photo",
-            IMPORT_PK,
-            source.to_str().expect("source path"),
-            Some("image/png"),
-        )
-        .expect_err("resurrection is refused");
-    assert!(matches!(error, EngineError::LocalConstraint(_)), "{error}");
-    assert_eq!(
-        engine.pending_attachments("upload").expect("pending"),
-        Vec::<kizunasync_store::AttachmentEntry>::new()
-    );
-    let evicted = engine.orphaned_attachments().expect("vacuum rows");
-    assert_eq!(evicted.len(), 1);
-    assert_eq!(evicted[0].state, AttachmentState::Evicted);
-
-    let n = engine
-        .drive_attachment_queue(Arc::new(MapAttachmentBytes::new()), 10)
-        .await
-        .expect("drive");
-    assert_eq!(n, 0);
-    assert!(transfer.confirmed.lock().expect("lock").is_empty());
-}
-
-/// The same contract when `apply` FAILS instead of refusing: a store fault
-/// injected into the outbox write (a `SQLite` trigger, the technique
-/// `tests/suite/reconcile_atomicity.rs` uses) must leave the job evicted and the
-/// original error propagated.
-#[tokio::test]
-async fn from_file_evicts_the_job_when_apply_fails() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = dir.path().join("kizunasync.db");
-    let source = dir.path().join("photo.bin");
-    std::fs::write(&source, b"png-bytes").expect("write source");
-    let transfer = Arc::new(FakeTransfer::new());
-    let engine = engine_with_attachment_column(
-        LocalStore::open_path(&db).expect("store"),
-        transfer,
-        dir.path().join("sandbox"),
-    );
-    insert_import_row(&engine, Op::Insert, "m1");
-
-    // Triggers are schema objects, so a second connection can install one
-    // that aborts the outbox write `from_file`'s apply performs.
-    kizunasync_db::Connection::open(&db)
-        .expect("open raw")
-        .execute_batch(
-            "CREATE TRIGGER fail_attachment_apply BEFORE INSERT ON _kizunasync_outbox
-             WHEN NEW.op = 'update'
-             BEGIN SELECT RAISE(ABORT, 'injected store fault'); END;",
-        )
-        .expect("install trigger");
-
-    engine
-        .from_file(
-            "todos",
-            "photo",
-            IMPORT_PK,
-            source.to_str().expect("source path"),
-            Some("image/png"),
-        )
-        .expect_err("apply must fail");
-
-    let evicted = engine.orphaned_attachments().expect("vacuum rows");
-    assert_eq!(evicted.len(), 1);
-    assert_eq!(evicted[0].state, AttachmentState::Evicted);
-    assert_eq!(
-        engine.pending_attachments("upload").expect("pending"),
-        Vec::<kizunasync_store::AttachmentEntry>::new()
-    );
-    let row = engine
-        .read_row("todos", IMPORT_PK)
-        .expect("read")
-        .expect("row");
-    assert!(row.columns.get("photo").is_none());
 }
 
 fn resolving_engine(transfer: Arc<DownloadingTransfer>, root: &Path) -> SyncEngine {
@@ -1761,4 +1634,785 @@ fn repairing_a_synced_row_resets_the_budget_instead_of_stopping_it() {
     assert!(still.in_flight);
     assert_eq!(still.attempts, 0);
     assert!(!still.permanent);
+}
+
+// MARK: - Properties
+
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestCaseResult, TestRunner};
+use std::collections::{BTreeMap as Sorted, BTreeSet};
+use std::path::{Component, Path};
+use std::task::{Context, Poll, Waker};
+
+#[cfg(unix)]
+mod vacuum;
+
+/// Check every `pinned` case, then `cases` drawn from `strategy`.
+fn check_cases<S>(
+    cases: u32,
+    pinned: Vec<S::Value>,
+    strategy: &S,
+    check: impl Fn(S::Value) -> TestCaseResult,
+) where
+    S: Strategy,
+    S::Value: Clone + std::fmt::Debug,
+{
+    for case in pinned {
+        if let Err(error) = check(case.clone()) {
+            panic!("pinned case {case:?}: {error}");
+        }
+    }
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(cases));
+    if let Err(error) = runner.run(strategy, check) {
+        panic!("{error}");
+    }
+}
+
+/// Poll `future` to its end. The sources of this crate own no runtime, their
+/// tests included, and nothing a fake transfer awaits needs one.
+fn poll_to_end<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    (0..10_000)
+        .find_map(|_| match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        })
+        .expect("the future never finishes")
+}
+
+// MARK: - Failure buckets
+
+#[test]
+fn every_transfer_error_falls_in_one_bucket() {
+    let detail = || "x".to_string();
+    let answered = (0..=u16::MAX).flat_map(|status| {
+        [
+            TransferError::Http {
+                status,
+                detail: detail(),
+            },
+            TransferError::SessionRefused {
+                status,
+                detail: detail(),
+            },
+        ]
+    });
+    let unanswered = kizunasync_transfer::every_transfer_error()
+        .into_iter()
+        .filter(|error| {
+            !matches!(
+                error,
+                TransferError::Http { .. } | TransferError::SessionRefused { .. }
+            )
+        });
+    let mut cases = 0;
+
+    for error in answered.chain(unanswered) {
+        cases += 1;
+        let status = match &error {
+            TransferError::Http { status, .. } | TransferError::SessionRefused { status, .. } => {
+                Some(*status)
+            }
+            _ => None,
+        };
+        let refunded = matches!(error, TransferError::Unauthorized) || status == Some(401);
+        let stopped = status.is_some_and(|code| {
+            (400..=499).contains(&code) && ![401, 403, 409, 423].contains(&code)
+        });
+
+        assert_eq!(
+            (refused_the_session(&error), ends_for_good(&error)),
+            (refunded, stopped),
+            "{error:?}"
+        );
+        let session_lost = matches!(
+            error,
+            TransferError::SessionExpired | TransferError::SessionRefused { .. }
+        );
+        assert_eq!(ends_the_session(&error), session_lost, "{error:?}");
+        if !refunded {
+            let code = failure_code(&error);
+            assert!(crate::error_catalog::contains(code), "{error:?}: {code}");
+        }
+        if matches!(error, TransferError::SessionRefused { .. }) {
+            assert_eq!(
+                failure_code(&error),
+                "ATTACHMENT_UPLOAD_EXPIRED",
+                "{error:?}"
+            );
+        }
+    }
+    assert_eq!(cases, 131_085);
+}
+
+// MARK: - Accepted names
+
+const DIGEST_TEXT: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const UUID_TEXT: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+/// 64 lowercase hex characters.
+fn reads_as_sha256(text: &str) -> bool {
+    text.chars().count() == 64 && text.chars().all(|c| "0123456789abcdef".contains(c))
+}
+
+/// The 8-4-4-4-12 hex text of RFC 9562, in either case.
+fn reads_as_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups
+        .iter()
+        .map(|group| group.chars().count())
+        .eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .flat_map(|group| group.chars())
+            .all(|c| "0123456789abcdefABCDEF".contains(c))
+}
+
+/// Every one-byte change, every prefix, one more character, and the multibyte
+/// texts that keep the byte length of `valid`.
+fn near_misses(valid: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    for position in 0..valid.len() {
+        for byte in 0_u8..=127 {
+            let mut bytes = valid.as_bytes().to_vec();
+            bytes[position] = byte;
+            texts.push(String::from_utf8(bytes).expect("ascii"));
+        }
+    }
+    texts.extend((0..=valid.len()).map(|end| valid[..end].to_string()));
+    texts.push(format!("{valid}a"));
+    for wide in ["é", "０", "𝟘"] {
+        for position in 0..=valid.len() - wide.len() {
+            let mut text = valid.to_string();
+            text.replace_range(position..position + wide.len(), wide);
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+#[test]
+fn accepted_hashes_and_uuids_are_single_path_components() {
+    let root = Path::new("/sandbox/attachments");
+    let mut texts = vec![".".to_string(), "..".to_string(), String::new()];
+    texts.extend(near_misses(DIGEST_TEXT));
+    texts.extend(near_misses(UUID_TEXT));
+    assert!(texts.len() > 13_000);
+
+    for text in &texts {
+        let accepted = (is_sha256(text), is_uuid(text));
+        assert_eq!(
+            accepted,
+            (reads_as_sha256(text), reads_as_uuid(text)),
+            "{text:?}"
+        );
+        if accepted.0 || accepted.1 {
+            let parts: Vec<Component<'_>> = Path::new(text).components().collect();
+            assert_eq!(parts, [Component::Normal(text.as_ref())], "{text:?}");
+            let download = sandbox_download_path(root, text);
+            assert_eq!(download.parent(), Some(root.join("downloads").as_path()));
+        }
+    }
+}
+
+// MARK: - Crashes mid-transfer
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashIn {
+    Upload,
+    Confirm,
+}
+
+/// One process life: it dies inside `call` for one pending upload, and may
+/// first lose the connection of an earlier one at an offset.
+#[derive(Debug, Clone, Copy)]
+struct CrashRound {
+    call: CrashIn,
+    target: usize,
+    interrupt: Option<(usize, u64)>,
+}
+
+#[derive(Default)]
+struct HostSide {
+    round: usize,
+    hang: Option<(CrashIn, String)>,
+    hung: bool,
+    interrupt: Option<(String, u64)>,
+    sessions: u32,
+    /// The URL of a session no byte has been sent to.
+    opened: Option<String>,
+    /// Per reference: the session URL it was handed, and the offset last reported.
+    saved: Sorted<String, (String, u64)>,
+    started: Sorted<String, BTreeSet<usize>>,
+    received: Sorted<String, Vec<u8>>,
+    violations: Vec<String>,
+}
+
+/// Uploads resumably, and never returns from the call a round dies in.
+#[derive(Default)]
+struct CrashingHost(std::sync::Mutex<HostSide>);
+
+impl CrashingHost {
+    fn side(&self) -> std::sync::MutexGuard<'_, HostSide> {
+        self.0.lock().expect("lock")
+    }
+
+    async fn die_if_chosen(&self, call: CrashIn, reference: &str) {
+        let chosen = self
+            .side()
+            .hang
+            .as_ref()
+            .is_some_and(|(at, target)| *at == call && target == reference);
+        if chosen {
+            self.side().hung = true;
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Transfer for CrashingHost {
+    fn supports_resumable(&self) -> bool {
+        true
+    }
+
+    fn single_shot_max_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn upload_single_shot(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed(
+            "every upload here is resumable".into(),
+        ))
+    }
+
+    async fn create_session(
+        &self,
+        target: &UploadTarget,
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        let mut side = self.side();
+        if side.saved.contains_key(&target.path) {
+            side.violations
+                .push(format!("{}: a second session", target.path));
+        }
+        side.sessions += 1;
+        let url = format!("https://storage.test/upload/{}", side.sessions);
+        side.saved.insert(target.path.clone(), (url.clone(), 0));
+        side.opened = Some(url.clone());
+        let round = side.round;
+        side.started
+            .entry(target.path.clone())
+            .or_default()
+            .insert(round);
+        Ok(url)
+    }
+
+    async fn upload_resumable(
+        &self,
+        target: &UploadTarget,
+        bytes: &[u8],
+        url: &str,
+        held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        {
+            let mut side = self.side();
+            let round = side.round;
+            side.started
+                .entry(target.path.clone())
+                .or_default()
+                .insert(round);
+            // Only the call that follows the opening knows the offset the host holds.
+            let expected = side.opened.take().filter(|opened| opened == url).map(|_| 0);
+            let saved = side.saved.get(&target.path).map(|(saved, _)| saved.clone());
+            if saved.as_deref() != Some(url) || held != expected {
+                side.violations
+                    .push(format!("{}: {url} held {held:?}", target.path));
+            }
+        }
+        self.die_if_chosen(CrashIn::Upload, &target.path).await;
+
+        let mut side = self.side();
+        let lost = side
+            .interrupt
+            .as_ref()
+            .filter(|(reference, _)| *reference == target.path)
+            .map(|(_, offset)| *offset);
+        if let Some(offset) = lost {
+            side.saved.insert(target.path.clone(), (url.into(), offset));
+            return Err(TransferError::Interrupted { offset });
+        }
+        let sent = bytes.len() as u64;
+        side.saved.insert(target.path.clone(), (url.into(), sent));
+        side.received.insert(target.path.clone(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn confirm(
+        &self,
+        target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        self.die_if_chosen(CrashIn::Confirm, &target.path).await;
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        _to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed("this host never downloads".into()))
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Err(TransferError::Failed("this host never removes".into()))
+    }
+}
+
+fn queued_uploads(engine: &SyncEngine, dir: &Path, count: usize) -> Vec<(String, Vec<u8>)> {
+    (0..count)
+        .map(|index| {
+            let pk = format!("p{index}");
+            let reference = format!("u1/{pk}/up.bin");
+            let path = dir.join(format!("{index}.bin"));
+            let bytes = format!("the bytes of upload {index}").into_bytes();
+            std::fs::write(&path, &bytes).expect("write the source");
+            let mut columns = Map::new();
+            columns.insert("owner_id".into(), json!("u1"));
+            columns.insert("photo".into(), json!(reference));
+            engine
+                .apply(LocalMutation {
+                    table: "todos".into(),
+                    pk: pk.clone(),
+                    op: Op::Insert,
+                    columns,
+                    transforms: None,
+                    precondition: None,
+                    batch_id: None,
+                    hlc: None,
+                    mutation_id: Some(format!("m{index}")),
+                })
+                .expect("insert the row");
+            engine
+                .enqueue_upload(EnqueueUpload {
+                    reference: reference.clone(),
+                    upload_id: "up".into(),
+                    pk,
+                    local_path: path.to_string_lossy().into_owned(),
+                    ..upload_of("up", "bin", 0)
+                })
+                .expect("enqueue");
+            (reference, bytes)
+        })
+        .collect()
+}
+
+/// Poll `sync` until the host holds the call this life dies in.
+async fn run_until_hung(engine: &SyncEngine, host: &CrashingHost) -> bool {
+    let mut sync = std::pin::pin!(engine.sync());
+    for _ in 0..1_000 {
+        let finished = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(sync.as_mut().poll(context).is_ready())
+        })
+        .await;
+        if finished {
+            return false;
+        }
+        if host.side().hung {
+            return true;
+        }
+        tokio::task::yield_now().await;
+    }
+    false
+}
+
+fn begin_life(host: &CrashingHost, round: usize, pending: &[String], crash: Option<CrashRound>) {
+    let mut side = host.side();
+    side.round = round;
+    side.hung = false;
+    side.hang = None;
+    side.interrupt = None;
+    if let Some(crash) = crash {
+        let target = crash.target % pending.len();
+        side.hang = Some((crash.call, pending[target].clone()));
+        side.interrupt = crash
+            .interrupt
+            .filter(|_| target > 0)
+            .map(|(index, offset)| (pending[index % target].clone(), offset));
+    }
+}
+
+fn crashed_uploads_finish(uploads: usize, rounds: &[CrashRound]) -> TestCaseResult {
+    poll_to_end(async {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("queue.db");
+        let host = Arc::new(CrashingHost::default());
+        let reopen = || engine_over(LocalStore::open_path(&db).expect("store"), host.clone());
+        let sources = queued_uploads(&reopen(), dir.path(), uploads);
+
+        for (round, crash) in rounds.iter().enumerate() {
+            let engine = reopen();
+            let mut pending = Vec::new();
+            for (reference, _) in &sources {
+                let row = engine.get_attachment(reference)?.expect("row");
+                if let Some((url, offset)) = host.side().saved.get(reference) {
+                    prop_assert_eq!(row.tus_url.as_ref(), Some(url));
+                    prop_assert_eq!(row.chunk_offset, i64::try_from(*offset)?);
+                }
+                if row.state != AttachmentState::Synced {
+                    pending.push(reference.clone());
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            begin_life(&host, round, &pending, Some(*crash));
+            prop_assert!(run_until_hung(&engine, &host).await, "no crash point");
+        }
+
+        let engine = reopen();
+        begin_life(&host, rounds.len(), &[], None);
+        engine.sync().await?;
+
+        let side = host.side();
+        prop_assert_eq!(&side.violations, &Vec::<String>::new());
+        for (reference, bytes) in &sources {
+            let row = engine.get_attachment(reference)?.expect("row");
+            prop_assert_eq!(row.state, AttachmentState::Synced, "{}", reference);
+            prop_assert!(!row.in_flight, "{}", reference);
+            let lives = side.started.get(reference).map_or(0, BTreeSet::len);
+            prop_assert_eq!(row.attempts, i64::try_from(lives)?, "{}", reference);
+            prop_assert_eq!(side.received.get(reference), Some(bytes));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_crashed_transfer_is_driven_again_after_reopening() {
+    let round = (
+        prop::sample::select(vec![CrashIn::Upload, CrashIn::Confirm]),
+        0_usize..4,
+        prop::option::of((0_usize..4, 0_u64..16)),
+    )
+        .prop_map(|(call, target, interrupt)| CrashRound {
+            call,
+            target,
+            interrupt,
+        });
+    let crash = |call, target, interrupt| CrashRound {
+        call,
+        target,
+        interrupt,
+    };
+    check_cases(
+        12,
+        vec![
+            (1, vec![crash(CrashIn::Confirm, 0, None)]),
+            (
+                2,
+                vec![
+                    crash(CrashIn::Upload, 1, Some((0, 5))),
+                    crash(CrashIn::Upload, 0, None),
+                ],
+            ),
+        ],
+        &(1_usize..=4, prop::collection::vec(round, 1..=3)),
+        |(uploads, rounds)| crashed_uploads_finish(uploads, &rounds),
+    );
+}
+
+// MARK: - Failed imports
+
+/// What stands between an import and its row write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// A peer's delete left the no-resurrection shadow.
+    Shadow,
+    /// The write of the outbox entry fails in the store.
+    Store,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Import {
+    row: usize,
+    content: usize,
+    drive_first: bool,
+}
+
+const CONTENTS: [&[u8]; 3] = [b"first picture", b"second picture", b"third picture"];
+
+fn import_pk(row: usize) -> String {
+    format!("0f8fad5b-d9cb-469f-a165-70867728950{row}")
+}
+
+/// An importing engine whose ids never repeat, one row per entry of `faults`.
+fn importing_engine(dir: &Path, transfer: Arc<FakeTransfer>, faults: &[Fault]) -> SyncEngine {
+    let db = dir.join("imports.db");
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let mut engine = engine_with_attachment_column(
+        LocalStore::open_path(&db).expect("store"),
+        transfer,
+        dir.join("sandbox"),
+    );
+    engine.deps.uuid = Box::new(move || {
+        let id = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("{id:08x}-0000-4000-8000-000000000000")
+    });
+    for (row, fault) in faults.iter().enumerate() {
+        let pk = import_pk(row);
+        let op = if *fault == Fault::Shadow {
+            engine.seed_tombstone("todos", &pk, "7").expect("shadow");
+            Op::Update
+        } else {
+            Op::Insert
+        };
+        let mut columns = Map::new();
+        columns.insert("owner_id".into(), json!(IMPORT_OWNER));
+        engine
+            .apply(LocalMutation {
+                table: "todos".into(),
+                pk: pk.clone(),
+                op,
+                columns,
+                transforms: None,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: Some(format!("row-{row}")),
+            })
+            .expect("write the row");
+        if *fault == Fault::Store {
+            kizunasync_db::Connection::open(&db)
+                .expect("open raw")
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_{row} BEFORE INSERT ON _kizunasync_outbox
+                     WHEN NEW.op = 'update' AND NEW.pk = '{pk}'
+                     BEGIN SELECT RAISE(ABORT, 'injected store fault'); END;"
+                ))
+                .expect("install trigger");
+        }
+    }
+    engine
+}
+
+fn queue_references(
+    engine: &SyncEngine,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), EngineError> {
+    let names = |rows: Vec<AttachmentEntry>| rows.into_iter().map(|row| row.reference).collect();
+    Ok((
+        names(engine.orphaned_attachments()?),
+        names(engine.pending_attachments("upload")?),
+    ))
+}
+
+fn failed_imports_leave_nothing(faults: &[Fault], imports: &[Import]) -> TestCaseResult {
+    let dir = tempfile::tempdir()?;
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = importing_engine(dir.path(), transfer.clone(), faults);
+    let sources: Vec<PathBuf> = CONTENTS
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            let path = dir.path().join(format!("picked-{index}.png"));
+            std::fs::write(&path, bytes).expect("write the picked file");
+            path
+        })
+        .collect();
+    let mut on_row: Vec<Option<String>> = vec![None; faults.len()];
+    let mut sent = BTreeSet::new();
+    let mut failed = BTreeSet::new();
+    let mut kept = BTreeSet::new();
+    let drive = |on_row: &[Option<String>], sent: &mut BTreeSet<String>| {
+        sent.extend(on_row.iter().flatten().cloned());
+        poll_to_end(engine.drive_attachment_queue(Arc::new(FsAttachmentBytes), 10))
+    };
+
+    for import in imports {
+        if import.drive_first {
+            drive(&on_row, &mut sent)?;
+        }
+        let row = import.row % faults.len();
+        let before = queue_references(&engine)?;
+        let answer = engine.from_file(
+            "todos",
+            "photo",
+            &import_pk(row),
+            sources[import.content].to_str().expect("utf-8 path"),
+            Some("image/png"),
+        );
+        let after = queue_references(&engine)?;
+        match faults[row] {
+            Fault::None => {
+                on_row[row] = Some(answer?.reference);
+                kept.insert(import.content);
+            }
+            Fault::Shadow | Fault::Store => {
+                let error = answer.expect_err("the row write fails");
+                let expected = match error {
+                    EngineError::LocalConstraint(_) => Fault::Shadow,
+                    EngineError::Store(_) => Fault::Store,
+                    other => return Err(TestCaseError::fail(other.to_string())),
+                };
+                prop_assert_eq!(faults[row], expected);
+                prop_assert_eq!(&after.1, &before.1, "a failed import waits for no upload");
+                let new: Vec<&String> = after.0.difference(&before.0).collect();
+                prop_assert_eq!(new.len(), 1, "one evicted row");
+                prop_assert_eq!(
+                    engine.get_attachment(new[0])?.map(|held| held.state),
+                    Some(AttachmentState::Evicted)
+                );
+                failed.insert(new[0].clone());
+            }
+        }
+    }
+    drive(&on_row, &mut sent)?;
+    poll_to_end(engine.vacuum_attachments())?;
+
+    let confirmed: BTreeSet<String> = transfer
+        .confirmed
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(target, _, _)| target.path.clone())
+        .collect();
+    prop_assert_eq!(confirmed, sent);
+    prop_assert!(transfer.removed.lock().expect("lock").is_empty());
+    for reference in &failed {
+        let state = engine.get_attachment(reference)?.map(|held| held.state);
+        prop_assert!(
+            matches!(state, None | Some(AttachmentState::Evicted)),
+            "{:?}",
+            state
+        );
+    }
+    for (row, reference) in on_row.iter().enumerate() {
+        let columns = engine
+            .read_row("todos", &import_pk(row))?
+            .expect("row")
+            .columns;
+        prop_assert_eq!(
+            columns.get("photo").and_then(serde_json::Value::as_str),
+            reference.as_deref()
+        );
+    }
+    for (index, bytes) in CONTENTS.iter().enumerate() {
+        let cached = dir
+            .path()
+            .join("sandbox/content")
+            .join(kizunasync_transfer::sha256_hex(bytes));
+        prop_assert_eq!(cached.exists(), kept.contains(&index), "content {}", index);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_import_never_uploads_and_leaves_no_bytes() {
+    let fault = prop::sample::select(vec![Fault::None, Fault::Shadow, Fault::Store]);
+    let import = (0_usize..5, 0_usize..3, prop::bool::weighted(0.3)).prop_map(
+        |(row, content, drive_first)| Import {
+            row,
+            content,
+            drive_first,
+        },
+    );
+    let into = |row, content| Import {
+        row,
+        content,
+        drive_first: false,
+    };
+    let mut pinned = Vec::new();
+    for fault in [Fault::Shadow, Fault::Store] {
+        let rows = vec![fault, Fault::None];
+        pinned.push((rows.clone(), vec![into(0, 0), into(1, 0)]));
+        pinned.push((rows.clone(), vec![into(0, 0)]));
+        pinned.push((rows, vec![into(1, 0), into(0, 1)]));
+    }
+    check_cases(
+        16,
+        pinned,
+        &(
+            prop::collection::vec(fault, 2..=5),
+            prop::collection::vec(import, 1..=10),
+        ),
+        |(faults, imports)| failed_imports_leave_nothing(&faults, &imports),
+    );
+}
+
+// MARK: - Undeclared sizes
+
+#[derive(Debug, Clone, Copy)]
+enum Declared {
+    Zero,
+    Negative(i64),
+    Exact,
+    Absent,
+}
+
+fn confirmed_as_sent(payload: &[u8], declared: Declared) -> TestCaseResult {
+    let transfer = Arc::new(FakeTransfer::new());
+    let engine = engine_with_transfer(transfer.clone());
+    let reference = "u1/p1/up1.bin";
+    insert_photo_row(&engine, reference);
+    let length = i64::try_from(payload.len())?;
+    let size = match declared {
+        Declared::Zero => Some(0),
+        Declared::Negative(size) => Some(size),
+        Declared::Exact => Some(length),
+        Declared::Absent => None,
+    };
+    match size {
+        Some(size) => engine.enqueue_upload(upload_of("up1", "bin", size))?,
+        None => engine.put_attachment(&AttachmentEntry {
+            sha256: None,
+            ..attachment_row(
+                reference,
+                "upload",
+                AttachmentState::Queued,
+                Some("/sandbox/up1.bin"),
+                payload,
+            )
+        })?,
+    }
+
+    let bytes = bytes_with("/sandbox/up1.bin", payload.to_vec());
+    prop_assert_eq!(poll_to_end(engine.drive_attachment_queue(bytes, 10))?, 1);
+    let confirmed = transfer.confirmed.lock().expect("lock");
+    prop_assert_eq!(confirmed.len(), 1);
+    prop_assert_eq!(confirmed[0].1.size, payload.len() as u64);
+    prop_assert_eq!(
+        &confirmed[0].1.sha256,
+        &kizunasync_transfer::sha256_hex(payload)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_undeclared_size_is_confirmed_as_the_length_sent() {
+    let declared = prop_oneof![
+        Just(Declared::Zero),
+        (i64::MIN..0).prop_map(Declared::Negative),
+        Just(Declared::Exact),
+        Just(Declared::Absent),
+    ];
+    check_cases(
+        48,
+        vec![
+            (Vec::new(), Declared::Zero),
+            (vec![7], Declared::Absent),
+            (b"png-bytes".to_vec(), Declared::Zero),
+            (b"png-bytes".to_vec(), Declared::Negative(i64::MIN)),
+        ],
+        &(prop::collection::vec(any::<u8>(), 0..=4096), declared),
+        |(payload, declared)| confirmed_as_sent(&payload, declared),
+    );
 }
