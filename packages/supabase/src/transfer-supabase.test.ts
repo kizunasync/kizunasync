@@ -799,6 +799,66 @@ describe('createSupabaseTransfer confirm and refusals', () => {
   })
 })
 
+// MARK: - No reported error is lost
+
+type TReportedError = { message: string; status?: number; statusCode?: string; code?: string }
+
+type TRpcAnswer = { error: { message: string } | null; status?: number }
+
+/** Each status with the name Storage gives it. */
+const STORAGE_NAMES = { 400: 'InvalidRequest', 401: 'InvalidJWT', 403: 'AccessDenied', 404: 'NoSuchKey', 409: 'Duplicate', 500: 'InternalError', 503: 'SlowDown' }
+
+const STORAGE_ERRORS: Array<TReportedError | null> = [
+  null,
+  ...Object.entries(STORAGE_NAMES).map(([status, code]) => ({ message: `storage answered ${status}`, status: Number(status), statusCode: status, code })),
+  { message: 'storage request failed' },
+]
+
+const RPC_ERRORS: TRpcAnswer[] = [
+  ...[0, 400, 401, 403, 404, 500, 503].map((status) => ({ error: { message: `rpc answered ${status}` }, status })),
+  { error: { message: 'rpc failed without a status' } },
+]
+
+/** The rejection carries what the client reported: its message, and a status of 400 or above. */
+const expectReported = async (pending: Promise<unknown>, message: string, status: number | undefined): Promise<void> => {
+  const carried = status !== undefined && status >= 400 ? { status } : {}
+
+  expect(await failureOf(pending)).toMatchObject({ message: expect.stringContaining(message), ...carried })
+}
+
+describe('createSupabaseTransfer: reported errors', () => {
+  test('no error the client reports is lost by remove or metadata', async () => {
+    const target = { bucket: 'todos', path: 'u1/1.jpg' }
+    const transferOver = (options: Omit<Parameters<typeof makeClient>[0], 'uploadCalls'>) =>
+      createSupabaseTransfer({ client: makeClient({ uploadCalls: [], ...options }), fileStore: createMemoryFileStore().fileStore })
+
+    for (const storage of STORAGE_ERRORS) {
+      for (const rpc of [{ error: null }, ...RPC_ERRORS] as TRpcAnswer[]) {
+        const rpcCalls: Array<{ fn: string; args: unknown }> = []
+        const removal = transferOver({ removeError: storage, rpcResult: { data: null, ...rpc }, rpcCalls }).remove(target)
+
+        if (storage !== null) {
+          await expectReported(removal, storage.message, storage.status)
+        } else if (rpc.error !== null) {
+          await expectReported(removal, rpc.error.message, rpc.status)
+        } else {
+          expect(await failureOf(removal)).toEqual({})
+        }
+        expect(rpcCalls.map((call) => call.fn)).toEqual(storage === null ? ['attachment_vacuum'] : [])
+      }
+    }
+
+    for (const rpc of RPC_ERRORS) {
+      for (const data of [null, { sha256: 'abc' }]) {
+        await expectReported(transferOver({ rpcResult: { data, ...rpc } }).metadata(target), rpc.error!.message, rpc.status)
+      }
+    }
+    expect(await transferOver({ rpcResult: { data: null, error: null } }).metadata(target)).toBeNull()
+    expect(await transferOver({ rpcResult: { data: { sha256: null }, error: null } }).metadata(target)).toBeNull()
+    expect(await transferOver({ rpcResult: { data: { sha256: 'abc' }, error: null } }).metadata(target)).toEqual({ sha256: 'abc' })
+  })
+})
+
 // MARK: - The status Storage means
 
 /**

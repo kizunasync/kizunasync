@@ -1,9 +1,10 @@
 /// <reference types="bun" />
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { build } from 'esbuild'
 import { main } from './main'
 
 describe('kizunasync cli shim', () => {
@@ -29,28 +30,56 @@ describe('kizunasync cli shim', () => {
     expect(code).toBe(2)
   })
 
-  test('forwards argv to the resolved binary and returns its exit code', () => {
-    tempRoot = mkdtempSync(join(tmpdir(), 'kizunasync-shim-'))
-    const bin = join(tempRoot, 'kizunasync')
+  test('the launcher runs through every kind of link npm and people make to it', async () => {
+    // The real path, so that only the ways below go through a link: the system temporary directory is itself one on macOS.
+    tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'kizunasync-shim-')))
+    const stub = join(tempRoot, 'stub')
 
-    touch(bin)
+    writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' "$@"\nexit 7\n')
+    chmodSync(stub, 0o755)
 
-    let seenBinary = ''
-    let seenArgv: string[] = []
-    const code = main(['--help'], {
-      env: { KSYNC_BIN: bin },
-      cwd: tempRoot,
-      exec: (binary, argv) => {
-        seenBinary = binary
-        seenArgv = [...argv]
+    // The options `scripts/build.ts` bundles the published launcher with.
+    const launcher = join(tempRoot, 'dist', 'main.js')
 
-        return { status: 7, signal: null }
-      },
+    await build({
+      entryPoints: [fileURLToPath(new URL('./main.ts', import.meta.url))],
+      outfile: launcher,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      banner: { js: '#!/usr/bin/env node\n' },
+      logLevel: 'silent',
     })
+    writeFileSync(join(tempRoot, 'package.json'), '{ "type": "module" }')
+    mkdirSync(join(tempRoot, 'bin'))
+    symlinkSync(launcher, join(tempRoot, 'absolute-link.js'))
+    symlinkSync('dist/main.js', join(tempRoot, 'relative-link.js'))
+    symlinkSync('../dist/main.js', join(tempRoot, 'bin', 'kizunasync'))
+    symlinkSync(join(tempRoot, 'bin', 'kizunasync'), join(tempRoot, 'link-to-link'))
+    symlinkSync(join(tempRoot, 'dist'), join(tempRoot, 'linked-dist'))
 
-    expect(code).toBe(7)
-    expect(seenBinary).toBe(bin)
-    expect(seenArgv).toEqual(['--help'])
+    const ways = {
+      'absolute path': launcher,
+      'relative path': 'dist/main.js',
+      'absolute link': join(tempRoot, 'absolute-link.js'),
+      'relative link': join(tempRoot, 'relative-link.js'),
+      'link without an extension': join(tempRoot, 'bin', 'kizunasync'),
+      'link to a link': join(tempRoot, 'link-to-link'),
+      'linked parent directory': join(tempRoot, 'linked-dist', 'main.js'),
+    }
+
+    // Node, as published: it resolves the module's real path and keeps `argv[1]` as typed.
+    const runs = await Promise.all(
+      Object.entries(ways).map(async ([way, entry]) => {
+        const child = Bun.spawn(['node', entry, '--help', 'status'], { cwd: tempRoot, env: { PATH: process.env.PATH, KSYNC_BIN: stub }, stdout: 'pipe' })
+        const [printed, exit] = await Promise.all([new Response(child.stdout).text(), child.exited])
+
+        return { way, exit, printed }
+      }),
+    )
+
+    expect(runs).toEqual(Object.keys(ways).map((way) => ({ way, exit: 7, printed: '--help\nstatus\n' })))
   })
 
   test('hands the binary the pack this package ships when KSYNC_PACK_DIR is unset', () => {

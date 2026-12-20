@@ -7,6 +7,7 @@
  * the caller supplied its own: an explicit port always wins.
  */
 
+import { readFileSync } from 'node:fs'
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { attachment, defineConfig, EEngineErrorCode, EVerdictKind, type IFileStore, type IForeground, type IKizunaSync, type ILogger, type ISyncHealth, type ITransfer, type IWakeup, type TPushRequest, type TUniffiHandle } from '@kizunasync/core'
@@ -169,6 +170,10 @@ interface IFakeSupabase {
   rpcCalls: string[]
   pushedBatches: TPushRequest['batch'][]
   channelNames: string[]
+
+  /** The `private` flag each channel was joined with, in the order of `channelNames`. */
+  channelPrivacy: Array<boolean | undefined>
+
   authListeners: Array<(event: string, session: { access_token?: string } | null) => void>
   refreshCalls: number
   setSession: (token: string | null) => void
@@ -230,6 +235,7 @@ const makeFakeSupabase = (options: IMakeFakeSupabaseOptions = {}): IFakeSupabase
   const rpcCalls: string[] = []
   const pushedBatches: TPushRequest['batch'][] = []
   const channelNames: string[] = []
+  const channelPrivacy: Array<boolean | undefined> = []
   const authListeners: Array<(event: string, session: { access_token?: string } | null) => void> = []
   let refreshCalls = 0
   let sessionToken: string | null = 'session-jwt-1'
@@ -295,8 +301,9 @@ const makeFakeSupabase = (options: IMakeFakeSupabaseOptions = {}): IFakeSupabase
         },
       }
     },
-    channel: (name: string) => {
+    channel: (name: string, opts?: { config?: { private?: boolean } }) => {
       channelNames.push(name)
+      channelPrivacy.push(opts?.config?.private)
 
       return channel
     },
@@ -310,6 +317,7 @@ const makeFakeSupabase = (options: IMakeFakeSupabaseOptions = {}): IFakeSupabase
     rpcCalls,
     pushedBatches,
     channelNames,
+    channelPrivacy,
     authListeners,
     get refreshCalls() {
       return refreshCalls
@@ -441,6 +449,18 @@ const waitUntil = async (isDone: () => boolean): Promise<void> => {
   for (let turn = 0; turn < WAIT_UNTIL_TURNS && !isDone(); turn += 1) {
     await Promise.resolve()
   }
+}
+
+/** The topic prefix and privacy the database triggers broadcast with, read from the `realtime.send` call of each tracker in the SQL pack. */
+const databaseDoorbell = (): { prefix: string; isPrivate: boolean } => {
+  const pack = readFileSync(new URL('../../supabase-pack/supabase/migrations/0001_kizuna_init.sql', import.meta.url), 'utf8')
+  const sends = [...pack.matchAll(/realtime\.send\(jsonb_build_object\('t', tg_table_name\), 'changed', '([^']+):' \|\| tg_table_name, (true|false)\)/g)]
+  const [first] = sends
+
+  if (first === undefined || sends.some((send) => send[1] !== first[1] || send[2] !== first[2])) {
+    throw new Error('the SQL pack has no single doorbell topic for its row triggers')
+  }
+  return { prefix: first[1]!, isPrivate: first[2] === 'true' }
 }
 
 // MARK: - Tests
@@ -580,18 +600,27 @@ describe('createSupabaseKizunaSync', () => {
     await dispose(kizunasync)
   })
 
-  test('wakeupOptions reach the derived doorbell', async () => {
-    const supabase = makeFakeSupabase()
-    const kizunasync = compose({
-      supabase: supabase.client,
-      driver: MEMORY_STORE,
-      config: WAKEUP_CONFIG,
-      wakeupOptions: { topicPrefix: 'kizunasync-demo' },
-    })
+  test('the doorbell options reach every channel, and the defaults match the database topic', async () => {
+    const database = databaseDoorbell()
 
-    openEngine(kizunasync)
-    expect(supabase.channelNames).toEqual(['kizunasync-demo:todos'])
-    await dispose(kizunasync)
+    for (const topicPrefix of [undefined, 'kizunasync-demo', 'a:b']) {
+      for (const isPrivate of [undefined, true, false]) {
+        for (const tables of [['todos'], ['todos', 'lists']]) {
+          const supabase = makeFakeSupabase()
+          const kizunasync = compose({
+            supabase: supabase.client,
+            driver: MEMORY_STORE,
+            config: defineConfig({ realtimeWakeups: true, tables: Object.fromEntries(tables.map((table) => [table, { sync: 'read-write' as const }])) }),
+            wakeupOptions: { ...(topicPrefix === undefined ? {} : { topicPrefix }), ...(isPrivate === undefined ? {} : { private: isPrivate }) },
+          })
+
+          openEngine(kizunasync)
+          expect(supabase.channelNames).toEqual(tables.map((table) => `${topicPrefix ?? database.prefix}:${table}`))
+          expect(supabase.channelPrivacy).toEqual(tables.map(() => isPrivate ?? database.isPrivate))
+          await dispose(kizunasync)
+        }
+      }
+    }
   })
 
   test('an explicit wakeup replaces the doorbell, so wakeupOptions do nothing', async () => {
@@ -840,16 +869,85 @@ describe('createSupabaseKizunaSync', () => {
       }
     }
 
-    test('a pull resolves through a getSession that reads `this` (unbound would throw)', async () => {
-      const supabase = makeFakeSupabase({ auth: new ThisBoundAuth() })
-      const kizunasync = compose({ supabase: supabase.client, driver: MEMORY_STORE, config: CONFIG })
+    test('every auth method runs on the auth object on every path that reaches it', async () => {
+      const operations = ['pullOnce', 'pushOnce', 'sync', 'foreground', 'session'] as const
+      const sequences = operations.flatMap((first) => [[first], ...operations.map((second) => [first, second])])
+      const methodsCalled = new Set<string>()
 
-      try {
-        await kizunasync.pullOnce()
-        expect(supabase.rpcCalls).toContain('pull')
-      } finally {
+      for (const sequence of sequences) {
+        const calls: Array<{ method: string; receiver: unknown }> = []
+        const listeners: Array<(event: string, session: { access_token: string }) => void> = []
+
+        // Prototype methods over a private field, as in GoTrueClient: a detached call records its receiver and throws.
+        class ReceiverAuth {
+          #token = 'jwt-1'
+          async getSession(): Promise<{ data: { session: { access_token: string } } }> {
+            calls.push({ method: 'getSession', receiver: this })
+
+            return { data: { session: { access_token: this.#token } } }
+          }
+          async refreshSession(): Promise<{ data: { session: { access_token: string } } }> {
+            calls.push({ method: 'refreshSession', receiver: this })
+            this.#token = 'jwt-2'
+
+            return { data: { session: { access_token: this.#token } } }
+          }
+          onAuthStateChange(listener: (event: string, session: { access_token: string }) => void): { data: { subscription: { unsubscribe: () => undefined } } } {
+            calls.push({ method: 'onAuthStateChange', receiver: this })
+            listeners.push(listener)
+
+            return { data: { subscription: { unsubscribe: () => undefined } } }
+          }
+        }
+
+        const auth = new ReceiverAuth()
+        const supabase = makeFakeSupabase({ auth })
+        const clock = createVirtualClock()
+        let ringForeground: (() => void) | undefined
+        const kizunasync = compose({
+          supabase: supabase.client,
+          driver: MEMORY_STORE,
+          config: WAKEUP_CONFIG,
+          setTimer: clock.setTimer,
+          clearTimer: clock.clearTimer,
+          foreground: {
+            subscribe: (onForeground) => {
+              ringForeground = onForeground
+
+              return () => undefined
+            },
+          },
+        })
+
+        openEngine(kizunasync)
+
+        for (const [step, operation] of sequence.entries()) {
+          const reachedBefore = supabase.rpcCalls.length
+
+          if (operation === 'foreground') {
+            ringForeground!()
+            await settle()
+          } else if (operation === 'session') {
+            for (const listener of listeners) {
+              listener('SIGNED_IN', { access_token: 'jwt-3' })
+            }
+            await settle()
+          } else {
+            if (operation === 'pushOnce') {
+              await kizunasync.from('todos').insert({ id: `todo-${step}`, title: 'buy ink' })
+            }
+            await kizunasync[operation]()
+            expect(supabase.rpcCalls.slice(reachedBefore)).toContain(operation === 'pushOnce' ? 'push' : 'pull')
+          }
+        }
         await dispose(kizunasync)
+
+        for (const call of calls) {
+          methodsCalled.add(call.method)
+          expect(call.receiver).toBe(auth)
+        }
       }
+      expect([...methodsCalled].sort()).toEqual(['getSession', 'onAuthStateChange', 'refreshSession'])
     })
 
     test('a foreground signal refreshes through a refreshSession that reads `this`, and the wake still lands', async () => {
