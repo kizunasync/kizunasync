@@ -41,25 +41,11 @@ jobs:
             packages/web/src/wasm/kizunasync_wasm_bg.wasm
             packages/web/src/wasm/snippets
             target/debug/libkizunasync_napi.so
-          key: js-engine-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-wasm.ts', '.github/actions/**') }}
+          key: js-engine-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-wasm.ts', 'scripts/lib/icu-data.ts', '.github/actions/**') }}
       - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/setup, with: { rust: kizunasync-wasm } }
       - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/wasm-toolchain }
       - if: steps.built.outputs.cache-hit != 'true'
         run: bun run cargo:wasm-lint && bun run cargo:wasm && bun run wasm:smoke && bun run check:wasm-glue && cargo build -p kizunasync-napi --target-dir target --locked
-      # Check the brotli-compressed wasm size is below budget; warn but don't fail.
-      - name: Brotli size of the browser engine
-        if: steps.built.outputs.cache-hit != 'true'
-        continue-on-error: true
-        run: |
-          sudo apt-get install -y --no-install-recommends brotli
-          size=$(brotli -q 11 -c packages/web/src/wasm/kizunasync_wasm_bg.wasm | wc -c)
-          budget=1572864
-          echo "kizunasync_wasm_bg.wasm: ${size} bytes brotli -q 11 (budget ${budget})"
-          if [ "$size" -gt "$budget" ]; then
-            echo "::warning::the browser engine is ${size} bytes brotli-compressed, over the ${budget} byte budget"
-            exit 1
-          fi
-          echo "::notice::the browser engine is ${size} bytes brotli-compressed, within the ${budget} byte budget"
       - { uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: { name: js-engine, path: *js-engine-files, if-no-files-found: error, retention-days: 30 } } # v7
   js:
     needs: js-engine

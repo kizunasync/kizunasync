@@ -18,12 +18,17 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { brotliCompressSync, constants } from 'node:zlib'
 import { cargoToolsBin } from './lib/cargo-tools'
+import { writeIcuData } from './lib/icu-data'
 
 const root = resolve(import.meta.dir, '..')
 const outDir = resolve(root, 'packages/web/src/wasm')
 const artifact = resolve(root, 'target/wasm32-unknown-unknown/release-size/kizunasync_wasm.wasm')
 const bundled = resolve(outDir, 'kizunasync_wasm_bg.wasm')
+
+/** What a visitor may have to download: the measured size rounded up to the next 50,000 bytes. */
+const BROTLI_BUDGET = 2_200_000
 
 /** Locally installed cargo binaries the repository does not put on PATH. */
 const toolsBin = cargoToolsBin()
@@ -95,6 +100,7 @@ run(
   'cargo build (wasm32, release-size)',
   {
     ...process.env,
+    ICU4X_DATA_DIR: writeIcuData(root),
     RUSTFLAGS: `${process.env.RUSTFLAGS ?? ''} -C panic=abort`.trim(),
   },
 )
@@ -113,6 +119,25 @@ run(
  * package (105) is below it, so CI installs a pinned release instead.
  */
 const MIN_BINARYEN = 116
+
+/** Exit when the module a server sends with Brotli 11 is larger than the budget. */
+function checkBudget(): void {
+  const module = readFileSync(bundled)
+  const { length } = brotliCompressSync(module, {
+    params: {
+      [constants.BROTLI_PARAM_QUALITY]: 11,
+      [constants.BROTLI_PARAM_LGWIN]: 24,
+      [constants.BROTLI_PARAM_SIZE_HINT]: module.length,
+    },
+  })
+
+  console.log(`[build-wasm] ${length} bytes with Brotli 11, budget ${BROTLI_BUDGET}`)
+
+  if (length > BROTLI_BUDGET) {
+    console.error(`[build-wasm] the browser engine is ${length} bytes with Brotli 11, over the budget of ${BROTLI_BUDGET}`)
+    process.exit(1)
+  }
+}
 
 /** The integer version binaryen reports, or null when it cannot be read. */
 function binaryenVersion(bin: string): number | null {
@@ -157,6 +182,7 @@ if (opt === null) {
   ]
 
   run(opt, ['-Oz', ...features, bundled, '-o', bundled], 'wasm-opt -Oz')
+  checkBudget()
 }
 
 const after = statSync(bundled).size

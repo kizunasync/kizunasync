@@ -45,7 +45,6 @@ A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `p
 | cargo-ndk | `4.1.2` | `android-engine` in `ci.yml` |
 | JDK | `17` | Kotlin build and workflow |
 | clang with a WebAssembly target | macOS: a Homebrew LLVM whose `clang -print-targets` lists `wasm32`; Ubuntu: `clang` | Local `bun run cargo:wasm`. `.github/actions/wasm-toolchain` installs the `wasm32-unknown-unknown` target, binaryen, and the lockfile-matched `wasm-bindgen` CLI |
-| `CFLAGS_wasm32_unknown_unknown` for the same wasm32 clang build | `-std=gnu2x` on Linux | `scripts/build-wasm.ts`; needed because the Turso browser I/O adapter's shim uses the C23 `[[noreturn]]` attribute and Linux clang otherwise defaults to gnu17, which rejects it |
 | [binaryen](https://github.com/WebAssembly/binaryen) for `wasm-opt` | Pinned release `version_134.a` from GitHub releases | `.github/actions/wasm-toolchain` downloads and checksums the release archive; `scripts/build-wasm.ts` enforces `MIN_BINARYEN = 116` on the resolved binary |
 | [wasm-bindgen](https://crates.io/crates/wasm-bindgen) CLI | Whichever version `Cargo.lock` resolved for the `wasm-bindgen` crate | `.github/actions/wasm-toolchain` reads the version out of `Cargo.lock` and installs that, and `scripts/build-wasm.ts` reads the same line and refuses a CLI that does not match |
 | Kani | `0.69.0` | `proofs.yml` |
@@ -61,7 +60,7 @@ bun install --frozen-lockfile
 bun run turbo run type-check test build --ui stream --filter='!kizunasync-cargo'
 ```
 
-The `js-engine` job builds the browser engine and the Linux addon on `ubuntu-22.04` when the cache key for `crates/`, the Cargo manifests, the toolchain, `scripts/build-wasm.ts`, and `.github/actions/` misses. A hit restores those files and skips the compile. When the engine is built, the job records the Brotli size of `kizunasync_wasm_bg.wasm` against a 1.5 MiB budget and annotates the run when the size is over budget.
+The `js-engine` job builds the browser engine and the Linux addon on `ubuntu-22.04` when the cache key for `crates/`, the Cargo manifests, the toolchain, `scripts/build-wasm.ts`, `scripts/lib/icu-data.ts`, and `.github/actions/` misses. A hit restores those files and skips the compile. When the engine is built, the build fails if the Brotli size of `kizunasync_wasm_bg.wasm` is over the budget set in `scripts/build-wasm.ts`.
 
 The three Turbo tasks delegate to workspace scripts:
 
@@ -137,9 +136,9 @@ The `@kizunasync/core` suite runs in the `js` job on the addon from `js-engine`.
 
 The local call test holds a remote pull open and gives a write and a query 50 ms each to finish. On Linux runners it opens a database file in `/dev/shm` to isolate the wait for the remote from host disk latency. A separate test uses the ordinary temporary directory and checks that the edit stays readable and queued until the pull finishes, then reaches the test remote exactly once.
 
-`js-engine` builds `kizunasync-wasm` for `wasm32-unknown-unknown` through `bun run cargo:wasm-lint` and `bun run cargo:wasm`. It runs `bun run wasm:smoke` to instantiate the glue and drive the engine. It runs `bun run check:wasm-glue`, which fails when a rebuild changes the `KizunaSyncWasmEngine` block of the committed `kizunasync_wasm.d.ts`. A last step [Brotli](https://grokipedia.com/page/Brotli)-compresses `kizunasync_wasm_bg.wasm` at quality 11. It prints the byte count with its verdict against a 1.5 MiB budget.
+`js-engine` builds `kizunasync-wasm` for `wasm32-unknown-unknown` through `bun run cargo:wasm-lint` and `bun run cargo:wasm`. It runs `bun run wasm:smoke` to instantiate the glue and drive the engine. It runs `bun run check:wasm-glue`, which fails when a rebuild changes the `KizunaSyncWasmEngine` block of the committed `kizunasync_wasm.d.ts`. The build [Brotli](https://grokipedia.com/page/Brotli)-compresses `kizunasync_wasm_bg.wasm` at quality 11, prints the byte count beside the budget, and fails when the count is over it.
 
-The check compares only the `KizunaSyncWasmEngine` block. The rest of the declarations is wasm-bindgen's internal symbol table, whose closure indices move with the compiler. The file may therefore change when the toolchain does. The wasm32 Rust target, binaryen, and the `wasm-bindgen` CLI pinned to the version in `Cargo.lock` all come from the shared `.github/actions/wasm-toolchain` composite action. `bun run cargo:wasm` is the same build locally. The size budget is not final, so the Brotli step carries `continue-on-error` and annotates the run instead of failing it. `brotli -q 11 -c packages/web/src/wasm/kizunasync_wasm_bg.wasm | wc -c` reproduces the number locally.
+The check compares only the `KizunaSyncWasmEngine` block. The rest of the declarations is wasm-bindgen's internal symbol table, whose closure indices move with the compiler. The file may therefore change when the toolchain does. The wasm32 Rust target, binaryen, and the `wasm-bindgen` CLI pinned to the version in `Cargo.lock` all come from the shared `.github/actions/wasm-toolchain` composite action. `bun run cargo:wasm` is the same build locally. `scripts/build-wasm.ts` sets the size budget. A local build without binaryen skips both `wasm-opt` and the size check.
 
 `browser` runs when `browser` is true, after `js-engine`, on one machine for each of Chromium, Firefox and WebKit. It downloads the glue, installs its browser through `bunx playwright install --with-deps`, then runs `bunx playwright test --project=<browser>` in `packages/web`. The Chromium machine also runs `bun test ./crates/kizunasync-db/tests/browser-storage.test.mjs`. That lane replays the executable client corpus and the query parity vectors against the wasm engine, through the `@kizunasync/web` worker transport.
 

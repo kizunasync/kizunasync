@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Raised the Node.js floor to 22.12.
 - Re-read a live query only when its own table changes.
 - Named the changed tables on the `LOCAL_CHANGED` event, and on `localChanged` in Swift and `LocalChanged` in Kotlin.
+- Shrank the browser engine's download from 2.8 MB to 2.2 MB.
 
 ### Fixed
 
