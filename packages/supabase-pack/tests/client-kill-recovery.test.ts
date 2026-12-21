@@ -155,6 +155,7 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
         await sql`delete from kizunasync._tombstones where table_name = ${TABLE}`
         await sql`delete from kizunasync._bucket_grants where table_name = ${TABLE}`
         await sql`delete from kizunasync._config where table_name = ${TABLE}`
+        await sql`delete from kizunasync._verdicts where user_id = ${user}::uuid`
         await sql`delete from auth.users where id = ${user}::uuid`
         rmSync(dir, { recursive: true, force: true })
       }
