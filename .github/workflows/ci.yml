@@ -123,6 +123,9 @@ jobs:
       - name: Browser conformance
         working-directory: packages/web
         run: bunx playwright test --project=${{ matrix.browser }}
+      - name: Open the browser database of each release with this build
+        if: inputs.full == true
+        run: bun scripts/test-compatibility.ts --browsers ${{ matrix.browser }}
       - name: Upload the Playwright report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -210,6 +213,14 @@ jobs:
             echo "::error::The CLI Postgres lane skipped a test instead of running it against this job's stack."
             exit 1
           fi
+      - name: Test the releases in use against this build
+        if: inputs.full == true
+        env:
+          # The schemas are read with the pg_dump of the stack's own database container.
+          KSYNC_DB_CONTAINER: supabase_db_kizunasync
+        run: |
+          cargo build -p kizunasync-cli --locked --target-dir target
+          bun scripts/test-compatibility.ts --database postgresql://postgres:postgres@127.0.0.1:55322
       - name: Install Chromium
         working-directory: packages/web
         run: bunx playwright install --with-deps chromium

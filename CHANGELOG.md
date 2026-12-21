@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Ran the Kotlin and Swift client tests inside Android emulators and an iOS simulator.
 - Tested the published npm packages with npm, pnpm, Yarn, Bun and Deno on Linux, macOS and Windows before a release.
 - Documented which versions work together, what a major version keeps stable, and the supported runtimes.
+- Tested earlier releases against each new client and SQL pack, in both directions, before a release.
 
 ### Changed
 
