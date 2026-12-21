@@ -15,6 +15,10 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
         google()
+        // Maven Central answers 429 to CI runners for Robolectric's 165 MB native runtime. Google's mirror holds the same files.
+        maven("https://maven-central.storage-download.googleapis.com/maven2/") {
+            content { includeGroup("org.robolectric") }
+        }
         mavenCentral()
     }
 }
