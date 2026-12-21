@@ -235,7 +235,9 @@ impl EngineError {
             Self::Store(StoreError::UnknownVocabulary { column: "op", .. }) => {
                 catalog::UNKNOWN_OP.into()
             }
-            Self::Store(StoreError::VfsBusy { .. }) => catalog::STORE_BUSY.into(),
+            Self::Store(StoreError::VfsBusy { .. } | StoreError::Busy(_)) => {
+                catalog::STORE_BUSY.into()
+            }
             Self::Store(StoreError::VfsUnavailable { .. }) => catalog::STORE_UNAVAILABLE.into(),
             Self::SoftDeleteViolation { .. } => catalog::SOFT_DELETE_VIOLATION.into(),
             Self::Config(_) => catalog::CONFIG_INVALID.into(),
@@ -312,6 +314,9 @@ pub(crate) mod tests {
             EngineError::Store(kizunasync_store::StoreError::VfsBusy {
                 name: "todos.db".into(),
             }),
+            EngineError::Store(kizunasync_store::StoreError::Busy(
+                "database is locked".into(),
+            )),
             EngineError::Store(kizunasync_store::StoreError::VfsUnavailable {
                 sahpool: "no sync access handles".into(),
                 relaxed_idb: "no IndexedDB".into(),
@@ -366,19 +371,22 @@ pub(crate) mod tests {
     }
 
     /// The store codes are the ones a host reads to decide whether to open again,
-    /// so the catalog's answer and the engine's must be the same one. `VfsBusy` is
-    /// released by whoever holds it; no persistent VFS never appears.
+    /// so the catalog's answer and the engine's must be the same one. `VfsBusy`
+    /// and `Busy` are released by whoever holds them; no persistent VFS never appears.
     #[test]
     fn the_store_codes_answer_retryable_the_same_way_as_the_catalog() {
         let busy = EngineError::Store(kizunasync_store::StoreError::VfsBusy {
             name: "todos.db".into(),
         });
+        let held = EngineError::Store(kizunasync_store::StoreError::Busy(
+            "database is locked".into(),
+        ));
         let unavailable = EngineError::Store(kizunasync_store::StoreError::VfsUnavailable {
             sahpool: "no sync access handles".into(),
             relaxed_idb: "no IndexedDB".into(),
         });
 
-        for error in [busy, unavailable] {
+        for error in [busy, held, unavailable] {
             assert_eq!(
                 error.is_budget_exempt(),
                 error_catalog::catalog_retryable(&error.code()),

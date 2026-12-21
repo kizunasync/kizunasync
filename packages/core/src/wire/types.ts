@@ -395,7 +395,7 @@ export class TEngineError extends Error {
   /**
    * The catalog's documented default for this code: `true` when retrying the
    * same operation unchanged may succeed (`STORE_BUSY`, a store another browser
-   * context holds), `false` when it cannot (`STORE_UNAVAILABLE`). Read from the
+   * context or process holds), `false` when it cannot (`STORE_UNAVAILABLE`). Read from the
    * generated catalog rather than set per throw site, so the answer is the same
    * wherever the error was built.
    */

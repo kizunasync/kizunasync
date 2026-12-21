@@ -25,15 +25,13 @@ impl LocalStore {
     /// [`StoreError::Sqlite`] when the row cannot be read, or
     /// [`StoreError::Json`] when its stored payload will not decode.
     pub fn read(&self, table: &str, pk: &str) -> Result<Option<LocalRow>, StoreError> {
-        let row: Option<String> = self
-            .conn
+        self.conn
             .query_row(
                 "SELECT row_json FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2 AND deleted = 0",
                 params![table, pk],
-                |r| r.get(0),
+                |r| Ok(decode_row(table, pk.to_string(), r.text(0)?)),
             )
-            .optional()?;
-        row.map(|json_str| decode_row(table, pk.to_string(), &json_str))
+            .optional()?
             .transpose()
     }
 
@@ -71,7 +69,7 @@ impl LocalStore {
         E: From<StoreError>,
     {
         self.for_each_payload(table, |pk, json_str| {
-            visit(decode_row(table, pk, &json_str)?)
+            visit(decode_row(table, pk, json_str)?)
         })
     }
 
@@ -79,7 +77,7 @@ impl LocalStore {
     fn for_each_payload<E>(
         &self,
         table: &str,
-        mut visit: impl FnMut(String, String) -> Result<ControlFlow<()>, E>,
+        mut visit: impl FnMut(String, &str) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StoreError>,
@@ -95,7 +93,7 @@ impl LocalStore {
         let mut rows = stmt.query(params![table]).map_err(StoreError::from)?;
         while let Some(row) = rows.next().map_err(StoreError::from)? {
             let pk: String = row.get(0).map_err(StoreError::from)?;
-            let json_str: String = row.get(1).map_err(StoreError::from)?;
+            let json_str = row.text(1).map_err(StoreError::from)?;
             if visit(pk, json_str)?.is_break() {
                 break;
             }
@@ -128,7 +126,7 @@ impl LocalStore {
         let load = |budget: usize| {
             let mut image = TableImage::new(key_column);
             self.for_each_payload(table, |pk, json_str| {
-                image.put(&pk, &json_str)?;
+                image.put(&pk, json_str)?;
                 Ok::<_, StoreError>(if image.bytes() > budget {
                     ControlFlow::Break(())
                 } else {
@@ -161,11 +159,13 @@ impl LocalStore {
         )?;
         let mut out = Vec::with_capacity(pks.len());
         for pk in pks {
-            let json_str: Option<String> = stmt
-                .query_row(params![table, pk], |r| r.get(0))
+            let row = stmt
+                .query_row(params![table, pk], |r| {
+                    Ok(decode_row(table, pk.to_string(), r.text(0)?))
+                })
                 .optional()?;
-            if let Some(json_str) = json_str {
-                out.push(decode_row(table, pk.to_string(), &json_str)?);
+            if let Some(row) = row {
+                out.push(row?);
             }
         }
         Ok(out)

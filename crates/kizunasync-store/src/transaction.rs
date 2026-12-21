@@ -28,8 +28,7 @@ impl<'a> TransactionScope<'a> {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sqlite`] when the transaction cannot begin, which includes
-    /// another connection already holding the write lock.
+    /// [`StoreError::Busy`] when another connection already holds the write lock, or [`StoreError::Sqlite`] when the transaction cannot begin for another reason.
     pub(crate) fn begin(conn: &'a Connection, memory: &'a Memory) -> Result<Self, StoreError> {
         conn.execute(BEGIN, [])?;
         memory.begin();

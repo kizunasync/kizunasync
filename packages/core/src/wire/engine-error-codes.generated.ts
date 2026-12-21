@@ -38,7 +38,7 @@ export const ENGINE_ERROR_CODES = {
   SOFT_DELETE_VIOLATION: 'SOFT_DELETE_VIOLATION',
   /** a local store operation failed */
   STORE: 'STORE',
-  /** the local store is held by another browser context; retry */
+  /** the local store is held by another browser context or process; retry */
   STORE_BUSY: 'STORE_BUSY',
   /** no persistent local store is available in this environment */
   STORE_UNAVAILABLE: 'STORE_UNAVAILABLE',

@@ -738,12 +738,12 @@ impl SyncEngine {
         if stored.is_empty() {
             return Ok(None);
         }
-        SoftBlockReason::parse(&stored).map(Some).ok_or_else(|| {
-            EngineError::Store(StoreError::UnknownVocabulary {
+        SoftBlockReason::parse(&stored)
+            .map(Some)
+            .ok_or(EngineError::Store(StoreError::UnknownVocabulary {
                 column: SOFT_BLOCK_REASON_KEY,
                 value: stored,
-            })
-        })
+            }))
     }
 
     /// Latch the soft block with `reason` and return the `RESET_REQUIRED`

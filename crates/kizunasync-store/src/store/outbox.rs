@@ -37,7 +37,7 @@ impl LocalStore {
         let mut rows = stmt.query(params![i64::try_from(limit).unwrap_or(i64::MAX)])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_outbox(row)?);
+            out.push(map_outbox(&row)?);
         }
         Ok(out)
     }
@@ -54,7 +54,7 @@ impl LocalStore {
         let mut rows = stmt.query(params![table, pk])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_outbox(row)?);
+            out.push(map_outbox(&row)?);
         }
         Ok(out)
     }
@@ -85,7 +85,7 @@ impl LocalStore {
         let mut rows = stmt.query(params![from_seq])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let entry = map_outbox(row)?;
+            let entry = map_outbox(&row)?;
             if entry.batch_id.as_deref() != Some(batch_id) {
                 break;
             }

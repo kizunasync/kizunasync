@@ -96,7 +96,7 @@
   },
   {
     "code": "STORE_BUSY",
-    "description": "the local store is held by another browser context; retry",
+    "description": "the local store is held by another browser context or process; retry",
     "retryable": true
   },
   {

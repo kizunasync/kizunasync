@@ -18,6 +18,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
 import * as fc from 'fast-check'
 import { byColumn, byOwner, defineConfig, type TKizunaSyncConfig } from '../config/config'
 import type { ISyncHealth } from '../host/sync-health'
@@ -31,8 +32,10 @@ import type { IFileStore } from '../ports/file-store'
 import type { IForeground } from '../ports/foreground'
 import type { IStoreLocator } from '../ports/store-locator'
 import type { ITransfer } from '../ports/transfer'
+import { createTempDatabase } from '../testing/temp-database'
 import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { createKizunaSync, type IKizunaSync, type IKizunaSyncOptions } from './kizunasync'
+import { loadNapiAddon } from './napi-loader'
 
 const NOW = '2024-01-01T00:00:00.000Z'
 
@@ -608,6 +611,64 @@ describe('createKizunaSync open failure', () => {
     expect((error as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
     expect((error as TEngineError).message).toBe('engine thread died during startup')
   })
+})
+
+// MARK: - A database another process holds
+
+/** A client that opens the database named by `HELD_DATABASE`, says `READY`, and waits to be ended. */
+const HOLDER_SCRIPT = `
+import { byOwner, defineConfig } from ${JSON.stringify(join(import.meta.dir, '../config/config.ts'))}
+import { createIdleRemote } from ${JSON.stringify(join(import.meta.dir, '../fakes/remotes.ts'))}
+import { createKizunaSync } from ${JSON.stringify(join(import.meta.dir, 'kizunasync.ts'))}
+
+const config = defineConfig({ tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } } })
+const client = createKizunaSync({ databasePath: process.env.HELD_DATABASE }, createIdleRemote('the holder never syncs'), config, { pollIntervalMs: 0, shouldSyncAutomatically: () => false, inspector: false })
+
+await client.getOutboxDepth()
+console.log('READY')
+setInterval(() => {}, 1000)
+`
+
+const readUntilReady = async (output: ReadableStream<Uint8Array>): Promise<void> => {
+  const decoder = new TextDecoder()
+  let printed = ''
+
+  for await (const chunk of output) {
+    printed += decoder.decode(chunk, { stream: true })
+
+    if (printed.includes('READY')) {
+      return
+    }
+  }
+  throw new Error('the holder ended before it opened the database')
+}
+
+describe.skipIf(loadNapiAddon() === null)('createKizunaSync on a database another process holds', () => {
+  test('fails with a retryable STORE_BUSY, and a new client opens once the holder ends', async () => {
+    const database = createTempDatabase()
+    const holder = Bun.spawn([process.execPath, '-e', HOLDER_SCRIPT], { env: { ...process.env, HELD_DATABASE: database.path }, stdout: 'pipe', stderr: 'inherit' })
+    const openClient = (): IKizunaSync => {
+      const client = createKizunaSync(database.driver, idleRemote, CONFIG, { pollIntervalMs: 0, shouldSyncAutomatically: () => false, inspector: false })
+
+      built.push(client)
+
+      return client
+    }
+
+    try {
+      await readUntilReady(holder.stdout)
+      await expect(openClient().getOutboxDepth()).rejects.toMatchObject({ code: EEngineErrorCode.STORE_BUSY, retryable: true })
+
+      holder.kill()
+      await holder.exited
+
+      await expect(openClient().getOutboxDepth()).resolves.toBe(0)
+    } finally {
+      holder.kill()
+      await holder.exited
+      database.remove()
+    }
+  }, 30_000)
 })
 
 // MARK: - The first attempt

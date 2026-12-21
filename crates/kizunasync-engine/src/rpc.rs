@@ -302,13 +302,14 @@ fn describe_engine(engine: &EngineError) -> Value {
                 .kind("constraint")
                 .code(catalog::LOCAL_CONSTRAINT)
         }
-        // A store the page could not take, told apart from one it can never have:
-        // the holder of an OPFS pool releases it, so a busy store is worth
-        // retrying, while a browser with no persistent VFS at all is not.
+        // A store somebody else holds, told apart from one this environment can never have: the holder of an OPFS pool or of a database file releases it, so a busy store is worth retrying, while a browser with no persistent VFS at all is not.
         EngineError::Store(StoreError::VfsBusy { name }) => description
             .kind("store_busy")
             .code(catalog::STORE_BUSY)
             .name(name),
+        EngineError::Store(StoreError::Busy(_)) => {
+            description.kind("store_busy").code(catalog::STORE_BUSY)
+        }
         EngineError::Store(StoreError::VfsUnavailable { .. }) => description
             .kind("store_unavailable")
             .code(catalog::STORE_UNAVAILABLE),
@@ -860,10 +861,11 @@ mod tests {
 
     /// The encoded description of each [`crate::error::tests::every_variant`]
     /// entry, in that order: every key and value it carries, and no other key.
-    const PINNED_DESCRIPTIONS: [&str; 31] = [
+    const PINNED_DESCRIPTIONS: [&str; 32] = [
         r#"{"code":"STORE","kind":"internal","message":"store: json: expected value at line 1 column 1","retryable":false}"#,
         r#"{"code":"LOCAL_CONSTRAINT","kind":"constraint","message":"store: constraint: dup pk","retryable":false}"#,
         r#"{"code":"STORE_BUSY","kind":"store_busy","message":"store: wasm store: OPFS store for \"todos.db\" is held by another browser context","name":"todos.db","retryable":true}"#,
+        r#"{"code":"STORE_BUSY","kind":"store_busy","message":"store: database is locked","retryable":true}"#,
         r#"{"code":"STORE_UNAVAILABLE","kind":"store_unavailable","message":"store: wasm store: no persistent VFS available (opfs-sahpool: no sync access handles; relaxed-idb: no IndexedDB)","retryable":false}"#,
         r#"{"code":"LOCAL_UNSUPPORTED","kind":"query","message":"query: invalid filter: op","retryable":false}"#,
         r#"{"kind":"remote","message":"remote: offline","retryable":true}"#,
@@ -915,6 +917,19 @@ mod tests {
         let error = EngineError::Store(StoreError::VfsBusy {
             name: "todos.db".into(),
         });
+        let envelope: Value = serde_json::from_str(&error_envelope(&error)).unwrap();
+        assert_eq!(envelope["ok"], json!(false));
+        assert_eq!(envelope["error"]["kind"], json!("store_busy"));
+        assert_eq!(
+            envelope["error"]["code"],
+            json!(crate::error_catalog::STORE_BUSY)
+        );
+        assert_eq!(envelope["error"]["retryable"], json!(true));
+    }
+
+    #[test]
+    fn error_envelope_carries_a_held_database_the_caller_can_retry() {
+        let error = EngineError::Store(StoreError::Busy("database is locked".into()));
         let envelope: Value = serde_json::from_str(&error_envelope(&error)).unwrap();
         assert_eq!(envelope["ok"], json!(false));
         assert_eq!(envelope["error"]["kind"], json!("store_busy"));

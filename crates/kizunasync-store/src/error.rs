@@ -6,7 +6,10 @@ use thiserror::Error;
 pub enum StoreError {
     /// The underlying `SQLite` driver failed (open, prepare, or execute).
     #[error("sqlite: {0}")]
-    Sqlite(#[from] kizunasync_db::Error),
+    Sqlite(kizunasync_db::Error),
+    /// Another client or an open transaction holds the database; the same call may succeed once it is released.
+    #[error("{0}")]
+    Busy(String),
     /// A stored JSON payload could not be encoded or decoded.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
@@ -61,4 +64,13 @@ pub enum StoreError {
         /// The database name the OPFS sahpool is held for.
         name: String,
     },
+}
+
+impl From<kizunasync_db::Error> for StoreError {
+    fn from(error: kizunasync_db::Error) -> Self {
+        match error {
+            kizunasync_db::Error::Busy(text) => Self::Busy(text),
+            other => Self::Sqlite(other),
+        }
+    }
 }

@@ -1025,7 +1025,7 @@ fn checkpoint_after_index_creation_preserves_verified_mutations() {
 
 #[test]
 fn a_shorter_wal_that_repeats_checkpointed_pages_is_harmless() {
-    use turso::core::storage::sqlite3_ondisk::{WalHeader, checksum_wal, read_u32};
+    use turso_core::storage::sqlite3_ondisk::{WalHeader, checksum_wal, read_u32};
 
     let closed = include_bytes!("../../../kizunasync-store/tests/fixtures/closed.fixture");
     let header =
