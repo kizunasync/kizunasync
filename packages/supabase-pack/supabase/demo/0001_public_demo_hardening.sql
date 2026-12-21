@@ -10,10 +10,11 @@
 -- What 0002_example.sql leaves open on a project the whole internet can
 -- reach: the shared password is public, the storage bucket accepts uploads
 -- from any visitor, and a visitor's own account lasts until it has been idle
--- for a day. This file closes those, and schedules the pack's own retention jobs
--- where pg_cron is available. It narrows no visibility: the shared board is the
--- public demo's point, so 0002_example.sql's todos policies are the ones the
--- public project runs.
+-- for a day, while the ledger keeps a verdict for every mutation it pushed,
+-- refused ones included. This file closes those, and schedules the pack's own
+-- retention jobs where pg_cron is available. It narrows no visibility: the
+-- shared board is the public demo's point, so 0002_example.sql's todos policies
+-- are the ones the public project runs.
 --
 -- ⚠️ If you `db push` to a real (non-demo) project, SKIP this file too.
 
@@ -122,6 +123,87 @@ begin
   end if;
 end $$;
 
+-- MARK: - Labels and image path size
+--
+-- 0002_example.sql's two size checks. A row over a limit is emptied first, or
+-- the constraint could not be added to a project that holds one.
+
+update public.todos set labels = '{}' where octet_length(labels::text) > 2048;
+update public.todos set image_path = null where octet_length(image_path) > 200;
+
+do $$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_labels_size'
+  ) then
+    alter table public.todos
+      add constraint todos_labels_size check (octet_length(labels::text) <= 2048);
+  end if;
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_image_path_length'
+  ) then
+    alter table public.todos
+      add constraint todos_image_path_length check (octet_length(image_path) <= 200);
+  end if;
+end $$;
+
+-- MARK: - Verdict cap: 1000 pushed mutations per minute per visitor
+--
+-- A refused mutation changes no row, so the write cap never counts it, yet it
+-- leaves a row in kizunasync._verdicts. This cap counts those rows, whatever
+-- the verdict, in a table of its own: an applied write already counts once in
+-- demo_write_counters. 1000 is above max_batch_size (500), so one full batch of
+-- a device's queued writes always fits in a minute. 53400 is in no SQLSTATE
+-- class the client treats as permanent: the whole push fails, records nothing,
+-- and is retried later with the queue intact.
+
+create table if not exists public.demo_verdict_counters (
+  user_id uuid not null,
+  minute timestamptz not null,
+  count integer not null default 0,
+  primary key (user_id, minute)
+);
+
+alter table public.demo_verdict_counters enable row level security;
+
+revoke all on public.demo_verdict_counters from anon, authenticated, service_role;
+
+create or replace function public.verdicts_enforce_cap()
+returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_visitor uuid := auth.uid();
+  v_recorded integer;
+begin
+  if v_visitor is null then
+    return new;
+  end if;
+  insert into public.demo_verdict_counters (user_id, minute, count)
+  values (v_visitor, date_trunc('minute', now()), 1)
+  on conflict (user_id, minute) do update
+    set count = public.demo_verdict_counters.count + 1
+  returning count into v_recorded;
+  if v_recorded > 1000 then
+    raise exception 'demo cap: 1000 pushed mutations per minute' using errcode = '53400';
+  end if;
+  return new;
+end $$;
+
+create or replace trigger verdicts_enforce_cap
+  before insert on kizunasync._verdicts
+  for each row execute function public.verdicts_enforce_cap();
+
+revoke execute on function public.verdicts_enforce_cap() from public, anon, authenticated;
+
+comment on table public.demo_verdict_counters is
+  'Demo abuse-cap bookkeeping: one recorded-verdict count per visitor per minute. Not user data, not exposed to PostgREST, dropped after a day by public.reap_demo_visitors().';
+
 -- MARK: - Reaper: shorter visitor lifetime
 --
 -- 0002_example.sql reaps an anonymous visitor idle for a day; on a public demo a
@@ -129,7 +211,9 @@ end $$;
 -- idle hours. Activity is the latest of creation, sign-in, token refresh, and sync:
 -- an open tab keeps refreshing and syncing, and reaping it mid-visit strands both
 -- panes on a deleted user. The cascade FK from 0002_example.sql still takes their
--- todos with them.
+-- todos with them. kizunasync._verdicts has no such key, so the reaper also
+-- deletes the verdicts of a user that no longer exists, and every verdict older
+-- than the six hours a visitor can stay idle.
 
 create or replace function public.reap_demo_visitors() returns integer
 language plpgsql set search_path = '' as $$
@@ -172,7 +256,12 @@ begin
   )
   select count(*) into v_reaped from gone;
 
+  delete from kizunasync._verdicts v
+   where v.recorded_at < now() - interval '6 hours'
+      or (v.user_id is not null and not exists (select 1 from auth.users u where u.id = v.user_id));
+
   delete from public.demo_write_counters where minute < now() - interval '1 day';
+  delete from public.demo_verdict_counters where minute < now() - interval '1 day';
 
   return v_reaped;
 end $$;
@@ -189,4 +278,4 @@ begin
 end $$;
 
 comment on function public.reap_demo_visitors() is
-  'Demo reaper (public project): deletes an anonymous visitor idle for 1 hour with no todos, and any anonymous visitor idle for 6 hours. Activity is the latest of created_at, last_sign_in_at, a refresh token, and a kizunasync._clients last_seen.';
+  'Demo reaper (public project): deletes an anonymous visitor idle for 1 hour with no todos, and any anonymous visitor idle for 6 hours. Activity is the latest of created_at, last_sign_in_at, a refresh token, and a kizunasync._clients last_seen. Also deletes verdicts older than 6 hours or of a user that no longer exists, and day-old cap counters.';

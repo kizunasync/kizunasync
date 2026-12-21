@@ -99,6 +99,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Stopped raising `LOCAL_CHANGED` after a pull that changes no row.
 - Fixed the offline test example for Swift and Kotlin, which left out the required remote.
 
+### Security
+
+- Limited the size of a demo todo and the number of refused writes per visitor.
+
+
 ## [0.3.0-alpha.1] - 2026-12-16
 
 ### Added
