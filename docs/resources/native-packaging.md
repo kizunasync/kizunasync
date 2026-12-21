@@ -28,7 +28,7 @@ Each artifact has one source directory and one script. [Repository layout](./rep
 | Swift generated module and app client | `crates/kizunasync-ffi/bindings/swift` | Host tests, and the source of the `kizunasync/kizunasync-swift` package through `scripts/sync-swift-package.sh` |
 | Kotlin generated module and app client | `crates/kizunasync-ffi/bindings/kotlin` | The project runs JVM and [JNA](https://grokipedia.com/page/Java_Native_Access) host tests when the Android SDK variables are unset. With the SDK, it builds the [client and engine AARs](#kotlin-release). |
 | iOS packaging | `scripts/build-xcframework.sh` | The Swift workflow publishes the XCFramework and checksum with the GitHub release. |
-| Android packaging | `scripts/build-android-aar.sh` | Script and workflow lane; wrapper 8.7 satisfies AGP 8.6.1 |
+| Android packaging | `scripts/build-android-aar.sh` | Script and workflow lane; wrapper 9.9.4 satisfies AGP 9.5.3 |
 | React Native loader | `packages/rn-uniffi` | UniFFI 0.31 with the ubrn code generator |
 
 ## 1. Regenerate the bindings
@@ -62,7 +62,7 @@ cargo build -p kizunasync-ffi --features http
 env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin test
 ```
 
-Unsetting the two SDK variables keeps [Gradle](https://gradle.org) on the JVM-only modules, which is the lane that runs without an Android installation. With the SDK present, wrapper 8.7 satisfies AGP 8.6.1 and the Android modules configure as well.
+Unsetting the two SDK variables keeps [Gradle](https://gradle.org) on the JVM-only modules, which is the lane that runs without an Android installation. With the SDK present, wrapper 9.9.4 satisfies AGP 9.5.3 and the Android modules configure as well.
 
 You should now see both suites pass against the freshly built library, which is the evidence that the generated bindings match the current FFI definitions on both languages.
 

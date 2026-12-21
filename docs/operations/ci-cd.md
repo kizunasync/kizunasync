@@ -39,7 +39,7 @@ A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `p
 | Next.js | `^16.5.3` | Website and sync-inspector dependency |
 | Rust | Stable, plus rustfmt, clippy, and `llvm-tools` | `rust-toolchain.toml`, which rustup reads to install all three locally and in CI |
 | Gradle | `9.9.4` in the workflow setup, with the committed wrapper for `./gradlew` | `ci.yml` `bindings`, `android`, and `expo-android`, and `release.yml` `kotlin` |
-| Android Gradle Plugin | `8.6.1` | Kotlin binding and Android example settings |
+| Android Gradle Plugin | `9.5.3` | Kotlin binding and Android example settings |
 | Android NDK | `r30` | `android-engine` in `ci.yml` |
 | cargo-ndk | `4.1.2` | `android-engine` in `ci.yml` |
 | JDK | `17` | Kotlin build and workflow |

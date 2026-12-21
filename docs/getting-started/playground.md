@@ -145,7 +145,7 @@ xcodebuild -project TodoIos.xcodeproj -scheme TodoIos -destination 'generic/plat
 
 Path: [`examples/todo-android`](../../examples/todo-android)
 
-This [Gradle](https://gradle.org) project includes a host-test module unconditionally and the Android app only when `ANDROID_HOME` or `ANDROID_SDK_ROOT` is available. The wrapper is Gradle 8.7; Android Gradle Plugin 8.6.1 is the pinned plugin.
+This [Gradle](https://gradle.org) project includes a host-test module unconditionally and the Android app only when `ANDROID_HOME` or `ANDROID_SDK_ROOT` is available. The wrapper is Gradle 9.9.4; Android Gradle Plugin 9.5.3 is the pinned plugin.
 
 Host test:
 
@@ -155,7 +155,7 @@ cd examples/todo-android
 env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :app-core:test
 ```
 
-Unsetting `ANDROID_HOME` and `ANDROID_SDK_ROOT` omits the Android modules. That leaves the host lane, which runs on the plain JVM with [JNA](https://grokipedia.com/page/Java_Native_Access). The artifact lane builds the Android app itself, under Gradle wrapper 8.7 and Android Gradle Plugin 8.6.1:
+Unsetting `ANDROID_HOME` and `ANDROID_SDK_ROOT` omits the Android modules. That leaves the host lane, which runs on the plain JVM with [JNA](https://grokipedia.com/page/Java_Native_Access). The artifact lane builds the Android app itself, under Gradle wrapper 9.9.4 and Android Gradle Plugin 9.5.3:
 
 ```bash
 bun run cargo:aar
@@ -163,7 +163,7 @@ cd examples/todo-android
 ./gradlew :app:assembleDebug
 ```
 
-That artifact lane configures under Gradle wrapper 8.7 and Android Gradle Plugin 8.6.1 when the Android SDK is present. A successful assemble is evidence that CI can package the app. It is not a published AAR or APK. The project depends on the local Kotlin binding project at `crates/kizunasync-ffi/bindings/kotlin`. The app consumes that binding's Android module through a Gradle path dependency rather than a published coordinate. It points [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) at an application files path. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`, and the host tests do not need one.
+That artifact lane configures under Gradle wrapper 9.9.4 and Android Gradle Plugin 9.5.3 when the Android SDK is present. A successful assemble is evidence that CI can package the app. It is not a published AAR or APK. The project depends on the local Kotlin binding project at `crates/kizunasync-ffi/bindings/kotlin`. The app consumes that binding's Android module through a Gradle path dependency rather than a published coordinate. It points [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) at an application files path. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`, and the host tests do not need one.
 
 ## Two-pane browser demo
 

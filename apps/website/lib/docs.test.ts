@@ -1661,7 +1661,7 @@ const EXAMPLE_VERSIONS: Array<{ name: string; stated: RegExp; declared: (example
   { name: 'Bun', stated: /\bBun `?(\d+(?:\.\d+)*)/g, declared: () => readBunVersion() },
   { name: 'Gradle', stated: /\bGradle (\d+(?:\.\d+)*)/g, declared: (example) => /gradle-([\d.]+)-/.exec(readRepoFile(`${example}/gradle/wrapper/gradle-wrapper.properties`))?.[1] },
   { name: 'AGP', stated: /\bAGP (\d+(?:\.\d+)*)/g, declared: (example) => /id\("com\.android\.application"\) version "([^"]+)"/.exec(readRepoFile(`${example}/settings.gradle.kts`))?.[1] },
-  { name: 'Kotlin', stated: /\bKotlin (\d+(?:\.\d+)*)/g, declared: (example) => /kotlin\("android"\) version "([^"]+)"/.exec(readRepoFile(`${example}/settings.gradle.kts`))?.[1] },
+  { name: 'Kotlin', stated: /\bKotlin (\d+(?:\.\d+)*)/g, declared: (example) => /kotlin\("jvm"\) version "([^"]+)"/.exec(readRepoFile(`${example}/settings.gradle.kts`))?.[1] },
   { name: 'Java', stated: /\bJava (\d+(?:\.\d+)*)/g, declared: (example) => /JavaVersion\.VERSION_(\d+)/.exec(readRepoFile(`${example}/app/build.gradle.kts`))?.[1] },
   { name: 'target SDK', stated: /\btarget SDK (\d+)/g, declared: (example) => /targetSdk = (\d+)/.exec(readRepoFile(`${example}/app/build.gradle.kts`))?.[1] },
   { name: 'min SDK', stated: /\bmin SDK (\d+)/g, declared: (example) => /minSdk = (\d+)/.exec(readRepoFile(`${example}/app/build.gradle.kts`))?.[1] },

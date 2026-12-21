@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Updated the JavaScript toolchain to Bun 1.5.0, TypeScript 7.1, Next.js 16.5.3 and mermaid 13.
 - Showed the website's headline and the demo's first screen before their scripts run.
 - Answered repeated local reads from memory instead of decoding the whole table again.
+- Raised the Kotlin floor of the Kotlin libraries to 2.2.
 
 ### Fixed
 
