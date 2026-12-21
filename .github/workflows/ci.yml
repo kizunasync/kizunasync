@@ -686,7 +686,7 @@ jobs:
         run: xcrun simctl spawn "$SIM_UDID" log show --last 10m --style compact --predicate 'subsystem BEGINSWITH "com.facebook.react" OR eventMessage CONTAINS "Terminating app"' | tail -200
   apple-xcframework:
     if: inputs.full == true
-    runs-on: macos-latest
+    runs-on: macos-26-intel # A release waits for this build, and Apple silicon runners are often all taken.
     timeout-minutes: 60
     steps:
       - *checkout
@@ -764,7 +764,7 @@ jobs:
             triples: linux-arm64-gnu=aarch64-unknown-linux-gnu
           - os: windows-latest
             triples: win32-x64-msvc=x86_64-pc-windows-msvc
-          - os: macos-latest
+          - os: macos-26-intel
             triples: darwin-arm64=aarch64-apple-darwin darwin-x64=x86_64-apple-darwin
     steps:
       - *checkout
