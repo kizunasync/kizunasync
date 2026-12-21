@@ -33,6 +33,7 @@ const IGNORES = [
   '**/*.d.ts',
   'target/**',
   '**/.next/**',
+  '**/.doc-snippets/**',
   '**/.expo/**',
   '**/playwright-report/**',
   '**/test-results/**',
