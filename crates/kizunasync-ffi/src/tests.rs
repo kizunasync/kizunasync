@@ -158,7 +158,7 @@ fn a_reopened_journal_keeps_the_draft_separate_from_the_server_row_until_dismiss
             .unwrap()
     );
     let history = second.rejections(true).unwrap();
-    assert!(history[0].columns_json.is_empty());
+    assert_eq!(history[0].columns_json, "");
     assert_eq!(history[0].server_row_json, record.server_row_json);
 }
 
