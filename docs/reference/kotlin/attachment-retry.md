@@ -1,7 +1,7 @@
 ---
 title: Retry an attachment
 description: Take a permanently failed attachment back and make it a drive candidate again.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Install the React bindings and the subpaths that build the client they read.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: installing

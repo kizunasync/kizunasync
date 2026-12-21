@@ -1,7 +1,7 @@
 ---
 title: Dismiss an overwrite
 description: Acknowledge one journal entry so it stops appearing in the list.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Using transforms
 description: Increment a counter and edit a set without reading the row first.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: guide

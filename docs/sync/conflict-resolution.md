@@ -1,7 +1,7 @@
 ---
 title: Conflict resolution
 description: How server-arrival and HLC modes reconcile masked column updates, deletes, and rejected writes.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

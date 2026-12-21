@@ -1,7 +1,7 @@
 ---
 title: Protocol decisions
 description: Which protocol choices are settled, which are deployed but not frozen, and which remain open.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -67,7 +67,7 @@ The current Supabase adapter and SQL pack do things the register has not frozen 
 | `open` | Required information is missing, and neither the implementation nor the documentation may invent it |
 | `superseded` | A later record replaces this one; the id still resolves |
 
-These three statuses describe a wire choice. Alpha, Beta, and Production describe product maturity, and [Status taxonomy](../reference/status-taxonomy.md) keeps that second vocabulary.
+These three statuses describe a wire choice. `stable` and `experimental` describe how settled a public API is, and [Status taxonomy](../reference/status-taxonomy.md) keeps that second vocabulary.
 
 ## Related pages
 

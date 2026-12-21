@@ -1,7 +1,7 @@
 ---
 title: Attach a file
 description: Import a picked file into the sandbox and write its reference onto a row.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

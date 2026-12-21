@@ -53,7 +53,7 @@ There is no rollback and nothing to select. A store the worker cannot open fails
 
 A new replica normally uses OPFS. The worker can use IndexedDB if the browser lacks synchronous access handles or denies the directory request with `SecurityError`. A replica already in IndexedDB stays there when OPFS becomes available. If the store is busy, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Neither backend requires cross-origin isolation.
 
-To reopen a committed Turso replica, pass `existingReplica` with its original origin and backend to `createWebWorkerDriver`. A mismatch or missing replica stops the open. Omit this option on a first install and when importing a legacy SQLite database. See [Turso migration and recovery](../../docs/operations/turso-migration.md#existing-browser-databases) before changing the name or clearing storage.
+To reopen a committed Turso replica, pass `existingReplica` with its original origin and backend to `createWebWorkerDriver`. A mismatch or missing replica stops the open. Omit this option on a first install and when importing a legacy SQLite database. See [Existing browser databases](../../docs/operations/turso-migration.md#existing-browser-databases) before changing the name or clearing storage.
 
 After opening the store, check `driver.durability`. OPFS reports `'full'` and IndexedDB reports `'relaxed'`. A private memory store reports `'none'`. This can happen without Web Locks or when the browser refuses the OPFS directory with `UnknownError` on a fresh open. Use `:memory:` to select temporary storage explicitly. Writes in memory disappear when the tab closes.
 

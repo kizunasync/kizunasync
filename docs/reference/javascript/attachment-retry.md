@@ -1,7 +1,7 @@
 ---
 title: Retry an attachment
 description: Forgive the transfer budget on one attachment and put it back in the queue.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

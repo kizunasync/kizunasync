@@ -1,7 +1,7 @@
 ---
 title: How Kizuna works
 description: The local database, outbox, fenced pull, server verdicts, wakeups, and attachment transfer in one mental model.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Insert data
 description: Write one new row to the local database and queue it for the next push.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: What the Kotlin reference covers, its version, and which concerns Supabase's own SDK handles.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: introduction
@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.3.0-alpha.1` (Alpha). Maven Central `com.kizunasync:kizunasync`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
+`kizunasync-ffi` `0.3.0-alpha.1`. Maven Central `com.kizunasync:kizunasync`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

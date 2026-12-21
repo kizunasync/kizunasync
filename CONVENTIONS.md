@@ -1,5 +1,5 @@
 ---
-version: beta
+version: 1.0
 name: Kizuna Sync Conventions
 description: >-
   Canonical coding, architecture, UI, protocol, docs and git conventions for

@@ -1,7 +1,7 @@
 ---
 title: Fencing and horizons
 description: Why transaction commit order requires fencing and how the live SQL and reference oracle represent a safe pull position.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

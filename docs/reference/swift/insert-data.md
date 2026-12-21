@@ -1,7 +1,7 @@
 ---
 title: Insert data
 description: Insert one row with the write builder or the low-level apply call.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

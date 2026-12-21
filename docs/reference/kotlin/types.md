@@ -1,7 +1,7 @@
 ---
 title: Types
 description: Every public Kotlin type the com.kizunasync.kizunasync package exports.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: type

@@ -1,7 +1,7 @@
 ---
 title: Sync
 description: Push the outbox and pull committed changes.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

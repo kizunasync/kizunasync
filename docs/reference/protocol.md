@@ -1,7 +1,7 @@
 ---
 title: Protocol reference
 description: Every field of the pull and push wire shapes, the closed vocabularies, the cursor grammar, the fencing variants, and the conformance inventory.
-status: alpha
+status: stable
 docType: reference
 audience: driver-author
 ---

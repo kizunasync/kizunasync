@@ -1,7 +1,7 @@
 ---
 title: Supported query operators
 description: Every postgrest-js method and option, with its status in the JavaScript, Swift, and Kotlin app clients and the reason behind each refusal.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---

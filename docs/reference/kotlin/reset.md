@@ -1,7 +1,7 @@
 ---
 title: Reset
 description: Wipe local sync state and start again from the bootstrap cursor.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

@@ -32,7 +32,7 @@ export default function ReferenceHubPage() {
             href={referenceHref(library.id, 'introduction')}
             title={library.title}
             description={library.description}
-            meta={`v${readLibraryVersion(library.versionSource)} · Alpha`}
+            meta={`v${readLibraryVersion(library.versionSource)}`}
           />
         ))}
       </div>

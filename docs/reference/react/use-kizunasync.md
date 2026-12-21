@@ -1,7 +1,7 @@
 ---
 title: useKizunaSync
 description: Resolve the IKizunaSync client from the nearest KizunaSyncProvider, or from an explicit override.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Consistency model
 description: The checkpoint, session, retry, convergence, and retention guarantees implemented by Kizuna.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

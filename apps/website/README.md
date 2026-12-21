@@ -5,7 +5,7 @@
 
 Marketing site and in-site docs viewer for Kizuna (絆). A Next.js app that renders the Markdown declared in its docs registry, plus the comparison page and the `llms.txt` endpoint.
 
-Alpha. The site states the project honestly, and its API and CLI examples describe the current product.
+The API and CLI examples on the site describe the current release.
 
 ## What it serves
 

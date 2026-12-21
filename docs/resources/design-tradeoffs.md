@@ -1,7 +1,7 @@
 ---
 title: Design trade-offs
 description: The deliberate costs behind Kizuna's conflict, cursor, validation, and transport choices.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

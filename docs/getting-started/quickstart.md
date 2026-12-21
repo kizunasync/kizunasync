@@ -1,7 +1,7 @@
 ---
 title: Quick start
 description: Provision Kizuna into your Supabase app with kizunasync from your terminal.
-status: alpha
+status: stable
 docType: tutorial
 audience: app-developer
 ---

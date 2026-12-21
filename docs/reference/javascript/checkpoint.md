@@ -1,7 +1,7 @@
 ---
 title: Checkpoint
 description: Read the durable cursor, the schema version, and the soft-block flag.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -9,10 +9,11 @@ export function GET(): Response {
 
 > ${DESCRIPTION}
 
-Status: Alpha.
+Status: stable. The public API follows Semantic Versioning. [Versions and compatibility](${SITE_URL}/docs/compatibility)
+names the releases that sync with each other and the supported runtimes.
 
 Kizuna uses Turso for local storage on native clients and in browsers. Before upgrading,
-keep the original database path or browser origin and name. Follow [Turso migration and recovery](${SITE_URL}/docs/turso-migration)
+keep the original database path or browser origin and name. Follow [Upgrade and recover local data](${SITE_URL}/docs/turso-migration)
 to protect unsynced edits and rebuild native clients.
 
 Kizuna (絆, "bond"; pronounced kee-zoo-nah) is a library giving Supabase apps

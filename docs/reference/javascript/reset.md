@@ -1,7 +1,7 @@
 ---
 title: Reset
 description: Wipe every local sync table and start again from the bootstrap cursor.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

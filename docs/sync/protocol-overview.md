@@ -1,7 +1,7 @@
 ---
 title: Protocol overview
 description: How the pull and push protocol moves row state, verdicts, cursors, and lifecycle signals.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Server-side validation
 description: How privileged bookkeeping wrappers preserve caller-scoped RLS and turn row validation outcomes into protocol verdicts.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

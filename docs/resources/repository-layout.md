@@ -1,7 +1,7 @@
 ---
 title: Repository layout
 description: Where the Rust kernel, language bridges, app clients, CLI, SQL pack, and examples live in the monorepo.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

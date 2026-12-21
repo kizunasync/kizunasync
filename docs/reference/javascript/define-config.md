@@ -1,7 +1,7 @@
 ---
 title: Define config
 description: Declare synced tables and sync options.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

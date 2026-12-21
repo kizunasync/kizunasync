@@ -1,7 +1,7 @@
 ---
 title: useQuery
 description: Read the local database through a select builder and re-read when its table changes.
-status: alpha
+status: stable
 docType: reference
 library: vue
 pageKind: method

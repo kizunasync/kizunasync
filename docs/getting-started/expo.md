@@ -1,7 +1,7 @@
 ---
 title: Expo / React Native
 description: Wire kizunasync/expo drivers and React hooks into an Expo app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

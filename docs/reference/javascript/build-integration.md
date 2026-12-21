@@ -1,7 +1,7 @@
 ---
 title: Build integration
 description: What a browser bundle has to preserve for the worker driver to open.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: guide

@@ -1,7 +1,7 @@
 ---
 title: Outbox depth
 description: Count the local writes waiting for a sync run.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

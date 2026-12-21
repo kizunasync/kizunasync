@@ -1,7 +1,7 @@
 ---
 title: Vacuum attachments
 description: Delete the objects and local files of attachments nothing references.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

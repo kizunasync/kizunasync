@@ -1,7 +1,7 @@
 ---
 title: "Sync rules & buckets"
 description: Control which rows reach which device by declaring buckets in your client config.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

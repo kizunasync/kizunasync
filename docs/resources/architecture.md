@@ -1,7 +1,7 @@
 ---
 title: Architecture
 description: How the local engine, platform ports, Supabase SQL pack, and attachment transport fit together.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

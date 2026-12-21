@@ -1,7 +1,7 @@
 ---
 title: Vanilla JavaScript
 description: Wire kizunasync/web into vanilla JavaScript or any non-React/Vue UI.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

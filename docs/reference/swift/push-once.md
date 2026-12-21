@@ -1,7 +1,7 @@
 ---
 title: Push once
 description: Send one slice of the outbox and reconcile its verdicts.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

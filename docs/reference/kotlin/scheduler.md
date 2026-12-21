@@ -1,7 +1,7 @@
 ---
 title: Host scheduler
 description: Refresh the session, then run sync on a timer, on the network path, and on foreground.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: guide

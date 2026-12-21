@@ -1,7 +1,7 @@
 ---
 title: Fetch data
 description: Select rows from the local SQLite store, with the modifiers, options, and errors of the read builder.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

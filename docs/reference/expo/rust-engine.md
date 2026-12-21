@@ -1,7 +1,7 @@
 ---
 title: Rust engine
 description: How a React Native client reaches the Rust core over UniFFI, what Expo web runs, and what happens when neither artifact resolves.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: guide

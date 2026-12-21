@@ -1,7 +1,7 @@
 ---
 title: Subscribe to events
 description: Receive engine events and unsubscribe when the screen goes away.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

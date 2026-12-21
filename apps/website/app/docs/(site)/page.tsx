@@ -1,4 +1,5 @@
 import type { Metadata } from 'next'
+import { readLibraryVersion } from '@/lib/docs'
 import { DOC_GROUPS, DOCS, docsForNav } from '@/lib/docs-registry'
 import { REFERENCE_LIBRARIES, referenceHref } from '@/lib/reference-registry'
 import { DocCard } from '@/components/doc-card'
@@ -69,7 +70,7 @@ export default function DocsIndexPage() {
               href={referenceHref(library.id, 'introduction')}
               title={library.title}
               description={library.description}
-              meta="Alpha"
+              meta={`v${readLibraryVersion(library.versionSource)}`}
             />
           ))}
         </div>

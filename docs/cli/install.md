@@ -1,7 +1,7 @@
 ---
 title: Install
 description: Preview the plan and provision the SQL pack locally or through the Management API.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

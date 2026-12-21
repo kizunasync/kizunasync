@@ -1,24 +1,22 @@
 ---
-title: Turso migration and recovery
-description: Upgrade existing local stores to Turso, preserve offline data, and verify native artifacts before release.
-status: alpha
+title: Upgrade and recover local data
+description: What an app update does with the database on a device, what to check before a rollout, and how to recover data when an upgrade stops.
+status: stable
 docType: reference
-audience: contributor
+audience: app-developer
 ---
 
-# Turso migration and recovery
+# Upgrade and recover local data
 
-KizunaSync `0.3.0-alpha.1` uses Turso 0.8.4 for the local store on native clients and in the browser. Supabase still handles remote sync. You can keep the SQL pack installed by `0.2.6-alpha.3`. Only the version labels in the pack changed. Leave the existing migration history in place.
+An app update keeps the database on the device. The new version opens the same file or browser store, with its rows, queued writes, rejections, and uploads, and sync continues from the same position. This page covers the upgrade of a database written by `0.2.6-alpha.3`, which stored it with SQLite, to [Turso](https://github.com/tursodatabase/turso), the local store of every later release. It also covers recovery on every platform.
 
-## Choose a compatible client
+The database in your Supabase project has its own upgrade, [`kizunasync upgrade`](../cli/upgrading.md). [Versions and compatibility](../resources/compatibility.md#upgrade-a-live-app) gives the order of the two.
 
-| Platform | Exact dependency |
-| --- | --- |
-| JavaScript, browser, Expo and React Native | `npm install --save-exact kizunasync@0.3.0-alpha.1` |
-| Swift | [kizunasync-swift](https://github.com/kizunasync/kizunasync-swift), exact version `0.3.0-alpha.1` |
-| Android | `com.kizunasync:kizunasync:0.3.0-alpha.1`, which brings in `com.kizunasync:kizunasync-engine:0.3.0-alpha.1` |
+## Before you roll out
 
-The default npm package now includes Turso. If you used `0.2.7-turso.2`, replace the pilot coordinates `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso` with their regular counterparts. Loading both versions brings duplicate classes and native libraries into the app. Rebuild native clients and deploy the worker, WASM and storage adapter together. A database committed by the pilot keeps its original readiness marker.
+Install the same release on every platform. Rebuild native apps, and deploy the worker, WASM, and storage adapter of a web app together.
+
+An app that uses the `0.2.7-turso.2` test release replaces the Maven coordinates `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso` with `com.kizunasync:kizunasync` and `com.kizunasync:kizunasync-engine`. An app with both sets gets duplicate classes and native libraries.
 
 Before the first open, stop other writers and preserve a copy of the replica, its sidecars and its attachment directory. Record the account, database name, checkpoint, pending edits and queued transfers. Test an offline reopen on a copy before rolling out the upgrade.
 
@@ -50,7 +48,7 @@ The worker imports the previous `sqlite-wasm-vfs` OPFS pool or relaxed IndexedDB
 
 Keep the exact database name you originally passed to the driver, including any `file:` prefix and URI escapes. The worker uses the original name to find the legacy store and decodes the SQLite filename inside it. New IndexedDB stores and placement records include the full name, so two names with the same short hash keep separate data.
 
-**Upgrading an IndexedDB replica from the Turso pilot requires the original name.** The pilot used a short hash and could discard the name after a successful import. If the worker asks you to confirm the replica, use the [known replica example](../reference/javascript/create-web-worker-driver.md#reopen-a-known-replica) with the original name, recorded origin and `backend: 'indexeddb'`. This binds the old store to that name. If you cannot verify the name, stop and recover your records before opening it. A hash match alone cannot identify the owner.
+**An IndexedDB replica written by `0.2.7-turso.2` needs its original name.** That release used a short hash and could discard the name after a successful import. If the worker asks you to confirm the replica, use the [known replica example](../reference/javascript/create-web-worker-driver.md#reopen-a-known-replica) with the original name, recorded origin and `backend: 'indexeddb'`. This binds the old store to that name. If you cannot verify the name, stop and recover your records before opening it. A hash match alone cannot identify the owner.
 
 Without Web Locks the default driver uses a private memory store, even if a persistent replica exists. Check `driver.durability` before accepting offline writes. Web Locks prevent concurrent writers. If another tab still holds the lock after retries, the worker reports `STORE_BUSY`. Close the other tab and reopen the same database. An existing IndexedDB fallback remains authoritative when a browser later gains OPFS.
 
@@ -58,7 +56,7 @@ The browser uses a custom worker-local Turso I/O adapter with synchronous OPFS h
 
 The worker records the backend in two IndexedDB databases, `kizunasync-turso-placement-v1` and `kizunasync-turso-history-v1`. If the placement key disappears, the worker can recover the choice from the second record or a single unambiguous image. A damaged marker, conflicting records, two populated backends or lost access to the recorded store cause the open to fail with `STORE_UNAVAILABLE`. Restore access in the same browser profile and origin before retrying. If two copies contain data, preserve and reconcile both.
 
-**Before upgrading a known replica, check storage access in its original browser profile.** If the browser hides OPFS and loses both records, the worker sees the same state as a first install. The default open can then create a fresh IndexedDB store. Earlier Turso builds recorded the choice only once.
+**Before upgrading a known replica, check storage access in its original browser profile.** If the browser hides OPFS and loses both records, the worker sees the same state as a first install. The default open can then create a fresh IndexedDB store. Releases before 1.0 recorded the choice only once.
 
 For a committed Turso replica, pass its original name and [`existingReplica`](../reference/javascript/create-web-worker-driver.md#reopen-a-known-replica) to every tab. Take the origin and backend from a record your app kept independently. The worker checks that backend under the storage lock, even when the browser lost both placement records. It refuses a missing image, an unfinished preparation or a conflicting record. Close older tabs, restore access, then verify the pending edits and row IDs before writing.
 
@@ -97,7 +95,7 @@ You can also test locally built artifacts.
 
 Keep Supabase auth storage unchanged during an installed-app upgrade. If an app uses expo-sqlite's localStorage adapter for authentication, transfer that session separately before removing that dependency. The example already uses SecureStore on native and AsyncStorage on web.
 
-## Verification and release
+## What the tests cover
 
 The native tests use SQLite fixtures with queued edits, WAL pages and upload offsets. The browser suite exercises permissions, interrupted copies, tab handover and reloads in Chromium, Firefox and WebKit. The [CI workflow](./ci-cd.md) also checks Swift and Kotlin bindings, the Expo iOS simulator and Android packages. An APK check compares the embedded native code across supported ABIs and checks 16 KB alignment for the 64-bit libraries.
 

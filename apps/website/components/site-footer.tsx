@@ -87,7 +87,7 @@ function SiteFooterColumns() {
             devices and their data: local while offline, reconciled after a successful sync.
           </p>
           <p className="text-site-faint mt-4 text-xs">
-            Alpha · Apache-2.0 clients · PolyForm Shield SQL pack
+            Apache-2.0 clients · PolyForm Shield SQL pack
           </p>
         </div>
         {SITE_FOOTER_COLUMNS.map((column) => (

@@ -1,7 +1,7 @@
 ---
 title: Set access token
 description: Hand the app client the user JWT of the current session.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Native packaging
 description: Regenerate UniFFI bindings and build the XCFramework, AAR, and React Native module from a checkout.
-status: alpha
+status: stable
 docType: how-to
 audience: contributor
 ---
@@ -92,7 +92,7 @@ The script cross-compiles `kizunasync-ffi` for arm64-v8a, armeabi-v7a, and x86_6
 
 ### React Native Turbo Module
 
-Expo SDK 58 and 59 use the Expo Modules API 2.0 host and do not require regenerating the separate Turbo Module below. To run an app against a local engine build, build matching Turso native artifacts and use the local package and Maven overrides in [Turso migration and recovery](../operations/turso-migration.md).
+Expo SDK 58 and 59 use the Expo Modules API 2.0 host and do not require regenerating the separate Turbo Module below. To run an app against a local engine build, build matching Turso native artifacts and use the local package and Maven overrides in [Upgrade and recover local data](../operations/turso-migration.md#expo-sdk-58-and-59-with-modules-api-20).
 
 From `packages/rn-uniffi`:
 
@@ -133,7 +133,7 @@ You should now be able to complete all three rehearsals without publishing anyth
 
 ## What CI proves
 
-A CI artifact proves that a build completed on that runner. It is not a supported consumer download, a physical-device result, or a package release, and [CI and CD](../operations/ci-cd.md#release-workflows) says the same about each release lane. [Project status](../getting-started/status.md#surface-matrix) records the distribution and evidence for each native surface, and [Release contract](./roadmap.md#release-contract) tracks the work that would change that.
+A CI artifact proves that a build completed on that runner. It is not a supported consumer download, a physical-device result, or a package release, and [CI and CD](../operations/ci-cd.md#release-workflows) says the same about each release lane. [Project status](../getting-started/status.md#surface-matrix) records the distribution and evidence for each native surface.
 
 ## Next steps
 

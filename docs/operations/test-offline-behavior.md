@@ -1,7 +1,7 @@
 ---
 title: Test offline behavior
 description: Exercise the sync engine deterministically, and know which platform guarantees need a real browser, device, or Supabase project.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

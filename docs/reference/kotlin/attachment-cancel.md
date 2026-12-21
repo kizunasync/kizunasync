@@ -1,7 +1,7 @@
 ---
 title: Cancel an attachment
 description: Stop one transfer at the app's request without spending the retry budget.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

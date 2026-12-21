@@ -1,7 +1,7 @@
 ---
 title: Contribute
 description: How to build, test, document, and license a change to Kizuna.
-status: alpha
+status: stable
 docType: how-to
 audience: contributor
 ---

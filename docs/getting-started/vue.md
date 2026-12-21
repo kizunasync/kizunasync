@@ -1,7 +1,7 @@
 ---
 title: Vue
 description: Wire kizunasync/vue composables into a Vue 3 app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

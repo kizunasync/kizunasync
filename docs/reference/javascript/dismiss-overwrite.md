@@ -1,7 +1,7 @@
 ---
 title: Dismiss an overwrite
 description: Acknowledge one journalled overwrite so it stops being listed.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

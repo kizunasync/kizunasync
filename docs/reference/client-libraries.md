@@ -1,7 +1,7 @@
 ---
 title: Client library comparison
 description: Which capabilities the JavaScript, React, Vue, Expo / React Native, Swift, and Kotlin libraries expose, and the reference page that documents each one.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---

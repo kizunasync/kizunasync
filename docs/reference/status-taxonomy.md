@@ -1,30 +1,36 @@
 ---
 title: Status taxonomy
 description: Every status vocabulary Kizuna uses, from the maturity labels on a page to the sync phases, attachment states, rejection kinds, and decision-register words.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
 
 # Status taxonomy
 
-Kizuna carries several independent status vocabularies. Some describe how mature a surface is, some describe what a running client is doing right now, and some describe how settled a protocol choice is. They do not translate into each other: a shipped surface can be Alpha, a decided wire encoding can lack production-qualified platform evidence, and a green protocol case promotes no driver.
+Kizuna carries several independent status vocabularies. Some describe how mature a surface is, some describe what a running client is doing right now, and some describe how settled a protocol choice is. They do not translate into each other: a stable API can work next to a protocol decision that is still open, a decided wire encoding can lack a run on a physical phone, and a green protocol case promotes no driver.
 
-Each label describes one named surface. A page marked Alpha does not make every package it links Alpha.
+Each label describes one named surface. A `stable` page can mention an `experimental` API, and it names the API when it does.
 
 ## Maturity labels
 
-These three words qualify a surface in prose and in the `status` field of a page's front matter. Every page in the published registry carries `alpha`.
+Two words qualify a surface in prose and in the `status` field of a page's front matter. The sidebar marks the `experimental` pages; every other page is `stable`.
 
 | Label | Definition |
 |---|---|
-| Alpha | The surface exists and can be evaluated, but behavior, API, migration path, or platform coverage may change. Known gaps are stated where they matter. |
-| Beta | The intended API and behavior are substantially stable and covered by the relevant automated tests. Remaining qualification gaps and supported environments are documented explicitly. |
-| Production | The surface has a documented compatibility and support policy, migration expectations, and evidence for every environment included in the claim. Protocol, integration, and physical platform evidence are distinguished rather than summarized as one conformance result. |
+| `stable` | The public API follows [Semantic Versioning](https://semver.org), so a change that breaks an app waits for the next major version. Automated tests cover the behavior on the platforms the page names. Where they stop short, as with physical phones, the page says so. |
+| `experimental` | The surface works and has tests, and a minor release can still change or remove it. The changelog names each such change. |
 
-[Project status](../getting-started/status.md) applies these labels surface by surface and separates what exists in the repository from what has been verified and what has been published.
+Four surfaces are `experimental`:
 
-One further label sits beside these three. A documented feature that does not exist carries an explicit `Status: planned` line, and the detail belongs on [Roadmap](../resources/roadmap.md) rather than on the page that mentions it. `planned` says nothing about maturity: it says the surface is not there.
+- custom drivers written against [`IStoreLocator`](./drivers-and-tck.md)
+- the [op-sqlite driver](./expo/open-op-sqlite-driver.md)
+- reading [saved versions of an attachment](./javascript/create-supabase-transfer.md#read-a-saved-version), which builds on a Supabase Storage feature in public alpha
+- the channel name and payload of a Realtime [wake-up](../resources/glossary.md#wake-up)
+
+[Versions and compatibility](../resources/compatibility.md) lists what a major version keeps stable, and [Project status](../getting-started/status.md) goes through the surfaces one by one.
+
+One further label sits beside these two. A documented feature that does not exist carries an explicit `Status: planned` line, and the detail belongs on [Roadmap](../resources/roadmap.md) rather than on the page that mentions it. `planned` says nothing about maturity: it says the surface is not there.
 
 ## Decision register status
 

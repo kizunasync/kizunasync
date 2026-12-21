@@ -42,7 +42,7 @@ On native, `createSupabaseKizunaSync` attaches the [UniFFI](https://mozilla.gith
 
 `openExpoDriver` returns an `IStoreLocator` synchronously. On native it resolves the existing `Documents/SQLite/<name>` (iOS) or `files/SQLite/<name>` (Android) path through `KizunaSyncExpo`, the Expo Modules API 2.0 host. The shared Rust Turso engine owns the connection. It also supplies NetInfo connectivity and AppState foreground ports. On web it uses the Rust worker with OPFS or IndexedDB, without COOP/COEP headers. Expo Go cannot load this native module; rebuild a development client with SDK 58 or later.
 
-Existing SQLite databases are opened in place after a checksummed backup. See [Turso migration and recovery](../../docs/operations/turso-migration.md) before upgrading an installed application. The old `openOpSqliteDriver` name remains a compatibility path locator; the sync database is still opened by Turso.
+Existing SQLite databases are opened in place after a checksummed backup. See [Upgrade and recover local data](../../docs/operations/turso-migration.md) before upgrading an installed application. The old `openOpSqliteDriver` name remains a compatibility path locator; the sync database is still opened by Turso.
 
 ## op-sqlite (opt-in)
 

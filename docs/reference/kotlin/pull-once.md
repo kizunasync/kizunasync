@@ -1,7 +1,7 @@
 ---
 title: Pull once
 description: Fetch one page of server changes without pushing.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

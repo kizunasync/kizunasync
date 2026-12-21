@@ -1,7 +1,7 @@
 ---
 title: Collaborative fields
 description: Independent columns, increment and array transforms, the conflict journal, and client-side text merge on insert-only rows.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Types
 description: Every public Swift type the KizunaSync module exports.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: type

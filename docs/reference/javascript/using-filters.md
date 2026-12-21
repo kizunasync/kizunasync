@@ -1,7 +1,7 @@
 ---
 title: Using filters
 description: Narrow a local read and pick the rows a local write targets.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: guide

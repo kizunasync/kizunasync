@@ -1,7 +1,7 @@
 ---
 title: Create the RPC remote
 description: Build the protocol remote that calls the pull and push functions over supabase-js.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

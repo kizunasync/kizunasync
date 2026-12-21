@@ -1,7 +1,7 @@
 ---
 title: Upgrade
 description: Reconcile an installed project's file ledger with the current pack, applying additive pending files and re-applying the pack when a recorded hash differs.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -160,6 +160,7 @@ You should now see the ledger reported as up to date, with the offending files' 
 
 ## Next steps
 
+- [Versions and compatibility](../resources/compatibility.md)
 - [What Kizuna installs](./whats-installed.md)
 - [Manage synced tables](./manage-synced-tables.md)
 - [Deprovision ledgered objects](./removing.md)

@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Install the JavaScript client from npm.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: installing
