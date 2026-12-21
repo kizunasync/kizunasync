@@ -266,10 +266,9 @@ impl KizunaSyncEngine {
     /// `LOCAL_CONSTRAINT` when a cardinality is violated, and the store's code
     /// when the read itself fails.
     pub fn query(&self, req_json: String) -> Result<String, KizunaSyncFfiError> {
-        self.run(move |hosted| async move {
-            let v = query_on(&hosted.engine, &req_json)?;
-            serde_json::to_string(&v).map_err(|e| KizunaSyncFfiError::engine(JSON, e.to_string()))
-        })
+        self.run(
+            move |hosted| async move { query_on(&hosted.engine, &req_json).map_err(Into::into) },
+        )
     }
 
     /// [`Self::query`] with the table and the plan as separate arguments, for

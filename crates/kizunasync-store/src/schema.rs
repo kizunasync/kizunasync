@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS _kizunasync_outbox (
   transforms_json TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS _kizunasync_outbox_mutation_id ON _kizunasync_outbox (mutation_id);
+CREATE INDEX IF NOT EXISTS _kizunasync_outbox_row ON _kizunasync_outbox (table_name, pk);
 CREATE TABLE IF NOT EXISTS _kizunasync_tombstones (
   table_name TEXT NOT NULL,
   pk TEXT NOT NULL,

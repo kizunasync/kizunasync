@@ -1869,6 +1869,7 @@ dependencies = [
  "kizunasync-query",
  "kizunasync-remote-http",
  "kizunasync-store",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -1937,6 +1938,7 @@ version = "0.3.0-alpha.1"
 dependencies = [
  "kizunasync-db",
  "kizunasync-protocol",
+ "kizunasync-query",
  "proptest",
  "serde",
  "serde_json",

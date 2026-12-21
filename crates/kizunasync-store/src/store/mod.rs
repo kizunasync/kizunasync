@@ -1,5 +1,6 @@
 mod attachments;
 mod dead_letter;
+pub(crate) mod memory;
 mod outbox;
 mod overwrites;
 mod pull_pages;
@@ -15,7 +16,10 @@ use crate::error::StoreError;
 use crate::schema::{BOOTSTRAP_CURSOR, CURSOR_KEY, SCHEMA};
 use crate::transaction::TransactionScope;
 use kizunasync_db::{Connection, OptionalExtension, params};
+use memory::Memory;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// A single `SQLite` local store: rows, outbox, tombstones, dead letters,
 /// rejections, overwrites, attachments, the ids of pushed writes, and the
@@ -26,6 +30,7 @@ use std::path::Path;
 pub struct LocalStore {
     conn: Connection,
     kind: VfsKind,
+    memory: Memory,
 }
 
 impl LocalStore {
@@ -53,7 +58,7 @@ impl LocalStore {
     where
         E: From<StoreError>,
     {
-        let scope = TransactionScope::begin(&self.conn)?;
+        let scope = TransactionScope::begin(&self.conn, &self.memory)?;
         let value = work()?;
         scope.commit()?;
         Ok(value)
@@ -67,7 +72,7 @@ impl LocalStore {
     /// schema migration fails.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::finish_open(conn, VfsKind::Memory)
+        Self::finish_open(conn, VfsKind::Memory, Arc::default())
     }
 
     /// Opens (or creates) the `SQLite` file at `path` and applies the store schema.
@@ -78,8 +83,9 @@ impl LocalStore {
     /// migration fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
-        Self::finish_open(conn, VfsKind::File)
+        Self::finish_open(conn, VfsKind::File, memory::shared_commits(path))
     }
 
     /// Always fails on `wasm32`: installing a persistent VFS is asynchronous
@@ -114,7 +120,7 @@ impl LocalStore {
     #[cfg(target_arch = "wasm32")]
     pub async fn open_path_async(name: &str) -> Result<Self, StoreError> {
         let (conn, kind) = crate::wasm_vfs::open(name, None).await?;
-        Self::finish_open(conn, kind)
+        Self::finish_open(conn, kind, Arc::default())
     }
 
     /// Reopen a committed browser database on the backend an app recorded.
@@ -128,14 +134,40 @@ impl LocalStore {
         existing: kizunasync_db::browser::ExistingStorage,
     ) -> Result<Self, StoreError> {
         let (conn, kind) = crate::wasm_vfs::open(name, Some(existing)).await?;
-        Self::finish_open(conn, kind)
+        Self::finish_open(conn, kind, Arc::default())
     }
 
     /// Shared post-open setup for every constructor: the journal-mode pragma
     /// and the schema. Factored out so the wasm async opener cannot drift from
     /// what the native and in-memory openers run.
-    fn finish_open(conn: Connection, kind: VfsKind) -> Result<Self, StoreError> {
-        let store = Self { conn, kind };
+    fn finish_open(
+        conn: Connection,
+        kind: VfsKind,
+        commits: Arc<AtomicU64>,
+    ) -> Result<Self, StoreError> {
+        Self::finish_open_with(conn, kind, Memory::new(commits))
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn open_path_with_budget(
+        path: impl AsRef<Path>,
+        budget: usize,
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let conn = Connection::open(path)?;
+        Self::finish_open_with(
+            conn,
+            VfsKind::File,
+            Memory::with_budget(memory::shared_commits(path), budget),
+        )
+    }
+
+    fn finish_open_with(
+        conn: Connection,
+        kind: VfsKind,
+        memory: Memory,
+    ) -> Result<Self, StoreError> {
+        let store = Self { conn, kind, memory };
         store.set_journal_mode()?;
         store.init()?;
         store.conn.finish_migration()?;

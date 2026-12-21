@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Raised the minimum Node version for developing the repository to 22.18.0 or 24.11.0.
 - Updated the JavaScript toolchain to Bun 1.5.0, TypeScript 7.1, Next.js 16.5.3 and mermaid 13.
 - Showed the website's headline and the demo's first screen before their scripts run.
+- Answered repeated local reads from memory instead of decoding the whole table again.
 
 ### Fixed
 
@@ -64,6 +65,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused read-write sync for tables with a deferrable primary key.
 - Fixed the removal of triggers on tables with a dot in their name.
 - Fixed the removal of the config row of a table whose name ends in a dot.
+- Sorted nulls first in a descending local read, as Postgres does, unless `nullsFirst` says otherwise.
+- Sorted a column that mixes types as `jsonb` does: text, numbers, booleans, arrays, objects.
+- Compared numbers by value in local filters, so `1` matches `1.0` and integers beyond 2^53 stay distinct.
+- Matched line breaks in `like` and `regexMatch` patterns.
+- Refused JSON paths such as `meta->>color` in local filters, sorts and projections, which read as missing columns.
+- Kept an incremented value a number whenever it fits 64 bits, in any order of writes.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

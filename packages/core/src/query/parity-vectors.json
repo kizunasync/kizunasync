@@ -1077,7 +1077,7 @@
       "expected": ["o3", "o1", "o2", "o4"]
     },
     {
-      "name": "order: descending keeps nulls last by default",
+      "name": "order: descending puts nulls first by default",
       "rows": [
         { "id": "o1", "rank": 2, "name": "b" },
         { "id": "o2", "rank": null, "name": "a" },
@@ -1085,7 +1085,7 @@
         { "id": "o4", "name": "d" }
       ],
       "plan": { "orders": [{ "column": "rank", "ascending": false }] },
-      "expected": ["o1", "o3", "o2", "o4"]
+      "expected": ["o2", "o4", "o1", "o3"]
     },
     {
       "name": "order: ascending with nulls first",
@@ -1099,7 +1099,7 @@
       "expected": ["o2", "o4", "o3", "o1"]
     },
     {
-      "name": "order: descending with nullsFirst:false inverts to nulls first",
+      "name": "order: descending with nullsFirst:false keeps nulls last",
       "rows": [
         { "id": "o1", "rank": 2, "name": "b" },
         { "id": "o2", "rank": null, "name": "a" },
@@ -1107,7 +1107,7 @@
         { "id": "o4", "name": "d" }
       ],
       "plan": { "orders": [{ "column": "rank", "ascending": false, "nullsFirst": false }] },
-      "expected": ["o2", "o4", "o1", "o3"]
+      "expected": ["o1", "o3", "o2", "o4"]
     },
     {
       "name": "order: strings ascending",
@@ -1144,7 +1144,7 @@
           { "column": "rank", "ascending": false }
         ]
       },
-      "expected": ["p1", "p3", "p2", "p4"]
+      "expected": ["p1", "p3", "p4", "p2"]
     },
     {
       "name": "order: filtered then ordered",
@@ -1386,14 +1386,14 @@
       "expected": ["p2", "p5"]
     },
     {
-      "name": "order: mixed numbers and numeric strings compare as text",
+      "name": "order: a column that mixes types sorts text before numbers",
       "rows": [
         { "id": "m1", "rank": 2 },
         { "id": "m2", "rank": "10" },
         { "id": "m3", "rank": "3" }
       ],
       "plan": { "orders": [{ "column": "rank", "ascending": true }] },
-      "expected": ["m2", "m1", "m3"]
+      "expected": ["m2", "m3", "m1"]
     },
     {
       "name": "eq: integer matches float with zero fraction",
@@ -1492,7 +1492,7 @@
         { "id": "nf4", "score": 1 }
       ],
       "plan": { "orders": [{ "column": "score", "ascending": false, "nullsFirst": false }] },
-      "expected": ["nf2", "nf3", "nf1", "nf4"]
+      "expected": ["nf1", "nf4", "nf2", "nf3"]
     },
     {
       "name": "regexMatch: unanchored, case-sensitive search",
@@ -1578,6 +1578,68 @@
       "name": "overlaps: a range literal is refused",
       "rows": [{ "id": "ov1", "tags": "[1,2]" }],
       "plan": { "filters": [{ "kind": "overlaps", "column": "tags", "value": "[1,5)" }] },
+      "expected": [],
+      "expectError": true,
+      "expectCode": "LOCAL_UNSUPPORTED"
+    },
+    {
+      "name": "order: a column that mixes types sorts text, numbers, then booleans",
+      "rows": [
+        { "id": "true", "v": true },
+        { "id": "2", "v": 2 },
+        { "id": "a", "v": "a" },
+        { "id": "false", "v": false },
+        { "id": "null", "v": null },
+        { "id": "10", "v": "10" }
+      ],
+      "plan": { "orders": [{ "column": "v", "ascending": true }] },
+      "expected": ["10", "a", "2", "false", "true", "null"]
+    },
+    {
+      "name": "order: descending with nullsFirst true",
+      "rows": [
+        { "id": "o1", "rank": 2, "name": "b" },
+        { "id": "o2", "rank": null, "name": "a" },
+        { "id": "o3", "rank": 1, "name": "c" },
+        { "id": "o4", "name": "d" }
+      ],
+      "plan": { "orders": [{ "column": "rank", "ascending": false, "nullsFirst": true }] },
+      "expected": ["o2", "o4", "o1", "o3"]
+    },
+    {
+      "name": "like: a line break is a character",
+      "rows": [
+        { "id": "lb1", "title": "buy\nmilk" },
+        { "id": "lb2", "title": "buymilk" }
+      ],
+      "plan": { "filters": [{ "kind": "like", "column": "title", "pattern": "%milk%" }] },
+      "expected": ["lb1", "lb2"]
+    },
+    {
+      "name": "regexMatch: a dot matches a line break",
+      "rows": [
+        { "id": "rx1", "title": "a\nb" },
+        { "id": "rx2", "title": "ab" }
+      ],
+      "plan": { "filters": [{ "kind": "regexMatch", "column": "title", "pattern": "a.b" }] },
+      "expected": ["rx1"]
+    },
+    {
+      "name": "contains: 1 and 1.0 are the same number",
+      "rows": [
+        { "id": "c1", "tags": "[1.0]" },
+        { "id": "c2", "tags": "[2]" }
+      ],
+      "plan": { "filters": [{ "kind": "contains", "column": "tags", "value": [1] }] },
+      "expected": ["c1"]
+    },
+    {
+      "name": "is: a JSON path is refused",
+      "rows": [
+        { "id": "p1", "meta": "red" },
+        { "id": "p2" }
+      ],
+      "plan": { "filters": [{ "kind": "is", "column": "meta->>color", "value": null }] },
       "expected": [],
       "expectError": true,
       "expectCode": "LOCAL_UNSUPPORTED"

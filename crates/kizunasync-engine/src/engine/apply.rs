@@ -525,9 +525,27 @@ impl SyncEngine {
     }
 
     /// The visible rows `request.filters` select, each beside its pk, in pk
-    /// order: the rows a read with the same filters reports.
+    /// order: the rows a read with the same filters reports. A table held in
+    /// memory answers from memory. A lookup by key on a table not held reads
+    /// those rows from the file. Everything else loads the table, and a table
+    /// too large for the budget answers from the file.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Store`] when the local store cannot be read, and
+    /// [`EngineError::Query`] for a filter the local subset refuses.
     fn match_targets(&self, request: &ApplyWhere) -> Result<Vec<(String, Row)>, EngineError> {
         let hidden_by = self.hidden_by(&request.table, request.include_deleted);
+        let pks = self.key_lookup(&request.table, &request.filters);
+        if pks.is_none() || self.store.holds_image(&request.table) {
+            let lone_key = self.lone_key_column(&request.table);
+            let held = self.store.with_image(&request.table, lone_key, |image| {
+                image.select(&request.filters, hidden_by, pks.as_deref())
+            })?;
+            if let Some(targets) = held {
+                return Ok(targets?);
+            }
+        }
         let predicate = Predicate::new(&request.filters);
         let mut targets = Vec::new();
         for (pk, row) in self.read_targets(&request.table, &request.filters)? {

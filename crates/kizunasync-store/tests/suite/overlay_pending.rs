@@ -1,7 +1,7 @@
 //! The one overlay of queued writes onto rows a reconcile or a pull replaced
 //! (D-outbox-rebase): FIFO, only onto the rows the caller reset, a queued
 //! delete always replayed, and never a queued insert or update over a
-//! tombstone.
+//! tombstone the server sent.
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
 // not a runtime fault.
@@ -9,6 +9,7 @@
 
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_store::{DeadLetterRecord, LocalMutation, LocalStore, StoreError};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -184,4 +185,160 @@ fn a_dead_letter_replays_the_writes_queued_behind_the_dropped_one() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].mutation_id, "m2");
     assert_eq!(store.list_dead_letters().expect("dead letters").len(), 1);
+}
+
+/// One queued update: plain column values, or one transform.
+#[derive(Clone, Debug)]
+enum Accepted {
+    Title(String),
+    Increment(i64),
+    Union(Vec<String>),
+    Remove(Vec<String>),
+}
+
+fn accepted() -> impl Strategy<Value = Accepted> {
+    let values = || prop::collection::vec("[a-z]{1,3}", 1..3);
+    prop_oneof![
+        "[a-z]{1,4}".prop_map(Accepted::Title),
+        (-5i64..6).prop_map(Accepted::Increment),
+        values().prop_map(Accepted::Union),
+        values().prop_map(Accepted::Remove),
+    ]
+}
+
+/// A cell of the server's row, of any JSON shape, or absent.
+fn server_cell() -> impl Strategy<Value = Option<Value>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(Value::Null)),
+        Just(Some(json!(true))),
+        Just(Some(json!(3))),
+        Just(Some(json!(1.5))),
+        Just(Some(json!("x"))),
+        Just(Some(json!("7"))),
+        prop::collection::vec("[a-z]{1,3}", 0..4).prop_map(|items| Some(json!(items))),
+        Just(Some(json!({ "k": 1 }))),
+    ]
+}
+
+fn seed_row() -> ColumnValues {
+    columns(json!({ "title": "seed", "n": 0, "labels": [] }))
+}
+
+fn queue_accepted(store: &LocalStore, mutation_id: &str, write: &Accepted) {
+    let transform = |column: &str, spec: Value| Some(columns(json!({ column: spec })));
+    let (cols, transforms) = match write {
+        Accepted::Title(title) => (json!({ "title": title }), None),
+        Accepted::Increment(by) => (
+            json!({}),
+            transform("n", json!({ "op": "increment", "by": by })),
+        ),
+        Accepted::Union(values) => (
+            json!({}),
+            transform("labels", json!({ "op": "arrayUnion", "values": values })),
+        ),
+        Accepted::Remove(values) => (
+            json!({}),
+            transform("labels", json!({ "op": "arrayRemove", "values": values })),
+        ),
+    };
+    store
+        .apply(
+            &LocalMutation {
+                table: "todos".into(),
+                pk: "p1".into(),
+                op: Op::Update,
+                columns: columns(cols),
+                transforms,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: None,
+            },
+            mutation_id,
+            NOW,
+            None,
+        )
+        .expect("apply");
+}
+
+/// The documented rules folded over the server's row: a plain value replaces,
+/// an increment adds to an integer or an integer text, counts an absent or null
+/// cell as zero and leaves any other, and an array transform over a cell that is
+/// not an array starts from an empty list.
+fn replayed(server: ColumnValues, writes: &[Accepted]) -> ColumnValues {
+    let mut row = server;
+    for write in writes {
+        match write {
+            Accepted::Title(title) => {
+                row.insert("title".into(), json!(title));
+            }
+            Accepted::Increment(by) => {
+                let base = match row.get("n") {
+                    None | Some(Value::Null) => Some(0),
+                    Some(Value::String(text)) => text.parse::<i64>().ok(),
+                    Some(cell) => cell.as_i64(),
+                };
+                if let Some(base) = base {
+                    row.insert("n".into(), json!(base + by));
+                }
+            }
+            Accepted::Union(values) => {
+                let mut labels = labels_of(&row);
+                for value in values {
+                    if !labels.contains(&json!(value)) {
+                        labels.push(json!(value));
+                    }
+                }
+                row.insert("labels".into(), Value::Array(labels));
+            }
+            Accepted::Remove(values) => {
+                let mut labels = labels_of(&row);
+                labels.retain(|item| !values.iter().any(|value| item == &json!(value)));
+                row.insert("labels".into(), Value::Array(labels));
+            }
+        }
+    }
+    row
+}
+
+fn labels_of(row: &ColumnValues) -> Vec<Value> {
+    row.get("labels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn an_accepted_write_replays_over_any_server_row(
+        writes in prop::collection::vec(accepted(), 1..5),
+        title in server_cell(),
+        n in server_cell(),
+        labels in server_cell()
+    ) {
+        let store = LocalStore::open_in_memory().unwrap();
+        store.put_server_row("todos", "p1", &seed_row(), "1").unwrap();
+        for (index, write) in writes.iter().enumerate() {
+            queue_accepted(&store, &format!("w{index}"), write);
+        }
+        let depth = store.outbox_depth().unwrap();
+        let mut server_row = seed_row();
+        for (column, cell) in [("title", title), ("n", n), ("labels", labels)] {
+            match cell {
+                Some(cell) => server_row.insert(column.into(), cell),
+                None => server_row.remove(column),
+            };
+        }
+        store
+            .transaction(|| {
+                store.put_server_row("todos", "p1", &server_row, "2")?;
+                store.overlay_pending(&reset_of(&["p1"]), NOW)
+            })
+            .unwrap();
+        assert_eq!(store.outbox_depth().unwrap(), depth);
+        assert_eq!(row(&store, "p1"), Some(replayed(server_row, &writes)));
+    }
 }

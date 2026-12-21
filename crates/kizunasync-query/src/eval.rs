@@ -2,12 +2,15 @@ use super::ast::{
     CARDINALITY_MANY, CARDINALITY_MAYBE_SINGLE, CARDINALITY_SINGLE, Filter, QueryError, QueryPlan,
     Row, TEXT_SEARCH_PHRASE, TEXT_SEARCH_WEBSEARCH,
 };
+use super::cells::{AnswerRow, Cells};
+use super::order::{compare_numbers, sorted_window};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 const fn is_nullish(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null))
@@ -27,12 +30,8 @@ fn compare_for_range(cell: Option<&Value>, expected: &Value) -> Option<i8> {
     }
 
     let cell = cell?;
-    if let (Some(a), Some(b)) = (cell.as_f64(), expected.as_f64()) {
-        // Exact IEEE comparison: an epsilon window would make 0.30000000000000004
-        // equal to 0.3, so a range filter would answer a question nobody asked.
-        // JSON numbers are never NaN, so `partial_cmp` is total and the fallback
-        // is unreachable.
-        return Some(a.partial_cmp(&b).map_or(1, ordering_to_i8));
+    if let (Value::Number(a), Value::Number(b)) = (cell, expected) {
+        return Some(ordering_to_i8(compare_numbers(a, b)));
     }
 
     let left = value_as_search_text(Some(cell)).unwrap_or_default();
@@ -55,7 +54,7 @@ fn count_build() {
 /// A `LIKE` pattern as an anchored regex. `*` spans any run exactly as `%`
 /// does: `PostgREST` reads it as `%` in a `like` value, so a pattern means here
 /// what supabase-js would send.
-fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
+pub(crate) fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
     #[cfg(test)]
     count_build();
     let mut source = String::from("^");
@@ -83,7 +82,9 @@ fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryEr
     }
     source.push('$');
     let mut builder = regex::RegexBuilder::new(&source);
-    builder.case_insensitive(case_insensitive);
+    builder
+        .case_insensitive(case_insensitive)
+        .dot_matches_new_line(true);
     builder
         .build()
         .map_err(|e| QueryError::InvalidFilter(e.to_string()))
@@ -93,11 +94,16 @@ fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryEr
 /// Postgres `~` and `~*` are. The `regex` crate has no backreferences and no
 /// lookaround, so a pattern that needs them, like one that does not parse, is
 /// refused by name rather than approximated.
-fn regex_for(column: &str, pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
+pub(crate) fn regex_for(
+    column: &str,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<Regex, QueryError> {
     #[cfg(test)]
     count_build();
     regex::RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
+        .dot_matches_new_line(true)
         .build()
         .map_err(|_| {
             let method = if case_insensitive {
@@ -111,11 +117,11 @@ fn regex_for(column: &str, pattern: &str, case_insensitive: bool) -> Result<Rege
         })
 }
 
-pub(crate) fn value_as_search_text(v: Option<&Value>) -> Option<String> {
+pub(crate) fn value_as_search_text(v: Option<&Value>) -> Option<Cow<'_, str>> {
     match v {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(number_as_text(n)),
-        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(Value::String(s)) => Some(Cow::Borrowed(s)),
+        Some(Value::Number(n)) => Some(Cow::Owned(number_as_text(n))),
+        Some(Value::Bool(b)) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
         // Null, absent, arrays and objects are not searchable text.
         _ => None,
     }
@@ -148,10 +154,7 @@ fn number_as_text(number: &serde_json::Number) -> String {
 /// integer matches the float that equals it. Everything else compares structurally.
 fn json_scalar_equal(left: &Value, right: &Value) -> bool {
     if let (Value::Number(a), Value::Number(b)) = (left, right) {
-        return match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => x.partial_cmp(&y) == Some(std::cmp::Ordering::Equal),
-            _ => a == b,
-        };
+        return compare_numbers(a, b).is_eq();
     }
     left == right
 }
@@ -171,7 +174,24 @@ fn decode_json_cell(cell: &Value) -> Value {
 }
 
 fn json_deep_equal(left: &Value, right: &Value) -> bool {
-    left == right
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| json_deep_equal(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| json_deep_equal(value, other))
+                })
+        }
+        _ => json_scalar_equal(left, right),
+    }
 }
 
 fn json_contains(haystack: &Value, needle: &Value) -> bool {
@@ -358,7 +378,7 @@ fn like_truth<'r>(
 /// Case-insensitive substring over the named columns, or over every string and
 /// number cell. Each named column is one comparison, OR-ed together: a null or
 /// absent cell among them is unknown unless another column matches.
-fn search_truth(row: &Row, query: &str, columns: Option<&[String]>) -> Truth {
+fn search_truth(row: &impl Cells, query: &str, columns: Option<&[String]>) -> Truth {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Some(true);
@@ -369,7 +389,8 @@ fn search_truth(row: &Row, query: &str, columns: Option<&[String]>) -> Truth {
     };
     let Some(columns) = columns else {
         return Some(
-            row.values()
+            row.entries()
+                .map(|(_, cell)| cell)
                 .filter(|cell| cell.is_string() || cell.is_number())
                 .any(has_needle),
         );
@@ -377,7 +398,7 @@ fn search_truth(row: &Row, query: &str, columns: Option<&[String]>) -> Truth {
 
     let mut answer = Some(false);
     for column in columns {
-        match known(row.get(column)) {
+        match known(row.cell(column)) {
             None => answer = None,
             Some(cell) if has_needle(cell) => return Some(true),
             Some(_) => {}
@@ -564,7 +585,7 @@ impl<'a> Node<'a> {
 
 /// SQL `AND` over `nodes`: false as soon as one child is false, otherwise
 /// unknown when a child is unknown, and true for an empty list.
-fn all_of(row: &Row, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
+fn all_of(row: &impl Cells, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
     let mut answer = Some(true);
     for node in nodes {
         match truth_of(row, node)? {
@@ -578,7 +599,7 @@ fn all_of(row: &Row, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
 
 /// SQL `OR` over `nodes`: true as soon as one child is true, otherwise
 /// unknown when a child is unknown, and false for an empty list.
-fn any_of(row: &Row, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
+fn any_of(row: &impl Cells, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
     let mut answer = Some(false);
     for node in nodes {
         match truth_of(row, node)? {
@@ -591,7 +612,7 @@ fn any_of(row: &Row, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
 }
 
 /// The SQL truth value of one node on one row.
-fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
+fn truth_of(row: &impl Cells, node: &Node<'_>) -> Result<Truth, QueryError> {
     match node {
         Node::Leaf(filter) => leaf_truth(row, filter),
         Node::In {
@@ -600,7 +621,7 @@ fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
             seen,
             members,
         } => {
-            let cell = row.get(*column);
+            let cell = row.cell(column);
             // One-shot matches and absent cells never need a hash table.
             if is_nullish(cell) || !seen.replace(true) {
                 return Ok(membership(cell, values));
@@ -615,7 +636,7 @@ fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
             pattern,
             case_insensitive,
             regex,
-        } => like_truth(row.get(*column), || {
+        } => like_truth(row.cell(column), || {
             built(regex, || like_to_regex(pattern, *case_insensitive))
         }),
         Node::Regex {
@@ -623,7 +644,7 @@ fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
             pattern,
             case_insensitive,
             regex,
-        } => like_truth(row.get(*column), || {
+        } => like_truth(row.cell(column), || {
             built(regex, || regex_for(column, pattern, *case_insensitive))
         }),
         Node::TextSearch {
@@ -631,7 +652,7 @@ fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
             query,
             mode,
             terms,
-        } => text_search_truth(row.get(*column), || {
+        } => text_search_truth(row.cell(column), || {
             built(terms, || search_terms(query, mode)).map(Vec::as_slice)
         }),
         Node::And(nodes) => all_of(row, nodes),
@@ -641,37 +662,37 @@ fn truth_of(row: &Row, node: &Node<'_>) -> Result<Truth, QueryError> {
 }
 
 /// The SQL truth value of a filter that builds nothing to evaluate.
-fn leaf_truth(row: &Row, filter: &Filter) -> Result<Truth, QueryError> {
+fn leaf_truth(row: &impl Cells, filter: &Filter) -> Result<Truth, QueryError> {
     Ok(match filter {
-        Filter::Eq { column, value } => compare_known(row.get(column), value, |cell| {
+        Filter::Eq { column, value } => compare_known(row.cell(column), value, |cell| {
             json_scalar_equal(cell, value)
         }),
-        Filter::Neq { column, value } => compare_known(row.get(column), value, |cell| {
+        Filter::Neq { column, value } => compare_known(row.cell(column), value, |cell| {
             !json_scalar_equal(cell, value)
         }),
-        Filter::Gt { column, value } => compare_for_range(row.get(column), value).map(|o| o == 1),
-        Filter::Gte { column, value } => compare_for_range(row.get(column), value).map(|o| o >= 0),
-        Filter::Lt { column, value } => compare_for_range(row.get(column), value).map(|o| o == -1),
-        Filter::Lte { column, value } => compare_for_range(row.get(column), value).map(|o| o <= 0),
+        Filter::Gt { column, value } => compare_for_range(row.cell(column), value).map(|o| o == 1),
+        Filter::Gte { column, value } => compare_for_range(row.cell(column), value).map(|o| o >= 0),
+        Filter::Lt { column, value } => compare_for_range(row.cell(column), value).map(|o| o == -1),
+        Filter::Lte { column, value } => compare_for_range(row.cell(column), value).map(|o| o <= 0),
         // Never unknown: it folds an absent column into null and answers true
         // or false on every row.
         Filter::Is { column, value } => {
-            let cell = row.get(column).unwrap_or(&Value::Null);
+            let cell = row.cell(column).unwrap_or(&Value::Null);
             Some(if value.is_null() {
                 cell.is_null()
             } else {
                 cell == value
             })
         }
-        Filter::IsDistinct { column, value } => Some(distinct_truth(row.get(column), value)),
-        Filter::In { column, values } => membership(row.get(column), values),
-        Filter::Contains { column, value } => compare_known(row.get(column), value, |cell| {
+        Filter::IsDistinct { column, value } => Some(distinct_truth(row.cell(column), value)),
+        Filter::In { column, values } => membership(row.cell(column), values),
+        Filter::Contains { column, value } => compare_known(row.cell(column), value, |cell| {
             json_contains(&decode_json_cell(cell), value)
         }),
-        Filter::ContainedBy { column, value } => compare_known(row.get(column), value, |cell| {
+        Filter::ContainedBy { column, value } => compare_known(row.cell(column), value, |cell| {
             json_contains(value, &decode_json_cell(cell))
         }),
-        Filter::Overlaps { column, value } => overlap_truth(row.get(column), column, value)?,
+        Filter::Overlaps { column, value } => overlap_truth(row.cell(column), column, value)?,
         Filter::Search { query, columns } => search_truth(row, query, columns.as_deref()),
         // `Node::new` never makes a leaf of these kinds; a fresh node still
         // answers one correctly.
@@ -717,7 +738,7 @@ impl<'a> Predicate<'a> {
     /// [`QueryError::InvalidFilter`] when a `like`/`ilike` pattern does not
     /// compile, and [`QueryError::Unsupported`] when a `regexMatch`/`regexIMatch`
     /// pattern does not.
-    pub fn matches(&self, row: &Row) -> Result<bool, QueryError> {
+    pub fn matches(&self, row: &impl Cells) -> Result<bool, QueryError> {
         Ok(all_of(row, &self.nodes)? == Some(true))
     }
 }
@@ -756,42 +777,6 @@ pub fn matches_filters(row: &Row, filters: &[Filter]) -> Result<bool, QueryError
     Predicate::new(filters).matches(row)
 }
 
-fn compare_values(a: Option<&Value>, b: Option<&Value>, nulls_first: bool) -> std::cmp::Ordering {
-    let a_null = is_nullish(a);
-    let b_null = is_nullish(b);
-
-    if a_null && b_null {
-        return std::cmp::Ordering::Equal;
-    }
-    if a_null {
-        return if nulls_first {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        };
-    }
-    if b_null {
-        return if nulls_first {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Less
-        };
-    }
-
-    // Both sides are present and non-nullish after the guards above.
-    let (Some(a), Some(b)) = (a, b) else {
-        return std::cmp::Ordering::Equal;
-    };
-
-    if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
-        return x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
-    }
-
-    let left = value_as_search_text(Some(a)).unwrap_or_default();
-    let right = value_as_search_text(Some(b)).unwrap_or_default();
-    left.cmp(&right)
-}
-
 /// Evaluate one plan over `rows`: validate, filter, count when asked, sort,
 /// skip the offset, limit, project, then enforce the cardinality.
 ///
@@ -821,80 +806,69 @@ fn compare_values(a: Option<&Value>, b: Option<&Value>, nulls_first: bool) -> st
 /// assert!(matches!(result, kizunasync_query::QueryResult::Many(rows) if rows.len() == 1));
 /// # Ok::<(), kizunasync_query::QueryError>(())
 /// ```
-pub fn apply_query(mut rows: Vec<Row>, plan: &QueryPlan) -> Result<QueryResult, QueryError> {
+pub fn apply_query(rows: Vec<Row>, plan: &QueryPlan) -> Result<QueryResult, QueryError> {
     plan.validate()?;
-    if !plan.filters.is_empty() {
-        let predicate = Predicate::new(&plan.filters);
-        let mut filtered = Vec::new();
+    Ok(evaluate(rows, plan, None)?.map(Cells::into_row))
+}
+
+/// Evaluate a plan its caller validated, as [`apply_query`] documents it.
+/// `decided_by` is how many matches decide the answer
+/// ([`QueryPlan::decisive_matches`]): the walk over `rows` stops there.
+pub(crate) fn evaluate<R: Cells>(
+    rows: impl IntoIterator<Item = R>,
+    plan: &QueryPlan,
+    decided_by: Option<usize>,
+) -> Result<QueryResult<AnswerRow<'_, R>>, QueryError> {
+    let predicate = Predicate::new(&plan.filters);
+    let mut matches = Vec::new();
+    if decided_by != Some(0) {
         for row in rows {
             if predicate.matches(&row)? {
-                filtered.push(row);
+                matches.push(row);
+                if decided_by == Some(matches.len()) {
+                    break;
+                }
             }
         }
-        rows = filtered;
     }
-    let matched = rows.len();
+    let match_count = matches.len();
 
-    for order in plan.orders.iter().rev() {
-        let nulls_first = order.nulls_first.unwrap_or(!order.ascending);
-        rows.sort_by(|l, r| {
-            let mut ord = compare_values(l.get(&order.column), r.get(&order.column), nulls_first);
-            if !order.ascending {
-                ord = ord.reverse();
-            }
-            ord
-        });
-    }
-
-    if let Some(offset) = plan.offset {
-        // Validated at or above zero above; an offset `usize` cannot hold is
-        // past the end of any result set, so it skips every row.
-        let skipped = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(rows.len());
-        rows.drain(..skipped);
-    }
-
-    if let Some(limit) = plan.limit {
-        // Validated at or above zero above; the saturating fallback is for a
-        // 32-bit target whose `usize` cannot hold the limit, where truncating to
-        // the whole result set is the same answer.
-        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    }
-
-    if let Some(proj) = &plan.projection {
-        rows = rows
-            .into_iter()
-            .map(|row| {
-                let mut out = Map::new();
-                for col in proj {
-                    let col = col.trim();
-                    if col.is_empty() {
-                        continue;
-                    }
-                    out.insert(
-                        col.to_string(),
-                        row.get(col).cloned().unwrap_or(Value::Null),
-                    );
-                }
-                out
-            })
+    // Validated at or above zero; a count `usize` cannot hold is past the end of
+    // any result set.
+    let count = |rows: i64| usize::try_from(rows).unwrap_or(usize::MAX);
+    let offset = plan.offset.map_or(0, count);
+    let limit = plan.limit.map_or(usize::MAX, count);
+    let columns: Option<Rc<[&str]>> = plan.projection.as_ref().map(|columns| {
+        let columns: BTreeSet<&str> = columns
+            .iter()
+            .map(|column| column.trim())
+            .filter(|column| !column.is_empty())
             .collect();
-    }
+        columns.into_iter().collect()
+    });
+    let answer = sorted_window(matches, &plan.orders, offset, limit)
+        .map(|row| AnswerRow {
+            row,
+            columns: columns.clone(),
+        })
+        .collect();
 
-    let shaped = shape_by_cardinality(rows, &plan.cardinality)?;
+    let shaped = shape_by_cardinality(answer, &plan.cardinality)?;
     if !plan.count {
         return Ok(shaped);
     }
     Ok(QueryResult::Counted {
         rows: Box::new(shaped),
-        count: matched,
+        count: match_count,
     })
 }
 
 /// The rows as the cardinality names them: every row, exactly one, or at most
 /// one.
-fn shape_by_cardinality(mut rows: Vec<Row>, cardinality: &str) -> Result<QueryResult, QueryError> {
+fn shape_by_cardinality<R>(
+    mut rows: Vec<R>,
+    cardinality: &str,
+) -> Result<QueryResult<R>, QueryError> {
     match cardinality {
         CARDINALITY_MANY => Ok(QueryResult::Many(rows)),
         CARDINALITY_SINGLE => {
@@ -922,13 +896,13 @@ fn shape_by_cardinality(mut rows: Vec<Row>, cardinality: &str) -> Result<QueryRe
 /// host decodes the answer by the plan it sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum QueryResult {
+pub enum QueryResult<R = Row> {
     /// Every matching row, in plan order.
-    Many(Vec<Row>),
+    Many(Vec<R>),
     /// The single matching row `single()` demanded.
-    One(Row),
+    One(R),
     /// The at-most-one matching row `maybeSingle()` allowed.
-    Maybe(Option<Row>),
+    Maybe(Option<R>),
     /// The answer of a `count` plan: the shape its cardinality names, beside how
     /// many rows the filters matched before the offset and the limit. `rows` is
     /// never itself `Counted`.
@@ -938,4 +912,20 @@ pub enum QueryResult {
         /// The rows the filters matched, before the offset and the limit.
         count: usize,
     },
+}
+
+impl<R> QueryResult<R> {
+    /// The same answer with `change` applied to each of its rows.
+    #[must_use]
+    pub fn map<T>(self, change: impl Fn(R) -> T + Copy) -> QueryResult<T> {
+        match self {
+            Self::Many(rows) => QueryResult::Many(rows.into_iter().map(change).collect()),
+            Self::One(row) => QueryResult::One(change(row)),
+            Self::Maybe(row) => QueryResult::Maybe(row.map(change)),
+            Self::Counted { rows, count } => QueryResult::Counted {
+                rows: Box::new(rows.map(change)),
+                count,
+            },
+        }
+    }
 }

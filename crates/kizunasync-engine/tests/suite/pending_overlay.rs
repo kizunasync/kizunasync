@@ -11,6 +11,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::drive;
 use async_trait::async_trait;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
@@ -20,9 +21,11 @@ use kizunasync_protocol::{
     BatchOutcome, ColumnValues, Op, PullRequest, PullResponse, PushRequest, PushResponse,
     RowChange, Verdict,
 };
-use kizunasync_store::{LocalMutation, LocalStore, RejectionKind};
+use kizunasync_store::{LocalMutation, LocalStore, OutboxEntry, RejectionKind};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// The dead-letter budget `sync()` spends on one head.
@@ -35,6 +38,9 @@ const BUDGET: usize = 5;
 struct Script {
     pulls: Mutex<VecDeque<PullResponse>>,
     pushes: Mutex<VecDeque<Result<PushResponse, EngineError>>>,
+    /// The mutation the server refuses for good. While it is set, a push led by
+    /// any other write fails in transit, and the scripted answers wait.
+    refused_for_good: Mutex<Option<String>>,
 }
 
 impl Script {
@@ -44,6 +50,10 @@ impl Script {
 
     fn push(&self, answer: Result<PushResponse, EngineError>) {
         self.pushes.lock().unwrap().push_back(answer);
+    }
+
+    fn refuse_for_good(&self, mutation_id: Option<&str>) {
+        *self.refused_for_good.lock().unwrap() = mutation_id.map(str::to_string);
     }
 }
 
@@ -58,7 +68,15 @@ impl ProtocolRemote for Script {
             .unwrap_or_else(|| page("0", vec![])))
     }
 
-    async fn push(&self, _req: PushRequest) -> Result<PushResponse, EngineError> {
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        if let Some(doomed) = self.refused_for_good.lock().unwrap().as_deref() {
+            let head = req.batch.mutations.first().map(|m| m.mutation_id.as_str());
+            return Err(if head == Some(doomed) {
+                EngineError::permanent_remote("bad request")
+            } else {
+                EngineError::remote("network down")
+            });
+        }
         self.pushes
             .lock()
             .unwrap()
@@ -459,4 +477,411 @@ async fn dead_lettering_a_write_keeps_a_later_pending_write_on_its_row_visible()
         Some(server_row(json!({ "title": "orig", "note": "two" })))
     );
     assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+}
+
+const KEYS: [&str; 3] = ["p1", "p2", "p3"];
+const COLS: [&str; 3] = ["title", "note", "flag"];
+
+/// The rows by key; `None` for a key that holds no row.
+type Rows = BTreeMap<String, Option<ColumnValues>>;
+
+/// What the server answers to one write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    Applied,
+    AppliedWithRow,
+    Rejected,
+}
+
+#[derive(Clone, Debug)]
+struct Planned {
+    key: usize,
+    op: Op,
+    cols: Vec<(usize, String)>,
+    batch: Option<u8>,
+    answer: Answer,
+}
+
+fn planned() -> impl Strategy<Value = Planned> {
+    (
+        0..KEYS.len(),
+        prop_oneof![Just(Op::Insert), Just(Op::Update), Just(Op::Delete)],
+        prop::collection::vec((0..COLS.len(), "[a-z]{1,3}"), 1..3),
+        prop_oneof![Just(None), Just(Some(0u8)), Just(Some(1u8))],
+        prop_oneof![
+            Just(Answer::Applied),
+            Just(Answer::AppliedWithRow),
+            Just(Answer::Rejected)
+        ],
+    )
+        .prop_map(|(key, op, cols, batch, answer)| Planned {
+            key,
+            op,
+            cols,
+            batch,
+            answer,
+        })
+}
+
+/// Two writes of one row, the first refused and the second the head of the
+/// second push, then a third that stays queued behind them.
+fn refused_then_dropped() -> Vec<Planned> {
+    let write = |column: usize, text: &str, batch, answer| Planned {
+        key: 0,
+        op: Op::Update,
+        cols: vec![(column, text.into())],
+        batch,
+        answer,
+    };
+    vec![
+        write(0, "refused", None, Answer::Rejected),
+        write(0, "later", Some(0), Answer::Applied),
+        write(1, "kept", Some(1), Answer::Applied),
+    ]
+}
+
+/// The writes of a case, and which of its [`drop_rounds`] drops the head.
+fn case_strategy() -> impl Strategy<Value = (Vec<Planned>, Option<usize>)> {
+    prop_oneof![
+        4 => (
+            prop::collection::vec(planned(), 1..9),
+            prop::option::of(0..8usize)
+        ),
+        1 => prop::collection::vec(planned(), 0..4).prop_map(|extra| {
+            let mut writes = refused_then_dropped();
+            writes.extend(extra);
+            (writes, Some(1))
+        }),
+    ]
+}
+
+/// The push rounds before which dropping the head leaves later writes queued.
+/// A batched head is dropped whole, so it needs a later run.
+fn drop_rounds(writes: &[Planned]) -> Vec<usize> {
+    let runs: Vec<&[Planned]> = writes.chunk_by(|a, b| a.batch == b.batch).collect();
+    runs.iter()
+        .enumerate()
+        .filter(|(round, run)| {
+            round + 1 < runs.len() || (run.len() > 1 && run.iter().all(|w| w.batch.is_none()))
+        })
+        .map(|(round, _)| round)
+        .collect()
+}
+
+fn cols_of(pairs: &[(usize, String)]) -> ColumnValues {
+    pairs
+        .iter()
+        .map(|(col, value)| (COLS[*col].into(), json!(value)))
+        .collect()
+}
+
+/// The server's row with the queued writes to `pk` replayed over it in order.
+fn overlay_visible(
+    server: &Rows,
+    queue: &[(String, Op, ColumnValues)],
+    pk: &str,
+) -> Option<ColumnValues> {
+    let mut row = server.get(pk).cloned().flatten();
+    let mut tombstone = matches!(server.get(pk), Some(None));
+    let mut own_delete = false;
+    for (key, op, columns) in queue {
+        if key != pk {
+            continue;
+        }
+        match op {
+            Op::Delete => {
+                if !tombstone {
+                    own_delete = true;
+                }
+                row = None;
+                tombstone = true;
+            }
+            Op::Insert | Op::Update => {
+                if tombstone && !own_delete {
+                    continue;
+                }
+                let mut next = row.clone().unwrap_or_default();
+                next.extend(columns.clone());
+                row = Some(next);
+                tombstone = false;
+            }
+        }
+    }
+    row
+}
+
+fn apply_accepted(server: &mut Rows, write: &Planned) {
+    let pk = KEYS[write.key];
+    if write.op == Op::Delete {
+        server.insert(pk.into(), None);
+        return;
+    }
+    let mut next = server.get(pk).cloned().flatten().unwrap_or_default();
+    next.extend(cols_of(&write.cols));
+    server.insert(pk.into(), Some(next));
+}
+
+/// The device under test, the server's rows, and the rows the device must show.
+struct Replica {
+    engine: SyncEngine,
+    remote: Arc<Script>,
+    server: Rows,
+    local: Rows,
+    planned: BTreeMap<String, Planned>,
+}
+
+impl Replica {
+    async fn seeded() -> Self {
+        let remote = Arc::new(Script::default());
+        let engine = engine_with(remote.clone());
+        let server: Rows = KEYS
+            .iter()
+            .map(|pk| ((*pk).into(), Some(server_row(json!({ "title": "orig" })))))
+            .collect();
+        let rows = KEYS.iter().zip(1..).map(|(pk, seq)| {
+            let row = server_row(json!({ "title": "orig" }));
+            pulled(pk, &seq.to_string(), row)
+        });
+        remote.pull(page("1", rows.collect()));
+        engine.pull_once().await.unwrap();
+        Self {
+            engine,
+            remote,
+            local: server.clone(),
+            server,
+            planned: BTreeMap::new(),
+        }
+    }
+
+    /// Queue `writes` on the device; an insert of a visible row is an update.
+    fn queue(&mut self, writes: Vec<Planned>) -> TestCaseResult {
+        for (index, mut write) in writes.into_iter().enumerate() {
+            let pk = KEYS[write.key];
+            if write.op == Op::Insert && self.engine.read_row("todos", pk).unwrap().is_some() {
+                write.op = Op::Update;
+            }
+            let columns = if write.op == Op::Delete {
+                ColumnValues::new()
+            } else {
+                cols_of(&write.cols)
+            };
+            let mutation_id = format!("m{index}");
+            self.engine
+                .apply(LocalMutation {
+                    table: "todos".into(),
+                    pk: pk.into(),
+                    op: write.op,
+                    columns,
+                    transforms: None,
+                    precondition: None,
+                    batch_id: write.batch.map(|id| format!("b{id}")),
+                    hlc: None,
+                    mutation_id: Some(mutation_id.clone()),
+                })
+                .unwrap();
+            self.planned.insert(mutation_id, write);
+        }
+        let every_key = KEYS.iter().map(|pk| (*pk).to_string()).collect();
+        self.restamp(&every_key, "after the writes")
+    }
+
+    /// Recompute the rows of `reset`, then compare every row with the device.
+    fn restamp(&mut self, reset: &BTreeSet<String>, stage: &str) -> TestCaseResult {
+        let queue: Vec<_> = self
+            .queued()
+            .into_iter()
+            .map(|entry| (entry.pk, entry.op, entry.columns))
+            .collect();
+        for pk in reset {
+            let row = overlay_visible(&self.server, &queue, pk);
+            self.local.insert(pk.clone(), row);
+        }
+        self.assert_local(stage)
+    }
+
+    fn assert_local(&self, stage: &str) -> TestCaseResult {
+        for pk in KEYS {
+            let shown = self.engine.read_row("todos", pk).unwrap();
+            prop_assert_eq!(
+                shown.map(|row| row.columns),
+                self.local.get(pk).cloned().flatten(),
+                "{} {}",
+                pk,
+                stage
+            );
+        }
+        Ok(())
+    }
+
+    fn queued(&self) -> Vec<OutboxEntry> {
+        self.engine.list_outbox(20).unwrap()
+    }
+
+    /// The queued writes the next push sends.
+    fn head_run(&self) -> Vec<OutboxEntry> {
+        let mut queued = self.queued();
+        let head = queued.first().and_then(|entry| entry.batch_id.clone());
+        let run = queued.iter().take_while(|e| e.batch_id == head).count();
+        queued.truncate(run);
+        queued
+    }
+
+    async fn drain(&mut self, mut drop_round: Option<usize>) -> TestCaseResult {
+        let mut round = 0;
+        while self.engine.get_outbox_depth().unwrap() > 0 {
+            if drop_round == Some(round) {
+                drop_round = None;
+                self.dead_letter_head().await?;
+                continue;
+            }
+            self.push_round().await?;
+            round += 1;
+        }
+        Ok(())
+    }
+
+    async fn push_round(&mut self) -> TestCaseResult {
+        let sent = self.head_run();
+        let answers = self.decide(&sent);
+        let offender = sent
+            .iter()
+            .zip(&answers)
+            .find(|(_, answer)| **answer == Answer::Rejected)
+            .map(|(entry, _)| entry);
+        let reset = match offender {
+            Some(offender) if offender.batch_id.is_some() => self.abort(&sent, offender),
+            _ => self.answer_each(&sent, &answers),
+        };
+        self.engine.push_once().await.unwrap();
+        self.restamp(&reset, "after a push")
+    }
+
+    /// The answer to each write of one push, in order. A write to a key with no
+    /// row is refused, and an accepted delete leaves its key with none.
+    fn decide(&self, sent: &[OutboxEntry]) -> Vec<Answer> {
+        let mut absent: BTreeSet<&str> = self
+            .server
+            .iter()
+            .filter(|(_, row)| row.is_none())
+            .map(|(pk, _)| pk.as_str())
+            .collect();
+        sent.iter()
+            .map(|entry| {
+                let write = &self.planned[&entry.mutation_id];
+                if absent.contains(entry.pk.as_str()) {
+                    Answer::Rejected
+                } else if write.op == Op::Delete && write.answer != Answer::Rejected {
+                    absent.insert(&entry.pk);
+                    Answer::Applied
+                } else {
+                    write.answer
+                }
+            })
+            .collect()
+    }
+
+    /// Script the abort of the batch `sent`, and answer the keys it resets.
+    fn abort(&self, sent: &[OutboxEntry], offender: &OutboxEntry) -> BTreeSet<String> {
+        let deleted_by_the_batch = sent
+            .iter()
+            .take_while(|entry| entry.mutation_id != offender.mutation_id)
+            .any(|entry| entry.pk == offender.pk && entry.op == Op::Delete);
+        let held = self.server.get(&offender.pk).cloned().flatten();
+        let row = held.filter(|_| !deleted_by_the_batch);
+        self.remote.push(Ok(abort(&offender.mutation_id, row)));
+        sent.iter().map(|entry| entry.pk.clone()).collect()
+    }
+
+    /// Script one verdict per write of `sent`, and answer the keys they reset.
+    fn answer_each(&mut self, sent: &[OutboxEntry], answers: &[Answer]) -> BTreeSet<String> {
+        let mut reset = BTreeSet::new();
+        let verdicts_sent = sent
+            .iter()
+            .zip(answers)
+            .map(|(entry, answer)| self.answer_one(entry, *answer, &mut reset))
+            .collect();
+        self.remote.push(Ok(verdicts(verdicts_sent)));
+        reset
+    }
+
+    fn answer_one(
+        &mut self,
+        entry: &OutboxEntry,
+        answer: Answer,
+        reset: &mut BTreeSet<String>,
+    ) -> Verdict {
+        match answer {
+            Answer::Applied => {
+                apply_accepted(&mut self.server, &self.planned[&entry.mutation_id]);
+                applied(&entry.mutation_id, None)
+            }
+            Answer::AppliedWithRow => {
+                let row = server_row(json!({ "title": "from-server" }));
+                self.server.insert(entry.pk.clone(), Some(row.clone()));
+                reset.insert(entry.pk.clone());
+                applied(&entry.mutation_id, Some(row))
+            }
+            Answer::Rejected => {
+                let row = self.server.get(&entry.pk).cloned().flatten();
+                reset.insert(entry.pk.clone());
+                rejected(&entry.mutation_id, "CONSTRAINT", row)
+            }
+        }
+    }
+
+    /// Fail the head for good until the budget drops it: one write, or the
+    /// whole batch at the head.
+    async fn dead_letter_head(&mut self) -> TestCaseResult {
+        let mut doomed = self.head_run();
+        if doomed[0].batch_id.is_none() {
+            doomed.truncate(1);
+        }
+        let depth = self.engine.get_outbox_depth().unwrap();
+        self.remote.refuse_for_good(Some(&doomed[0].mutation_id));
+        for _ in 0..BUDGET {
+            let _ = self.engine.sync().await;
+        }
+        self.remote.refuse_for_good(None);
+
+        let dropped: BTreeSet<String> = self
+            .engine
+            .list_dead_letters()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mutation_id)
+            .collect();
+        let expected: BTreeSet<String> = doomed.iter().map(|e| e.mutation_id.clone()).collect();
+        prop_assert_eq!(dropped, expected);
+        let left = self.engine.get_outbox_depth().unwrap();
+        prop_assert_eq!(left, depth - doomed.len());
+        prop_assert!(left > 0);
+        let reset = doomed.into_iter().map(|entry| entry.pk).collect();
+        self.restamp(&reset, "after the dead letter")
+    }
+
+    async fn settle(&mut self) -> TestCaseResult {
+        self.remote.pull(page("9", vec![]));
+        self.engine.pull_once().await.unwrap();
+        self.assert_local("after the settling pull")
+    }
+}
+
+async fn run_case(writes: Vec<Planned>, drop_pick: Option<usize>) -> TestCaseResult {
+    let rounds = drop_rounds(&writes);
+    let drop_round = drop_pick
+        .and_then(|pick| pick.checked_rem(rounds.len()))
+        .map(|index| rounds[index]);
+    let mut replica = Replica::seeded().await;
+    replica.queue(writes)?;
+    replica.drain(drop_round).await?;
+    replica.settle().await
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn a_refused_write_leaves_no_trace_on_the_device((writes, drop_pick) in case_strategy()) {
+        drive(run_case(writes, drop_pick))?;
+    }
 }

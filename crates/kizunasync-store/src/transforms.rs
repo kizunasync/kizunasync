@@ -1,16 +1,16 @@
 //! D-field-transforms field transforms: increment, arrayUnion, arrayRemove.
 
-use kizunasync_protocol::ColumnValues;
+use kizunasync_protocol::{ColumnValues, Op};
 use serde_json::{Map, Value};
 use thiserror::Error;
-
-const I32_ABS: i128 = 2_147_483_648;
 
 /// Why a field transform could not apply.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum TransformError {
-    /// The transform's operand does not fit the column's value shape.
+    /// The transform itself is malformed (not an object, a missing or unknown
+    /// `op`, a `by` that is not a signed integer, no `values` array), or is one
+    /// the server would refuse.
     #[error("{0}")]
     Constraint(String),
 }
@@ -42,9 +42,80 @@ fn looks_like_int(text: &str) -> bool {
 
 fn encode_int(n: i128) -> Value {
     match i64::try_from(n) {
-        Ok(n) if i128::from(n.unsigned_abs()) < I32_ABS => Value::Number(n.into()),
-        _ => Value::String(n.to_string()),
+        Ok(n) => Value::Number(n.into()),
+        Err(_) => Value::String(n.to_string()),
     }
+}
+
+/// [`encode_int`] for a canonical decimal text of any length.
+fn encode_int_text(text: String) -> Value {
+    match text.parse::<i64>() {
+        Ok(n) => Value::Number(n.into()),
+        Err(_) => Value::String(text),
+    }
+}
+
+/// Refuse a transform the server would refuse, before the write is queued.
+///
+/// No transforms, or an empty map, is fine for every op. Any transform on an
+/// insert or a delete is refused. An increment whose `by` is null is refused.
+/// A union or a removal whose `values` is missing, empty, or holds anything
+/// but strings, integers and booleans is refused.
+///
+/// # Errors
+///
+/// [`TransformError::Constraint`] naming the first refusal in that order.
+pub(crate) fn refuse_unsendable(
+    op: Op,
+    transforms: Option<&Map<String, Value>>,
+) -> Result<(), TransformError> {
+    let Some(transforms) = transforms else {
+        return Ok(());
+    };
+    if transforms.is_empty() {
+        return Ok(());
+    }
+    if op != Op::Update {
+        return Err(TransformError::Constraint(
+            "transforms ride only an update".into(),
+        ));
+    }
+    for (column, spec) in transforms {
+        let Some(obj) = spec.as_object() else {
+            continue;
+        };
+        match obj.get("op").and_then(Value::as_str) {
+            Some("increment") if obj.get("by") == Some(&Value::Null) => {
+                return Err(TransformError::Constraint(format!(
+                    "increment() on \"{column}\" requires a signed integer"
+                )));
+            }
+            Some("arrayUnion") if !sendable_array_values(obj.get("values")) => {
+                return Err(TransformError::Constraint(format!(
+                    "arrayUnion() on \"{column}\" requires a non-empty array of strings, integers or booleans"
+                )));
+            }
+            Some("arrayRemove") if !sendable_array_values(obj.get("values")) => {
+                return Err(TransformError::Constraint(format!(
+                    "arrayRemove() on \"{column}\" requires a non-empty array of strings, integers or booleans"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn sendable_array_values(values: Option<&Value>) -> bool {
+    let Some(Value::Array(items)) = values else {
+        return false;
+    };
+    !items.is_empty()
+        && items.iter().all(|item| {
+            matches!(item, Value::String(_) | Value::Bool(_))
+                || item.as_i64().is_some()
+                || item.as_u64().is_some()
+        })
 }
 
 fn split_sign(text: &str) -> (bool, &str) {
@@ -167,9 +238,9 @@ fn cell_key(value: &Value) -> String {
 ///
 /// # Errors
 ///
-/// [`TransformError::Constraint`] when a transform's operand does not fit the
-/// column's current value, except increment-on-non-integer which skips the
-/// cell.
+/// [`TransformError::Constraint`] when a transform itself is malformed: not an
+/// object, a missing or unknown `op`, a `by` that is not a signed integer, no
+/// `values` array.
 pub fn apply_transforms(
     row: &ColumnValues,
     transforms: &Option<Map<String, Value>>,
@@ -228,9 +299,9 @@ fn apply_increment(
     let sum = match (base_text.parse::<i128>(), delta_text.parse::<i128>()) {
         (Ok(base), Ok(delta)) => match base.checked_add(delta) {
             Some(n) => encode_int(n),
-            None => Value::String(add_int_texts(&base_text, &delta_text)),
+            None => encode_int_text(add_int_texts(&base_text, &delta_text)),
         },
-        _ => Value::String(add_int_texts(&base_text, &delta_text)),
+        _ => encode_int_text(add_int_texts(&base_text, &delta_text)),
     };
     next.insert(column.to_string(), sum);
     Ok(())
@@ -248,12 +319,7 @@ fn apply_array_union(
     })?;
     let mut current = match next.get(column) {
         Some(Value::Array(items)) => items.clone(),
-        None | Some(Value::Null) => Vec::new(),
-        Some(_) => {
-            return Err(TransformError::Constraint(format!(
-                "arrayUnion() on \"{column}\" requires an array column"
-            )));
-        }
+        _ => Vec::new(),
     };
     let mut seen: std::collections::BTreeSet<String> = current.iter().map(cell_key).collect();
     for member in values {
@@ -279,12 +345,7 @@ fn apply_array_remove(
     let remove: std::collections::BTreeSet<String> = values.iter().map(cell_key).collect();
     let current = match next.get(column) {
         Some(Value::Array(items)) => items.clone(),
-        None | Some(Value::Null) => Vec::new(),
-        Some(_) => {
-            return Err(TransformError::Constraint(format!(
-                "arrayRemove() on \"{column}\" requires an array column"
-            )));
-        }
+        _ => Vec::new(),
     };
     let kept: Vec<Value> = current
         .into_iter()
@@ -299,7 +360,7 @@ fn apply_array_remove(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{TransformError, apply_transforms};
+    use super::apply_transforms;
     use serde_json::{Map, Value, json};
 
     #[test]
@@ -460,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn array_union_on_a_non_array_cell_is_constraint() {
+    fn array_union_on_a_non_array_cell_starts_from_an_empty_array() {
         let mut row = Map::new();
         row.insert("labels".to_string(), json!("urgent"));
         let mut transforms = Map::new();
@@ -468,7 +529,67 @@ mod tests {
             "labels".to_string(),
             json!({ "op": "arrayUnion", "values": ["home"] }),
         );
-        let error = apply_transforms(&row, &Some(transforms)).unwrap_err();
-        assert!(matches!(error, TransformError::Constraint(_)), "{error}");
+        let next = apply_transforms(&row, &Some(transforms)).unwrap();
+        assert_eq!(next.get("labels"), Some(&json!(["home"])));
+    }
+
+    #[test]
+    fn the_text_adder_is_exact_for_every_small_pair_and_at_any_length() {
+        for a in -120_i128..=120 {
+            for b in -120_i128..=120 {
+                let left = a.to_string();
+                let right = b.to_string();
+                let sum = super::add_int_texts(&left, &right);
+                assert_eq!(sum, (a + b).to_string(), "{a} + {b}");
+                assert_canonical(&sum);
+            }
+        }
+
+        let mut index = 0_usize;
+        for a in -120_i128..=120 {
+            for b in -120_i128..=120 {
+                if index.is_multiple_of(7) {
+                    for k in [36_usize, 38, 60] {
+                        let left = pad_zeros(&a.to_string(), k);
+                        let right = pad_zeros(&b.to_string(), k);
+                        let sum = super::add_int_texts(&left, &right);
+                        let expected = if a + b == 0 {
+                            "0".to_owned()
+                        } else {
+                            format!("{}{}", a + b, "0".repeat(k))
+                        };
+                        assert_eq!(sum, expected, "{left} + {right}");
+                        assert_canonical(&sum);
+                    }
+                }
+                index += 1;
+            }
+        }
+
+        for k in [36_usize, 38, 60] {
+            let nines = "9".repeat(k);
+            let one = "1";
+            let power = format!("1{}", "0".repeat(k));
+            assert_eq!(super::add_int_texts(&nines, one), power);
+            assert_eq!(super::add_int_texts(&power, "-1"), nines, "10^{k} minus 1");
+            assert_canonical(&power);
+            assert_canonical(&nines);
+        }
+    }
+
+    fn pad_zeros(text: &str, k: usize) -> String {
+        if text == "0" {
+            return "0".to_owned();
+        }
+        format!("{text}{}", "0".repeat(k))
+    }
+
+    fn assert_canonical(text: &str) {
+        assert_ne!(text, "-0");
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        assert!(
+            digits == "0" || !digits.starts_with('0'),
+            "leading zero in {text}"
+        );
     }
 }

@@ -26,7 +26,11 @@ impl LocalStore {
         self.transaction(|| self.dead_letter_inner(records, now))
     }
 
-    fn dead_letter_inner(&self, records: &[DeadLetterRecord], now: &str) -> Result<(), StoreError> {
+    pub(super) fn dead_letter_inner(
+        &self,
+        records: &[DeadLetterRecord],
+        now: &str,
+    ) -> Result<(), StoreError> {
         let mut reset = BTreeSet::new();
         for record in records.iter().rev() {
             let entry = &record.entry;
@@ -60,10 +64,11 @@ impl LocalStore {
             })?;
 
             self.revert_row(&entry.table, &entry.pk, entry.pre_image.as_ref())?;
-            self.conn.execute(
+            let removed = self.conn.execute(
                 "DELETE FROM _kizunasync_outbox WHERE seq = ?1",
                 params![entry.seq],
             )?;
+            self.memory.dequeued(removed);
             reset.insert((entry.table.clone(), entry.pk.clone()));
         }
         self.overlay_pending(&reset, now)
