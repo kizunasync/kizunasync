@@ -371,6 +371,7 @@ impl SyncEngine {
             kind,
             reason: reason.to_string(),
             changed_columns: entry.columns.keys().cloned().collect(),
+            columns: Some(entry.columns.clone()),
             server_row: server_row.cloned(),
             at: (self.deps.now_millis)(),
             dismissed: false,

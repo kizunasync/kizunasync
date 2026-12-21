@@ -267,8 +267,12 @@ pub struct RejectionRecord {
     pub kind: RejectionKind,
     /// A human-readable explanation of the rejection.
     pub reason: String,
-    /// The columns the rejected mutation carried.
+    /// The column names remain available after dismissal.
     pub changed_columns: Vec<String>,
+    /// The submitted values, limited to the patch for an update. A delete carries
+    /// an empty map. Dismissed entries and older records without a copy return `None`.
+    #[serde(default)]
+    pub columns: Option<ColumnValues>,
     /// The authoritative row the verdict carried, if any.
     pub server_row: Option<ColumnValues>,
     /// Epoch milliseconds when the rejection was journalled.

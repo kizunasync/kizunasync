@@ -2322,6 +2322,11 @@ public struct FfiRejection: Equatable, Hashable {
      * `true` once the host dismissed it.
      */
     public var dismissed: Bool
+    /**
+     * The submitted values as a JSON object, or an empty string after
+     * dismissal or when the journal has no saved copy.
+     */
+    public var columnsJson: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -2353,7 +2358,11 @@ public struct FfiRejection: Equatable, Hashable {
          */at: Int64, 
         /**
          * `true` once the host dismissed it.
-         */dismissed: Bool) {
+         */dismissed: Bool, 
+        /**
+         * The submitted values as a JSON object, or an empty string after
+         * dismissal or when the journal has no saved copy.
+         */columnsJson: String = "") {
         self.mutationId = mutationId
         self.table = table
         self.pk = pk
@@ -2363,6 +2372,7 @@ public struct FfiRejection: Equatable, Hashable {
         self.serverRowJson = serverRowJson
         self.at = at
         self.dismissed = dismissed
+        self.columnsJson = columnsJson
     }
 
     
@@ -2389,7 +2399,8 @@ public struct FfiConverterTypeFfiRejection: FfiConverterRustBuffer {
                 changedColumns: FfiConverterSequenceString.read(from: &buf), 
                 serverRowJson: FfiConverterString.read(from: &buf), 
                 at: FfiConverterInt64.read(from: &buf), 
-                dismissed: FfiConverterBool.read(from: &buf)
+                dismissed: FfiConverterBool.read(from: &buf), 
+                columnsJson: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -2403,6 +2414,7 @@ public struct FfiConverterTypeFfiRejection: FfiConverterRustBuffer {
         FfiConverterString.write(value.serverRowJson, into: &buf)
         FfiConverterInt64.write(value.at, into: &buf)
         FfiConverterBool.write(value.dismissed, into: &buf)
+        FfiConverterString.write(value.columnsJson, into: &buf)
     }
 }
 

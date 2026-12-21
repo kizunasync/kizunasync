@@ -10,7 +10,7 @@ audience: app-developer
 
 # Swift: Dismiss a rejection
 
-`dismissRejection(_:)` marks one journal entry acknowledged. The entry stays in the local database and can be read back, but does not appear in the default list a screen shows.
+`dismissRejection(_:)` acknowledges one rejection and clears its submitted values from the journal. Save any draft you need from `columnsJson` first.
 
 ## Examples
 
@@ -53,7 +53,7 @@ for entry in try await kizunasync.rejections() {
 
 ## Notes
 
-Dismissing changes nothing about the write itself. The local row was already reverted when the rejection was journalled, so this is a read-state flag for the interface, not a retry: to try the change again, apply it again with [Update data](./update-data.md) after fixing what the server objected to.
+Dismissal leaves the local row, the outbox and the separate dead-letter history intact. The dismissed entry still carries the reason, column names and server response, with `columnsJson` set to an empty string.
 
 A later run that journals the same mutation id replaces the entry and clears the flag, so a repeated failure comes back into view rather than staying hidden. Read the dismissed entries with `rejections(includeDismissed: true)`.
 

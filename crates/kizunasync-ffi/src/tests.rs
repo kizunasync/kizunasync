@@ -115,6 +115,53 @@ fn file_backed_store_survives_reopen() {
     assert_eq!(second.outbox_depth().expect("depth"), 1);
 }
 
+#[test]
+fn a_reopened_journal_keeps_the_draft_separate_from_the_server_row_until_dismissal() {
+    use kizunasync_engine::ScriptedRemote;
+    use kizunasync_protocol::{PushResponse, Verdict};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = with_path(dir.path().join("draft.sqlite").to_str().unwrap());
+    let remote = Arc::new(ScriptedRemote::new());
+    remote.enqueue_push(PushResponse {
+        verdicts: Some(vec![Verdict {
+            mutation_id: "m-file".into(),
+            verdict: "rejected".into(),
+            reason: Some("CONSTRAINT".into()),
+            server_row: Some(serde_json::Map::from_iter([(
+                "title".into(),
+                json!("server"),
+            )])),
+        }]),
+        signal: None,
+        batch: None,
+    });
+    let first = KizunaSyncEngine::new();
+    first.create_over(&config, remote).unwrap();
+    first.apply(INSERT.into()).unwrap();
+    first.push_once().unwrap();
+    first.shutdown().unwrap();
+
+    let second = KizunaSyncEngine::new();
+    second.create(config).unwrap();
+    let records = second.rejections(false).unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(
+        serde_json::from_str::<Value>(&record.columns_json).unwrap(),
+        serde_json::from_str::<Value>(INSERT).unwrap()["columns"]
+    );
+    assert_eq!(record.server_row_json, r#"{"title":"server"}"#);
+    assert!(
+        second
+            .dismiss_rejection(record.mutation_id.clone())
+            .unwrap()
+    );
+    let history = second.rejections(true).unwrap();
+    assert!(history[0].columns_json.is_empty());
+    assert_eq!(history[0].server_row_json, record.server_row_json);
+}
+
 fn code_of(error: KizunaSyncFfiError) -> String {
     let KizunaSyncFfiError::Engine { code, .. } = error;
     code

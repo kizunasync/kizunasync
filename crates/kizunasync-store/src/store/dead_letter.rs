@@ -52,6 +52,8 @@ impl LocalStore {
                 kind: RejectionKind::DeadLetter,
                 reason: record.reason.clone(),
                 changed_columns: entry.columns.keys().cloned().collect(),
+                // The journal reads the forensic copy, including on stores created before recovery.
+                columns: None,
                 server_row: None,
                 at: record.at,
                 dismissed: false,

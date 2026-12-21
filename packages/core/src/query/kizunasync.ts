@@ -64,15 +64,15 @@ export interface IKizunaSync {
   onSyncHealth(listener: (health: ISyncHealth) => void): () => void
 
   /**
-   * Durable journal of every write the server refused (rejected, superseded,
-   * batch-aborted, dead-lettered), newest first. The `on` events are
-   * fire-and-forget; this survives reloads until dismissed.
+   * Read rejected, superseded, batch-aborted and dead-lettered writes, newest
+   * first. The journal keeps submitted values in `columns` across restarts
+   * until the entry is dismissed or the store is reset.
    */
   rejections(options?: { includeDismissed?: boolean }): Promise<TRejectionRecord[]>
 
   /**
-   * Acknowledge one journalled rejection: it stops appearing in rejections()
-   * unless includeDismissed is set.
+   * Acknowledge one rejection after saving any draft you need. Later reads
+   * with `includeDismissed` return the entry with `columns` set to null.
    */
   dismissRejection(mutationId: TUuid): Promise<void>
 

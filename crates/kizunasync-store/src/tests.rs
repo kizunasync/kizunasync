@@ -1019,6 +1019,10 @@ fn the_rejection_journal_lists_newest_first_and_hides_dismissed_entries_unless_a
         kind: RejectionKind::Rejected,
         reason: "PRECONDITION".into(),
         changed_columns: vec!["title".into(), "done".into()],
+        columns: Some(Map::from_iter([
+            ("title".into(), json!("draft")),
+            ("done".into(), json!(false)),
+        ])),
         server_row: Some(server_row),
         at: 1_700_000_000_000,
         dismissed: false,
@@ -1033,6 +1037,7 @@ fn the_rejection_journal_lists_newest_first_and_hides_dismissed_entries_unless_a
         mutation_id: "m0".into(),
         reason: "RLS_DENIED".into(),
         changed_columns: vec![],
+        columns: Some(Map::new()),
         server_row: None,
         at: 1_600_000_000_000,
         ..record
@@ -1055,7 +1060,53 @@ fn the_rejection_journal_lists_newest_first_and_hides_dismissed_entries_unless_a
     assert_eq!(visible[0].mutation_id, "m0");
     let all = store.list_rejections(true).expect("list4");
     assert_eq!(all.len(), 2);
-    assert!(all.iter().any(|r| r.mutation_id == "m1" && r.dismissed));
+    assert!(all[0].dismissed);
+    assert_eq!(all[0].columns, None);
+    assert_eq!(all[0].changed_columns, ["title", "done"]);
+    assert_eq!(all[0].server_row, listed[0].server_row);
+    let saved: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT columns_json FROM _kizunasync_rejections WHERE mutation_id = 'm1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read dismissed payload");
+    assert_eq!(saved, None);
+
+    store.insert_rejection(&listed[0]).expect("journal again");
+    assert_eq!(store.list_rejections(false).unwrap(), listed);
+}
+
+#[test]
+fn only_an_open_dead_letter_recovers_the_latest_matching_forensic_copy() {
+    let store = LocalStore::open_in_memory().expect("open");
+    store
+        .connection()
+        .execute_batch(
+            r#"INSERT INTO _kizunasync_dead_letter(
+                mutation_id, table_name, pk, op, columns_json, reason, created_at
+            ) VALUES
+                ('m1', 'todos', 'p1', 'update', '{"title":"first"}', 'PERMANENT_TRANSPORT', '1'),
+                ('m1', 'todos', 'p1', 'update', '{"title":"latest"}', 'PERMANENT_TRANSPORT', '2'),
+                ('m1', 'todos', 'p2', 'update', '{"title":"other row"}', 'PERMANENT_TRANSPORT', '3'),
+                ('m1', 'notes', 'p1', 'update', '{"title":"other table"}', 'PERMANENT_TRANSPORT', '4'),
+                ('m2', 'todos', 'p1', 'update', '{"title":"unrelated"}', 'PERMANENT_TRANSPORT', '5');
+            INSERT INTO _kizunasync_rejections(
+                mutation_id, table_name, pk, kind, reason, changed_columns, at
+            ) VALUES
+                ('m1', 'todos', 'p1', 'DEAD_LETTER', 'PERMANENT_TRANSPORT', '["title"]', 2),
+                ('m2', 'todos', 'p1', 'REJECTED', 'CONSTRAINT', '["title"]', 1);"#,
+        )
+        .expect("seed journal without saved values");
+
+    let listed = store.list_rejections(false).expect("list");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].columns.as_ref().unwrap()["title"], "latest");
+    assert_eq!(listed[1].columns, None);
+    store.dismiss_rejection("m1").expect("dismiss");
+    assert_eq!(store.list_rejections(true).unwrap()[0].columns, None);
+    assert_eq!(store.list_dead_letters().unwrap().len(), 5);
 }
 
 #[test]
@@ -1164,6 +1215,7 @@ fn reset_rolls_back_and_leaves_no_open_transaction_when_a_delete_fails() {
             kind: RejectionKind::Rejected,
             reason: "stale".into(),
             changed_columns: vec!["title".into()],
+            columns: Some(Map::from_iter([("title".into(), json!("keep"))])),
             server_row: None,
             at: 1_700_000_000_000,
             dismissed: false,

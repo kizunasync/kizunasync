@@ -72,6 +72,10 @@ pub struct FfiRejection {
     pub at: i64,
     /// `true` once the host dismissed it.
     pub dismissed: bool,
+    /// The submitted values as a JSON object, or an empty string after
+    /// dismissal or when the journal has no saved copy.
+    #[uniffi(default = "")]
+    pub columns_json: String,
 }
 
 impl From<RejectionRecord> for FfiRejection {
@@ -89,6 +93,10 @@ impl From<RejectionRecord> for FfiRejection {
                 .unwrap_or_default(),
             at: record.at,
             dismissed: record.dismissed,
+            columns_json: record
+                .columns
+                .map(|columns| serde_json::Value::Object(columns).to_string())
+                .unwrap_or_default(),
         }
     }
 }

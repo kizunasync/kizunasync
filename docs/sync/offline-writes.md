@@ -264,6 +264,8 @@ The device accepts a queued write locally, and the server judges it later. Row L
 
 For a recognized [verdict](../resources/glossary.md#verdict), the engine reconciles the local row, records the outcome in the rejection journal, and emits a typed event. The original write promise settled long ago, so nothing throws at the call site. If the UI reads neither the event nor the journal, the row reverts under the user with no explanation.
 
+To let someone recover a draft, find the write by `mutationId` in [`rejections()`](../reference/javascript/rejections.md#examples). Read the submitted values from `columns` before dismissing the entry. For an update, use only the fields in that patch so the editor can keep newer changes to other fields.
+
 Malformed envelopes and unknown protocol values throw typed errors. Those reject the `sync()` promise, so `syncNow()` reports one through `lastError`, and one thrown on an automatic attempt lands in `health.lastError`.
 
 `subscribeVerdictToasts` from `kizunasync` maps every rejection to a message and hands it to your toast presenter in one call. Pass your presenter as `notify` and call `showVerdictToasts` once when your app starts:
