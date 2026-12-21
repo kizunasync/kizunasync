@@ -272,7 +272,10 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     const journal = await kizunasync.rejections()
 
     expect(journal).toHaveLength(1)
-    expect(journal[0]).toMatchObject({
+
+    const record = journal[0]!
+
+    expect(record).toMatchObject({
       kind: ERejectionKind.REJECTED,
       reason: ERejectReason.RLS_DENIED,
       table: 'items',
@@ -281,10 +284,10 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
       dismissed: false,
     })
 
-    await kizunasync.dismissRejection(journal[0]!.mutationId)
+    await kizunasync.dismissRejection(record.mutationId)
     expect(await kizunasync.rejections()).toHaveLength(0)
     expect(await kizunasync.rejections({ includeDismissed: true })).toEqual([
-      { ...journal[0], columns: null, dismissed: true },
+      { ...record, columns: null, dismissed: true },
     ])
   })
 
