@@ -93,7 +93,7 @@ Frozen brand exceptions are the lowercase wordmark, protocol annotations `kizuna
 | `protocol`  | `packages/protocol` | Machine-readable wire spec + golden conformance corpus (the test oracle) | nothing at runtime; dev/build tooling (validator, codegen, model-checker) permitted as devDependencies |
 | `kizunasync` | `packages/kizunasync` | The published npm package: the `kizunasync` CLI shim, the SQL pack copy, and one entry point per public subpath re-exporting a private workspace; `scripts/prepare-npm-release.ts` assembles the private workspaces into it | the private package workspaces |
 | `supabase`  | `packages/supabase` | Supabase client integration (`createRpcRemote`, `createSupabaseTransfer`, `createRealtimeWakeup`) | core |
-| `supabase-pack` | `packages/supabase-pack` | The SQL pack (`0001_kizuna_init.sql`) + local dev stack; `init` provisions it | nothing |
+| `supabase-pack` | `packages/supabase-pack` | The SQL pack (`0001_kizuna_init.sql`) + local dev stack; `init` provisions it | nothing at runtime; core permitted as a devDependency for its tests |
 | `web`       | `packages/web`   | Browser driver: the Rust engine (`kizunasync-wasm`) in a dedicated worker over OPFS sahpool, IndexedDB fallback, one leader tab per database + OPFS file store + connectivity | core (peer)   |
 | `expo`      | `packages/expo`  | React Native path locator (expo-sqlite / op-sqlite file name) + file store + connectivity | core (peer) |
 | `rn-uniffi` | `packages/rn-uniffi` | ubrn Turbo Module over `kizunasync-ffi`. Separate from `@kizunasync/expo` so ubrn does not emit `Expo.mm`. | nothing (native glue) |
