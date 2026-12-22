@@ -1,4 +1,6 @@
+import { CookieSettingsLink, DoNotSellLink, OptOutSignalNotice } from '@kizunasync/ui'
 import { CONFLICT_WINNER } from '@/lib/conflict'
+import { GTM_ID } from '@/runtime/demo-config'
 
 /** Static explainer: how column-LWW resolves the demo's conflict scenario, plus the docs link. */
 export function DemoFooter() {
@@ -18,6 +20,9 @@ export function DemoFooter() {
         >
           kizunasync.com/docs
         </a>
+        <CookieSettingsLink gtmId={GTM_ID} className="ml-3 text-site-accent underline underline-offset-2" />
+        <DoNotSellLink gtmId={GTM_ID} className="ml-3 text-site-accent underline underline-offset-2" />
+        <OptOutSignalNotice gtmId={GTM_ID} className="ml-3" />
       </p>
     </footer>
   )
