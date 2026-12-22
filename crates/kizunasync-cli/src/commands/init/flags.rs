@@ -4,8 +4,7 @@ use crate::catalog::SchemaSource;
 use crate::commands::history_gate::gate_migration_history;
 use crate::commands::sync::{SettingsOptions, TableOptions};
 use crate::commands::table_checks::{
-    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys,
-    warn_unscoped_proposals,
+    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys, warn_proposals,
 };
 use crate::commands::{OK, UNUSABLE};
 use crate::config::KizunaSyncConfig;
@@ -292,7 +291,8 @@ struct PolicyRead {
 /// one whose row level security is disabled, and a read-write one keyed by a
 /// generated always identity or a deferrable key, then note the offline inserts
 /// of a read-write one whose key has a database default and warn about the
-/// deletes of an unscoped read-write one. `Some(2)` is the refusal.
+/// guards a pushed write gets past and the deletes of an unscoped table.
+/// `Some(2)` is the refusal.
 fn check_proposed_tables(
     flags: &InitFlags,
     decided: &Decided,
@@ -317,7 +317,8 @@ fn check_proposed_tables(
         return Some(code);
     }
 
-    warn_unscoped_proposals(&decided.proposals, ui);
+    let guards = connection.map_or(&[][..], |read| &read.catalog.guards);
+    warn_proposals(&decided.proposals, guards, ui);
 
     None
 }

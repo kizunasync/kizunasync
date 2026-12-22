@@ -1606,7 +1606,7 @@ mod tests {
             .partition(|line| line.contains("\"check\":\"engine-artifact\""));
 
         assert_eq!(code, crate::commands::FAILURE);
-        assert_eq!(engine.len() + others.len(), 21);
+        assert_eq!(engine.len() + others.len(), 22);
         assert!(engine[0].contains("\"level\":\"ok\""), "{}", engine[0]);
         assert!(
             others

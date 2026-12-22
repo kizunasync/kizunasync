@@ -1703,7 +1703,7 @@ fn ctrl_c_during_a_push_removes_the_migration_it_never_applied() {
 /// The checks `doctor` runs against the pack, and whether each one needs
 /// `pg_cron` to pass. The scratch database cannot carry the extension, since
 /// `pg_cron` installs only into the database cron runs in.
-const PACK_CHECKS: [(&str, bool); 15] = [
+const PACK_CHECKS: [(&str, bool); 16] = [
     ("pg-cron", true),
     ("jobs", true),
     ("job-runs", true),
@@ -1713,6 +1713,7 @@ const PACK_CHECKS: [(&str, bool); 15] = [
     ("sync-key", false),
     ("rls-enabled", false),
     ("trigger-search-path", false),
+    ("current-user-guards", false),
     ("change-stamp", false),
     ("realtime-policy", false),
     ("role-and-grants", false),
@@ -2735,6 +2736,103 @@ fn doctor_names_a_synced_table_without_row_level_security_and_an_unpinned_trigge
 
         assert_eq!(level, "ok", "{id} once fixed: {message}");
     }
+}
+
+/// The tables of the guard scenario: one guarded by triggers, one by policies,
+/// and one whose rows its only `select` policy makes public.
+const GUARDED_TABLES: [&str; 3] = [
+    "kizunasync_scratch_triggered",
+    "kizunasync_scratch_policed",
+    "kizunasync_scratch_public",
+];
+
+/// Two triggers and two policies that test the caller's role as
+/// `authenticated` alone: in a function's source, in a `WHEN` clause, in a
+/// `using` and in a `with check` expression.
+const OPEN_GUARDS: &str = "
+drop table if exists public.kizunasync_scratch_triggered, public.kizunasync_scratch_policed, public.kizunasync_scratch_public;
+create table public.kizunasync_scratch_triggered (id uuid primary key default gen_random_uuid(), title text);
+create table public.kizunasync_scratch_policed (id uuid primary key default gen_random_uuid(), title text);
+create table public.kizunasync_scratch_public (id uuid primary key default gen_random_uuid(), title text);
+alter table public.kizunasync_scratch_triggered enable row level security;
+alter table public.kizunasync_scratch_policed enable row level security;
+alter table public.kizunasync_scratch_public enable row level security;
+create or replace function public.kizunasync_scratch_in_source() returns trigger language plpgsql set search_path = '' as $$ begin if current_user in ('authenticated') then raise exception 'no'; end if; return new; end $$;
+create or replace function public.kizunasync_scratch_in_when() returns trigger language plpgsql set search_path = '' as $$ begin return new; end $$;
+create trigger guard_in_source before update on public.kizunasync_scratch_triggered for each row execute function public.kizunasync_scratch_in_source();
+create trigger guard_in_when before update on public.kizunasync_scratch_triggered for each row when (current_user = 'authenticated') execute function public.kizunasync_scratch_in_when();
+create policy guard_in_using on public.kizunasync_scratch_policed for select using (current_user = 'authenticated');
+create policy guard_in_check on public.kizunasync_scratch_policed for insert with check (user = 'authenticated');
+create policy everyone_reads on public.kizunasync_scratch_public for select using (true);
+";
+
+/// [`OPEN_GUARDS`], each guard naming the role a pushed write runs as.
+const SETTLED_GUARDS: &str = "
+create or replace function public.kizunasync_scratch_in_source() returns trigger language plpgsql set search_path = '' as $$ begin if current_user in ('authenticated', 'kizunasync_rls') then raise exception 'no'; end if; return new; end $$;
+drop trigger guard_in_when on public.kizunasync_scratch_triggered;
+create trigger guard_in_when before update on public.kizunasync_scratch_triggered for each row when (current_user in ('authenticated', 'kizunasync_rls')) execute function public.kizunasync_scratch_in_when();
+alter policy guard_in_using on public.kizunasync_scratch_policed using (current_user in ('authenticated', 'kizunasync_rls'));
+alter policy guard_in_check on public.kizunasync_scratch_policed with check (user in ('authenticated', 'kizunasync_rls'));
+";
+
+/// The finding each open guard of [`OPEN_GUARDS`] gives.
+const GUARD_FINDINGS: [&str; 4] = [
+    "trigger \"guard_in_source\" on kizunasync_scratch_triggered tests current_user, which is kizunasync_rls for a pushed write",
+    "trigger \"guard_in_when\" on kizunasync_scratch_triggered tests current_user, which is kizunasync_rls for a pushed write",
+    "policy \"guard_in_using\" on kizunasync_scratch_policed tests current_user, which is kizunasync_rls for a pushed write",
+    "policy \"guard_in_check\" on kizunasync_scratch_policed tests current_user, which is kizunasync_rls for a pushed write",
+];
+
+/// `sync` warns about, and `doctor` names, each trigger and policy that tests
+/// `current_user`, until the guard names `kizunasync_rls`. The texts are the
+/// catalog's own, deparsed by the server, as the public table's `true` is.
+#[test]
+fn the_current_user_guards_a_pushed_write_gets_past_are_named_until_they_name_its_role() {
+    let _live = live_stack_guard();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
+    let project = install_scratch(&applier, &url, &env);
+    applier.run_script(OPEN_GUARDS).unwrap();
+    let [triggered, policed, public] = GUARDED_TABLES;
+
+    let (guarded, _) = sync_and_apply(
+        &applier,
+        &url,
+        &env,
+        &["--add", triggered, "--add", policed, "--sync", "read-write"],
+    );
+    let (opened, _) = sync_and_apply(&applier, &url, &env, &["--add", public]);
+    let broken = doctor_report(project.path(), &url);
+    applier.run_script(SETTLED_GUARDS).unwrap();
+    let fixed = doctor_report(project.path(), &url);
+    unsync_and_drop(&applier, &GUARDED_TABLES);
+    applier
+        .run_script(
+            "drop function if exists public.kizunasync_scratch_in_source(), public.kizunasync_scratch_in_when();",
+        )
+        .unwrap();
+
+    assert_eq!(code(&guarded), 0, "the add:\n{}", stderr(&guarded));
+    assert_eq!(code(&opened), 0, "the public add:\n{}", stderr(&opened));
+    assert!(
+        !stderr(&opened).contains("no soft-delete column"),
+        "{}",
+        stderr(&opened)
+    );
+    let Some((level, message)) = broken.get("current-user-guards") else {
+        panic!("no current-user-guards check in {broken:?}");
+    };
+    assert_eq!(level, "error", "{message}");
+    for finding in GUARD_FINDINGS {
+        stderr(&guarded).says(finding);
+        message.says(finding);
+    }
+    let Some((level, message)) = fixed.get("current-user-guards") else {
+        panic!("no current-user-guards check in {fixed:?}");
+    };
+    assert_eq!(level, "ok", "once fixed: {message}");
 }
 
 // MARK: - the control panel, end to end

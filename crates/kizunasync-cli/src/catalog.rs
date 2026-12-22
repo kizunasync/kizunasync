@@ -177,7 +177,7 @@ pub(crate) mod fake {
     use crate::applier::fake::FakeApplier;
     use crate::error::Error;
     use crate::migration_history::fake::recorded;
-    use crate::proposals::{PolicyRow, PrimaryKey};
+    use crate::proposals::{GuardRow, PolicyRow, PrimaryKey};
     use crate::row::Row;
 
     /// What every fake connection test answers.
@@ -283,6 +283,13 @@ pub(crate) mod fake {
         /// security disabled.
         pub(crate) fn with_rls_disabled(mut self, tables: &[&str]) -> Self {
             self.catalog.rls_disabled = tables.iter().map(|&table| table.to_owned()).collect();
+
+            self
+        }
+
+        /// The same database, whose catalog holds `guards`.
+        pub(crate) fn with_guards(mut self, guards: Vec<GuardRow>) -> Self {
+            self.catalog.guards = guards;
 
             self
         }

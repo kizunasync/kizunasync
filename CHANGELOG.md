@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Tested the published npm packages with npm, pnpm, Yarn, Bun and Deno on Linux, macOS and Windows before a release.
 - Documented which versions work together, what a major version keeps stable, and the supported runtimes.
 - Tested earlier releases against each new client and SQL pack, in both directions, before a release.
+- Reported triggers and policies whose `current_user` test a pushed write gets past.
 
 ### Changed
 
@@ -99,6 +100,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused an unusable `regexMatch` pattern on every read and write, even when no row reached it.
 - Stopped raising `LOCAL_CHANGED` after a pull that changes no row.
 - Fixed the offline test example for Swift and Kotlin, which left out the required remote.
+- Warned about deleted row keys on pull-only tables too.
 
 ### Security
 

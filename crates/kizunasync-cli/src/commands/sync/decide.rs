@@ -21,7 +21,7 @@ use crate::login_role::LinkedRoute;
 use crate::management::redact_access_token;
 use crate::project_ref::ProjectRef;
 use crate::prompts::{PromptError, Prompter, TableChoice, WizardMode, sole_candidate};
-use crate::proposals::{SchemaCatalog, TableProposal, introspect_catalog};
+use crate::proposals::{GuardRow, SchemaCatalog, TableProposal, introspect_catalog};
 use crate::provision::LedgerRow;
 use crate::supabase_cli::PushTarget;
 use crate::sync_delta::DeltaUpdate;
@@ -502,6 +502,8 @@ pub(crate) struct TablePlan {
     /// The project settings the wizard changed, absent when it never asked or
     /// the user accepted every value the project already carries.
     pub(crate) settings: Option<ProjectSettings>,
+    /// The triggers and policies the run read, none when it read no catalog.
+    pub(crate) guards: Vec<GuardRow>,
 }
 
 #[expect(
@@ -567,6 +569,7 @@ pub(crate) fn plan_tables(
             updated: Vec::new(),
             removed: Vec::new(),
             settings: None,
+            guards: Vec::new(),
         });
     }
 
@@ -701,6 +704,9 @@ fn plan_from_flags(
         updated,
         removed,
         settings: None,
+        guards: catalog
+            .map(|catalog| catalog.guards.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -827,6 +833,7 @@ impl InteractivePlan {
                     updated: self.updated.clone(),
                     removed: self.removed.clone(),
                     settings: None,
+                    guards: self.catalog.guards.clone(),
                 });
             }
 
@@ -838,6 +845,7 @@ impl InteractivePlan {
                         updated: self.updated.clone(),
                         removed: self.removed.clone(),
                         settings: changed_settings(&self.ladder, config.settings.as_ref()),
+                        guards: self.catalog.guards.clone(),
                     });
                 }
                 Err(error) => return Planned::Stop(cancel_or_stop(prompter, &error, ui)),

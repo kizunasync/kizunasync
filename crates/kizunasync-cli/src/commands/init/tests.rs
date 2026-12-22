@@ -19,7 +19,7 @@ use crate::prompts::{
     Answer, Ask, Entry, Prompter, ScriptedPrompter, SectionChoice, ServerSection, WizardMode,
 };
 use crate::proposals::TableProposal;
-use crate::proposals::{ConflictMode, PolicyRow, SchemaCatalog, SyncMode};
+use crate::proposals::{ConflictMode, GuardKind, GuardRow, PolicyRow, SchemaCatalog, SyncMode};
 use crate::provision::hash_pack_file;
 use crate::server_facts::ServerFacts;
 use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli, failed, pushed};
@@ -2002,6 +2002,7 @@ struct FakeManagementTransport {
     install_fails: bool,
     policies: &'static str,
     rls_disabled: &'static str,
+    guards: &'static str,
     primary_keys: &'static str,
     reapply: ReapplyAnswer,
 }
@@ -2039,6 +2040,7 @@ impl FakeManagementTransport {
             install_fails: false,
             policies: "[]",
             rls_disabled: "[]",
+            guards: "[]",
             primary_keys: r#"[{"table_name":"todos","constraint_name":"todos_pkey","deferrable":"f","column_name":"id","data_type":"uuid","base_type":"uuid"}]"#,
             reapply: ReapplyAnswer::Records,
         }
@@ -2046,6 +2048,16 @@ impl FakeManagementTransport {
 
     fn answering_a_reapply(self, reapply: ReapplyAnswer) -> Self {
         Self { reapply, ..self }
+    }
+
+    /// The same project, where `todos` carries an owner-keyed policy, so it is
+    /// proposed `read-write`, and a trigger on it tests `current_user`.
+    fn with_a_todos_guard(self) -> Self {
+        Self {
+            policies: r#"[{"tablename":"todos","qual":"(auth.uid() = user_id)"}]"#,
+            guards: r#"[{"table_name":"todos","kind":"trigger","name":"protect_owner","source":"if current_user = 'authenticated' then","condition":null}]"#,
+            ..self
+        }
     }
 
     /// The same project, where `todos` carries an owner-keyed policy and its
@@ -2363,6 +2375,9 @@ impl FakeManagementTransport {
         }
         if crate::db::primary_keys_query("public").is_ok_and(|query| query == sql) {
             return Some(self.primary_keys.to_owned());
+        }
+        if crate::proposals::guards_query("public").is_ok_and(|query| query == sql) {
+            return Some(self.guards.to_owned());
         }
 
         if crate::db::columns_query("public").is_ok_and(|query| query == sql)
@@ -5663,6 +5678,110 @@ fn a_read_write_table_without_a_bucket_or_a_soft_delete_column_is_warned_about()
 
     assert_eq!(code, OK, "{stderr}");
     stderr.says("audit is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it");
+}
+
+/// A catalog of one table `audit` with no owner, which is proposed pull-only
+/// with no bucket column, guarded by `guards`.
+fn catalog_with_an_ownerless_table(guards: Vec<GuardRow>) -> SchemaCatalog {
+    SchemaCatalog {
+        tables: vec!["audit".to_owned()],
+        policies: vec![PolicyRow {
+            table: "audit".to_owned(),
+            qual: "(org_id = 1)".to_owned(),
+        }],
+        guards,
+        ..Default::default()
+    }
+    .keyed_by_uuid_id()
+}
+
+#[test]
+fn a_pull_only_table_without_a_bucket_or_a_soft_delete_column_is_warned_about() {
+    let dir = wizard_project();
+    let (code, capture) = run_with_schemas(
+        dir.path(),
+        &yes_url(),
+        None,
+        &FakeSource::new(catalog_with_an_ownerless_table(Vec::new())),
+    );
+    let stderr = capture.stderr();
+
+    assert_eq!(code, OK, "{stderr}");
+    stderr.says("audit is pull-only with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it");
+    stderr.says("The backend should set a soft-delete column (--soft-delete <column>) instead of deleting the row");
+}
+
+#[test]
+fn a_pull_only_table_whose_rows_are_public_is_not_warned_about() {
+    let dir = wizard_project();
+    let public = GuardRow {
+        table: "audit".to_owned(),
+        kind: GuardKind::ReadPolicy,
+        name: "read".to_owned(),
+        source: Some("true".to_owned()),
+        condition: None,
+    };
+    let (code, capture) = run_with_schemas(
+        dir.path(),
+        &yes_url(),
+        None,
+        &FakeSource::new(catalog_with_an_ownerless_table(vec![public])),
+    );
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.never_says("no soft-delete column");
+}
+
+// MARK: - guards a pushed write gets past
+
+const TODOS_GUARD_WARNING: &str = "trigger \"protect_owner\" on todos tests current_user, which is kizunasync_rls for a pushed write";
+
+#[test]
+fn a_scripted_run_warns_about_a_guard_a_pushed_write_gets_past_and_goes_on() {
+    let dir = wizard_project();
+    let catalog = SchemaCatalog {
+        guards: vec![GuardRow {
+            table: "todos".to_owned(),
+            kind: GuardKind::Trigger,
+            name: "protect_owner".to_owned(),
+            source: Some("if current_user = 'authenticated' then".to_owned()),
+            condition: None,
+        }],
+        ..wizard_catalog()
+    };
+    let (code, capture) = run_with_schemas(dir.path(), &yes_url(), None, &FakeSource::new(catalog));
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.says(TODOS_GUARD_WARNING);
+}
+
+#[test]
+fn project_ref_warns_about_a_guard_a_pushed_write_gets_past_and_applies() {
+    let pack_files = init_pack_files();
+    let (result, capture, transport) = provision_remotely_with(
+        &remote_flags(true),
+        FakeManagementTransport::new().with_a_todos_guard(),
+        None,
+        &pack_files,
+    );
+
+    assert_eq!(result.unwrap(), OK, "{}", capture.stderr());
+    capture.says(TODOS_GUARD_WARNING);
+    assert_eq!(transport.applied().len(), 1, "{:?}", transport.calls());
+}
+
+#[test]
+fn the_remote_wizard_warns_about_a_guard_a_pushed_write_gets_past() {
+    let mut answers = remote_wizard_answers();
+    answers.push(Answer::Confirm(true));
+    let (result, capture, _transport) = provision_over(
+        &remote_flags(false),
+        FakeManagementTransport::new().with_a_todos_guard(),
+        answers,
+    );
+
+    assert_eq!(result.unwrap(), OK, "{}", capture.stderr());
+    capture.says(TODOS_GUARD_WARNING);
 }
 
 #[test]

@@ -1095,6 +1095,7 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
       'sync-key',
       'rls-enabled',
       'trigger-search-path',
+      'current-user-guards',
       'change-stamp',
       'realtime-policy',
       'role-and-grants',
@@ -1104,8 +1105,8 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     ]
     const section = cli.split('## `kizunasync doctor`')[1]?.split('## ')[0] ?? ''
 
-    assert.match(section, /fifteen checks that read what the pack installed/)
-    assert.match(cli, /Runs twenty-one project checks/)
+    assert.match(section, /sixteen checks that read what the pack installed/)
+    assert.match(cli, /Runs twenty-two project checks/)
 
     for (const id of pack) {
       assert.match(section, new RegExp(`\\| \`${id}\` \\|`), id)
