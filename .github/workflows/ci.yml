@@ -426,11 +426,64 @@ jobs:
             crates/kizunasync-ffi/bindings/kotlin/android/build/outputs/aar/android-release.aar
           if-no-files-found: error
           retention-days: 30
+  android-device: # The Kotlin suite and the example app on emulators, against the packaged native library.
+    needs: android-engine
+    if: inputs.full == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { api: [26, 35] }
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+      - name: Install JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: "9.9.4"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: android-engine-*
+          path: dist/android
+          merge-multiple: true
+      - run: bash scripts/build-android-aar.sh --prebuilt dist/android
+      - if: matrix.api == 35
+        run: |
+          cd crates/kizunasync-ffi/bindings/kotlin
+          ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
+          cd "$GITHUB_WORKSPACE/examples/todo-android"
+          ./gradlew :app:assembleDebug --no-daemon
+      - name: Let the emulator use hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          ram-size: 4096M
+          script: bash scripts/test-android-device.sh ${{ matrix.api == 35 && 'with-example' || 'client-only' }}
+      - name: Upload the device test report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-device-${{ matrix.api }}-report
+          path: crates/kizunasync-ffi/bindings/kotlin/android/build/reports/androidTests
+          retention-days: 7
   expo-android:
     needs: [changes, js-engine, android-engine]
     if: needs.changes.outputs.expo == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 70
     env:
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
@@ -483,6 +536,24 @@ jobs:
             ABIS=arm64-v8a,armeabi-v7a,x86_64
           fi
           bun scripts/check-android-engine.ts examples/todo-expo/android/app/build/outputs/apk/debug/app-debug.apk --abis "$ABIS"
+      - name: Release build for the emulator
+        if: inputs.full == true
+        working-directory: examples/todo-expo/android
+        run: ./gradlew :app:assembleRelease --no-daemon -PreactNativeArchitectures=x86_64
+      - name: Let the emulator use hardware acceleration
+        if: inputs.full == true
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        if: inputs.full == true
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          ram-size: 4096M
+          script: bash scripts/test-expo-android-device.sh examples/todo-expo/android/app/build/outputs/apk/release/app-release.apk
   apple-host:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
@@ -615,7 +686,7 @@ jobs:
   apple-xcframework:
     if: inputs.full == true
     runs-on: macos-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -623,6 +694,23 @@ jobs:
           rust: kizunasync-xcframework
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
       - run: bash scripts/build-xcframework.sh --zip dist/apple/KizunaSyncFfi.xcframework.zip
+      - name: Client tests in the simulator
+        working-directory: crates/kizunasync-ffi/bindings/swift
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | bun -e '
+          const data = JSON.parse(await Bun.stdin.text())
+          const device = Object.values(data.devices).flat().find((d) => d.name.startsWith("iPhone") && d.isAvailable)
+          if (!device) {
+            console.error("no available iPhone simulator found")
+            process.exit(1)
+          }
+          console.log(device.udid)
+          ')
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild test -scheme KizunaSync-Package -destination "platform=iOS Simulator,id=$SIM_UDID" -derivedDataPath "$RUNNER_TEMP/kizunasync-tests" CODE_SIGNING_ALLOWED=NO
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: xcframework
@@ -654,21 +742,12 @@ jobs:
           set -euo pipefail
           app=$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -1)
           test -n "$app"
-          udid=$(xcrun simctl list devices available -j | bun -e '
-          const data = JSON.parse(await Bun.stdin.text())
-          const device = Object.values(data.devices).flat().find((d) => d.name.startsWith("iPhone") && d.isAvailable)
-          if (!device) {
-            console.error("no available iPhone simulator found")
-            process.exit(1)
-          }
-          console.log(device.udid)
-          ')
-          xcrun simctl boot "$udid" || true
-          xcrun simctl bootstatus "$udid" -b
-          xcrun simctl install "$udid" "$app"
-          xcrun simctl launch "$udid" com.kizunasync.todo-ios
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl install "$SIM_UDID" "$app"
+          xcrun simctl launch "$SIM_UDID" com.kizunasync.todo-ios
           sleep 4
-          xcrun simctl spawn "$udid" launchctl list | grep -F com.kizunasync.todo-ios >/dev/null
+          xcrun simctl spawn "$SIM_UDID" launchctl list | grep -F com.kizunasync.todo-ios >/dev/null
           echo "todo-ios simulator smoke OK"
   binaries:
     if: inputs.full == true
@@ -735,6 +814,7 @@ jobs:
       - bindings
       - android-engine
       - android
+      - android-device
       - expo-android
       - apple-host
       - apple-expo

@@ -6,7 +6,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import uniffi.kizunasync_ffi.KizunaSyncEngine as UniffiEngine
 import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
@@ -31,10 +30,10 @@ private fun itemConfig(): String = configuration(
 
 /**
  * Exercises the **generated** UniFFI Kotlin binding (`Generated/uniffi/kizunasync_ffi`)
- * loaded through JNA against the cargo-built `libkizunasync_ffi`.
+ * loaded through JNA against `libkizunasync_ffi`.
  *
- * `build.gradle.kts` points `jna.library.path` at the monorepo `target/debug`, so
- * `cargo build -p kizunasync-ffi` must have run first.
+ * On a host, `build.gradle.kts` points `jna.library.path` at the monorepo `target/debug`, so
+ * `cargo build -p kizunasync-ffi` must have run first. A device loads the library the test APK packages.
  */
 class GeneratedBindingTest {
     /**
@@ -126,7 +125,7 @@ class GeneratedBindingTest {
                 skipped.add(scenario.optString("id"))
             }
         }
-        assumeTrue(
+        skipUnless(
             skipped.isEmpty(),
             "scenario ${skipped.joinToString(", ")} needs the offline scripted remote; the packaged build has none",
         )

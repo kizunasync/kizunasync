@@ -16,7 +16,7 @@ The repository has six GitHub Actions workflows. Every pull request and every pu
 
 | File | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `darwin-x64`, `ok` |
+| `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `android-device`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `darwin-x64`, `ok` |
 | `release.yml` | `v*` tag push, manual dispatch with `tag` and `run_id` | `guard`, `ci`, `stage`, `swift`, `kotlin`, `npm`, `demo`, `website` |
 | `rerun.yml` | `workflow_run` of `ci` and `release` when the run completes | Re-runs failed jobs when every failed or cancelled job except `ok` lost its runner, up to the fourth attempt |
 | `proofs.yml` | Pull requests that change `crates/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits, SQLite file lengths and read windows |
@@ -38,7 +38,7 @@ A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `p
 | Supabase CLI | `3.7.0` | The `db` job installs this version through `supabase/setup-cli` |
 | Next.js | `^16.5.3` | Website and sync-inspector dependency |
 | Rust | Stable, plus rustfmt, clippy, and `llvm-tools` | `rust-toolchain.toml`, which rustup reads to install all three locally and in CI |
-| Gradle | `9.9.4` in the workflow setup, with the committed wrapper for `./gradlew` | `ci.yml` `bindings`, `android`, and `expo-android`, and `release.yml` `kotlin` |
+| Gradle | `9.9.4` in the workflow setup, with the committed wrapper for `./gradlew` | `ci.yml` `bindings`, `android`, `android-device`, and `expo-android`, and `release.yml` `kotlin` |
 | Android Gradle Plugin | `9.5.3` | Kotlin binding and Android example settings |
 | Android NDK | `r30` | `android-engine` in `ci.yml` |
 | cargo-ndk | `4.1.2` | `android-engine` in `ci.yml` |
@@ -146,7 +146,9 @@ The lane sits outside the Turbo `test` pipeline on purpose, because it needs a b
 
 ### Conditional native jobs
 
-`apple-expo` builds the arm64 simulator library itself with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`. `apple-xcframework` and `binaries` run only on a `full` run.
+`apple-expo` builds the arm64 simulator library itself with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`. `android-device`, `apple-xcframework` and `binaries` run only on a `full` run.
+
+On a `full` run, `android-device` runs the Kotlin client tests inside API 26 and API 35 emulators against the packaged `libkizunasync_ffi.so`. Its API 35 machine also starts the todo-android app and requires the process to stay alive. `expo-android` installs a release APK of todo-expo on an API 35 emulator and requires the app to report the Rust engine. `apple-xcframework` runs the Swift client tests inside an iOS simulator against the packaged XCFramework.
 
 This table lists what each job proves. Android jobs use JDK 17 and the committed [Gradle](https://gradle.org) wrapper. `android-engine` builds one ABI of `libkizunasync_ffi.so` on `ubuntu-24.04`. `js-engine` and Linux `binaries` stay on `ubuntu-22.04` so the addon and the published Linux binaries keep a glibc 2.35 baseline. `db` also uses `ubuntu-22.04` because its Cargo cache must match that baseline. Other Linux jobs use `ubuntu-24.04`. Explicit image versions are used rather than the floating `ubuntu-latest` tag.
 
@@ -162,15 +164,16 @@ This table lists what each job proves. Android jobs use JDK 17 and the committed
 | `bindings` | UniFFI shape check, `cargo test -p kizunasync-ffi --locked`, Kotlin binding tests, and todo-android host tests |
 | `android-engine` | One Android ABI of the engine library |
 | `android` | AARs from the prebuilt engine libraries, a local Maven check, Robolectric, and the todo-android APK |
-| `expo-android` | Expo Android assembly and an APK engine check, for one ABI or, on a full run, for all three |
+| `android-device` | The Kotlin client tests on API 26 and API 35 emulators, and the todo-android launch on API 35 |
+| `expo-android` | Expo Android assembly and an APK engine check, for one ABI or, on a full run, for all three with a release launch on an emulator |
 | `apple-host` | Swift binding tests and todo-ios host tests |
 | `apple-expo` | Expo iOS simulator launch against the arm64 simulator framework |
-| `apple-xcframework` | Five-target XCFramework zip and the todo-ios simulator launch |
+| `apple-xcframework` | Five-target XCFramework zip, the Swift client tests in an iOS simulator, and the todo-ios simulator launch |
 | `binaries` | Release N-API and CLI binaries for the five platform triples, plus native store tests |
 | `darwin-x64` | The Intel macOS CLI reports its version and the addon loads |
 | `ok` | Fails when any other job failed or was cancelled |
 
-With path filters, a successful workflow may skip jobs that aren't relevant to a given change. Any N-API, XCFramework, AAR, or APK produced here is a temporary CI artifact, not a public release. Simulator and assembly jobs do not serve as evidence of running on real physical devices.
+With path filters, a successful workflow may skip jobs that aren't relevant to a given change. Any N-API, XCFramework, AAR, or APK produced here is a temporary CI artifact, not a public release. Simulator, emulator, and assembly jobs do not serve as evidence of running on real physical devices.
 
 Both `bun run test:swift` and `bun run test:todo-ios` execute `scripts/check-xcframework-fresh.sh` before running `swift test`. That shell script halts execution with a clear message prompting you to `bun run cargo:xcframework` if the built `KizunaSyncFfi.xcframework` is out of date compared to the Rust source. This means a stale local framework cannot quietly pass the tests. The `apple-xcframework` job installs XcodeGen, runs `xcodegen generate`, and then invokes `xcodebuild build` with the relevant scheme and platform for the iOS Simulator, making sure the SwiftUI app shell builds against the current `TodoIosCore` and `KizunaSync` products. The `android` job runs `./gradlew :android:testDebugUnitTest` to exercise `KizunaSyncConnectivityPathMonitor` and `KizunaSyncProcessForegroundSource` in a JVM environment using Robolectric.
 

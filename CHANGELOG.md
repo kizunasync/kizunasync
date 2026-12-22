@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added a footer link to turn analytics off outside the consent region, and a notice when an opt-out signal was honored.
 - Added `llms-full.txt` with the Markdown of every published docs page.
 - Tested the browser client in Chromium, Firefox and WebKit, and through a killed browser.
+- Ran the Kotlin and Swift client tests inside Android emulators and an iOS simulator.
 
 ### Changed
 

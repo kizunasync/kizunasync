@@ -100,6 +100,8 @@ kotlin {
         }
         getByName("test") {
             kotlin.srcDir("src/test/kotlin")
+            // The skip helper over JUnit 5, which a device cannot run; androidTest declares its own.
+            kotlin.srcDir("src/testJvm/kotlin")
             // The shared scenario runner is test-only, so the AAR ships the app client alone.
             kotlin.srcDir("src/testFixtures/kotlin")
             if (hasGenerated) {
