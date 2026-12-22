@@ -19,6 +19,8 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_query::{Filter, QueryPlan, QueryResult, Row, apply_query};
 use kizunasync_store::{LocalMutation, LocalStore, StoreError};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -815,13 +817,12 @@ fn every_uuid_shaped_pk_the_engine_sees_is_lowercased() {
     );
 }
 
-/// A uuid-shaped operand of an `eq`, `neq` or `in` on a key column is
-/// lowercased before the filter is evaluated, on the key path and on the full
-/// path alike, so a caller spelling a uuid key in uppercase names the row the
-/// engine stored under the lowercase form. A column outside the key compares
-/// what the app wrote.
+/// A uuid-shaped operand of an `eq`, `neq` or `in` on a key column names its
+/// lowercase form too, on the key path and on the full path alike, so a caller
+/// spelling a uuid key in uppercase names the row the engine stored under the
+/// lowercase form. A column outside the key compares what the app wrote.
 #[test]
-fn a_uuid_operand_on_a_key_column_is_lowercased_before_evaluation() {
+fn a_uuid_operand_on_a_key_column_names_its_lowercase_form_too() {
     let engine = engine();
     let other = "abcdef01-2345-4789-abcd-ef0123456789";
     engine
@@ -895,7 +896,7 @@ fn a_uuid_operand_on_a_key_column_is_lowercased_before_evaluation() {
     assert_eq!(applied.keys, [LOWER_UUID]);
 }
 
-/// The lowercased operand still takes the key path: an unreadable row beside
+/// The lowercase form still takes the key path: an unreadable row beside
 /// the named one is never reached.
 #[test]
 fn an_uppercase_uuid_key_lookup_reads_only_the_row_it_names() {
@@ -910,4 +911,323 @@ fn an_uppercase_uuid_key_lookup_reads_only_the_row_it_names() {
         ),
         [columns(&json!({"id": LOWER_UUID, "title": "x"}))]
     );
+}
+
+// MARK: - Text keys shaped like a uuid
+
+/// The components the generated keys draw from: uuids in each letter case, texts just outside the uuid grammar, and plain text.
+const KEY_TEXTS: [&str; 10] = [
+    LOWER_UUID,
+    UPPER_UUID,
+    "5F0c1C2e-8F3a-4B6d-9C1e-2A7b3C4d5E6f",
+    "abcdef01-2345-4789-abcd-ef0123456789",
+    "ABCDEF01-2345-4789-ABCD-EF0123456789",
+    "ABCDEF01-2345-4789-ABCD-EF012345678",
+    "GBCDEF01-2345-4789-ABCD-EF0123456789",
+    "ABCDEF01_2345_4789_ABCD_EF0123456789",
+    "Plain",
+    "plain",
+];
+
+/// The lowercase form of a uuid-shaped text, and any other text as it is.
+fn lowercase_form(text: &str) -> String {
+    let groups: Vec<&str> = text.split('-').collect();
+    let shaped = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if shaped {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Whether `operand` names the key text `stored`: as written, or through its lowercase form.
+fn names(operand: &str, stored: &str) -> bool {
+    stored == operand || stored == lowercase_form(operand)
+}
+
+/// `text` in uppercase when it is a lowercase uuid, so an address spells it in another case.
+fn in_other_case(text: &str) -> String {
+    let upper = text.to_ascii_uppercase();
+    if lowercase_form(&upper) == text {
+        upper
+    } else {
+        text.to_string()
+    }
+}
+
+/// The pk of the key `components`: the text of a lone one, the jsonb array text of several.
+fn key_pk(components: &[String]) -> String {
+    match components {
+        [only] => only.clone(),
+        several => {
+            let quoted: Vec<String> = several.iter().map(|text| format!("\"{text}\"")).collect();
+            format!("[{}]", quoted.join(", "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Operator {
+    Eq,
+    Neq,
+    In,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Act {
+    Read,
+    ByPk(Op),
+    ByFilter(Op),
+}
+
+#[derive(Debug)]
+struct KeyCase {
+    composite: bool,
+    rows: Vec<[usize; 2]>,
+    act: Act,
+    operator: Operator,
+    column: usize,
+    operands: Vec<usize>,
+    row: prop::sample::Index,
+    other_case: bool,
+}
+
+impl KeyCase {
+    fn table(&self) -> &'static str {
+        if self.composite { GRANTS } else { SLUGS }
+    }
+
+    fn key(&self) -> &'static [&'static str] {
+        if self.composite {
+            &["tenant", "slug"]
+        } else {
+            &["slug"]
+        }
+    }
+
+    /// The stored keys, each one once.
+    fn stored(&self) -> Vec<Vec<String>> {
+        let mut stored: Vec<Vec<String>> = Vec::new();
+        for picks in &self.rows {
+            let components: Vec<String> = picks
+                .iter()
+                .take(self.key().len())
+                .map(|pick| KEY_TEXTS[*pick].to_string())
+                .collect();
+            if !stored.contains(&components) {
+                stored.push(components);
+            }
+        }
+        stored
+    }
+
+    fn operands(&self) -> Vec<&'static str> {
+        let count = match self.operator {
+            Operator::Eq | Operator::Neq => 1,
+            Operator::In => self.operands.len(),
+        };
+        self.operands
+            .iter()
+            .take(count)
+            .map(|pick| KEY_TEXTS[*pick])
+            .collect()
+    }
+
+    fn filter(&self) -> Filter {
+        let column = self.key()[self.column % self.key().len()].to_string();
+        let operands = self.operands();
+        match self.operator {
+            Operator::Eq => eq(&column, json!(operands[0])),
+            Operator::Neq => Filter::Neq {
+                column,
+                value: json!(operands[0]),
+            },
+            Operator::In => is_in(&column, operands.iter().map(|text| json!(text)).collect()),
+        }
+    }
+
+    /// The rows the filter names, by a linear scan.
+    fn filtered_rows(&self, stored: &[Vec<String>]) -> Vec<usize> {
+        let column = self.column % self.key().len();
+        let operands = self.operands();
+        (0..stored.len())
+            .filter(|row| {
+                let listed = operands
+                    .iter()
+                    .any(|operand| names(operand, &stored[*row][column]));
+                match self.operator {
+                    Operator::Eq | Operator::In => listed,
+                    Operator::Neq => !listed,
+                }
+            })
+            .collect()
+    }
+
+    /// The pk an app passes for one stored row, and the row it names: the one stored under that text, else under its lowercase form. Only a row stored wholly in lowercase is spelled in another case, so every address names a row.
+    fn addressed(&self, stored: &[Vec<String>]) -> (String, usize) {
+        let picked = &stored[self.row.index(stored.len())];
+        let recased = self.other_case && picked.iter().all(|part| lowercase_form(part) == *part);
+        let spelled: Vec<String> = picked
+            .iter()
+            .map(|part| {
+                if recased {
+                    in_other_case(part)
+                } else {
+                    part.clone()
+                }
+            })
+            .collect();
+        let exact = stored.iter().position(|row| *row == spelled);
+        let row = exact.or_else(|| {
+            let lowered: Vec<String> = spelled.iter().map(|text| lowercase_form(text)).collect();
+            stored.iter().position(|row| *row == lowered)
+        });
+        (key_pk(&spelled), row.unwrap())
+    }
+}
+
+fn key_case() -> impl Strategy<Value = KeyCase> {
+    let pick = 0..KEY_TEXTS.len();
+    let write = prop_oneof![Just(Op::Update), Just(Op::Delete)];
+    let act = prop_oneof![
+        Just(Act::Read),
+        write.clone().prop_map(Act::ByPk),
+        write.prop_map(Act::ByFilter),
+    ];
+    let operator = prop_oneof![Just(Operator::Eq), Just(Operator::Neq), Just(Operator::In)];
+    (
+        any::<bool>(),
+        prop::collection::vec([pick.clone(), pick.clone()], 1..=4),
+        act,
+        operator,
+        0..2_usize,
+        prop::collection::vec(pick, 1..=3),
+        any::<prop::sample::Index>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(composite, rows, act, operator, column, operands, row, other_case)| KeyCase {
+                composite,
+                rows,
+                act,
+                operator,
+                column,
+                operands,
+                row,
+                other_case,
+            },
+        )
+}
+
+/// A store holding `stored` as pulled rows, each carrying its position in `n`.
+fn pulled(case: &KeyCase, stored: &[Vec<String>]) -> SyncEngine {
+    let store = LocalStore::open_in_memory().unwrap();
+    for (position, components) in stored.iter().enumerate() {
+        let mut row = Map::from_iter([("n".to_string(), json!(position))]);
+        for (column, text) in case.key().iter().zip(components) {
+            row.insert((*column).to_string(), json!(text));
+        }
+        store
+            .put_server_row(case.table(), &key_pk(components), &row, "1")
+            .unwrap();
+    }
+    // A filtered write mints one mutation id per row it changes, so the ids have to differ.
+    SyncEngine::new(
+        store,
+        config(),
+        Arc::new(ScriptedRemote::new()),
+        EngineDeps::default(),
+    )
+}
+
+/// Run the case's write and answer the rows it has to change.
+fn write(engine: &SyncEngine, case: &KeyCase, stored: &[Vec<String>]) -> (Op, Vec<usize>) {
+    let columns_of = |op: Op| match op {
+        Op::Delete => json!({}),
+        Op::Insert | Op::Update => json!({"done": true}),
+    };
+    match case.act {
+        Act::Read => (Op::Update, Vec::new()),
+        Act::ByPk(op) => {
+            let (pk, row) = case.addressed(stored);
+            engine
+                .apply(mutation(case.table(), &pk, op, &columns_of(op)))
+                .unwrap();
+            (op, vec![row])
+        }
+        Act::ByFilter(op) => {
+            let request = ApplyWhere {
+                op,
+                columns: columns(&columns_of(op)),
+                ..target(case.table(), vec![case.filter()])
+            };
+            engine.apply_where(request).unwrap();
+            (op, case.filtered_rows(stored))
+        }
+    }
+}
+
+fn check_key_case(case: &KeyCase) -> TestCaseResult {
+    let stored = case.stored();
+    let engine = pulled(case, &stored);
+
+    if matches!(case.act, Act::Read) {
+        let mut read: Vec<u64> = rows(
+            engine
+                .query(case.table(), &filtered(vec![case.filter()]))
+                .unwrap(),
+        )
+        .iter()
+        .map(|row| row["n"].as_u64().unwrap())
+        .collect();
+        read.sort_unstable();
+        let expected: Vec<u64> = case
+            .filtered_rows(&stored)
+            .into_iter()
+            .map(|row| row as u64)
+            .collect();
+        prop_assert_eq!(read, expected);
+    }
+
+    let (op, changed) = write(&engine, case, &stored);
+    for (position, components) in stored.iter().enumerate() {
+        let row = engine.read_row(case.table(), &key_pk(components)).unwrap();
+        if !changed.contains(&position) {
+            let kept = row.expect("kept");
+            prop_assert_eq!(kept.columns.get("done"), None);
+        } else if op == Op::Delete {
+            prop_assert!(row.is_none(), "{components:?} is still there");
+        } else {
+            let kept = row.expect("kept");
+            prop_assert_eq!(kept.columns.get("done"), Some(&json!(true)));
+        }
+    }
+    let deleted = if op == Op::Delete { changed.len() } else { 0 };
+    prop_assert_eq!(
+        engine.read_all_rows(case.table()).unwrap().len(),
+        stored.len() - deleted
+    );
+    let mut queued: Vec<String> = engine
+        .list_outbox(10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.pk)
+        .collect();
+    queued.sort_unstable();
+    let mut expected: Vec<String> = changed.iter().map(|row| key_pk(&stored[*row])).collect();
+    expected.sort_unstable();
+    prop_assert_eq!(queued, expected);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn a_pulled_key_is_addressed_by_the_text_the_server_sent(case in key_case()) {
+        check_key_case(&case)?;
+    }
 }

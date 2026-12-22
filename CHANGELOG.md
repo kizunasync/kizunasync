@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reported a local database that another process holds as `STORE_BUSY`, which can be retried.
 - Kept every double exactly as the server wrote it.
 - Stopped native clients from leaving a folder in the system's temp directory when their process was killed.
+- Found, updated and deleted a row by a text key the server stores in uppercase.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

@@ -62,19 +62,37 @@ pub(crate) fn lowercase_uuid_text(text: &str) -> String {
 }
 
 /// `filters` with every uuid-shaped string operand of an `eq`, `neq` or `in`
-/// on a key column lowercased, at any depth, so a filter that spells a uuid
-/// key in uppercase names the row stored under the lowercase form. Every other
-/// filter, and every operand on a column outside the key, is kept as written.
-pub(crate) fn lowercase_uuid_key_operands(key: &[String], filters: &[Filter]) -> Vec<Filter> {
+/// on a key column naming both its texts, at any depth: the one written and its
+/// lowercase form. A uuid column holds the lowercase form and a text column the
+/// text as written, and the device knows neither type, so a filter matches a
+/// row that holds either. Every other filter, and every operand on a column
+/// outside the key, is kept as written.
+pub(crate) fn spell_uuid_key_operands(key: &[String], filters: &[Filter]) -> Vec<Filter> {
     filters
         .iter()
-        .map(|filter| lowercase_uuid_key_operand(key, filter))
+        .map(|filter| spell_uuid_key_operand(key, filter))
         .collect()
 }
 
-fn lowercase_uuid_key_operand(key: &[String], filter: &Filter) -> Filter {
+fn spell_uuid_key_operand(key: &[String], filter: &Filter) -> Filter {
     let is_key = |column: &str| key.iter().any(|named| named == column);
     match filter {
+        Filter::Eq { column, value } if is_key(column) && lowercase_uuid_value(value) != *value => {
+            Filter::In {
+                column: column.clone(),
+                values: key_spellings(value).collect(),
+            }
+        }
+        Filter::Neq { column, value }
+            if is_key(column) && lowercase_uuid_value(value) != *value =>
+        {
+            Filter::Not {
+                filter: Box::new(Filter::In {
+                    column: column.clone(),
+                    values: key_spellings(value).collect(),
+                }),
+            }
+        }
         Filter::Eq { column, value } if is_key(column) => Filter::Eq {
             column: column.clone(),
             value: lowercase_uuid_value(value),
@@ -85,16 +103,16 @@ fn lowercase_uuid_key_operand(key: &[String], filter: &Filter) -> Filter {
         },
         Filter::In { column, values } if is_key(column) => Filter::In {
             column: column.clone(),
-            values: values.iter().map(lowercase_uuid_value).collect(),
+            values: values.iter().flat_map(key_spellings).collect(),
         },
         Filter::And { filters } => Filter::And {
-            filters: lowercase_uuid_key_operands(key, filters),
+            filters: spell_uuid_key_operands(key, filters),
         },
         Filter::Or { filters } => Filter::Or {
-            filters: lowercase_uuid_key_operands(key, filters),
+            filters: spell_uuid_key_operands(key, filters),
         },
         Filter::Not { filter } => Filter::Not {
-            filter: Box::new(lowercase_uuid_key_operand(key, filter)),
+            filter: Box::new(spell_uuid_key_operand(key, filter)),
         },
         Filter::Eq { .. }
         | Filter::Neq { .. }
@@ -115,6 +133,15 @@ fn lowercase_uuid_key_operand(key: &[String], filter: &Filter) -> Filter {
         | Filter::Search { .. }
         | Filter::TextSearch { .. } => filter.clone(),
     }
+}
+
+/// The texts a key operand names: the one written, then its lowercase form when
+/// that differs.
+fn key_spellings(value: &Value) -> impl Iterator<Item = Value> {
+    let lowered = lowercase_uuid_value(value);
+    let other = (lowered != *value).then_some(lowered);
+
+    std::iter::once(value.clone()).chain(other)
 }
 
 /// A string operand lowercased when it is in the uuid grammar; any other
@@ -234,8 +261,8 @@ fn jsonb_array_text(components: &[String]) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        lowercase_uuid_key_operands, lowercase_uuid_keys, lowercase_uuid_pk, mints_key,
-        operand_pks, pk_text,
+        lowercase_uuid_keys, lowercase_uuid_pk, mints_key, operand_pks, pk_text,
+        spell_uuid_key_operands,
     };
     use kizunasync_query::Filter;
     use serde::Deserialize;
@@ -367,11 +394,11 @@ mod tests {
         }
     }
 
-    /// Only an `eq`, `neq` or `in` operand on a key column is lowercased, at
-    /// any depth; a range, a pattern, and a column outside the key compare
-    /// what the caller wrote.
+    /// Only an `eq`, `neq` or `in` operand on a key column gains its lowercase
+    /// form, at any depth; a range, a pattern, and a column outside the key
+    /// compare what the caller wrote.
     #[test]
-    fn only_an_equality_operand_on_a_key_column_is_lowercased() {
+    fn only_an_equality_operand_on_a_key_column_gains_its_lowercase_form() {
         let upper = "5F0C1C2E-8F3A-4B6D-9C1E-2A7B3C4D5E6F";
         let lower = "5f0c1c2e-8f3a-4b6d-9c1e-2a7b3c4d5e6f";
         let filters: Vec<Filter> = serde_json::from_value(json!([
@@ -380,20 +407,21 @@ mod tests {
             {"kind": "gt", "column": "id", "value": upper},
             {"kind": "like", "column": "id", "pattern": upper},
             {"kind": "and", "filters": [{"kind": "in", "column": "id", "values": [upper, 7, null]}]},
+            {"kind": "neq", "column": "id", "value": upper},
+            {"kind": "eq", "column": "id", "value": lower},
         ]))
         .unwrap();
         let expected: Vec<Filter> = serde_json::from_value(json!([
-            {"kind": "eq", "column": "id", "value": lower},
+            {"kind": "in", "column": "id", "values": [upper, lower]},
             {"kind": "neq", "column": "note", "value": upper},
             {"kind": "gt", "column": "id", "value": upper},
             {"kind": "like", "column": "id", "pattern": upper},
-            {"kind": "and", "filters": [{"kind": "in", "column": "id", "values": [lower, 7, null]}]},
+            {"kind": "and", "filters": [{"kind": "in", "column": "id", "values": [upper, lower, 7, null]}]},
+            {"kind": "not", "filter": {"kind": "in", "column": "id", "values": [upper, lower]}},
+            {"kind": "eq", "column": "id", "value": lower},
         ]))
         .unwrap();
-        assert_eq!(
-            lowercase_uuid_key_operands(&key(&["id"]), &filters),
-            expected
-        );
+        assert_eq!(spell_uuid_key_operands(&key(&["id"]), &filters), expected);
     }
 
     /// The server keeps a uuid in its lowercase form, so a key column holding
