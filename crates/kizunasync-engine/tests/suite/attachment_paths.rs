@@ -20,7 +20,8 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
+    ConfirmMeta, FakeTransfer, ObjectMetadata, ObjectTarget, Transfer, TransferError, UploadTarget,
+    sha256_hex,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestCaseResult};
@@ -132,6 +133,14 @@ fn an_import_names_its_object_from_uuid_segments() {
 
 // MARK: - Downloads
 
+/// The server's record of an object that declares no media type.
+fn described(sha256: String) -> ObjectMetadata {
+    ObjectMetadata {
+        sha256,
+        media_type: None,
+    }
+}
+
 /// Writes `PAYLOAD` to the destination it is handed and reports `server_sha`
 /// as the object's metadata.
 struct PeerStorage {
@@ -171,8 +180,11 @@ impl Transfer for PeerStorage {
         Ok(())
     }
 
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
-        Ok(self.server_sha.clone())
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
+        Ok(self.server_sha.clone().map(described))
     }
 
     async fn download(
@@ -1661,7 +1673,7 @@ impl Delivery {
 
 /// Answers the metadata lookup and the download as scripted.
 struct ScriptedDownload {
-    metadata: Result<Option<String>, TransferError>,
+    metadata: Result<Option<ObjectMetadata>, TransferError>,
     delivery: Delivery,
     answer: Result<(), TransferError>,
     payload: Vec<u8>,
@@ -1674,7 +1686,7 @@ struct ScriptedDownload {
 impl ScriptedDownload {
     fn new(payload: &[u8], delivery: Delivery, elsewhere: PathBuf) -> Self {
         Self {
-            metadata: Ok(Some(sha256_hex(payload))),
+            metadata: Ok(Some(described(sha256_hex(payload)))),
             delivery,
             answer: Ok(()),
             payload: payload.to_vec(),
@@ -1713,7 +1725,10 @@ impl Transfer for ScriptedDownload {
         Ok(())
     }
 
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.metadata.clone()
@@ -1941,9 +1956,9 @@ async fn lands_at_its_hash(case: &Landing) -> TestCaseResult {
     let delivery = case.delivery.unwrap_or(Delivery::Nothing);
     let mut storage = ScriptedDownload::new(&case.payload, delivery, temp.to_path_buf());
     storage.metadata = match case.lookup {
-        Lookup::Right => Ok(Some(right.clone())),
-        Lookup::Other => Ok(Some(other.clone())),
-        Lookup::Malformed => Ok(Some("../../escape".into())),
+        Lookup::Right => Ok(Some(described(right.clone()))),
+        Lookup::Other => Ok(Some(described(other.clone()))),
+        Lookup::Malformed => Ok(Some(described("../../escape".into()))),
         Lookup::None => Ok(None),
         Lookup::Refused(status) => Err(TransferError::Http {
             status,
@@ -2127,7 +2142,7 @@ async fn resolves_to_a_verified_file(case: &Resolution) -> TestCaseResult {
         ServerDigest::Path => Some("../x".into()),
     };
     let mut storage = ScriptedDownload::new(&case.bytes, case.delivery, dir.path().to_path_buf());
-    storage.metadata = Ok(server.clone());
+    storage.metadata = Ok(server.clone().map(described));
     let remote = Arc::new(ScriptedRemote::new());
     let engine = engine(Setup {
         remote: remote.clone(),
@@ -2256,4 +2271,68 @@ fn a_resolved_download_is_a_verified_file_named_by_its_hash() {
     check_cases(96, pinned, &strategy, |case| {
         drive(resolves_to_a_verified_file(&case))
     });
+}
+
+// MARK: - Media types
+
+/// The content type the row records once a download of `reference` commits,
+/// for a server record naming `media_type`.
+async fn recorded_type(reference: &str, media_type: Option<&str>) -> Option<String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let payload = b"a peer's bytes";
+    let mut storage = ScriptedDownload::new(payload, Delivery::Whole, dir.path().to_path_buf());
+    storage.metadata = Ok(Some(ObjectMetadata {
+        sha256: sha256_hex(payload),
+        media_type: media_type.map(str::to_owned),
+    }));
+    let engine =
+        downloading(&dir.path().join("root"), Arc::new(storage), reference, None).expect("engine");
+    // A peer's row holds no type of its own until a download commits.
+    let mut peer = engine
+        .get_attachment(reference)
+        .expect("read")
+        .expect("the queued row");
+    peer.content_type = None;
+    engine.put_attachment(&peer).expect("put");
+
+    engine
+        .resolve_download(reference)
+        .await
+        .expect("resolve")
+        .expect("the bytes are local");
+
+    engine
+        .get_attachment(reference)
+        .expect("read")
+        .expect("the row stays")
+        .content_type
+}
+
+#[tokio::test]
+async fn a_download_records_the_media_type_the_server_names() {
+    assert_eq!(
+        recorded_type("u2/p9/peer.png", Some("application/pdf"))
+            .await
+            .as_deref(),
+        Some("application/pdf")
+    );
+}
+
+#[tokio::test]
+async fn a_download_the_server_names_no_type_for_takes_the_one_of_its_extension() {
+    for (reference, expected) in [
+        ("u2/p9/peer.png", Some("image/png")),
+        ("u2/p9/peer.JPEG", Some("image/jpeg")),
+        ("u2/p9/peer.pdf", Some("application/pdf")),
+        ("u2/p9/peer.bin", None),
+        ("u2/p9/peer", None),
+    ] {
+        for unnamed in [None, Some("")] {
+            assert_eq!(
+                recorded_type(reference, unnamed).await.as_deref(),
+                expected,
+                "{reference}"
+            );
+        }
+    }
 }

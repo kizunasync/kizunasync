@@ -10,7 +10,7 @@ audience: app-developer
 
 # Swift: Vacuum attachments
 
-`vacuum()` walks the attachment rows marked orphaned or evicted, removes each orphaned object from Storage when it can, deletes its sandbox file when no other live row shares it, and drops or updates the queue row depending on the outcome. Nothing that is referenced by a row is touched. The call does nothing without a session or on a soft-blocked store, and it deletes a local file only when it lies under the configured attachment root.
+`vacuum()` walks the attachment rows marked orphaned or evicted, asks the project through `kizunasync.attachment_removable` whether each orphaned object may be deleted, removes the ones it may, deletes its sandbox file when no other live row shares it, and drops or updates the queue row depending on the outcome. Nothing that is referenced by a row is touched. The call does nothing without a session or on a soft-blocked store, and it deletes a local file only when it lies under the configured attachment root.
 
 ## Examples
 
@@ -46,7 +46,7 @@ try await kizunasync.vacuum()
 
 ## Returns
 
-`Void`. A successful removal drops the row entirely, after deleting its sandbox file. A removal refused with 401 or 403, or one that keeps failing once the attachment budget is spent, ends the row `evicted` instead: the local bytes are deleted, but the row and its hash stay, and the object is left in Storage. Any other failure keeps the row `orphaned`, with the attempt counted and the error recorded, so the next call tries it again instead of leaking the bytes silently.
+`Void`. A successful removal drops the row entirely, after deleting its sandbox file. An object the project says stays ends the row `evicted` with no Storage call. A project without the function leaves the row `orphaned` with no attempt counted, and a later call asks again. A question or a removal refused with 401 or 403, or one that keeps failing once the attachment budget is spent, ends the row `evicted` too: the local bytes are deleted, but the row and its hash stay, and the object is left in Storage. Any other failure keeps the row `orphaned`, with the attempt counted and the error recorded, so the next call tries it again instead of leaking the bytes silently.
 
 ## Errors
 

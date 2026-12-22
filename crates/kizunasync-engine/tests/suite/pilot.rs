@@ -11,7 +11,7 @@ use kizunasync_protocol::{Op, PushResponse, RowChange, Verdict};
 use kizunasync_query::{OrderBy, QueryPlan, QueryResult};
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
+    ConfirmMeta, ObjectMetadata, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -311,9 +311,16 @@ impl Transfer for Objects {
         Ok(())
     }
 
-    async fn metadata(&self, target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.confirmed.lock().unwrap().get(&target.path).cloned())
+        let confirmed = self.confirmed.lock().unwrap().get(&target.path).cloned();
+        Ok(confirmed.map(|sha256| ObjectMetadata {
+            sha256,
+            media_type: None,
+        }))
     }
 
     async fn download(

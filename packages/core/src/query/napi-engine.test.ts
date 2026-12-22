@@ -722,6 +722,131 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     expect(transfer.removed).toEqual([])
   })
 
+  test('a copied reference that is cleared leaves an object the server keeps', async () => {
+    const copied = `${OWNER}/another-row/own-1.png`
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
+      pullPages(rowPage('1', copied), rowPage('2', null)),
+    )
+    const { kizunasync, transfer } = await start(remote)
+
+    transfer.removable = async () => 'kept'
+    transfer.objects.set(objectKey('media', copied), PNG.bytes)
+    await kizunasync.sync()
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(copied)).toMatchObject({ state: EAttachmentState.orphaned })
+
+    await kizunasync.attachments.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(transfer.objects.has(objectKey('media', copied))).toBe(true)
+    expect(await kizunasync.attachments.getStatus(copied)).toMatchObject({ state: EAttachmentState.evicted })
+  })
+
+  // A row of the signed-in user's pulled with their own object and then pulled cleared, so the object is orphaned.
+  const orphanOwnObject = async () => {
+    const own = `${OWNER}/${PEER_PK}/own-1.png`
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
+      pullPages(rowPage('1', own, OWNER), rowPage('2', null, OWNER)),
+    )
+    const started = await start(remote)
+    const { kizunasync, transfer } = started
+
+    transfer.objects.set(objectKey('media', own), PNG.bytes)
+    await kizunasync.sync()
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(own)).toMatchObject({ state: EAttachmentState.orphaned })
+
+    const writeBack = async (): Promise<void> => {
+      await kizunasync.from('items').update({ image_path: own }).eq('id', PEER_PK)
+      expect((await kizunasync.from('items').select('image_path').eq('id', PEER_PK)).data).toEqual([{ image_path: own }])
+    }
+
+    return { ...started, own, writeBack }
+  }
+
+  test('a local write that names the reference again while the question is out stops the removal', async () => {
+    const { kizunasync, transfer, own, writeBack } = await orphanOwnObject()
+    const asked: string[] = []
+
+    transfer.removable = async (target) => {
+      asked.push(target.path)
+      await writeBack()
+
+      return 'allowed'
+    }
+    await kizunasync.attachments.vacuum()
+
+    expect(asked).toEqual([own])
+    expect(transfer.removed).toEqual([])
+  })
+
+  test('a local write that names the reference again before the vacuum stops the removal', async () => {
+    const { kizunasync, transfer, writeBack } = await orphanOwnObject()
+
+    transfer.removable = async () => 'allowed'
+    await writeBack()
+    await kizunasync.attachments.vacuum()
+
+    expect(transfer.removed).toEqual([])
+  })
+
+  test('a local write that names the reference again while the removal is out keeps the sandbox file and the row', async () => {
+    const { kizunasync, transfer, files } = await start(createRecordingRemote(async (request) => applyEveryMutation(request)))
+    const removed: string[] = []
+
+    transfer.removable = async () => 'unknown'
+    await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
+    const { ref } = await kizunasync.attachments.fromFile({ table: 'items', column: 'image_path', pk: PK, uri: 'pick://a' })
+
+    await kizunasync.sync()
+    await kizunasync.from('items').update({ image_path: null }).eq('id', PK)
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.orphaned })
+    const sandbox = [...files.keys()]
+
+    expect(sandbox).toHaveLength(1)
+    transfer.removable = async () => 'allowed'
+    transfer.remove = async (target) => {
+      removed.push(target.path)
+      await kizunasync.from('items').update({ image_path: ref }).eq('id', PK)
+    }
+    await kizunasync.attachments.vacuum()
+
+    expect(removed).toEqual([ref])
+    expect([...files.keys()]).toEqual(sandbox)
+    expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.orphaned })
+    expect((await kizunasync.from('items').select('image_path').eq('id', PK)).data).toEqual([{ image_path: ref }])
+  })
+
+  test('the media type the server names is stored on the row and reaches every URI', async () => {
+    const ref = peerRef('peer-1')
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
+    const { fileStore, files } = makeFileStore()
+    const transfer = makeTransfer(files)
+    const types: Array<string | null | undefined> = []
+    const { kizunasync } = await start(remote, OWNER, {
+      transfer,
+      fileStore: {
+        ...fileStore,
+        toUri: async (path, contentType) => {
+          types.push(contentType)
+
+          return fileStore.toUri(path)
+        },
+      },
+    })
+
+    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+    transfer.metadata = async () => ({ sha256: sha256Hex(PEER_BYTES), mediaType: 'application/pdf' })
+    await kizunasync.sync()
+    await kizunasync.attachments.resolveDownload(ref)
+    await kizunasync.attachments.resolveDownload(ref)
+
+    expect(types).toEqual(['application/pdf', 'application/pdf'])
+  })
+
   test('a pulled replacement of the signed-in user\'s own object makes it remote garbage', async () => {
     const own = `${OWNER}/${PK}/own-1.png`
     const next = `${OWNER}/${PK}/own-2.png`

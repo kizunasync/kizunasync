@@ -25,7 +25,7 @@ use kizunasync_engine::{DEFAULT_ATTACHMENT_ATTEMPTS, EnqueueUpload, ScriptedRemo
 use kizunasync_protocol::{Op, PushResponse, Verdict};
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
+    ConfirmMeta, FakeTransfer, ObjectTarget, Removal, Transfer, TransferError, UploadTarget,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestCaseResult};
@@ -33,6 +33,7 @@ use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 const OWN: &str = "u1/p1/own.png";
 const OWN_NEXT: &str = "u1/p1/own-next.png";
@@ -1131,4 +1132,243 @@ fn a_reference_back_on_a_live_row_is_downloadable_again() {
         &prop::collection::vec(life, 1..=12),
         |steps| drive(references_come_back(&steps)),
     );
+}
+
+// MARK: - Asking before a removal
+
+/// Answers the removability question as scripted and records every removal.
+/// While `held`, a question waits to be released.
+struct Answering {
+    inner: FakeTransfer,
+    answer: Mutex<Result<Removal, TransferError>>,
+    asked: Mutex<Vec<String>>,
+    held: bool,
+    question: Notify,
+    release: Notify,
+}
+
+impl Answering {
+    fn new(answer: Result<Removal, TransferError>, held: bool) -> Self {
+        Self {
+            inner: FakeTransfer::new(),
+            answer: Mutex::new(answer),
+            asked: Mutex::new(Vec::new()),
+            held,
+            question: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+
+    fn answer_with(&self, answer: Result<Removal, TransferError>) {
+        *self.answer.lock().expect("lock") = answer;
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("lock").clone()
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.inner
+            .removed
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|target| target.path.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Transfer for Answering {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        target: &UploadTarget,
+        bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        self.inner.upload_single_shot(target, bytes).await
+    }
+
+    async fn confirm(
+        &self,
+        target: &ObjectTarget,
+        meta: &ConfirmMeta,
+        table: &str,
+    ) -> Result<(), TransferError> {
+        self.inner.confirm(target, meta, table).await
+    }
+
+    async fn download(
+        &self,
+        target: &ObjectTarget,
+        to_local_path: &str,
+        sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        self.inner.download(target, to_local_path, sha256).await
+    }
+
+    async fn removable(&self, target: &ObjectTarget) -> Result<Removal, TransferError> {
+        self.asked.lock().expect("lock").push(target.path.clone());
+        if self.held {
+            self.question.notify_one();
+            self.release.notified().await;
+        }
+        self.answer.lock().expect("lock").clone()
+    }
+
+    async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
+        self.inner.remove(target).await
+    }
+}
+
+/// An engine signed in as `u1` over `transfer`.
+fn asking(transfer: &Arc<Answering>, attempts: i64) -> (SyncEngine, Arc<ScriptedRemote>) {
+    let remote = Arc::new(ScriptedRemote::new());
+    let engine = engine(Setup {
+        remote: remote.clone(),
+        transfer: transfer.clone(),
+        root: None,
+        attachment_attempts: attempts,
+    });
+    sign_in(&engine, "u1");
+    (engine, remote)
+}
+
+/// `OWN` orphaned, then one vacuum under `answer`.
+async fn vacuumed_under(answer: Result<Removal, TransferError>) -> (SyncEngine, Arc<Answering>) {
+    let transfer = Arc::new(Answering::new(answer, false));
+    let (engine, _) = asking(&transfer, DEFAULT_ATTACHMENT_ATTEMPTS);
+    engine
+        .put_attachment(&synced_row(OWN, OWN_SHA256, None))
+        .expect("put");
+    engine.orphan_attachment(OWN).expect("orphan");
+
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    (engine, transfer)
+}
+
+fn row_of(engine: &SyncEngine) -> Option<(AttachmentState, i64)> {
+    engine
+        .get_attachment(OWN)
+        .expect("read")
+        .map(|row| (row.state, row.attempts))
+}
+
+/// The device holds only a copy of another row's reference. Dropping the copy
+/// nominates the object, and the server, which sees the first row, keeps it.
+#[tokio::test]
+async fn a_copied_reference_that_is_cleared_leaves_an_object_the_server_keeps() {
+    let transfer = Arc::new(Answering::new(Ok(Removal::Kept), false));
+    let (engine, remote) = asking(&transfer, DEFAULT_ATTACHMENT_ATTEMPTS);
+    pull(
+        &engine,
+        &remote,
+        page("1", vec![server_row("p2", "u2", OWN, "1")], vec![]),
+    )
+    .await;
+    pull(
+        &engine,
+        &remote,
+        page("2", vec![server_row("p2", "u2", "", "2")], vec![]),
+    )
+    .await;
+    assert_eq!(state_of(&engine, OWN), Some(AttachmentState::Orphaned));
+
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    assert_eq!(transfer.asked(), vec![OWN.to_string()]);
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+    assert_eq!(row_of(&engine), Some((AttachmentState::Evicted, 0)));
+}
+
+#[tokio::test]
+async fn an_allowed_removal_deletes_the_object_and_the_row() {
+    let (engine, transfer) = vacuumed_under(Ok(Removal::Allowed)).await;
+
+    assert_eq!(transfer.removed(), vec![OWN.to_string()]);
+    assert_eq!(row_of(&engine), None);
+}
+
+#[tokio::test]
+async fn a_kept_object_is_evicted_without_a_storage_call() {
+    let (engine, transfer) = vacuumed_under(Ok(Removal::Kept)).await;
+
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+    assert_eq!(row_of(&engine), Some((AttachmentState::Evicted, 0)));
+}
+
+#[tokio::test]
+async fn an_unknown_answer_leaves_the_orphan_to_be_asked_about_again() {
+    let (engine, transfer) = vacuumed_under(Ok(Removal::Unknown)).await;
+
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+    assert_eq!(row_of(&engine), Some((AttachmentState::Orphaned, 0)));
+
+    transfer.answer_with(Ok(Removal::Allowed));
+    engine.vacuum_attachments().await.expect("vacuum");
+
+    assert_eq!(transfer.asked(), vec![OWN.to_string(); 2]);
+    assert_eq!(transfer.removed(), vec![OWN.to_string()]);
+    assert_eq!(row_of(&engine), None);
+}
+
+#[tokio::test]
+async fn a_failed_question_counts_an_attempt_like_a_failed_removal() {
+    let outage = TransferError::Http {
+        status: 503,
+        detail: "unavailable".into(),
+    };
+    let transfer = Arc::new(Answering::new(Err(outage), false));
+    let (engine, _) = asking(&transfer, 2);
+    engine
+        .put_attachment(&synced_row(OWN, OWN_SHA256, None))
+        .expect("put");
+    engine.orphan_attachment(OWN).expect("orphan");
+
+    engine.vacuum_attachments().await.expect("vacuum");
+    assert_eq!(row_of(&engine), Some((AttachmentState::Orphaned, 1)));
+
+    engine.vacuum_attachments().await.expect("vacuum");
+    assert_eq!(row_of(&engine), Some((AttachmentState::Evicted, 1)));
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_refused_question_ends_in_a_local_eviction() {
+    let (engine, transfer) = vacuumed_under(Err(TransferError::Unauthorized)).await;
+
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+    assert_eq!(row_of(&engine), Some((AttachmentState::Evicted, 0)));
+}
+
+/// A queued write names the reference again while the server is still
+/// answering, which voids the answer.
+#[tokio::test]
+async fn a_write_that_re_adds_the_reference_during_the_question_stops_the_removal() {
+    let transfer = Arc::new(Answering::new(Ok(Removal::Allowed), true));
+    let (engine, remote) = asking(&transfer, DEFAULT_ATTACHMENT_ATTEMPTS);
+    pull(
+        &engine,
+        &remote,
+        page("1", vec![server_row("p1", "u1", "", "1")], vec![]),
+    )
+    .await;
+    engine
+        .put_attachment(&synced_row(OWN, OWN_SHA256, None))
+        .expect("put");
+    engine.orphan_attachment(OWN).expect("orphan");
+
+    let (vacuum, ()) = tokio::join!(engine.vacuum_attachments(), async {
+        transfer.question.notified().await;
+        replace_photo(&engine, "p1", OWN, "m-again");
+        transfer.release.notify_one();
+    });
+    vacuum.expect("vacuum");
+
+    assert_eq!(transfer.removed(), Vec::<String>::new());
+    assert_eq!(row_of(&engine), Some((AttachmentState::Orphaned, 0)));
 }

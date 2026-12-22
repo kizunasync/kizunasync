@@ -48,6 +48,17 @@ document.querySelector('#clean-up-storage')?.addEventListener('click', () => {
 
 ### A removable object
 
+Before it removes anything, the vacuum asks the project through `kizunasync.attachment_removable`, because a row this device does not hold can still name the object. The answer decides what happens to the entry:
+
+| Answer | What happens |
+|---|---|
+| The object is removable | It takes the steps in the table below. |
+| The object stays | The entry is evicted, and Storage is never asked. |
+| The project has no such function | The entry stays orphaned with no attempt counted, the client logs it once per call, and a later vacuum asks again. |
+| The question fails | It counts like a failed removal. |
+
+A custom transfer answers through its optional `removable` method. A transfer without that method removes every orphaned object it is handed.
+
 | Name | Type | Required | Description |
 |---|---|---|---|
 | The Storage object | — | — | Removed through the transfer port, which on [Supabase](https://supabase.com) also records the removal so the server's own attachment metadata stays in step. |
@@ -61,7 +72,7 @@ document.querySelector('#clean-up-storage')?.addEventListener('click', () => {
 | The sandbox bytes | — | — | Deleted the same way, unless a live entry shares them. |
 | The queue row | — | — | Kept, moved to state `evicted` rather than purged. Storage is never asked. |
 
-An entry becomes orphaned only on evidence the server sent: a pulled tombstone for the row that carried it, a pulled row that now carries a different object, an applied push verdict for this device's write that removed or replaced it, or a rejected verdict for the write that introduced it. The reference must also be named by no local row and no queued write, and its owner segment must be this device's own signed-in user; an orphaned reference a peer owns is evicted rather than removed, because only the owner may remove an object from Storage. A reference this device drops for any other reason, such as a rehydration that replaced the local scope or a bucket value that changed, is evicted the same way, with no removal attempt. A removal Storage itself refuses with 401 or 403 ends as a local eviction after that one attempt; any other removal failure retries within the [`attachmentAttempts`](./define-config.md#parameters) budget and then evicts.
+An entry becomes orphaned only on evidence the server sent: a pulled tombstone for the row that carried it, a pulled row that now carries a different object, an applied push verdict for this device's write that removed or replaced it, or a rejected verdict for the write that introduced it. The reference must also be named by no local row and no queued write, and its owner segment must be this device's own signed-in user; an orphaned reference a peer owns is evicted rather than removed, because only the owner may remove an object from Storage. A reference this device drops for any other reason, such as a rehydration that replaced the local scope or a bucket value that changed, is evicted the same way, with no removal attempt. A question or a removal refused with 401 or 403 ends as a local eviction after that one attempt; any other failure of either retries within the [`attachmentAttempts`](./define-config.md#parameters) budget and then evicts.
 
 ## Errors
 

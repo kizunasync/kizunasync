@@ -22,7 +22,7 @@ Eight interfaces sit on the boundary. Five move data or bytes or open the engine
 | `IEngineTransport` | `call(method, paramsJson)` and `close()`, an engine a locator's `engineTransport` factory already opened, plus an optional `leadership` on a transport shared with other hosts | Work |
 | `IProtocolRemote` | `pull(request)` and `push(request)` | Work |
 | `IFileStore` | `writeAtomic`, `read`, `readRange`, `exists`, `stat`, `delete`, `list`, `sha256`, `importFromUri`, `toUri`, and a required capability descriptor | Work |
-| `ITransfer` | `createUpload`, `download`, `confirm`, `metadata`, and `remove` | Work |
+| `ITransfer` | `createUpload`, `download`, `confirm`, `metadata`, `remove`, and an optional `removable`, asked before `remove` | Work |
 | `IWakeup` | `subscribe(onSignal)`, returning an unsubscribe function | Hint |
 | `IConnectivity` | `isOnline()` and `subscribe(onChange)` | Hint |
 | `IForeground` | `subscribe(onForeground)`, returning an unsubscribe function | Hint |

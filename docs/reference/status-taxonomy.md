@@ -86,8 +86,8 @@ One attachment row moves through seven states. Upload runs `queued` to `uploadin
 | `downloading` | Bytes are moving from Storage into the local sandbox. |
 | `synced` | The bytes are in the sandbox and the server has the metadata. |
 | `failed` | The last attempt threw. Retryable: the next sync picks the row up again and the attempt counter grows. |
-| `orphaned` | Server evidence, an applied push verdict or a pulled row or tombstone, says this device's own object no longer belongs to any row, and no local row or queued write still names it. Waiting for vacuum to remove the Storage object. |
-| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or gave up on an `orphaned` removal Storage refused or that spent its attempt budget. Vacuum deletes only the cached bytes; the row keeps its hash, size, and media type, and the Storage object stays as it is. |
+| `orphaned` | Server evidence, an applied push verdict or a pulled row or tombstone, says the row that carried this device's own object dropped it, and no local row or queued write still names it. [`vacuum`](./javascript/vacuum.md) asks the project whether the object is removable before it removes it. |
+| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or the project answered that an `orphaned` object stays, or this device gave up on an `orphaned` removal Storage refused or that spent its attempt budget. Vacuum deletes only the cached bytes; the row keeps its hash, size, and media type, and the Storage object stays as it is. |
 
 A download that fails because the peer's bytes are not uploaded returns to `queued` rather than `failed`, so a normal race does not look like an error. [Attachment state lifecycle](../attachments/media-and-attachments.md#attachment-state-lifecycle) shows the same states in an app.
 

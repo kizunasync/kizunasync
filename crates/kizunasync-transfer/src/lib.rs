@@ -249,6 +249,26 @@ pub struct ConfirmMeta {
     pub content_type: String,
 }
 
+/// What the server recorded for a confirmed object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObjectMetadata {
+    /// The content hash a download verifies against.
+    pub sha256: String,
+    /// The media type the uploader declared, which nothing has checked.
+    pub media_type: Option<String>,
+}
+
+/// What the server answers about deleting an object from Storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// No row needs the object.
+    Allowed,
+    /// The object stays, and only the local copy goes.
+    Kept,
+    /// The project has no way to answer.
+    Unknown,
+}
+
 /// The bytes port: one adapter moves objects between the local sandbox and the
 /// host's Storage.
 #[async_trait]
@@ -355,12 +375,25 @@ pub trait Transfer: Send + Sync {
         self.download(target, path, Some(sha256)).await
     }
 
-    /// Expected sha256 for an object, or `None` if the server has no record yet.
+    /// What the server recorded for an object, or `None` if it has no record yet.
     ///
     /// # Errors
     /// Whatever the adapter's transport reports.
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         Ok(None)
+    }
+
+    /// Whether the object may be deleted from Storage, asked just before
+    /// [`Self::remove`]. An adapter with no one to ask answers
+    /// [`Removal::Allowed`].
+    ///
+    /// # Errors
+    /// Whatever the adapter's transport reports.
+    async fn removable(&self, _target: &ObjectTarget) -> Result<Removal, TransferError> {
+        Ok(Removal::Allowed)
     }
 
     /// Best-effort delete of a Storage object plus the confirm-row vacuum.
