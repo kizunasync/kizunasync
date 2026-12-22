@@ -909,12 +909,32 @@ fn apply_check(
     }
 }
 
+/// The field `field` of an assert step, taken by `read`. A step that leaves it
+/// out, or spells it as something `read` refuses, fails the `family` check.
+fn required_field<'a, T>(
+    check: &'a Value,
+    family: &'static str,
+    field: &str,
+    detail: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<T, ConformanceError> {
+    check
+        .get(field)
+        .and_then(read)
+        .ok_or_else(|| ConformanceError::CheckFailed {
+            check: family,
+            detail: detail.to_string(),
+        })
+}
+
 fn check_outbox_depth(engine: &SyncEngine, check: &Value) -> Result<(), ConformanceError> {
-    let expected = check
-        .get("value")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(0);
+    let expected = required_field(
+        check,
+        "outbox-depth",
+        "value",
+        "outbox-depth check needs a non-negative integer `value`",
+        |value| value.as_u64().and_then(|depth| usize::try_from(depth).ok()),
+    )?;
     let got = engine.get_outbox_depth()?;
     if got != expected {
         return Err(ConformanceError::CheckFailed {
@@ -927,7 +947,13 @@ fn check_outbox_depth(engine: &SyncEngine, check: &Value) -> Result<(), Conforma
 }
 
 fn check_cursor(engine: &SyncEngine, check: &Value) -> Result<(), ConformanceError> {
-    let expected = check.get("value").and_then(|v| v.as_str()).unwrap_or("0");
+    let expected = required_field(
+        check,
+        "cursor",
+        "value",
+        "cursor check needs a string `value`",
+        Value::as_str,
+    )?;
     let got = engine.get_checkpoint()?;
     if got != expected {
         return Err(ConformanceError::CheckFailed {
@@ -940,9 +966,12 @@ fn check_cursor(engine: &SyncEngine, check: &Value) -> Result<(), ConformanceErr
 }
 
 fn check_local_row(engine: &SyncEngine, check: &Value) -> Result<(), ConformanceError> {
-    let table = check.get("table").and_then(|t| t.as_str()).unwrap_or("");
-    let pk = check.get("pk").and_then(|t| t.as_str()).unwrap_or("");
-    let expected = check.get("row").cloned().unwrap_or(Value::Null);
+    let detail = "local-row check needs string `table` and `pk`, and a `row` that may be null";
+    let table = required_field(check, "local-row", "table", detail, Value::as_str)?;
+    let pk = required_field(check, "local-row", "pk", detail, Value::as_str)?;
+    let expected = required_field(check, "local-row", "row", detail, |row| {
+        (row.is_object() || row.is_null()).then_some(row)
+    })?;
     // Match on the store pk, not `columns.id`: wire rows omit `id` and
     // the TS harness reads by `(table, pk)` the same way.
     let rows = engine.read_local_rows(table)?;
@@ -963,7 +992,7 @@ fn check_local_row(engine: &SyncEngine, check: &Value) -> Result<(), Conformance
             detail: format!("local-row missing {table}/{pk}"),
         });
     };
-    check_row_equal(&row.columns, &expected)
+    check_row_equal(&row.columns, expected)
 }
 
 fn check_event(engine: &SyncEngine, check: &Value) -> Result<(), ConformanceError> {
@@ -1341,5 +1370,87 @@ mod tests {
         ]));
         let skipped = run_transcript(&t).await.expect("local change is observed");
         assert_eq!(skipped, 0, "the transcript carries no pull step to skip");
+    }
+
+    /// Each check kind with a required field left out or given another type fails and names that field; the well-formed one passes.
+    #[test]
+    fn a_check_with_a_missing_or_mistyped_field_fails_and_names_it() {
+        type Takes = fn(&Value) -> bool;
+
+        let engine = SyncEngine::new(
+            LocalStore::open_in_memory().unwrap(),
+            engine_config(&transcript_with(&json!([]))),
+            Arc::new(kizunasync_engine::ScriptedRemote::new()),
+            EngineDeps::default(),
+        );
+        engine
+            .apply(LocalMutation {
+                table: "todos".into(),
+                pk: "p1".into(),
+                op: Op::Insert,
+                columns: Map::from_iter([("owner_id".to_string(), json!("u1"))]),
+                transforms: None,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: Some("m1".into()),
+            })
+            .unwrap();
+        let values = [
+            json!(null),
+            json!(true),
+            json!(-1),
+            json!(1.5),
+            json!(1),
+            json!("0"),
+            json!([]),
+            json!({}),
+        ];
+        let count: Takes = |value| value.is_u64();
+        let text: Takes = |value| value.is_string();
+        let row: Takes = |value| value.is_object() || value.is_null();
+        let checks: [(Value, &[(&str, Takes)]); 6] = [
+            (
+                json!({"check": "outbox-depth", "value": 1}),
+                &[("value", count)],
+            ),
+            (json!({"check": "cursor", "value": "0"}), &[("value", text)]),
+            (
+                json!({"check": "local-row", "table": "todos", "pk": "p1", "row": {"owner_id": "u1"}}),
+                &[("table", text), ("pk", text), ("row", row)],
+            ),
+            (
+                json!({"check": "local-row", "table": "todos", "pk": "gone", "row": null}),
+                &[("table", text), ("pk", text), ("row", row)],
+            ),
+            (
+                json!({"check": "event", "value": "LOCAL_CHANGED"}),
+                &[("value", text)],
+            ),
+            (json!({"check": "no-intermediate-commit"}), &[]),
+        ];
+
+        for (well_formed, fields) in checks {
+            apply_check(&engine, &well_formed, Some("0"))
+                .unwrap_or_else(|error| panic!("{well_formed}: {error}"));
+            for (field, takes) in fields {
+                let mut missing = well_formed.clone();
+                missing.as_object_mut().unwrap().remove(*field);
+                let mistyped = values.iter().filter(|value| !takes(value)).map(|value| {
+                    let mut check = well_formed.clone();
+                    check[*field] = value.clone();
+                    check
+                });
+                for check in std::iter::once(missing).chain(mistyped) {
+                    let error = apply_check(&engine, &check, Some("0"))
+                        .expect_err(&format!("{check} must fail"));
+                    assert!(
+                        matches!(error, ConformanceError::CheckFailed { .. })
+                            && error.to_string().contains(&format!("`{field}`")),
+                        "{check}: {error}"
+                    );
+                }
+            }
+        }
     }
 }
