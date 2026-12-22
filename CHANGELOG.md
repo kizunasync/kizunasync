@@ -108,6 +108,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Built the published packages without a shared cache and tied each release job to the checked commit.
 - Refused requests to the local inspector from another host name.
 - Deleted the pre-upgrade copy of the database on reset.
+- Verified the database server's certificate in the supabase commands the CLI starts.
+- Built the pooler connection from checked parts of the linked project's file.
+- Hid the password of every connection string form in output and in the process list.
+- Required the project ref or host name to purge a remote database.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

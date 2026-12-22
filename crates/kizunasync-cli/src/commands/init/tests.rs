@@ -3275,6 +3275,8 @@ fn project_ref_the_access_token_never_reaches_any_output() {
 // MARK: - push target, migration history, connection test
 
 const WIZARD_URL: &str = "postgresql://wizard/db";
+/// [`WIZARD_URL`] as a printed `supabase` command carries it.
+const WIZARD_PRINTED: &str = "'postgresql://wizard/db?sslmode=verify-full'";
 const REMOTE_ONLY: &str = "20260925201900";
 
 /// [`REMOTE_ONLY`] as the history records it after another tool wrote it.
@@ -3672,7 +3674,7 @@ fn declining_the_repair_exits_clean_with_nothing_written_or_pushed() {
     assert_eq!(code, OK);
     assert_nothing_written(&dir);
     assert_eq!(prompter.confirms().len(), 1, "the write is never asked");
-    capture.says(&format!("nothing written. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"));
+    capture.says(&format!("nothing written. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}`"));
 }
 
 #[test]
@@ -3693,7 +3695,7 @@ fn a_local_migration_behind_the_history_stops_naming_include_all() {
 
     assert_eq!(code, UNUSABLE);
     capture.says(&format!(
-        "supabase db push --include-all --db-url {WIZARD_URL}"
+        "supabase db push --include-all --db-url {WIZARD_PRINTED}"
     ));
     assert_eq!(prompter.confirms(), Vec::<String>::new());
     assert_eq!(
@@ -3793,7 +3795,7 @@ fn a_recorded_version_without_a_file_stops_the_non_interactive_path() {
 
     assert_eq!(code, UNUSABLE);
     capture.says(&format!(
-        "supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}"
+        "supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}"
     ));
     assert_nothing_written(&dir);
 }
@@ -3983,7 +3985,7 @@ fn the_reported_run_stops_after_the_refused_push_without_a_retry_loop() {
     assert_ne!(written, Vec::<String>::new());
     let stderr = capture.stderr();
     stderr.says(&format!("supabase db push failed:\n    {PUSH_REFUSED}"));
-    stderr.says(&format!("supabase db push failed, and some of the files this run wrote may have been applied: {}. Check with `supabase migration list --db-url {WIZARD_URL}`, then run `supabase db push --db-url {WIZARD_URL}`.", written.join(", ")));
+    stderr.says(&format!("supabase db push failed, and some of the files this run wrote may have been applied: {}. Check with `supabase migration list --db-url {WIZARD_PRINTED}`, then run `supabase db push --db-url {WIZARD_PRINTED}`.", written.join(", ")));
     stderr.never_says("ARE written");
     stderr.never_says("nothing was applied");
 }
@@ -4085,13 +4087,15 @@ fn the_reported_run_over_a_version_another_tool_wrote_stops_with_the_commands() 
     assert_eq!(prompter.unused(), 0);
     assert_none_recorded_as_applied(&stderr, &written_migrations(dir.path()));
     stderr.says(&format!("    - {REMOTE_ONLY} create_todos"));
-    stderr.says(&format!("`supabase migration list --db-url {WIZARD_URL}`"));
     stderr.says(&format!(
-        "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}\n"
+        "`supabase migration list --db-url {WIZARD_PRINTED}`"
+    ));
+    stderr.says(&format!(
+        "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}\n"
     ));
     stderr.never_says("written by kizunasync");
     stderr.says(&format!(
-        "Settle each one, then run `supabase db push --db-url {WIZARD_URL}`."
+        "Settle each one, then run `supabase db push --db-url {WIZARD_PRINTED}`."
     ));
 }
 
@@ -4117,7 +4121,7 @@ fn init_yes_on_a_terminal_never_asks_after_a_refused_push() {
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert!(cli.repairs.borrow().is_empty());
     assert_none_recorded_as_applied(&stderr, &written_migrations(dir.path()));
-    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
+    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_PRINTED}`."));
 }
 
 #[test]
@@ -4189,7 +4193,7 @@ fn declining_the_repair_after_a_refused_push_names_the_commands_and_fails() {
         ]
     );
     let stderr = capture.stderr();
-    stderr.says(&format!("nothing applied. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
+    stderr.says(&format!("nothing applied. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_PRINTED}`."));
 }
 
 #[test]
@@ -4214,10 +4218,10 @@ fn a_local_file_behind_after_a_refused_push_stops_naming_include_all() {
     );
     let stderr = capture.stderr();
     stderr.says(&format!(
-        "supabase db push --include-all --db-url {WIZARD_URL}"
+        "supabase db push --include-all --db-url {WIZARD_PRINTED}"
     ));
     stderr.says(&format!(
-        "then run `supabase db push --db-url {WIZARD_URL}`."
+        "then run `supabase db push --db-url {WIZARD_PRINTED}`."
     ));
 }
 
@@ -4290,7 +4294,7 @@ fn a_dry_run_compares_the_migration_history_and_reports_drift_with_the_real_runs
         "records 1 version(s) with no file in supabase/migrations:\n    - {REMOTE_ONLY}"
     ));
     stderr.says(&format!(
-        "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"
+        "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}`"
     ));
     assert_nothing_written(&dir);
 }
@@ -4346,7 +4350,7 @@ fn a_refused_push_on_init_yes_names_the_repair_and_never_retries() {
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert!(cli.repairs.borrow().is_empty());
     let stderr = capture.stderr();
-    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
+    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_PRINTED}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_PRINTED}`."));
 }
 
 // MARK: - back navigation through the wizard

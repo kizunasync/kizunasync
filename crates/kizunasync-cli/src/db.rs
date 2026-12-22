@@ -11,14 +11,12 @@
 //! goes through [`redact_db_url`] first.
 
 use std::fmt;
-use std::sync::OnceLock;
-
-use regex::Regex;
+use std::ops::Range;
 
 use crate::env::Env;
 use crate::env_file::EnvFileValues;
 use crate::error::{Error, Result};
-use crate::tls_url::percent_decode;
+use crate::target_url::{self, Layout};
 use crate::ui::Ui;
 use crate::workdir::ProjectPaths;
 
@@ -261,188 +259,180 @@ pub fn parse_config_toml_port(text: &str) -> u16 {
         .unwrap_or(LOCAL_DEFAULT_PORT)
 }
 
-/// What [`redact_db_url`] returns when its pattern is unavailable: failing
-/// closed keeps a credential out of output/errors instead of passing the raw
-/// URL through unredacted.
-const REDACTION_UNAVAILABLE: &str = "<db url redacted>";
+/// What stands in for a connection string whose password cannot be told apart
+/// from the rest of it: no output carries the string, and no child gets it.
+pub(crate) const REDACTED_DB_URL: &str = "<db url redacted>";
+
+/// The key both forms spell a password with, matched in any case when hiding it.
+const PASSWORD_KEY: &str = "password";
+
+const MASK: &str = "***";
 
 /// Masks every password a Postgres connection string can carry: every URL or
 /// conninfo string echoed in output or errors, or a `supabase` child's
 /// stderr, must pass through this first.
 ///
-/// A URI's userinfo password (`scheme://user:password@host`, the password
-/// possibly carrying a raw, unencoded `@`) and its `?password=`/`&password=`
-/// query pair are both masked; libpq's alternative space-separated
-/// `key=value` conninfo form (no `://`, the form the `tls_url` module also
-/// parses) has its `password=` pair masked the same way.
+/// A URL's user information is masked from the first `:` after `://` to the
+/// last `@` before white space, wherever the URL sits in a text, so a password
+/// holding a raw `/` or `@` is masked whole. Every `password` pair is masked
+/// too: a URL's query pair, and a key-value string's, quoted or spaced around
+/// `=`.
 #[must_use]
 pub fn redact_db_url(url: &str) -> String {
-    if !url.contains("://") {
-        return redact_conninfo_password(url);
-    }
-
-    let masked = redact_with_pattern(userinfo_password_pattern(), url);
-
-    redact_query_password(&masked)
+    mask_userinfo(&mask_password_pairs(&mask_url_passwords(url)))
 }
 
-/// The compiled userinfo-password pattern, shared with
-/// [`split_db_url_password`]: group 1 is `scheme://user`, group 2 is the
-/// password. Greedy backtracking finds the *last* `@` before the authority's
-/// first `/`, so a password carrying a raw `@` is captured whole rather than
-/// truncated at its first character.
-fn userinfo_password_pattern() -> Option<&'static Regex> {
-    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
-
-    PATTERN
-        .get_or_init(|| Regex::new(r"^([0-9A-Za-z_]+://[^:/@]+):([^/]*)@").ok())
-        .as_ref()
-}
-
-/// The redaction step, taking the compiled pattern directly so the
-/// pattern-unavailable branch can be exercised without depending on
-/// `OnceLock`'s process-global, set-once state.
-fn redact_with_pattern(pattern: Option<&Regex>, url: &str) -> String {
-    pattern.map_or_else(
-        || REDACTION_UNAVAILABLE.to_owned(),
-        |pattern| pattern.replace(url, "$1:***@").into_owned(),
-    )
-}
-
-/// Masks a `password` pair in a URL's query string, case-insensitive on the
-/// key: some tools hand Kizuna a connection string with the password only in
-/// `?password=…`, alongside or instead of the userinfo.
-fn redact_query_password(url: &str) -> String {
-    let Some(query_start) = url.find('?') else {
+/// A whole URL's passwords where the driver reads them, white space included.
+fn mask_url_passwords(url: &str) -> String {
+    let Some(layout) = target_url::layout(url).filter(|layout| layout.is_url) else {
         return url.to_owned();
     };
-    let query_end = url[query_start..]
-        .find('#')
-        .map_or(url.len(), |offset| query_start + offset);
-    let redacted: Vec<String> = url[query_start + 1..query_end]
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if key.eq_ignore_ascii_case("password") => format!("{key}=***"),
-            _ => pair.to_owned(),
-        })
-        .collect();
+    let userinfo = layout
+        .userinfo_password
+        .iter()
+        .map(|span| span.start + 1..span.end);
+    let pairs = layout
+        .params
+        .iter()
+        .filter(|param| param.key.eq_ignore_ascii_case(PASSWORD_KEY))
+        .map(|param| param.written.clone());
+    let mut masked = url.to_owned();
+    let spans: Vec<Range<usize>> = userinfo.chain(pairs).collect();
+    for span in spans.into_iter().rev() {
+        masked.replace_range(span, MASK);
+    }
 
-    format!(
-        "{}{}{}",
-        &url[..=query_start],
-        redacted.join("&"),
-        &url[query_end..]
-    )
+    masked
 }
 
-/// Masks a `password=…` pair in libpq's space-separated `key=value` conninfo
-/// form.
-fn redact_conninfo_password(conn: &str) -> String {
-    conn.split_whitespace()
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if key.eq_ignore_ascii_case("password") => format!("{key}=***"),
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Each `password=…` pair anywhere in `text`.
+fn mask_password_pairs(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (found, key) in text.to_ascii_lowercase().match_indices(PASSWORD_KEY) {
+        let before = text[..found].chars().next_back();
+        let starts_a_pair = before.is_none_or(|before| {
+            before.is_whitespace() || matches!(before, '?' | '&' | '\'' | '"')
+        });
+        if found < copied || !starts_a_pair {
+            continue;
+        }
+        let in_query = matches!(before, Some('?' | '&'));
+        let Some(value) = value_span(text, found + key.len(), in_query) else {
+            continue;
+        };
+        masked.push_str(&text[copied..value.start]);
+        masked.push_str(MASK);
+        copied = value.end;
+    }
+    masked.push_str(&text[copied..]);
+
+    masked
+}
+
+/// Where the value of a key ending at `from` is written: past the `=`, to the
+/// quote that closes it, else to white space, or to `&` in a URL's query.
+fn value_span(text: &str, from: usize, in_query: bool) -> Option<Range<usize>> {
+    let value = text[from..].trim_start().strip_prefix('=')?.trim_start();
+    let start = text.len() - value.len();
+    let quoted = !in_query && value.starts_with('\'');
+    let mut chars = value.char_indices().skip(usize::from(quoted));
+    while let Some((at, found)) = chars.next() {
+        if found == '\\' && !in_query {
+            chars.next();
+        } else if quoted && found == '\'' {
+            return Some(start..start + at + 1);
+        } else if !quoted && (found.is_whitespace() || (in_query && found == '&')) {
+            return Some(start..start + at);
+        }
+    }
+
+    Some(start..text.len())
+}
+
+/// The user-information password of each `://` URL in `text`. Masking too much
+/// is harmless, so the span ends at the last `@` of the word.
+fn mask_userinfo(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find("://") {
+        let (head, tail) = rest.split_at(found + "://".len());
+        masked.push_str(head);
+        let word = &tail[..tail.find(char::is_whitespace).unwrap_or(tail.len())];
+        rest = match (word.find(':'), word.rfind('@')) {
+            (Some(colon), Some(at)) if colon < at => {
+                masked.push_str(&tail[..=colon]);
+                masked.push_str(MASK);
+
+                &tail[at..]
+            }
+            _ => tail,
+        };
+    }
+    masked.push_str(rest);
+
+    masked
 }
 
 /// `url` with every password it carries removed, and the password itself for
 /// `PGPASSWORD`: the `supabase` child's argv must never carry a database
 /// password.
 ///
-/// A URI loses its userinfo password (`user:password@` becomes `user@`) and
-/// every `password` query pair, whatever the key's case; a key-value conninfo
-/// string loses its `password` pairs. A URI's password is percent-decoded and
-/// a conninfo value is taken as written, as libpq reads each form. When a URI
-/// carries both, the query's value is the one returned, since a connection
-/// reads the query after the userinfo. `None` when no non-empty password is
-/// present: a `--linked`/`--local` push, a URL with a bare user, or an empty
-/// password (`user:@host`, `?password=`), itself taken as "no password".
+/// The password is the one the driver reads: a URL's user information up to
+/// the first `@`, or a `password` pair, which wins over it. `None` when that is
+/// empty or absent, as in a `--linked`/`--local` push or a URL with a bare
+/// user. A string the driver cannot read, or one that still carries a password,
+/// or an `@` past the user information, once stripped, comes back as
+/// `<db url redacted>`.
 #[must_use]
 pub fn split_db_url_password(url: &str) -> (String, Option<String>) {
-    if !url.contains("://") {
-        return split_conninfo_password(url);
+    let refused = |password| (REDACTED_DB_URL.to_owned(), password);
+    let (Some(config), Some(layout)) = (target_url::parse(url), target_url::layout(url)) else {
+        return refused(None);
+    };
+    let password = match config.get_password().map(std::str::from_utf8) {
+        Some(Ok(password)) if !password.is_empty() => Some(password.to_owned()),
+        Some(Err(_)) => return refused(None),
+        _ => None,
+    };
+    let stripped = without_password(url, &layout);
+    if !is_stripped(&stripped) {
+        return refused(password);
     }
 
-    let (without_userinfo, userinfo_password) = split_userinfo_password(url);
-    let (stripped, query_password) = split_query_password(&without_userinfo);
-
-    (stripped, query_password.or(userinfo_password))
+    (stripped, password)
 }
 
-/// The userinfo half of [`split_db_url_password`].
-fn split_userinfo_password(url: &str) -> (String, Option<String>) {
-    let Some(pattern) = userinfo_password_pattern() else {
-        return (url.to_owned(), None);
-    };
-    let Some(captures) = pattern.captures(url) else {
-        return (url.to_owned(), None);
-    };
-    let whole_end = captures.get(0).map_or(0, |m| m.end());
-    let scheme_and_user = captures.get(1).map_or("", |m| m.as_str());
-    let encoded = captures.get(2).map_or("", |m| m.as_str());
-    let stripped = format!("{scheme_and_user}@{}", &url[whole_end..]);
-    if encoded.is_empty() {
-        return (stripped, None);
+fn without_password(conn: &str, layout: &Layout) -> String {
+    let mut stripped = target_url::rewrite(
+        conn,
+        layout,
+        |param| {
+            (!param.key.eq_ignore_ascii_case(PASSWORD_KEY))
+                .then(|| conn[param.pair.clone()].to_owned())
+        },
+        &[],
+    );
+    // The user information precedes the query, so the rewrite leaves it where it was.
+    if let Some(span) = &layout.userinfo_password {
+        stripped.replace_range(span.clone(), "");
     }
 
-    let password = percent_decode(encoded).unwrap_or_else(|| encoded.to_owned());
-
-    (stripped, Some(password))
+    stripped
 }
 
-/// The query half of [`split_db_url_password`]: every `password` pair leaves
-/// the query, the first non-empty value is returned percent-decoded, and a
-/// query left with no pair loses its `?`.
-fn split_query_password(url: &str) -> (String, Option<String>) {
-    let Some(query_start) = url.find('?') else {
-        return (url.to_owned(), None);
+/// Whether the driver finds no password in `stripped`, and no `@` is left before
+/// its query: the driver ends the user information at the first `@`, so a later
+/// one is the rest of a password the URL did not percent-encode.
+fn is_stripped(stripped: &str) -> bool {
+    let (Some(config), Some(layout)) = (target_url::parse(stripped), target_url::layout(stripped))
+    else {
+        return false;
     };
-    let query_end = url[query_start..]
-        .find('#')
-        .map_or(url.len(), |offset| query_start + offset);
-    let mut password = None;
-    let mut kept = Vec::new();
-    for pair in url[query_start + 1..query_end].split('&') {
-        match pair.split_once('=') {
-            Some((key, value)) if key.eq_ignore_ascii_case("password") => {
-                if password.is_none() && !value.is_empty() {
-                    password = Some(percent_decode(value).unwrap_or_else(|| value.to_owned()));
-                }
-            }
-            _ => kept.push(pair),
-        }
-    }
-    let query = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", kept.join("&"))
-    };
+    let query = layout.query.unwrap_or(stripped.len());
 
-    (
-        format!("{}{query}{}", &url[..query_start], &url[query_end..]),
-        password,
-    )
-}
-
-/// The key-value conninfo half of [`split_db_url_password`], split the way
-/// [`redact_conninfo_password`] reads the same form.
-fn split_conninfo_password(conn: &str) -> (String, Option<String>) {
-    let mut password = None;
-    let mut kept = Vec::new();
-    for pair in conn.split_whitespace() {
-        match pair.split_once('=') {
-            Some((key, value)) if key.eq_ignore_ascii_case("password") => {
-                if password.is_none() && !value.is_empty() {
-                    password = Some(value.to_owned());
-                }
-            }
-            _ => kept.push(pair),
-        }
-    }
-
-    (kept.join(" "), password)
+    config.get_password().is_none_or(<[u8]>::is_empty)
+        && !(layout.is_url && stripped[layout.host_start..query].contains('@'))
 }
 
 /// `value` quoted for a POSIX shell when it carries anything but the
@@ -701,6 +691,8 @@ pub fn auth_user_fk_query(schema: &str) -> Result<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use proptest::prelude::*;
 
     use super::*;
     use crate::ui::says::Says;
@@ -1062,14 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_pattern_fails_closed_instead_of_leaking_the_password() {
-        let url = "postgresql://postgres:hunter2@127.0.0.1:54322/postgres";
-
-        assert_eq!(redact_with_pattern(None, url), REDACTION_UNAVAILABLE);
-        redact_with_pattern(None, url).never_says("hunter2");
-    }
-
-    #[test]
     fn a_raw_at_sign_inside_the_password_is_still_masked_whole() {
         assert_eq!(
             redact_db_url("postgresql://user:p@ss@host:5432/db"),
@@ -1127,11 +1111,82 @@ mod tests {
     }
 
     #[test]
-    fn split_password_keeps_a_raw_at_sign_whole() {
-        let (stripped, password) = split_db_url_password("postgresql://user:p@ss@host:5432/db");
+    fn a_url_the_driver_cannot_strip_whole_is_replaced() {
+        for url in [
+            "postgresql://user:p@ss@host:5432/db",
+            "postgresql://user:p@s/s@host:5432/db",
+            "postgresql://host:5432/db?PassWord=hunter2",
+            "host=db.example PASSWORD=hunter2",
+            "host=db.example = password=hunter2",
+            "host=db.example password='hunter2",
+        ] {
+            assert_eq!(split_db_url_password(url).0, REDACTED_DB_URL, "{url}");
+            redact_db_url(url).never_says("hunter2");
+            redact_db_url(url).never_says("ss@");
+        }
+    }
 
-        assert_eq!(stripped, "postgresql://user@host:5432/db");
-        assert_eq!(password.as_deref(), Some("p@ss"));
+    #[test]
+    fn a_raw_slash_or_an_empty_user_does_not_hide_a_password() {
+        for (url, stripped, masked, password) in [
+            (
+                "postgresql://postgres:pa/ss@db.x.supabase.co:5432/postgres",
+                "postgresql://postgres@db.x.supabase.co:5432/postgres",
+                "postgresql://postgres:***@db.x.supabase.co:5432/postgres",
+                "pa/ss",
+            ),
+            (
+                "postgresql://:pw@h/db",
+                "postgresql://@h/db",
+                "postgresql://:***@h/db",
+                "pw",
+            ),
+            (
+                "postgresql://u:pa ss?x#y@h/db?sslmode=require",
+                "postgresql://u@h/db?sslmode=require",
+                "postgresql://u:***@h/db?sslmode=require",
+                "pa ss?x#y",
+            ),
+            (
+                "host=h user=u password='a b'",
+                "host=h user=u",
+                "host=h user=u password=***",
+                "a b",
+            ),
+            (
+                "host=h password = x\\ y user=u",
+                "host=h user=u",
+                "host=h password = *** user=u",
+                "x y",
+            ),
+            (
+                "postgresql://h/db?pass%77ord=a#b",
+                "postgresql://h/db",
+                "postgresql://h/db?pass%77ord=***",
+                "a#b",
+            ),
+        ] {
+            assert_eq!(
+                split_db_url_password(url),
+                (stripped.to_owned(), Some(password.to_owned())),
+                "{url}"
+            );
+            assert_eq!(redact_db_url(url), masked, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_in_the_middle_of_a_message_is_masked() {
+        assert_eq!(
+            redact_db_url(
+                "error: dial postgresql://u:pw@h/db\nand postgres://:q/r@i/db?password=s&x=1 failed"
+            ),
+            "error: dial postgresql://u:***@h/db\nand postgres://:***@i/db?password=***&x=1 failed"
+        );
+        assert_eq!(
+            redact_db_url("error: dial postgresql://h/db?password='abc'def failed"),
+            "error: dial postgresql://h/db?password=*** failed"
+        );
     }
 
     #[test]
@@ -1146,7 +1201,7 @@ mod tests {
             )
         );
         assert_eq!(
-            split_db_url_password("postgresql://host:5432/db?PassWord=p%40ss&sslmode=require"),
+            split_db_url_password("postgresql://host:5432/db?password=p%40ss&sslmode=require"),
             (
                 "postgresql://host:5432/db?sslmode=require".to_owned(),
                 Some("p@ss".to_owned())
@@ -1181,10 +1236,6 @@ mod tests {
             )
         );
         assert_eq!(
-            split_db_url_password("host=db.example PASSWORD=hunter2"),
-            ("host=db.example".to_owned(), Some("hunter2".to_owned()))
-        );
-        assert_eq!(
             split_db_url_password("host=db.example"),
             ("host=db.example".to_owned(), None)
         );
@@ -1204,6 +1255,40 @@ mod tests {
             split_db_url_password("postgresql://host:5432/db"),
             ("postgresql://host:5432/db".to_owned(), None)
         );
+    }
+
+    use crate::target_url::test_support::{Secret, connection};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn no_output_carries_the_password_and_the_rest_names_the_same_target(
+            connection in connection(),
+        ) {
+            let conn = &connection.text;
+            let (stripped, password) = split_db_url_password(conn);
+            let redacted = redact_db_url(conn);
+
+            prop_assert_eq!(password.as_deref(), Some(connection.secret.password.as_str()), "{}", conn);
+            for shown in [&stripped, &redacted] {
+                prop_assert!(!Secret::shows(shown), "{} -> {}", conn, shown);
+            }
+            if connection.is_one_word {
+                let message = redact_db_url(&format!("error: dial {conn} failed"));
+                prop_assert!(!Secret::shows(&message), "{}", message);
+            }
+            let given = target_url::parse(conn)
+                .ok_or_else(|| TestCaseError::fail(format!("the driver refused {conn}")))?;
+            let kept = target_url::parse(&stripped)
+                .ok_or_else(|| TestCaseError::fail(format!("the driver refused {stripped}")))?;
+            prop_assert_eq!(kept.get_password(), None, "{}", stripped);
+            prop_assert_eq!(kept.get_hosts(), given.get_hosts(), "{}", stripped);
+            prop_assert_eq!(kept.get_hostaddrs(), given.get_hostaddrs(), "{}", stripped);
+            prop_assert_eq!(kept.get_ports(), given.get_ports(), "{}", stripped);
+            prop_assert_eq!(kept.get_user(), given.get_user(), "{}", stripped);
+            prop_assert_eq!(kept.get_dbname(), given.get_dbname(), "{}", stripped);
+        }
     }
 
     #[test]

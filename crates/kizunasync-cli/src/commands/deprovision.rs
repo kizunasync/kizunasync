@@ -84,6 +84,7 @@ use crate::provision::{is_ledger_present, read_ledger_rows};
 use crate::row::{optional_string, require_bool, require_number, require_string};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
 use crate::supabase_config::{filename, is_json, schemas_key};
+use crate::target_url::Target;
 use crate::ui::Ui;
 use crate::workdir::ProjectPaths;
 
@@ -132,7 +133,7 @@ pub struct SchemaCounts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeRequest {
     /// The word this connection's purge must be confirmed with: the project
-    /// ref, or `local`.
+    /// ref, the host name, or `local`.
     pub expected: String,
     /// What `--confirm` carried.
     pub typed: Option<String>,
@@ -153,46 +154,18 @@ impl PurgeRequest {
     }
 }
 
-/// What a purge over this connection must be confirmed with: the Supabase
-/// project ref when the URL names a hosted project (the `db.<ref>.supabase.co`
-/// host, or the `postgres.<ref>` pooler user), and `local` for anything else.
+/// What a purge over this connection must be confirmed with: `local` when every
+/// endpoint is this machine and the user names no project, else the project ref
+/// the string names, else the host name. `None` for a string that names no
+/// database the driver can read, which no word confirms.
 #[must_use]
-pub fn expected_confirmation(url: &str) -> String {
-    hosted_project_ref(url).unwrap_or(LOCAL_TARGET).to_owned()
-}
-
-/// The Supabase project ref a connection string names: the
-/// `db.<ref>.supabase.co` host, or the `postgres.<ref>` pooler user.
-fn hosted_project_ref(url: &str) -> Option<&str> {
-    let (user, host) = user_and_host(url);
-    if let Some(rest) = host.strip_prefix("db.")
-        && let Some(reference) = rest.strip_suffix(".supabase.co")
-        && !reference.is_empty()
-    {
-        return Some(reference);
+pub fn expected_confirmation(url: &str) -> Option<String> {
+    let target = Target::read(url)?;
+    match target.project_ref() {
+        Some(project_ref) => Some(project_ref.to_string()),
+        None if target.is_local() => Some(LOCAL_TARGET.to_owned()),
+        None => target.host_name(),
     }
-
-    user.strip_prefix("postgres.")
-        .filter(|reference| !reference.is_empty())
-}
-
-/// The user and the host of a connection string, without the password, the
-/// port, or an IPv6 host's brackets.
-fn user_and_host(url: &str) -> (&str, &str) {
-    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?'])
-        .next()
-        .unwrap_or(after_scheme);
-    let (user, host) = authority
-        .rsplit_once('@')
-        .map_or(("", authority), |(user, host)| (user, host));
-    let host = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
-        None => host.split(':').next().unwrap_or(host),
-    };
-
-    (user.split(':').next().unwrap_or(user), host)
 }
 
 /// The list a direct connection's purge takes `kizunasync` out of, decided by
@@ -212,7 +185,7 @@ pub enum ExposureTarget {
 /// the Supabase config when there is one. A hosted project goes through
 /// the Management API when the run `has_token` and the ref is known:
 /// `linked` for a `--linked` push, else the one the URL names. A pooler user
-/// (`postgres.<ref>`) names a hosted project even on this machine's address,
+/// (`<user>.<ref>`) names a hosted project even on this machine's address,
 /// as a tunnel does. Anything else is by hand: a local file never stands in
 /// for a hosted project's settings.
 #[must_use]
@@ -222,18 +195,20 @@ pub fn exposure_target(
     linked: Option<&ProjectRef>,
     has_token: bool,
 ) -> ExposureTarget {
+    let local_stack = || {
+        if paths.config_file.is_file() {
+            ExposureTarget::ConfigFile
+        } else {
+            ExposureTarget::ByHand
+        }
+    };
     let project_ref = match &connection.push {
         PushTarget::Linked => linked.cloned(),
-        PushTarget::DbUrl(url) if is_hosted(url) => {
-            hosted_project_ref(url).and_then(|reference| ProjectRef::parse(reference).ok())
-        }
-        PushTarget::Local | PushTarget::DbUrl(_) => {
-            return if paths.config_file.is_file() {
-                ExposureTarget::ConfigFile
-            } else {
-                ExposureTarget::ByHand
-            };
-        }
+        PushTarget::Local => return local_stack(),
+        PushTarget::DbUrl(url) => match Target::read(url) {
+            Some(target) if !target.is_hosted() => return local_stack(),
+            target => target.and_then(|target| target.project_ref()),
+        },
     };
 
     match project_ref {
@@ -242,19 +217,10 @@ pub fn exposure_target(
     }
 }
 
-/// Whether a connection string reaches a hosted project: a pooler user that
-/// names a project ref, or any host but this machine. The local stack's own
-/// pooler user (`postgres.pooler-dev`) names none.
-fn is_hosted(url: &str) -> bool {
-    let (user, host) = user_and_host(url);
-    let names_a_project = user
-        .strip_prefix("postgres.")
-        .is_some_and(|reference| ProjectRef::parse(reference).is_ok());
+/// Why a connection string no word confirms stops a removal.
+pub(crate) const UNREADABLE_TARGET: &str = "kizunasync deprovision: the connection string names no database that can be read, so nothing is removed";
 
-    names_a_project || !crate::tls_url::is_loopback_host(host)
-}
-
-/// What a connection that names no hosted project is confirmed with.
+/// What a database on this machine that names no project is confirmed with.
 pub const LOCAL_TARGET: &str = "local";
 
 fn schema_counts_query() -> String {
@@ -1447,7 +1413,7 @@ fn guard_before_apply(flags: &DeprovisionFlags, env: &Env, ui: &mut Ui) -> Optio
     {
         ui.error(&format!(
             "\n  --purge needs the target typed out: --yes alone does not apply it.\n  \
-             Re-run with --confirm {} (the project ref, or \"{LOCAL_TARGET}\" for a connection that names no project).",
+             Re-run with --confirm {} (\"{LOCAL_TARGET}\" for a database on this machine, else the project ref, or the host name when the connection names no project).",
             purge.expected
         ));
 
@@ -2142,28 +2108,65 @@ mod tests {
     }
 
     #[test]
-    fn the_confirmation_target_is_read_from_the_connection() {
-        assert_eq!(
-            expected_confirmation("postgresql://postgres:postgres@127.0.0.1:55322/postgres"),
-            LOCAL_TARGET
-        );
-        assert_eq!(
-            expected_confirmation(
-                "postgresql://postgres:pw@db.abcdefghijklmnop.supabase.co:5432/postgres"
+    fn the_confirmation_word_is_read_from_the_connection() {
+        let pooler = "aws-0-eu-central-1.pooler.supabase.com";
+        for (url, word) in [
+            (
+                "postgresql://postgres:postgres@127.0.0.1:55322/postgres".to_owned(),
+                LOCAL_TARGET,
             ),
-            "abcdefghijklmnop"
-        );
-        assert_eq!(
-            expected_confirmation(
-                "postgres://postgres.abcdefghijklmnop:pw@aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require"
+            (
+                "postgres://localhost/postgres?sslmode=disable".to_owned(),
+                LOCAL_TARGET,
             ),
-            "abcdefghijklmnop"
-        );
-        assert_eq!(
-            expected_confirmation("postgres://localhost/postgres"),
-            LOCAL_TARGET
-        );
-        assert_eq!(expected_confirmation(""), LOCAL_TARGET);
+            (
+                "postgresql://postgres.pooler-dev:pw@127.0.0.1:54329/postgres".to_owned(),
+                LOCAL_TARGET,
+            ),
+            (
+                format!("postgresql://postgres:pw@db.{REF}.supabase.co:5432/postgres"),
+                REF,
+            ),
+            (
+                format!("postgres://prisma.{REF}:pw@{pooler}:5432/postgres?sslmode=require"),
+                REF,
+            ),
+            (format!("host=db.{REF}.supabase.co user=postgres"), REF),
+            (
+                format!("postgresql:///postgres?host=db.{REF}.supabase.co"),
+                REF,
+            ),
+            (
+                format!("postgresql://postgres:pa/ss@db.{REF}.supabase.co/postgres"),
+                REF,
+            ),
+            (
+                format!("postgres://prisma.{REF}:pw@127.0.0.1:6543/postgres"),
+                REF,
+            ),
+            (
+                "postgresql://postgres:pw@db.example.com/postgres".to_owned(),
+                "db.example.com",
+            ),
+            (
+                "host=localhost hostaddr=10.0.0.5 user=postgres".to_owned(),
+                "10.0.0.5",
+            ),
+        ] {
+            assert_eq!(expected_confirmation(&url).as_deref(), Some(word), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_connection_the_driver_cannot_read_has_no_confirmation_word() {
+        for url in [
+            "",
+            "user=postgres",
+            "not a connection",
+            "postgresql://[::1/postgres",
+        ] {
+            assert_eq!(expected_confirmation(url), None, "{url}");
+        }
     }
 
     #[test]

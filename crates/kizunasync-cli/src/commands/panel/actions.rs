@@ -596,6 +596,16 @@ fn direct_exposure<'p>(panel: &Panel<'p>, connection: &DirectConnection) -> Expo
     }
 }
 
+/// The word a removal over `url` asks for, or the stop for a string that has
+/// none.
+fn confirmation_word(url: &str, ui: &mut Ui) -> Result<String, Outcome> {
+    deprovision::expected_confirmation(url).ok_or_else(|| {
+        ui.error(deprovision::UNREADABLE_TARGET);
+
+        ran(&[])
+    })
+}
+
 /// `deprovision`'s dry run, the target typed out, the purge question, then the
 /// apply with `--yes`, and `--purge --confirm <target>` when asked for. Over
 /// the Management API the target is the project ref, the teardown runs
@@ -609,7 +619,7 @@ fn remove(panel: &Panel<'_>, ports: &mut SmartPorts<'_>, ui: &mut Ui) -> Acted {
             if deprovision::delivers_by_migration(panel.context.paths) =>
         {
             (
-                deprovision::expected_confirmation(&connection.url),
+                confirmation_word(&connection.url, ui)?,
                 Delivery::Migration(MigrationPush {
                     direct: connection,
                     paths: panel.context.paths,
@@ -621,7 +631,7 @@ fn remove(panel: &Panel<'_>, ports: &mut SmartPorts<'_>, ui: &mut Ui) -> Acted {
             )
         }
         WizardConnection::Direct(connection) => (
-            deprovision::expected_confirmation(&connection.url),
+            confirmation_word(&connection.url, ui)?,
             Delivery::Direct(&execute),
             direct_exposure(panel, connection),
         ),
