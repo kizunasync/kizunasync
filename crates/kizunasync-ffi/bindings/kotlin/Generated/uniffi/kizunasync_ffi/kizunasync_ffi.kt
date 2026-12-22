@@ -3619,6 +3619,12 @@ data class FfiRejection (
      * `true` once the host dismissed it.
      */
     var `dismissed`: kotlin.Boolean
+    , 
+    /**
+     * The submitted values as a JSON object, or an empty string after
+     * dismissal or when the journal has no saved copy.
+     */
+    var `columnsJson`: kotlin.String = "" 
     
 ){
     
@@ -3644,6 +3650,7 @@ public object FfiConverterTypeFfiRejection: FfiConverterRustBuffer<FfiRejection>
             FfiConverterString.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -3656,7 +3663,8 @@ public object FfiConverterTypeFfiRejection: FfiConverterRustBuffer<FfiRejection>
             FfiConverterSequenceString.allocationSize(value.`changedColumns`) +
             FfiConverterString.allocationSize(value.`serverRowJson`) +
             FfiConverterLong.allocationSize(value.`at`) +
-            FfiConverterBoolean.allocationSize(value.`dismissed`)
+            FfiConverterBoolean.allocationSize(value.`dismissed`) +
+            FfiConverterString.allocationSize(value.`columnsJson`)
     )
 
     override fun write(value: FfiRejection, buf: ByteBuffer) {
@@ -3669,6 +3677,7 @@ public object FfiConverterTypeFfiRejection: FfiConverterRustBuffer<FfiRejection>
             FfiConverterString.write(value.`serverRowJson`, buf)
             FfiConverterLong.write(value.`at`, buf)
             FfiConverterBoolean.write(value.`dismissed`, buf)
+            FfiConverterString.write(value.`columnsJson`, buf)
     }
 }
 

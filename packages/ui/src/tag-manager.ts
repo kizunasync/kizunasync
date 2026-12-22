@@ -1,9 +1,10 @@
 /**
  * Google Tag Manager with Consent Mode v2, shared by the website and the demo.
- * Every visitor starts with all storage granted, except in CONSENT_REGIONS,
- * where ads and analytics storage stay denied until the visitor accepts.
- * Google applies that regional default by IP address; isConsentRegion() only
- * decides whether the banner shows.
+ * Advertising storage stays denied in every country. Analytics storage starts
+ * granted, and stays denied in CONSENT_REGIONS until the visitor accepts.
+ * Global Privacy Control or Do Not Track keeps analytics denied everywhere.
+ * Google applies the regional default by IP address. isConsentRegion() decides
+ * whether the banner shows.
  */
 
 // MARK: - Types
@@ -26,6 +27,10 @@ declare global {
     dataLayer?: unknown[]
     gtag?: (...args: unknown[]) => void
   }
+
+  interface Navigator {
+    globalPrivacyControl?: boolean
+  }
 }
 
 // MARK: - Constants
@@ -43,19 +48,64 @@ export const PRIVACY_POLICY_URL = 'https://www.iubenda.com/privacy-policy/864491
 
 export const COOKIE_POLICY_URL = 'https://www.iubenda.com/privacy-policy/86449130/cookie-policy'
 
-/** Consent-region time zones outside `Europe/`. */
-const CONSENT_TIME_ZONES: readonly string[] = ['Atlantic/Reykjavik', 'Atlantic/Canary', 'Atlantic/Madeira', 'Atlantic/Azores', 'Atlantic/Faroe', 'Arctic/Longyearbyen', 'Africa/Ceuta']
+/**
+ * Time zones in the consent region. Country zones are the zone.tab rows whose
+ * country is in CONSENT_REGIONS. Atlantic/Faroe and Arctic/Longyearbyen stay
+ * from the previous list. Their territory codes are FO and SJ.
+ */
+const CONSENT_TIME_ZONES: readonly string[] = [
+  'Africa/Ceuta',
+  'Arctic/Longyearbyen',
+  'Asia/Famagusta',
+  'Asia/Nicosia',
+  'Atlantic/Azores',
+  'Atlantic/Canary',
+  'Atlantic/Faroe',
+  'Atlantic/Madeira',
+  'Atlantic/Reykjavik',
+  'Europe/Amsterdam',
+  'Europe/Athens',
+  'Europe/Berlin',
+  'Europe/Bratislava',
+  'Europe/Brussels',
+  'Europe/Bucharest',
+  'Europe/Budapest',
+  'Europe/Busingen',
+  'Europe/Copenhagen',
+  'Europe/Dublin',
+  'Europe/Helsinki',
+  'Europe/Lisbon',
+  'Europe/Ljubljana',
+  'Europe/London',
+  'Europe/Luxembourg',
+  'Europe/Madrid',
+  'Europe/Malta',
+  'Europe/Oslo',
+  'Europe/Paris',
+  'Europe/Prague',
+  'Europe/Riga',
+  'Europe/Rome',
+  'Europe/Sofia',
+  'Europe/Stockholm',
+  'Europe/Tallinn',
+  'Europe/Vaduz',
+  'Europe/Vienna',
+  'Europe/Vilnius',
+  'Europe/Warsaw',
+  'Europe/Zagreb',
+  'Europe/Zurich',
+]
 
 const TAG_MANAGER_NOSCRIPT_URL = 'https://www.googletagmanager.com/ns.html?id='
 
 // MARK: - Bootstrap
 
 /**
- * Sets the two consent defaults, restores a stored choice, then loads the
- * container. It must run before any other script on the page, and it uses
- * nothing but its parameter and browser globals, because
- * createTagManagerBootstrapScript() serializes its source text. With an empty
- * `gtmId` it does nothing at all.
+ * Sets the consent defaults, applies a stored analytics choice, then loads the
+ * container. A privacy signal forces analytics denied. It must run before any
+ * other script on the page, and it uses nothing but its parameter and browser
+ * globals, because createTagManagerBootstrapScript() serializes its source
+ * text. With an empty `gtmId` it does nothing at all.
  */
 export function runTagManagerBootstrap({ gtmId, regions, storageKey }: ITagManagerBootstrapOptions): void {
   if (gtmId === '') {
@@ -64,6 +114,7 @@ export function runTagManagerBootstrap({ gtmId, regions, storageKey }: ITagManag
   const dataLayer = window.dataLayer ?? []
   const waitForUpdateMs = 500
   let storedChoice: string | null = null
+  let privacyOptOut = false
 
   window.dataLayer = dataLayer
   function gtag(..._args: unknown[]): void {
@@ -72,9 +123,9 @@ export function runTagManagerBootstrap({ gtmId, regions, storageKey }: ITagManag
   }
   window.gtag = gtag
   gtag('consent', 'default', {
-    ad_storage: 'granted',
-    ad_user_data: 'granted',
-    ad_personalization: 'granted',
+    ad_storage: 'denied',
+    ad_user_data: 'denied',
+    ad_personalization: 'denied',
     analytics_storage: 'granted',
     functionality_storage: 'granted',
     security_storage: 'granted',
@@ -91,19 +142,21 @@ export function runTagManagerBootstrap({ gtmId, regions, storageKey }: ITagManag
   })
   gtag('set', 'ads_data_redaction', true)
 
+  // The inline script cannot call hasPrivacySignal(); this read is the same check.
+  if (typeof navigator !== 'undefined') {
+    privacyOptOut = navigator.globalPrivacyControl === true || navigator.doNotTrack === '1'
+  }
+
   try {
     storedChoice = window.localStorage.getItem(storageKey)
   } catch {
     // Private windows can refuse storage; the defaults then stand.
   }
 
-  if (storedChoice === 'granted' || storedChoice === 'denied') {
-    gtag('consent', 'update', {
-      ad_storage: storedChoice,
-      ad_user_data: storedChoice,
-      ad_personalization: storedChoice,
-      analytics_storage: storedChoice,
-    })
+  if (privacyOptOut) {
+    gtag('consent', 'update', { analytics_storage: 'denied' })
+  } else if (storedChoice === 'granted' || storedChoice === 'denied') {
+    gtag('consent', 'update', { analytics_storage: storedChoice })
   }
   dataLayer.push({ 'gtm.start': Date.now(), event: 'gtm.js' })
   const loader = document.createElement('script')
@@ -134,8 +187,9 @@ export function createTagManagerNoscriptUrl(gtmId: string): string {
 // MARK: - Consent region
 
 /**
- * Whether the browser time zone sits in a consent region. It decides only
- * whether the banner shows. A browser without `Intl` counts as outside.
+ * Whether the browser time zone belongs to a consent-region country, or is one
+ * of the named extra zones. It decides only whether the banner shows. A browser
+ * without `Intl` counts as outside.
  */
 export function isConsentRegion(): boolean {
   let timeZone: unknown
@@ -146,7 +200,16 @@ export function isConsentRegion(): boolean {
     return false
   }
 
-  return typeof timeZone === 'string' && (timeZone.startsWith('Europe/') || CONSENT_TIME_ZONES.includes(timeZone))
+  return typeof timeZone === 'string' && CONSENT_TIME_ZONES.includes(timeZone)
+}
+
+/** Global Privacy Control or Do Not Track `1`. Either one keeps analytics denied. */
+export function hasPrivacySignal(): boolean {
+  if (typeof navigator === 'undefined') {
+    return false
+  }
+
+  return navigator.globalPrivacyControl === true || navigator.doNotTrack === '1'
 }
 
 // MARK: - Stored choice
@@ -176,8 +239,13 @@ export function readConsentChoice(): TConsentChoice | null {
   return pageChoice
 }
 
-/** Stores the visitor's choice, updates the four storage signals, and pushes a `consent_update` event. */
+/**
+ * Stores the visitor's choice and updates analytics storage. Advertising
+ * storage stays denied. A privacy signal keeps analytics denied.
+ */
 export function recordConsentChoice(choice: TConsentChoice): void {
+  const analyticsStorage: TConsentChoice = hasPrivacySignal() ? 'denied' : choice
+
   pageChoice = choice
 
   try {
@@ -185,13 +253,8 @@ export function recordConsentChoice(choice: TConsentChoice): void {
   } catch {
     // Private windows can refuse storage; the choice then lasts for this page view.
   }
-  window.gtag?.('consent', 'update', {
-    ad_storage: choice,
-    ad_user_data: choice,
-    ad_personalization: choice,
-    analytics_storage: choice,
-  })
-  window.dataLayer?.push({ event: 'consent_update', consent: choice })
+  window.gtag?.('consent', 'update', { analytics_storage: analyticsStorage })
+  window.dataLayer?.push({ event: 'consent_update', consent: analyticsStorage })
   notifyConsentListeners()
 }
 
@@ -216,5 +279,5 @@ export function subscribeConsentChoice(listener: () => void): () => void {
 }
 
 export function isConsentBannerDue(): boolean {
-  return isConsentRegion() && readConsentChoice() === null
+  return isConsentRegion() && readConsentChoice() === null && !hasPrivacySignal()
 }

@@ -23,7 +23,7 @@ import { sha256Hex } from '../util/sha256'
 import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
-import { EAttachmentState, EConflictMode, EEngineErrorCode, EEngineEventType, ERejectionKind, ERejectReason, ESignalType, EVerdictKind, TEngineError, type TEngineEvent, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse, type TRejectReason } from '../wire/types'
+import { EAttachmentState, EConflictMode, EEngineErrorCode, EEngineEventType, EOp, ERejectionKind, ERejectReason, ESignalType, EVerdictKind, TEngineError, type TColumnValues, type TEngineEvent, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse, type TRejectReason } from '../wire/types'
 
 const hasAddon = loadNapiAddon() !== null
 
@@ -57,12 +57,12 @@ const applyAll = (request: TPushRequest): TPushResponse => ({
   })),
 })
 
-const rejectAll = (request: TPushRequest, reason: TRejectReason): TPushResponse => ({
+const rejectAll = (request: TPushRequest, reason: TRejectReason, serverRow: TColumnValues | null = null): TPushResponse => ({
   verdicts: request.batch.mutations.map((mutation) => ({
     mutation_id: mutation.mutation_id,
     verdict: EVerdictKind.rejected,
     reason,
-    server_row: null,
+    server_row: serverRow,
   })),
 })
 
@@ -220,8 +220,19 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     await flushEvents()
     expect(remote.pushes).toHaveLength(5)
     expect(await kizunasync.getOutboxDepth()).toBe(0)
-    expect(events.some((event) => event.type === EEngineEventType.DEAD_LETTER)).toBe(true)
-    expect((await kizunasync.rejections())[0]?.kind).toBe(ERejectionKind.DEAD_LETTER)
+
+    const [record] = await kizunasync.rejections()
+    const mutation = remote.pushes[0]!.batch.mutations[0]!
+
+    expect(events.find((event) => event.type === EEngineEventType.DEAD_LETTER)).toEqual({
+      type: EEngineEventType.DEAD_LETTER,
+      mutationId: mutation.mutation_id,
+      reason: EEngineErrorCode.PERMANENT_TRANSPORT,
+    })
+    expect(record?.kind).toBe(ERejectionKind.DEAD_LETTER)
+    expect(record?.columns).toEqual(mutation.columns)
+    await kizunasync.dismissRejection(mutation.mutation_id)
+    expect((await kizunasync.rejections({ includeDismissed: true }))[0]?.columns).toBeNull()
   })
 
   // MARK: - Events, journal, checkpoint, inspector
@@ -237,32 +248,77 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
     await kizunasync.sync()
     await flushEvents()
 
-    expect(events.find((event) => event.type === EEngineEventType.MUTATION_REJECTED)).toMatchObject({
+    const mutation = remote.pushes[0]!.batch.mutations[0]!
+
+    expect(events.find((event) => event.type === EEngineEventType.MUTATION_REJECTED)).toEqual({
+      type: EEngineEventType.MUTATION_REJECTED,
+      mutationId: mutation.mutation_id,
       reason: ERejectReason.CONSTRAINT,
     })
+    expect((await kizunasync.from('items').select('*')).data).toEqual([])
+    expect(await kizunasync.getOutboxDepth()).toBe(0)
+    expect((await kizunasync.rejections())[0]?.columns).toEqual(mutation.columns)
     expect(events.some((event) => event.type === EEngineEventType.LOCAL_CHANGED)).toBe(true)
   })
 
   test('the rejection journal lists and dismisses from the Rust store', async () => {
     const remote = recordingRemote(async (request) => rejectAll(request, ERejectReason.RLS_DENIED))
     const kizunasync = start(remote)
+    const draft = { title: 'denied', user_id: 'u1', body: 'an hour of offline writing', done: false, notes: null }
 
-    await kizunasync.from('items').insert({ title: 'denied', user_id: 'u1' })
+    await kizunasync.from('items').insert(draft)
     await kizunasync.sync()
 
     const journal = await kizunasync.rejections()
 
     expect(journal).toHaveLength(1)
-    expect(journal[0]).toMatchObject({
+
+    const record = journal[0]!
+
+    expect(record).toMatchObject({
       kind: ERejectionKind.REJECTED,
       reason: ERejectReason.RLS_DENIED,
       table: 'items',
+      columns: draft,
+      serverRow: null,
       dismissed: false,
     })
 
-    await kizunasync.dismissRejection(journal[0]!.mutationId)
+    await kizunasync.dismissRejection(record.mutationId)
     expect(await kizunasync.rejections()).toHaveLength(0)
-    expect(await kizunasync.rejections({ includeDismissed: true })).toHaveLength(1)
+    expect(await kizunasync.rejections({ includeDismissed: true })).toEqual([
+      { ...record, columns: null, dismissed: true },
+    ])
+  })
+
+  test('each refused edit keeps its own patch separate from the server row', async () => {
+    const id = crypto.randomUUID()
+    const serverRow = { id, title: 'original', user_id: 'u1', done: true }
+    const remote = recordingRemote(async (request) =>
+      request.batch.mutations[0]?.op === EOp.insert
+        ? applyAll(request)
+        : rejectAll(request, ERejectReason.PRECONDITION, serverRow),
+    )
+    const kizunasync = start(remote)
+    const patches: TColumnValues[] = [{ title: 'first draft' }, { title: '', done: false }]
+
+    await kizunasync.from('items').insert(serverRow)
+    await kizunasync.sync()
+
+    for (const patch of patches) {
+      await kizunasync.from('items').update(patch).eq('id', id)
+    }
+    await kizunasync.from('items').delete().eq('id', id)
+    await kizunasync.sync()
+
+    const records = await kizunasync.rejections()
+    const byMutation = new Map(records.map((record) => [record.mutationId, record]))
+    const refused = remote.pushes[1]!.batch.mutations
+
+    expect(records).toHaveLength(3)
+    expect(refused.map((m) => byMutation.get(m.mutation_id)?.columns)).toEqual([...patches, {}])
+    expect(records.map((record) => record.serverRow)).toEqual([serverRow, serverRow, serverRow])
+    expect((await kizunasync.from('items').select('*')).data).toEqual([serverRow])
   })
 
   test('seedCheckpoint honors its argument and the next pull carries it', async () => {

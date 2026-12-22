@@ -4,10 +4,11 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { DOC_GROUPS, DOCS, docsForNav, resolveDocHref } from './docs-registry'
+import { DOC_GROUPS, DOCS, absoluteDocLinks, docsForNav, resolveDocHref } from './docs-registry'
 import { headingIds } from './heading-ids'
 import { FIXED_REFERENCE_SLUGS, REFERENCE_LIBRARIES, REFERENCE_PAGE_KINDS, REFERENCE_SECTIONS, SHARED_REFERENCE_SLUGS, findReferenceLibrary, findReferencePage, referenceHref, referencePageFile } from './reference-registry'
 import { adjacentDocs, getDocsNavEntries, parseDocSource, readLibraryVersion } from './docs'
+import { SITE_URL } from './site'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
@@ -291,7 +292,11 @@ describe('public documentation registry', () => {
   })
 
   test('marketing copy never tells readers to build kizunasync-cli', () => {
-    const files = ['apps/website/app/page.tsx', 'apps/website/app/llms.txt/route.ts']
+    const files = [
+      'apps/website/app/page.tsx',
+      'apps/website/app/llms.txt/route.ts',
+      'apps/website/app/llms-full.txt/route.ts',
+    ]
 
     for (const file of files) {
       const source = readFileSync(join(REPO_ROOT, file), 'utf8')
@@ -698,6 +703,23 @@ describe('client reference registry', () => {
     assert.equal(resolveDocHref('../kotlin/insert-data.md#examples', 'docs/reference/swift/insert-data.md'), '/docs/reference/kotlin/insert-data#examples')
     assert.equal(resolveDocHref('../../cli/configuration.md', 'docs/reference/swift/types.md'), '/docs/configuration')
     assert.equal(resolveDocHref('../reference/swift/introduction.md', 'docs/getting-started/native-clients.md'), '/docs/reference/swift/introduction')
+  })
+
+  test('absoluteDocLinks rewrites relative, anchored, root-relative, and external targets', () => {
+    const rewritten = absoluteDocLinks(
+      [
+        'See [Fetch data](./fetch-data.md).',
+        'See [Examples](../kotlin/insert-data.md#examples).',
+        '![Flow](/docs/images/kizunasync-flow.svg)',
+        'See [GitHub](https://github.com/kizunasync/kizunasync).',
+      ].join('\n'),
+      'docs/reference/swift/insert-data.md',
+    )
+
+    assert.equal(rewritten.includes(`](${SITE_URL}/docs/reference/swift/fetch-data)`), true)
+    assert.equal(rewritten.includes(`](${SITE_URL}/docs/reference/kotlin/insert-data#examples)`), true)
+    assert.equal(rewritten.includes(`](${SITE_URL}/docs/images/kizunasync-flow.svg)`), true)
+    assert.equal(rewritten.includes('](https://github.com/kizunasync/kizunasync)'), true)
   })
 
   test('every library links from the global nav under Client libraries', () => {

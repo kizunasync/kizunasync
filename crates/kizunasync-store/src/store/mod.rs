@@ -185,6 +185,7 @@ impl LocalStore {
     fn init(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(SCHEMA)?;
         self.add_missing_column("_kizunasync_attachments", "error_code", "TEXT")?;
+        self.add_missing_column("_kizunasync_rejections", "columns_json", "TEXT")?;
 
         let existing: Option<String> = self
             .conn

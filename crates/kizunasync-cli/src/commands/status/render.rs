@@ -506,7 +506,13 @@ fn bucket_lines(attachments: Option<&AttachmentsStatus>) -> Vec<String> {
     attachments
         .buckets
         .iter()
-        .map(|count| format!("{:<24}{} row(s)", count.bucket, count.rows))
+        .map(|count| {
+            let rows = format!("{:<24}{} row(s)", count.bucket, count.rows);
+            match &count.versioning_status {
+                Some(setting) => format!("{rows}, versioning {setting}"),
+                None => rows,
+            }
+        })
         .collect()
 }
 

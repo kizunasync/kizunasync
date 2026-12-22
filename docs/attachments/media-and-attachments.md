@@ -125,7 +125,7 @@ You should now see `result.localUri` render the picked file before any upload st
 
 ## 5. Bytes upload after the outbox drains
 
-[`sync()`](../reference/javascript/sync.md) pushes the [outbox](../resources/glossary.md#outbox) first. It drives attachment uploads only once that outbox is empty. The ref column therefore reaches the server before the bytes it points at. Queue rows, TUS session URLs, and progress live in SQLite. Engine startup returns any unfinished row to the candidate queue. The automated tests simulate interruption and resumption. The repository has no browser or native process-kill test, so a pass is evidence for the engine path and not for crash safety. [Project status](../getting-started/status.md#attachment-status) states it in the same terms.
+[`sync()`](../reference/javascript/sync.md) pushes the [outbox](../resources/glossary.md#outbox) first. It drives attachment uploads only once that outbox is empty. The ref column therefore reaches the server before the bytes it points at. Queue rows, TUS session URLs, and progress live in SQLite. Engine startup returns any unfinished row to the candidate queue. The automated tests simulate interruption and resumption. The repository's process-kill test covers row writes and not attachments, so a pass is evidence for the engine path and not for crash safety of a transfer. [Project status](../getting-started/status.md#attachment-status) states it in the same terms.
 
 The Supabase transfer chooses by byte size. A file of at most 6 MiB takes a single-shot [standard upload](https://supabase.com/docs/guides/storage/uploads/standard-uploads#uploading). Kizuna issues that call from the queue rather than from your component. The upload therefore happens on a sync run, not at the moment the user picked the file. A larger file takes a [resumable TUS upload](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) in 6 MiB chunks. Kizuna persists the session URL before the first chunk. A later attempt reuses that URL and asks the server for its authoritative offset. A single-shot attempt restarts from zero. The adapter reads the whole sandbox file into memory before it picks a path, so resumability does not make a large file cheap in memory, whichever direction moves the bytes. Mocked unit tests cover both paths and the resume. The live Storage suite runs only when you set `KSYNC_TUS_E2E=1` and supply credentials. A default test run is therefore not evidence of a live upload. Apply a client-side size and type check to enforce your own maximum, and set the Storage bucket's [`file_size_limit`](https://supabase.com/docs/guides/storage/uploads/file-limits#per-bucket-restrictions) and [`allowed_mime_types`](https://supabase.com/docs/guides/storage/uploads/file-limits#per-bucket-restrictions) as well. Kizuna does not cap the size or the media type of the file it hands to Storage.
 
@@ -146,7 +146,7 @@ const transfer = createSupabaseTransfer({
 })
 ```
 
-A blown deadline rejects with `ATTACHMENT_TRANSFER_TIMEOUT`. The queue records the attachment as `failed` and retries on the next sync, the same as any other transient failure. A TUS session survives a chunk timeout, because its [upload URL](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) stays valid for up to 24 hours, so the retry resumes rather than restarting. The single-shot path is the exception: storage-js exposes no abort signal, so a timed-out request may land on the server regardless. That costs nothing, because the retry re-uploads with [`upsert`](https://supabase.com/docs/guides/storage/uploads/standard-uploads#overwriting-files).
+A timeout raises `ATTACHMENT_TRANSFER_TIMEOUT`. The queue marks the attachment as `failed` and retries on the next sync. A TUS session can resume while its [upload URL](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) remains valid, for up to 24 hours. A single-shot upload may finish after the client times out. The retry uses [`upsert`](https://supabase.com/docs/guides/storage/uploads/standard-uploads#overwriting-files), which can leave an extra copy in a versioned bucket. Include retries when estimating storage costs.
 
 Supabase lists the status codes a failed Storage call returns in [Storage error codes](https://supabase.com/docs/guides/storage/debugging/error-codes). The transfer branches on the status: a [`404 NotFound`](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound) on a peer's download means the bytes are not uploaded, so Kizuna returns the entry to `queued` instead of failing it, and the attempt still counts against the budget. A `401` means Storage refused the session rather than this object, so Kizuna returns the entry to `queued` as well, this time without charging the attempt: the same session refusal a resumable upload's offset probe answers. Every other status fails the attempt.
 
@@ -371,6 +371,19 @@ export async function logAttachment(ref: string): Promise<void> {
 ```
 
 You should now see `state: 'synced'`, and the object in the `todos` bucket of the Supabase dashboard at the path `${user_id}/${todo_id}/${uploadId}.jpg`. The metadata row lands in [`kizunasync.attachments`](../reference/sql-pack.md#kizunasyncattachments) at the same time.
+
+## Recover an earlier file
+
+[Supabase Storage Versioning](https://supabase.com/docs/guides/storage/buckets/object-versioning) protects a single object path against overwrites and deletes. Each call to `attachments.fromFile` creates a fresh path. To show the history of a drawing across several attachment refs, keep those refs and their hashes with the drawing's revisions.
+
+1. Run [`kizunasync status --json`](../cli/cli.md) and look for `attachments.buckets[].versioningStatus`. An omitted setting means the CLI could not verify it. Check the bucket in Supabase before relying on retention. Self-hosted Storage also needs `STORAGE_VERSIONING_ENABLED=true`.
+2. Use the [Supabase transfer](../reference/javascript/create-supabase-transfer.md#read-a-saved-version) to list versions for the confirmed ref. A delete marker hides the current file. Earlier versions can still contain the bytes. Your session needs access to the attachment metadata and the Storage object.
+3. Match a version ID to a SHA-256 digest you recorded for that revision. Pass both to `download`. A filename, size or timestamp cannot establish which bytes belong to a revision. Leave the local copy untouched if you lack a trusted digest or Storage refuses the read.
+4. Preview the verified copy. To keep it, import the recovered file through [`attachments.fromFile`](../reference/javascript/from-file.md) with a URI your platform can read. Sync the new ref and verify it on another device before you retire any backup. The original key and its history stay intact during recovery.
+
+A suspended bucket can still hold older versions. A lifecycle rule can expire them, and a previously issued signed URL may keep working until it expires. Kizuna Sync signs each request for 60 seconds. A new request for a missing or inaccessible version never falls back to the newest bytes. Check the session, the object's read policy and retention before retrying.
+
+Treat vacuum and retention separately. A normal removal in a versioned bucket can leave a delete marker and billable older versions. Vacuum does not permanently delete those versions or change your bucket settings.
 
 ## Storage policies
 

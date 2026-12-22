@@ -1,4 +1,4 @@
-import { GITHUB_URL } from './site'
+import { GITHUB_URL, SITE_URL } from './site'
 import { referenceRouteForFile } from './reference-registry'
 
 /**
@@ -493,4 +493,19 @@ export function resolveDocHref(href: string, sourceFile?: string): string {
   return sourceFile !== undefined
     ? resolveDocHrefFromSource(sourceFile, path, fragment)
     : resolveDocHrefBySuffix(path, fragment)
+}
+
+/** Rewrites relative and root-relative markdown links and images to absolute URLs on this site. */
+export function absoluteDocLinks(markdown: string, sourceFile: string): string {
+  return markdown.replace(/\]\(((?:\.{1,2}\/|\/)[^)\s]+)\)/g, (_match, href: string) => {
+    if (href.startsWith('//')) {
+      return `](${href})`
+    }
+    if (href.startsWith('/')) {
+      return `](${SITE_URL}${href})`
+    }
+    const resolved = resolveDocHref(href, sourceFile)
+
+    return `](${resolved.startsWith('/') ? `${SITE_URL}${resolved}` : resolved})`
+  })
 }

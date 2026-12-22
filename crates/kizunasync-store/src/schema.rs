@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS _kizunasync_dead_letter (
   server_row_json TEXT,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS _kizunasync_dead_letter_mutation_id ON _kizunasync_dead_letter (mutation_id);
 CREATE TABLE IF NOT EXISTS _kizunasync_rejections (
   mutation_id TEXT PRIMARY KEY,
   table_name TEXT NOT NULL,
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS _kizunasync_rejections (
   changed_columns TEXT NOT NULL,
   server_row TEXT,
   at INTEGER NOT NULL,
-  dismissed INTEGER NOT NULL DEFAULT 0
+  dismissed INTEGER NOT NULL DEFAULT 0,
+  columns_json TEXT
 );
 CREATE TABLE IF NOT EXISTS _kizunasync_overwrites (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -124,8 +124,14 @@ describe.skipIf(!hasEngine)('a push-policy rejection reaches the dead letter', (
     await deadLetter
     expect(pushes).toHaveLength(DEAD_LETTER_BUDGET)
     expect(await kizunasync.getOutboxDepth()).toBe(0)
-    expect((await kizunasync.rejections()).map((entry) => entry.kind)).toEqual([ERejectionKind.DEAD_LETTER])
+    expect(await kizunasync.rejections()).toMatchObject([
+      { kind: ERejectionKind.DEAD_LETTER, columns: { title: 'doomed', user_id: 'u1' } },
+    ])
   }
+
+  test('0A000, a client writes before the table is configured on the server', async () => {
+    await assertDeadLetters('0A000', 'kizunasync.push(): unknown table "items", not in kizunasync._config')
+  })
 
   test('KZP01, a mutation against a pull-only table', async () => {
     await assertDeadLetters(

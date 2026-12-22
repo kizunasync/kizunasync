@@ -7,7 +7,7 @@
 
 export { BrandMark } from './brand-mark'
 export { TurnstileWidget } from './turnstile-widget'
-export { ConsentBanner, CookieSettingsLink } from './consent-banner'
+export { ConsentBanner, CookieSettingsLink, DoNotSellLink, OptOutSignalNotice } from './consent-banner'
 export { KSYNC_PALETTE, type TKizunaSyncPalette } from './palette'
 export { KSYNC_THEME_VARS } from './theme-vars'
 export { t, DEFAULT_LOCALE, type TLocaleKey, type TTranslationVars } from './i18n'

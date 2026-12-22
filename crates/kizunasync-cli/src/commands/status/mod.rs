@@ -284,6 +284,9 @@ pub struct BucketCount {
     pub bucket: String,
     /// How many rows reference it.
     pub rows: i64,
+    /// Bucket setting only. The Storage service can separately restrict access.
+    #[serde(rename = "versioningStatus", skip_serializing_if = "Option::is_none")]
+    pub versioning_status: Option<String>,
 }
 
 /// The attachments section. A row exists only once `attachment_confirm` has

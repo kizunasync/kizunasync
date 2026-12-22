@@ -135,6 +135,7 @@ fn assert_rejections(store: &LocalStore, snapshot: &Value) {
         )
         .unwrap();
         assert_eq!(actual.changed_columns, changed);
+        assert_eq!(actual.columns, None);
         let server = field(snapshot, table, row, "server_row");
         let expected_server = server
             .as_str()

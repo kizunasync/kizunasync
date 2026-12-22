@@ -461,28 +461,18 @@ fn assert_shadows(vector: &Vector, engine: &SyncEngine, failures: &mut Vec<Strin
 }
 
 fn assert_journal(vector: &Vector, engine: &SyncEngine, failures: &mut Vec<String>) {
-    let mut journal: Vec<RejectionExpect> = engine
-        .list_rejections(true)
-        .expect("journal")
-        .into_iter()
-        .map(|record| {
-            let mut changed = record.changed_columns;
-            changed.sort();
-            RejectionExpect {
-                mutation_id: record.mutation_id,
-                kind: record.kind.as_str().to_string(),
-                reason: record.reason,
-                changed_columns: changed,
-                server_row: record.server_row,
-            }
-        })
-        .collect();
+    let mut journal = engine.list_rejections(true).expect("journal");
     journal.sort_by(|a, b| a.mutation_id.cmp(&b.mutation_id));
     let want_journal: Vec<Value> = vector
         .expect
         .rejections
         .iter()
         .map(|record| {
+            let mutation = vector
+                .local_mutations
+                .iter()
+                .find(|m| m.mutation_id == record.mutation_id)
+                .expect("each expected rejection refers to a local mutation");
             let mut changed = record.changed_columns.clone();
             changed.sort();
             json!({
@@ -490,18 +480,21 @@ fn assert_journal(vector: &Vector, engine: &SyncEngine, failures: &mut Vec<Strin
                 "kind": record.kind,
                 "reason": record.reason,
                 "changed_columns": changed,
+                "columns": mutation.columns,
                 "server_row": record.server_row,
             })
         })
         .collect();
     let got_journal: Vec<Value> = journal
-        .iter()
-        .map(|record| {
+        .into_iter()
+        .map(|mut record| {
+            record.changed_columns.sort();
             json!({
                 "mutation_id": record.mutation_id,
-                "kind": record.kind,
+                "kind": record.kind.as_str(),
                 "reason": record.reason,
                 "changed_columns": record.changed_columns,
+                "columns": record.columns,
                 "server_row": record.server_row,
             })
         })

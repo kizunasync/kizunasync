@@ -290,6 +290,12 @@ async fn dead_lettering_a_failed_write_reverts_the_optimistic_local_row() {
     assert_eq!(journal[0].reason, "PERMANENT_TRANSPORT");
     assert_eq!(journal[0].at, 1_704_067_200_000);
     assert!(journal[0].changed_columns.contains(&"title".to_string()));
+    let history = engine.list_dead_letters().expect("dead letters");
+    assert_eq!(journal[0].columns.as_ref(), Some(&history[0].columns));
+
+    assert!(engine.dismiss_rejection("m1").expect("dismiss"));
+    assert_eq!(engine.list_rejections(true).unwrap()[0].columns, None);
+    assert_eq!(engine.list_dead_letters().unwrap(), history);
 }
 
 #[tokio::test]
@@ -630,6 +636,7 @@ async fn kzp02_on_an_atomic_batch_dead_letters_it_at_once_with_the_server_messag
     for record in &journal {
         assert_eq!(record.kind, RejectionKind::DeadLetter);
         assert_eq!(record.reason, message);
+        assert_eq!(record.columns.as_ref().unwrap()["id"], record.pk);
     }
     assert_eq!(
         *reasons.lock().unwrap(),

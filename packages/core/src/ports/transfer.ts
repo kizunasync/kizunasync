@@ -92,12 +92,13 @@ export interface ITransfer {
    * Download to a local path. When options.sha256 is given the adapter verifies
    * the bytes before the atomic rename and rejects on mismatch with the
    * `ATTACHMENT_HASH_MISMATCH` `.code`, so a corrupt transfer can never poison
-   * the content-addressed cache.
+   * the content-addressed cache. A version ID requires its digest. Adapters
+   * must reject a version they cannot address directly.
    */
   download(
     target: { bucket: string; path: string },
     toLocalPath: string,
-    options?: { sha256?: string },
+    options?: { sha256?: string; versionId?: string },
   ): Promise<void>
 
   /**
@@ -116,7 +117,7 @@ export interface ITransfer {
    * The expected integrity metadata for an object (a peer reads it before a
    * download to verify the bytes), or null if the server has no record yet.
    */
-  metadata(target: { bucket: string; path: string }): Promise<{ sha256: string } | null>
+  metadata(target: { bucket: string; path: string }): Promise<{ sha256: string; versionId?: string } | null>
 
   /**
    * Best-effort delete of a Storage object. The uploading device GCs its own

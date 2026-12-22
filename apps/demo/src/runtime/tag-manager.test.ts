@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'bun:test'
 
 const MAIN_SOURCE = readFileSync(new URL('../main.tsx', import.meta.url), 'utf8')
+const INDEX_HTML = readFileSync(new URL('../../index.html', import.meta.url), 'utf8')
 const VERCEL_CONFIG: unknown = JSON.parse(readFileSync(new URL('../../public/vercel.json', import.meta.url), 'utf8'))
 
 const TAG_MANAGER = 'https://www.googletagmanager.com'
@@ -51,5 +52,15 @@ describe('tag manager boot', () => {
 
   test('the CSP still admits no inline script', () => {
     expect(readContentSecurityPolicy().get('script-src')).not.toContain("'unsafe-inline'")
+  })
+
+  test('the catch-all response sends X-Robots-Tag noindex', () => {
+    expect(JSON.stringify(VERCEL_CONFIG)).toContain('"X-Robots-Tag","value":"noindex"')
+  })
+
+  test('the demo document asks crawlers not to index it and names no canonical page', () => {
+    expect(INDEX_HTML).toContain('<meta name="robots" content="noindex" />')
+    expect(INDEX_HTML).not.toContain('rel="canonical"')
+    expect(INDEX_HTML).not.toContain('name="description"')
   })
 })

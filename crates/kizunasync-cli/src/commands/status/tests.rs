@@ -585,10 +585,106 @@ fn sample_report() -> StatusReport {
             buckets: vec![BucketCount {
                 bucket: "todo-images".to_owned(),
                 rows: 7,
+                versioning_status: None,
             }],
         }),
         api_schemas: API_SCHEMAS_EXPOSED.to_owned(),
     }
+}
+
+#[test]
+fn status_reports_the_storage_setting_only_when_the_database_exposes_it() {
+    for setting in ["ENABLED", "SUSPENDED", "DISABLED"] {
+        let applier = FakeApplier::new()
+            .answer(
+                "as without_sha",
+                vec![text_row(&[
+                    ("row_count", "3"),
+                    ("with_sha", "3"),
+                    ("without_sha", "0"),
+                    ("can_read_versioning", "t"),
+                ])],
+            )
+            .answer(
+                "storage.buckets",
+                vec![text_row(&[
+                    ("bucket_id", "media"),
+                    ("row_count", "3"),
+                    ("versioning_status", setting),
+                ])],
+            );
+        let mut status = sample_report();
+        status.attachments = super::sections::read_attachments(&applier).unwrap();
+        let payload = serde_json::to_value(&status).unwrap();
+        let bucket = &payload["attachments"]["buckets"][0];
+        assert_eq!(bucket["bucket"], "media");
+        assert_eq!(bucket["versioningStatus"], setting);
+        let (mut ui, capture) = Ui::capture();
+        assert_eq!(report(&mut ui, &status, StatusView::Text), OK);
+        assert!(capture.stderr().contains(&format!("versioning {setting}")));
+    }
+}
+
+#[test]
+fn an_older_or_restricted_project_keeps_the_path_only_attachment_summary() {
+    let applier = FakeApplier::new()
+        .answer(
+            "as without_sha",
+            vec![text_row(&[
+                ("row_count", "2"),
+                ("with_sha", "2"),
+                ("without_sha", "0"),
+                ("can_read_versioning", "f"),
+            ])],
+        )
+        .fail("storage.buckets", "bucket metadata is private")
+        .answer(
+            "group by",
+            vec![text_row(&[("bucket_id", "media"), ("row_count", "2")])],
+        );
+    let section = super::sections::read_attachments(&applier)
+        .unwrap()
+        .unwrap();
+    let payload = serde_json::to_value(section).unwrap();
+    assert_eq!(
+        payload["buckets"][0],
+        serde_json::json!({"bucket": "media", "rows": 2})
+    );
+}
+
+#[test]
+fn hidden_buckets_and_unrecognized_settings_reveal_only_counts() {
+    let applier = FakeApplier::new()
+        .answer(
+            "as without_sha",
+            vec![text_row(&[
+                ("row_count", "4"),
+                ("with_sha", "4"),
+                ("without_sha", "0"),
+                ("can_read_versioning", "t"),
+            ])],
+        )
+        .answer(
+            "storage.buckets",
+            vec![
+                text_row(&[("bucket_id", "hidden"), ("row_count", "1")]),
+                text_row(&[
+                    ("bucket_id", "other"),
+                    ("row_count", "3"),
+                    ("versioning_status", "UNKNOWN"),
+                ]),
+            ],
+        );
+    let summary = super::sections::read_attachments(&applier)
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.buckets.len(), 2);
+    assert!(
+        summary
+            .buckets
+            .iter()
+            .all(|bucket| bucket.versioning_status.is_none())
+    );
 }
 
 #[test]

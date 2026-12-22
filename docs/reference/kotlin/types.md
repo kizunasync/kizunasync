@@ -50,7 +50,7 @@ Swift takes `Any` for every `KizunaSyncQuery` operand, including the ordered and
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `KizunaSyncCheckpoint` | `data class` | — | `cursor`, `softBlocked`, and `softBlockReason`. See [Checkpoint](./checkpoint.md#returns). |
-| `KizunaSyncRejection` | `data class` | — | `mutationId`, `table`, `pk`, `kind`, `reason`, `changedColumns`, `serverRowJson`, `at`, `dismissed`. See [List rejections](./rejections.md#returns). |
+| `KizunaSyncRejection` | `data class` | — | `mutationId`, `table`, `pk`, `kind`, `reason`, `changedColumns`, `serverRowJson`, `at`, `dismissed`, `columnsJson`. See [List rejections](./rejections.md#returns). |
 | `KizunaSyncOverwrite` | `data class` | — | `id`, `table`, `pk`, `column`, `loserValueJson`, `winnerMutationId`, `conflictMode`, `winnerSeq`, `at`, `dismissed`. See [List overwrites](./overwrites.md#returns). |
 | `KizunaSyncAttachmentStatus` | `data class` | — | `state`, `progress`, `error`, `localPath`, `permanent`, `errorCode`. `state` is `queued`, `uploading`, `downloading`, `synced`, `failed`, `orphaned`, `evicted` (this device dropped its copy and the object stays in Storage), or `missing`. `errorCode` (`String?`) is the catalog code of the last recorded failure, and null while the row records none. See [Get attachment status](./get-status.md#returns). |
 | `KizunaSyncFromFileResult` | `data class` | — | `reference`, `sha256`, `size`, `mediaType`, `localPath`. See [Attach a file](./from-file.md#returns). |

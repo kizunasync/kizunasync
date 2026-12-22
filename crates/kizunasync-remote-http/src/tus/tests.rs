@@ -815,7 +815,7 @@ async fn storage_object_urls_percent_encode_every_path_segment() {
 
     let transport = ok();
     TusTransfer::with_transport(config(), transport.clone())
-        .fetch_object_bytes(&object)
+        .fetch_object_bytes(&object, None)
         .await
         .expect("fetch");
     let requests = transport.requests();
@@ -879,6 +879,108 @@ async fn confirm_posts_the_attachment_confirm_rpc() {
         })
     );
     assert_eq!(request.timeout, None);
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetainedVersionCase {
+    name: String,
+    version_id: Option<String>,
+    sha256: Option<String>,
+    bytes: Option<String>,
+    signed_url: Option<String>,
+    sign_status: Option<u16>,
+    fetch_status: Option<u16>,
+    refusal: Option<serde_json::Value>,
+    outcome: String,
+    status: Option<u16>,
+    requests: usize,
+}
+
+#[tokio::test]
+async fn retained_version_vectors_never_fall_back_or_replace_bytes_on_failure() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Vectors {
+        bytes: String,
+        version_id: String,
+        sha256: String,
+        cases: Vec<RetainedVersionCase>,
+    }
+    let vectors: Vectors = serde_json::from_str(include_str!(
+        "../../../../packages/protocol/vectors/attachment-version-vectors.json"
+    ))
+    .expect("shared version vectors");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("drawing.bin");
+    let signed = "/object/sign/media/u1/p1.bin?token=test";
+    assert!(!vectors.cases.is_empty());
+    for case in vectors.cases {
+        let version = case.version_id.as_ref().unwrap_or(&vectors.version_id);
+        let digest = case.sha256.as_ref().unwrap_or(&vectors.sha256);
+        let refusal = case.refusal.unwrap_or_default().to_string();
+        let sign = serde_json::json!({"signedURL": case.signed_url.as_deref().unwrap_or(signed)});
+        let bytes = case.bytes.unwrap_or_else(|| vectors.bytes.clone());
+        let transport = Arc::new(FakeTransport::new(move |request| {
+            Ok(if request.method == HttpMethod::Post {
+                match case.sign_status {
+                    Some(status) => json_response(status, &refusal),
+                    None => json_response(200, &sign.to_string()),
+                }
+            } else {
+                match case.fetch_status {
+                    Some(status) => json_response(status, &refusal),
+                    None => json_response(200, &bytes),
+                }
+            })
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport.clone());
+        std::fs::write(&dest, b"pending").unwrap();
+        let result = transfer
+            .download_version(&object_target(), &dest, version, digest)
+            .await;
+        let ok = match case.outcome.as_str() {
+            "ok" => result.is_ok(),
+            "mismatch" => matches!(result, Err(TransferError::HashMismatch { .. })),
+            "invalid" => matches!(result, Err(TransferError::Protocol { .. })),
+            "http" => {
+                matches!(result, Err(TransferError::Http { status, .. }) if Some(status) == case.status)
+            }
+            _ => false,
+        };
+        assert!(ok, "{}: {result:?}", case.name);
+        let expected = if result.is_ok() {
+            &vectors.bytes
+        } else {
+            "pending"
+        };
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            expected,
+            "{}",
+            case.name
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), case.requests, "{}", case.name);
+        if let Some(sign) = requests.first() {
+            assert_eq!(sign.method, HttpMethod::Post);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&sign.body).unwrap(),
+                serde_json::json!({"expiresIn": 60, "versionId": version})
+            );
+        }
+        if let Some(get) = requests.get(1) {
+            assert_eq!(get.method, HttpMethod::Get);
+            assert_eq!(
+                get.url,
+                format!("https://abc.supabase.co/storage/v1{signed}")
+            );
+            assert!(
+                get.headers.is_empty(),
+                "the signed GET must not send credentials"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1038,10 +1140,13 @@ async fn a_signed_path_is_percent_encoded_segment_by_segment() {
         signing_transfer("/object/sign/media/user a/p(1)/img.png?token=t0k", b"x");
 
     transfer
-        .fetch_object_bytes(&ObjectTarget {
-            bucket: "media".into(),
-            path: "user a/p(1)/img.png".into(),
-        })
+        .fetch_object_bytes(
+            &ObjectTarget {
+                bucket: "media".into(),
+                path: "user a/p(1)/img.png".into(),
+            },
+            None,
+        )
         .await
         .expect("fetch");
 
@@ -1057,7 +1162,7 @@ async fn an_absolute_signed_url_on_the_project_origin_is_fetched_as_is() {
     let (transfer, transport) = signing_transfer(url, b"x");
 
     transfer
-        .fetch_object_bytes(&object_target())
+        .fetch_object_bytes(&object_target(), None)
         .await
         .expect("fetch");
 
@@ -1073,7 +1178,7 @@ async fn an_absolute_signed_url_off_the_project_origin_is_refused() {
         let (transfer, transport) = signing_transfer(url, b"x");
 
         let error = transfer
-            .fetch_object_bytes(&object_target())
+            .fetch_object_bytes(&object_target(), None)
             .await
             .expect_err("a signed URL off the project origin");
 

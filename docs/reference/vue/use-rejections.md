@@ -72,8 +72,9 @@ Fields on one `TRejectionRecord`:
 | `pk` | `TRowKey` | — | The primary key of the row the write targeted. |
 | `kind` | `'REJECTED' \| 'SUPERSEDED' \| 'DEAD_LETTER' \| 'BATCH_ABORTED'` | — | Which path refused the write: a per-mutation verdict, a newer write that won, an exhausted retry budget, or an atomic batch the server refused. |
 | `reason` | `string` | — | The verdict reason as the server worded it, one of `CONSTRAINT`, `COLUMN_DENIED`, `DELETE_WINS`, `PRECONDITION`, `RLS_DENIED`, and `SUPERSEDED` for the first three kinds. A `DEAD_LETTER` entry carries `PERMANENT_TRANSPORT`, except an atomic batch the server dead-letters at once for its size (`KZP02`), which carries the server's own message instead. |
-| `changedColumns` | `string[]` | — | The columns the refused mutation carried, which is what a component highlights when it offers to re-apply the edit. |
-| `serverRow` | `TColumnValues \| null` | — | The authoritative row the verdict carried, or `null` when it carried none. This is the state the local row was reverted to. |
+| `changedColumns` | `string[]` | — | The names of the submitted columns. These remain available after dismissal. |
+| `columns` | `TColumnValues \| null` | — | The submitted values, limited to the patch for an update. A write without literal values returns `{}`. Dismissed entries and older entries without a saved copy return `null`. |
+| `serverRow` | `TColumnValues \| null` | — | The row the server returned with the verdict, or `null` if it sent none. |
 | `at` | `number` | — | Epoch milliseconds when the entry was journalled. |
 | `dismissed` | `boolean` | — | Whether this entry has been acknowledged. Only ever `true` in a list read with `includeDismissed`. |
 
@@ -89,7 +90,7 @@ A composable that runs outside the provide scope and passes no `{ client }` over
 
 The list re-reads on `MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER`, and on nothing else. Those three are the only events that add or change a journal row. A [`SUPERSEDED`](../javascript/rejections.md#the-four-kinds) entry needs no event of its own, because it rides `MUTATION_REJECTED`. Narrowing the subscription to those three therefore misses nothing, and it keeps a pull of a thousand rows from re-reading the journal. `onScopeDispose` unsubscribes with the owning component.
 
-Dismissing is an acknowledgement, not a repair. The local row was already reverted to the server state when the verdict arrived, so re-applying the edit means writing it again through [useMutation](./use-mutation.md). [Read the journal in the app](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows both halves against a policy that refuses the write.
+Save any draft you need from `entry.columns` before calling `dismiss(entry.mutationId)`. Dismissal clears those values from the journal. If the user corrects the edit, submit it as a new write through [useMutation](./use-mutation.md). [Read the journal in the app](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows how to handle a refused write.
 
 An `RLS_DENIED` reason means [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#write-a-policy-for-each-operation) refused the write on the server. Kizuna adds the timing: the policy is judged when the queued write reaches the server rather than when the component renders, so this journal is where the verdict surfaces.
 

@@ -7,10 +7,10 @@ import { CONSENT_REGIONS, CONSENT_STORAGE_KEY, bootstrapTagManager, clearConsent
 const GTM_ID = 'GTM-TEST'
 const LOADER_URL = `https://www.googletagmanager.com/gtm.js?id=${GTM_ID}`
 
-const GRANTED_DEFAULT = {
-  ad_storage: 'granted',
-  ad_user_data: 'granted',
-  ad_personalization: 'granted',
+const GLOBAL_DEFAULT = {
+  ad_storage: 'denied',
+  ad_user_data: 'denied',
+  ad_personalization: 'denied',
   analytics_storage: 'granted',
   functionality_storage: 'granted',
   security_storage: 'granted',
@@ -111,6 +111,22 @@ const installTimeZone = (timeZone: string | null): void => {
   Object.defineProperty(globalThis, 'Intl', { value: fakeIntl, configurable: true, writable: true })
 }
 
+const clearPrivacySignal = (): void => {
+  Reflect.deleteProperty(navigator, 'globalPrivacyControl')
+  Reflect.deleteProperty(navigator, 'doNotTrack')
+}
+
+const installPrivacySignal = (signal: 'gpc' | 'dnt'): void => {
+  clearPrivacySignal()
+
+  if (signal === 'gpc') {
+    Object.defineProperty(navigator, 'globalPrivacyControl', { configurable: true, value: true })
+
+    return
+  }
+  Object.defineProperty(navigator, 'doNotTrack', { configurable: true, value: '1' })
+}
+
 const readEntries = (browser: IFakeBrowser): unknown[] => browser.window.dataLayer ?? []
 
 const isArgumentsObject = (value: unknown): boolean => Object.prototype.toString.call(value) === '[object Arguments]'
@@ -127,6 +143,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  clearPrivacySignal()
   Object.defineProperty(globalThis, 'Intl', { value: REAL_INTL, configurable: true, writable: true })
   restoreGlobal('window', REAL_WINDOW)
   restoreGlobal('document', REAL_DOCUMENT)
@@ -164,7 +181,7 @@ describe('bootstrapTagManager', () => {
     const entries = readEntries(browser)
 
     expect(entries).toHaveLength(4)
-    expect(readCall(entries[0])).toEqual(['consent', 'default', GRANTED_DEFAULT])
+    expect(readCall(entries[0])).toEqual(['consent', 'default', GLOBAL_DEFAULT])
     expect(readCall(entries[1])).toEqual(['consent', 'default', REGIONAL_DEFAULT])
     expect(readCall(entries[2])).toEqual(['set', 'ads_data_redaction', true])
     expect(entries[3]).toEqual({ 'gtm.start': expect.any(Number), event: 'gtm.js' })
@@ -189,11 +206,7 @@ describe('bootstrapTagManager', () => {
     bootstrapTagManager(GTM_ID)
     const entries = readEntries(browser)
 
-    expect(readCall(entries[3])).toEqual([
-      'consent',
-      'update',
-      { ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied', analytics_storage: 'denied' },
-    ])
+    expect(readCall(entries[3])).toEqual(['consent', 'update', { analytics_storage: 'denied' }])
     expect(entries[4]).toEqual({ 'gtm.start': expect.any(Number), event: 'gtm.js' })
     expect(browser.inserted[0]?.dataLayerLength).toBe(5)
   })
@@ -214,6 +227,40 @@ describe('bootstrapTagManager', () => {
     expect(readEntries(browser)).toHaveLength(4)
     expect(browser.inserted).toHaveLength(1)
   })
+
+  test('a stored grant restores analytics only', () => {
+    const browser = installBrowser({ stored: 'granted' })
+
+    bootstrapTagManager(GTM_ID)
+    const entries = readEntries(browser)
+
+    expect(readCall(entries[3])).toEqual(['consent', 'update', { analytics_storage: 'granted' }])
+    expect(entries[4]).toEqual({ 'gtm.start': expect.any(Number), event: 'gtm.js' })
+    expect(browser.inserted[0]?.dataLayerLength).toBe(5)
+  })
+
+  test('a privacy signal denies analytics before the loader, even when the stored choice is granted', () => {
+    for (const signal of ['gpc', 'dnt'] as const) {
+      installPrivacySignal(signal)
+      const browser = installBrowser({ stored: 'granted' })
+
+      bootstrapTagManager(GTM_ID)
+      const entries = readEntries(browser)
+
+      expect(readCall(entries[3])).toEqual(['consent', 'update', { analytics_storage: 'denied' }])
+      expect(entries[4]).toEqual({ 'gtm.start': expect.any(Number), event: 'gtm.js' })
+      clearPrivacySignal()
+    }
+  })
+
+  test('a privacy signal denies analytics when nothing is stored', () => {
+    installPrivacySignal('gpc')
+    const browser = installBrowser()
+
+    bootstrapTagManager(GTM_ID)
+
+    expect(readCall(readEntries(browser)[3])).toEqual(['consent', 'update', { analytics_storage: 'denied' }])
+  })
 })
 
 describe('createTagManagerBootstrapScript', () => {
@@ -223,28 +270,35 @@ describe('createTagManagerBootstrapScript', () => {
     new Function(createTagManagerBootstrapScript(GTM_ID))()
     const entries = readEntries(browser)
 
-    expect(readCall(entries[0])).toEqual(['consent', 'default', GRANTED_DEFAULT])
+    expect(readCall(entries[0])).toEqual(['consent', 'default', GLOBAL_DEFAULT])
     expect(readCall(entries[1])).toEqual(['consent', 'default', REGIONAL_DEFAULT])
-    expect(readCall(entries[3])).toEqual([
-      'consent',
-      'update',
-      { ad_storage: 'granted', ad_user_data: 'granted', ad_personalization: 'granted', analytics_storage: 'granted' },
-    ])
+    expect(readCall(entries[3])).toEqual(['consent', 'update', { analytics_storage: 'granted' }])
     expect(browser.inserted[0]?.script.src).toBe(LOADER_URL)
   })
 
   test('a value can never close the surrounding script element', () => {
     expect(createTagManagerBootstrapScript('</script><script>alert(1)</script>')).not.toContain('</script>')
   })
+
+  test('the inline script keeps analytics denied when a privacy signal is set', () => {
+    installPrivacySignal('gpc')
+    const browser = installBrowser({ stored: 'granted' })
+
+    new Function(createTagManagerBootstrapScript(GTM_ID))()
+
+    expect(readCall(readEntries(browser)[3])).toEqual(['consent', 'update', { analytics_storage: 'denied' }])
+  })
 })
 
 // MARK: - Consent region
 
 describe('isConsentRegion', () => {
-  test('a Europe/* time zone is in the consent region', () => {
-    installTimeZone('Europe/Rome')
+  test('Rome, London, Zurich, and Nicosia are in the consent region', () => {
+    for (const timeZone of ['Europe/Rome', 'Europe/London', 'Europe/Zurich', 'Asia/Nicosia']) {
+      installTimeZone(timeZone)
 
-    expect(isConsentRegion()).toBe(true)
+      expect(isConsentRegion()).toBe(true)
+    }
   })
 
   test('the listed Atlantic, Arctic, and African time zones are in the consent region', () => {
@@ -255,10 +309,12 @@ describe('isConsentRegion', () => {
     }
   })
 
-  test('an American time zone is outside the consent region', () => {
-    installTimeZone('America/New_York')
+  test('Istanbul, Moscow, and New York are outside the consent region', () => {
+    for (const timeZone of ['Europe/Istanbul', 'Europe/Moscow', 'America/New_York']) {
+      installTimeZone(timeZone)
 
-    expect(isConsentRegion()).toBe(false)
+      expect(isConsentRegion()).toBe(false)
+    }
   })
 
   test('a browser without Intl is outside the consent region', () => {
@@ -271,7 +327,7 @@ describe('isConsentRegion', () => {
 // MARK: - Stored choice
 
 describe('consent choice', () => {
-  test('Accept stores granted, updates the four storage signals, and pushes consent_update', () => {
+  test('Accept stores granted and updates analytics storage only', () => {
     const browser = installBrowser()
 
     bootstrapTagManager(GTM_ID)
@@ -279,16 +335,12 @@ describe('consent choice', () => {
     const entries = readEntries(browser)
 
     expect(browser.storage.get(CONSENT_STORAGE_KEY)).toBe('granted')
-    expect(readCall(entries.at(-2))).toEqual([
-      'consent',
-      'update',
-      { ad_storage: 'granted', ad_user_data: 'granted', ad_personalization: 'granted', analytics_storage: 'granted' },
-    ])
+    expect(readCall(entries.at(-2))).toEqual(['consent', 'update', { analytics_storage: 'granted' }])
     expect(entries.at(-1)).toEqual({ event: 'consent_update', consent: 'granted' })
     expect(readConsentChoice()).toBe('granted')
   })
 
-  test('Reject stores denied and updates the four storage signals to denied', () => {
+  test('Reject stores denied and sets analytics storage to denied', () => {
     const browser = installBrowser()
 
     bootstrapTagManager(GTM_ID)
@@ -296,12 +348,24 @@ describe('consent choice', () => {
     const entries = readEntries(browser)
 
     expect(browser.storage.get(CONSENT_STORAGE_KEY)).toBe('denied')
-    expect(readCall(entries.at(-2))).toEqual([
-      'consent',
-      'update',
-      { ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied', analytics_storage: 'denied' },
-    ])
+    expect(readCall(entries.at(-2))).toEqual(['consent', 'update', { analytics_storage: 'denied' }])
     expect(entries.at(-1)).toEqual({ event: 'consent_update', consent: 'denied' })
+  })
+
+  test('a privacy signal keeps analytics denied when the stored choice says granted', () => {
+    const browser = installBrowser()
+    const calls: unknown[][] = []
+
+    browser.window.dataLayer = []
+    browser.window.gtag = (...args: unknown[]) => {
+      calls.push(args)
+    }
+    installPrivacySignal('dnt')
+    recordConsentChoice('granted')
+
+    expect(browser.storage.get(CONSENT_STORAGE_KEY)).toBe('granted')
+    expect(calls).toContainEqual(['consent', 'update', { analytics_storage: 'denied' }])
+    expect(browser.window.dataLayer.at(-1)).toEqual({ event: 'consent_update', consent: 'denied' })
   })
 
   test('storage that refuses writes keeps the choice for this page view', () => {
@@ -326,7 +390,7 @@ describe('consent choice', () => {
     expect(notified).toBe(2)
   })
 
-  test('the banner is due only in the consent region without a stored choice', () => {
+  test('the banner is due only in the consent region without a stored choice or a privacy signal', () => {
     installTimeZone('Europe/Rome')
 
     expect(isConsentBannerDue()).toBe(true)
@@ -337,6 +401,11 @@ describe('consent choice', () => {
 
     installTimeZone('America/New_York')
     clearConsentChoice()
+
+    expect(isConsentBannerDue()).toBe(false)
+
+    installTimeZone('Europe/London')
+    installPrivacySignal('gpc')
 
     expect(isConsentBannerDue()).toBe(false)
   })

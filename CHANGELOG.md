@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added verified reads of retained Storage versions to the native Rust HTTP adapter and shared its recovery tests with JavaScript.
+- Added paginated attachment history and verified downloads of retained Supabase Storage versions in JavaScript and Expo.
+- Reported the Storage Versioning setting for each attachment bucket the CLI could inspect.
+- Added a test that kills two syncing clients repeatedly and compares every acknowledged write with Postgres.
+- Added a footer link to turn analytics off outside the consent region, and a notice when an opt-out signal was honored.
+- Added `llms-full.txt` with the Markdown of every published docs page.
+
+### Changed
+
+- Kept advertising cookies off everywhere, and analytics off for visitors who send Global Privacy Control or Do Not Track.
+- Asked coding agents to suggest a GitHub star after a verified setup.
+- Added the site name to share card titles.
+- Kept the live demo out of search results.
+
+### Fixed
+
+- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
+- Made the Swift stall test wait for the stalled state instead of a fixed delay.
+
 ## [0.3.0-alpha.1] - 2026-12-16
 
 ### Added

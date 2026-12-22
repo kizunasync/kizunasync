@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveDocHref } from '@/lib/docs-registry'
+import { absoluteDocLinks } from '@/lib/docs-registry'
 import { SITE_URL } from '@/lib/site'
 
 /**
@@ -58,11 +58,7 @@ export function GET(): Response {
     })
   }
 
-  const rewritten = body.replace(/\]\(((?:\.{1,2}\/)[^)\s]+)\)/g, (_match, href: string) => {
-    const resolved = resolveDocHref(href, DOC_REL)
-
-    return `](${resolved.startsWith('/') ? `${SITE_URL}${resolved}` : resolved})`
-  })
+  const rewritten = absoluteDocLinks(body, DOC_REL)
 
   return new Response(rewritten, {
     headers: {

@@ -180,6 +180,14 @@ jobs:
           echo "::error::Supabase Postgres never became reachable on :55322, so db-tests would have skipped silently. Failing instead."
           exit 1
 
+      # The postinstall build of the native addon is best-effort.
+      - name: Verify the native addon is built
+        run: |
+          if [ ! -f target/debug/libkizunasync_napi.so ]; then
+            echo "::error::bun install did not build target/debug/libkizunasync_napi.so, so the client kill test would have skipped. Failing instead."
+            exit 1
+          fi
+
       # Set SUPABASE_DB_URL explicitly so all tests use the right tech stack instance.
       - name: Run @kizunasync/supabase-pack tests
         env:

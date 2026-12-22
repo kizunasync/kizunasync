@@ -77,13 +77,14 @@ export const kizunasync = createSupabaseKizunaSync({
 | `options.bytesTimeoutMs` | `number` | No | Deadline for the request that carries the bytes, aborted through a real `AbortSignal` when it fires. A value at or below `0` disables it. Default: `DEFAULT_TRANSFER_BYTES_TIMEOUT_MS` (`120000`) from `kizunasync`, shared with `createSupabaseTransfer`: a 6 MiB body on a slow mobile link needs more than a control request does. |
 | `options.setTimer` / `options.clearTimer` | `(callback: () => void, delayMs: number) => unknown` / `(handle: unknown) => void` | No | Timer pair threaded into both deadlines. Default: the platform `setTimeout` and `clearTimeout`. |
 
-The returned function takes the arguments the port defines.
+The returned function takes the arguments the port defines. Keep `listVersions` from the Supabase transfer when you override `download`. The [JavaScript example](../javascript/create-supabase-transfer.md#read-a-saved-version) works with the composed transfer on Expo.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `target.bucket` | `string` | Yes | The Storage bucket holding the object. |
 | `target.path` | `string` | Yes | The object key inside that Storage bucket, which is the attachment ref stored in the row column. |
 | `toLocalPath` | `string` | Yes | The sandbox path the bytes are written to, chosen by the attachment queue. |
+| `options.versionId` | `string` | No | Requests a specific Storage version. Requires Supabase JS 2.116.0 or later and the lowercase SHA-256 digest for that version in `options.sha256`. |
 | `options.sha256` | `string` | No | The expected content hash. When present, the bytes are verified before they are written, so a corrupt transfer cannot poison the [content-addressed](https://grokipedia.com/page/Content-addressable_storage) cache. Default: none, and no verification. |
 
 ## Returns
@@ -96,7 +97,8 @@ Every failure is thrown, and the attachment queue decides what to do with it fro
 
 | Code | Condition |
 |---|---|
-| `ATTACHMENT_NOT_YET_AVAILABLE` | The signed URL request or the byte read returned 404, which means the uploading device has not pushed the bytes. The queue re-queues the download rather than failing it, and the attempt still counts against the budget. The sign path throws `attachment not available: <message>` and the read path throws `attachment fetch failed: 404`; both carry the code. Supabase documents that status in [404 NotFound](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound). |
+| `ATTACHMENT_UNVERIFIED` | The client cannot sign the version, its ID or hash is invalid, or Storage returned 404 for that version. The existing local file stays intact. |
+| `ATTACHMENT_NOT_YET_AVAILABLE` | A request without a version ID returned [404](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound) on signing or download. The queue keeps the request and counts the attempt against the retry budget. |
 | `ATTACHMENT_TRANSFER_TIMEOUT`, message `attachment sign timed out after <ms>ms` or `attachment download timed out after <ms>ms` | `controlTimeoutMs` or `bytesTimeoutMs` elapsed before the request settled. The byte read is aborted through the `AbortSignal`; the sign request may still land after the deadline, which is harmless because the retry re-signs. |
 | No code, message `attachment sign failed (<status>): <message>` | The signed URL request failed for any other reason, including 401, 403, and 5xx. The queue records the download as failed and retries on a later sync. |
 | No code, message `attachment fetch failed: <status>` | The signed URL answered with a status other than 200 or 404. |
