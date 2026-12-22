@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Documented which versions work together, what a major version keeps stable, and the supported runtimes.
 - Tested earlier releases against each new client and SQL pack, in both directions, before a release.
 - Reported triggers and policies whose `current_user` test a pushed write gets past.
+- Added `attachment_removable`, which tells a device whether it may delete a Storage object.
 
 ### Changed
 
@@ -113,6 +114,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Built the pooler connection from checked parts of the linked project's file.
 - Hid the password of every connection string form in output and in the process list.
 - Required the project ref or host name to purge a remote database.
+- Withheld overwritten values from readers who never wrote the row.
+- Stopped one idle client from holding back changelog compaction.
+- Limited a row key to 2,600 bytes.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

@@ -86,6 +86,7 @@ async function dropFixture(conn: SQL): Promise<void> {
   await conn.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
   await conn`delete from kizunasync._change_pending where table_name = ${FIXTURE_TABLE}`
   await conn`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
+  await conn`delete from kizunasync._verdicts where table_name = ${FIXTURE_TABLE}`
   await purgeBookkeeping(conn, [FIXTURE_TABLE])
 }
 
@@ -125,12 +126,17 @@ async function pullOn(conn: TConn, user: string, cursor: string): Promise<IPullP
 
 /**
  * Commits the first row together with a conflict-journal entry that names its
- * queued change, the way a push that overwrote a column records one, then
- * commits the second row on its own.
+ * queued change, and the owner's applied verdict for that row, the way a push
+ * that overwrote a column records both, then commits the second row on its own.
  */
 async function writeWhileBroken(admin: TConn, input: { owner: string; first: string; second: string }): Promise<void> {
   await admin`begin`
   await admin.unsafe(`insert into public.${FIXTURE_TABLE} (id, user_id, title) values ($1, $2, 'first while the stamp is down')`, [input.first, input.owner])
+  await admin.unsafe(
+    `insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk)
+     values (gen_random_uuid(), '{"verdict":"applied"}', $1, $2, $3)`,
+    [input.owner, FIXTURE_TABLE, input.first],
+  )
   await admin.unsafe(
     `insert into kizunasync._conflict_journal (table_name, pk, column_name, loser_value, winner_mutation_id, conflict_mode, pending_id)
      select table_name, pk, 'title', '"before"'::jsonb, gen_random_uuid(), 'arrival', id

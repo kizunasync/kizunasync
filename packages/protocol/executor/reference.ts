@@ -31,7 +31,7 @@
 import { compareUtf8 } from '../harness/canonical'
 import { decodeCursor, encodeCursor } from '../spec/cursor-token'
 import type { TCursorToken } from '../spec/cursor-token'
-import { DEFAULT_MAX_PULL_SCAN, DEFAULT_PAGE_LIMIT, MAX_PULL_BUCKETS } from '../spec/limits'
+import { DEFAULT_MAX_PULL_SCAN, DEFAULT_PAGE_LIMIT, MAX_PULL_BUCKETS, MAX_ROW_KEY_BYTES } from '../spec/limits'
 import { EBatchOutcome, ERejectReason, ESignalType, EVerdictKind } from '../spec/wire-types'
 import type { TBatchAbort, TBucket, TColumnValue, TColumnValues, TConflict, TMutation, TPullRequest, TPullResponse, TPushRequest, TPushResponse, TRejectReason, TRowChange, TSignalType, TTransform, TTombstone, TVerdict } from '../spec/wire-types'
 import type { IProtocolServer, TFencing, THistoryOp, TServerChange, TServerSeed, TServerTableConfig } from './server-contract'
@@ -82,8 +82,8 @@ type TCandidate =
   | ({ kind: 'tombstone'; withheld: boolean } & TPendingTombstone)
 type TDeliverable = { candidates: TCandidate[]; responseCursor: TCursorToken; transferStart: bigint }
 
-/** A recorded verdict with the row it named, which a replay renders again (D-verdict-ownership). */
-type TRecordedVerdict = { verdict: TVerdict; table: string; pk: string }
+/** A recorded verdict with the row it named, which a replay renders again (D-verdict-ownership); `recorded_at` is the ledger clock when the verdict was recorded. */
+type TRecordedVerdict = { verdict: TVerdict; table: string; pk: string; recorded_at: number }
 
 type TJournalEntry = {
   table: string
@@ -93,6 +93,9 @@ type TJournalEntry = {
   winner_mutation_id: string
   conflict_mode: 'arrival' | 'hlc'
   winner_seq: bigint
+
+  /** The ledger clock when the overwrite was journaled. */
+  recorded_at: number
 }
 
 /**
@@ -344,6 +347,16 @@ function decodeCompositePk(pk: string, count: number): string[] | null {
   return parsed as string[] // every element was proven a string just above
 }
 
+/** What the push guard refuses in `pk` for a key of `count` columns, or null when it takes it. */
+function findKeyProblem(pk: unknown, count: number): string | null {
+  if (typeof pk === 'string' && new TextEncoder().encode(pk).length > MAX_ROW_KEY_BYTES) {
+    return `pk is longer than ${MAX_ROW_KEY_BYTES} bytes`
+  }
+  const wellFormed = typeof pk === 'string' && pk !== '' && (count === 1 || decodeCompositePk(pk, count) !== null)
+
+  return wellFormed ? null : `pk is not a key of ${count} column(s)`
+}
+
 /** A key column value as the component text it spells: a string as it is, an integer in plain decimal, anything else nothing. */
 function componentText(value: TColumnValue | undefined): string | null {
   if (typeof value === 'string') {
@@ -383,6 +396,9 @@ export class ReferenceServer implements IProtocolServer {
   private inflight = new Map<string, TInflightEffect[]>()
   private verdicts = new Map<string, TRecordedVerdict>()
   private step = 0
+
+  /** Orders verdicts against journal entries, as the pack's `recorded_at` columns do: each takes its own tick when it is recorded. */
+  private ledgerClock = 0
 
   private userId = ''
   private minSchemaVersion = 1
@@ -682,7 +698,7 @@ export class ReferenceServer implements IProtocolServer {
       }
     }
     // Record EVERY verdict (applied and rejected) for replay.
-    this.verdicts.set(mutation.mutation_id, { verdict, table: mutation.table, pk: mutation.pk })
+    this.verdicts.set(mutation.mutation_id, { verdict, table: mutation.table, pk: mutation.pk, recorded_at: ++this.ledgerClock })
 
     return verdict
   }
@@ -791,16 +807,16 @@ export class ReferenceServer implements IProtocolServer {
 
   /**
    * The pack's push guard on pk shape (D-row-key), before any mutation: every pk is a
-   * non-empty string, and a composite key's pk is a JSON array of exactly that many
-   * strings. A malformed pk refuses the whole batch with SQLSTATE 22023.
+   * non-empty string of at most MAX_ROW_KEY_BYTES bytes, and a composite key's pk is a
+   * JSON array of exactly that many strings. A malformed pk refuses the whole batch
+   * with SQLSTATE 22023.
    */
   private assertKeyShapes(mutations: TMutation[]): void {
     mutations.forEach((mutation, index) => {
-      const count = this.keyColumnsOf(mutation.table).length
-      const wellFormed = typeof mutation.pk === 'string' && mutation.pk !== '' && (count === 1 || decodeCompositePk(mutation.pk, count) !== null)
+      const problem = findKeyProblem(mutation.pk, this.keyColumnsOf(mutation.table).length)
 
-      if (!wellFormed) {
-        throw Object.assign(new Error(`kizunasync.push(): mutation ${index + 1} of the batch is malformed: pk is not a key of ${count} column(s)`), { code: '22023' })
+      if (problem !== null) {
+        throw Object.assign(new Error(`kizunasync.push(): mutation ${index + 1} of the batch is malformed: ${problem}`), { code: '22023' })
       }
     })
   }
@@ -1336,14 +1352,23 @@ export class ReferenceServer implements IProtocolServer {
         winner_mutation_id: mutation.mutation_id,
         conflict_mode: mode,
         winner_seq: winnerSeq,
+        recorded_at: ++this.ledgerClock,
       })
     }
+  }
+
+  /** Whether the subject holds an applied write on the entry's row: the winning write, or one recorded before the overwrite (D-conflict-journal-visibility). */
+  private hadWritten(entry: TJournalEntry): boolean {
+    return [...this.verdicts.values()].some(
+      ({ verdict, table, pk, recorded_at }) =>
+        table === entry.table && pk === entry.pk && verdict.verdict === EVerdictKind.applied && (verdict.mutation_id === entry.winner_mutation_id || recorded_at < entry.recorded_at),
+    )
   }
 
   private withConflicts(page: TPullResponse): TPullResponse {
     const seqByRow = new Map(page.rows.map((row) => [`${row.table}/${row.pk}`, row.seq]))
     const conflicts: TConflict[] = this.journal
-      .filter((entry) => seqByRow.get(`${entry.table}/${entry.pk}`) === String(entry.winner_seq))
+      .filter((entry) => seqByRow.get(`${entry.table}/${entry.pk}`) === String(entry.winner_seq) && this.hadWritten(entry))
       .map((entry) => ({
         column_name: entry.column_name,
         conflict_mode: entry.conflict_mode,

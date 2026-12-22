@@ -95,13 +95,13 @@ describe('pack pinning', () => {
   test('function inventory matches sql-pack spelled counts', () => {
     const functions = [...SQL.matchAll(/create or replace function kizunasync\./g)]
 
-    expect(functions).toHaveLength(77)
+    expect(functions).toHaveLength(78)
     const tables = [...SQL.matchAll(/create (?:unlogged )?table if not exists kizunasync\./g)]
 
     expect(tables).toHaveLength(14)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
-    expect(sqlPack).toMatch(/seventy-seven functions/)
+    expect(sqlPack).toMatch(/seventy-eight functions/)
     expect(sqlPack).toMatch(/fourteen tables/)
     expect(sqlPack).toMatch(/Sixty-seven further functions/)
     const whats = readFileSync(join(ROOT, 'docs/cli/whats-installed.md'), 'utf8')
@@ -196,8 +196,8 @@ describe('provisions ledger seed pinning', () => {
     const rows = [...seed.matchAll(/^\s*\('([a-z]+)',/gm)].map((match) => match[1])
     const functions = rows.filter((kind) => kind === 'function')
 
-    expect(rows).toHaveLength(82)
-    expect(functions).toHaveLength(77)
+    expect(rows).toHaveLength(83)
+    expect(functions).toHaveLength(78)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
     expect(sqlPack).toContain(`The migration seeds ${rows.length} rows: ${functions.length} functions,`)
@@ -213,7 +213,7 @@ describe.skipIf(!reachable)('pack inventory counts in the database', () => {
       where s.nspname = 'kizunasync'
       order by p.proname`
 
-    expect(functions.length).toBeGreaterThanOrEqual(77)
+    expect(functions.length).toBeGreaterThanOrEqual(78)
     expect(functions.filter((row: { pinned: boolean }) => !row.pinned).map((row: { name: string }) => row.name)).toEqual([])
   })
 
@@ -226,12 +226,12 @@ describe.skipIf(!reachable)('pack inventory counts in the database', () => {
       where s.nspname = 'kizunasync'
         and not exists (select 1 from pg_constraint c where c.conindid = i.indexrelid)`
 
-    expect(row.n).toBe(12)
+    expect(row.n).toBe(13)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
     const whats = readFileSync(join(ROOT, 'docs/cli/whats-installed.md'), 'utf8')
 
-    expect(sqlPack).toMatch(/twelve secondary indexes/)
-    expect(whats).toMatch(/The pack creates twelve indexes/)
+    expect(sqlPack).toMatch(/thirteen secondary indexes/)
+    expect(whats).toMatch(/The pack creates thirteen indexes/)
   })
 
   test('triggers match the docs spelled count', async () => {
@@ -265,7 +265,7 @@ describe.skipIf(!reachable)('pack inventory counts in the database', () => {
       from pg_proc p
       join pg_namespace s on s.oid = p.pronamespace
       where s.nspname = 'kizunasync'
-        and p.proname in ('pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum')
+        and p.proname in ('pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum')
       order by p.proname`
 
     expect(documented).toEqual([...installed])

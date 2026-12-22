@@ -8,7 +8,7 @@ audience: app-developer
 
 # SQL pack
 
-The installable SQL pack is one migration, `packages/supabase-pack/supabase/migrations/0001_kizuna_init.sql`. It creates the `kizunasync` schema, one database role, fourteen tables, one sequence, twelve secondary indexes, seventy-seven functions, two triggers on its own tables, a statement trigger on `_change_pending` and a deferred constraint trigger on `_stamp_marker`, four [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies, three guarded `pg_cron` jobs, and a ledger of what a teardown may remove. Everything it installs lives in the Supabase project that runs it. The pack runs on [Postgres](https://grokipedia.com/page/PostgreSQL) 15 and 17, the two major versions a Supabase project uses, and CI runs its test suite on both.
+The installable SQL pack is one migration, `packages/supabase-pack/supabase/migrations/0001_kizuna_init.sql`. It creates the `kizunasync` schema, one database role, fourteen tables, one sequence, thirteen secondary indexes, seventy-eight functions, two triggers on its own tables, a statement trigger on `_change_pending` and a deferred constraint trigger on `_stamp_marker`, four [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies, three guarded `pg_cron` jobs, and a ledger of what a teardown may remove. Everything it installs lives in the Supabase project that runs it. The pack runs on [Postgres](https://grokipedia.com/page/PostgreSQL) 15 and 17, the two major versions a Supabase project uses, and CI runs its test suite on both.
 
 [Tables](#tables) gives every column of the bookkeeping tables. [Functions](#functions) gives the signature, the return shape, and the errors of each public RPC and each maintenance function. [Triggers](#triggers) and [Scheduled jobs](#scheduled-jobs) cover what the pack runs without a caller. [Grants and security](#grants-and-security) and [Local ports](#local-ports) say who may call what, and [Pack vs demo](#pack-vs-demo) and [Realtime doorbell](#realtime-doorbell) mark the edges of what the migration installs.
 
@@ -42,6 +42,7 @@ The base file touches an application table in one case: a synced table that carr
 | [`kizunasync.jobs_status()`](#kizunasyncjobs_status) | operator fn | Reads the three jobs' schedule and latest run for a Data API caller, since `cron` itself is never exposed. |
 | [`kizunasync.attachment_confirm`](#kizunasyncattachment_confirm) | RPC | Confirms an uploaded attachment. |
 | [`kizunasync.attachment_metadata`](#kizunasyncattachment_metadata) | RPC | Reads integrity metadata for an object a peer can see through RLS. |
+| [`kizunasync.attachment_removable`](#kizunasyncattachment_removable) | RPC | Says whether the caller's device may delete a Storage object. |
 | [`kizunasync.attachment_vacuum`](#kizunasyncattachment_vacuum) | RPC | Deletes attachment metadata after removal. |
 | [`kizunasync.track_change()`](#kizunasynctrack_change) | trigger fn | Queues upserts in `_change_pending`, and a tombstone for the old bucket value when a write moves the row or for the old key when a write changes it; sends the doorbell. |
 | [`kizunasync.track_delete()`](#kizunasynctrack_delete) | trigger fn | Queues deletes in `_change_pending`, drops the row's `_row_hlc` entry, and sends the doorbell. |
@@ -74,7 +75,7 @@ Ledger used for [idempotency](https://grokipedia.com/page/Idempotence) and teard
 
 Indexes and constraints: primary key `id`; unique `(object_kind, object_name)`.
 
-The migration seeds 82 rows: 77 functions, the `kizunasync wakeup receive` policy on `realtime.messages`, the three cron jobs, and the `kizunasync_rls` role. On a conflict with a row the ledger already holds, the seed refreshes `object_args` and `pack_version` from the migration.
+The migration seeds 83 rows: 78 functions, the `kizunasync wakeup receive` policy on `realtime.messages`, the three cron jobs, and the `kizunasync_rls` role. On a conflict with a row the ledger already holds, the seed refreshes `object_args` and `pack_version` from the migration.
 
 ### `kizunasync._change_seq`
 
@@ -213,14 +214,14 @@ Indexes and constraints: primary key `(table_name, pk)`.
 | `table_name` | `text` | No | Application table. |
 | `pk` | `text` | No | Application row key text. |
 | `column_name` | `text` | No | Column whose previous value lost. |
-| `loser_value` | `jsonb` | No | RLS-visible value before the winning mutation. |
+| `loser_value` | `jsonb` | No | The value the pushing user could read before the winning mutation. |
 | `winner_mutation_id` | `uuid` | No | Mutation that overwrote the value. |
 | `conflict_mode` | `text` | No | `arrival` or `hlc`, checked. |
 | `winner_seq` | `bigint` | Yes | Changelog seq of the winning write, which `_stamp_transaction` sets as the writing transaction commits; it joins journal rows onto a pull page. |
 | `pending_id` | `bigint` | Yes | The `_change_pending` row of the winning write while its transaction is open. `_stamp_transaction` clears it when it sets `winner_seq`, so a committed row never carries one. |
 | `recorded_at` | `timestamptz` | No | Default `clock_timestamp()`. |
 
-Indexes and constraints: primary key `id`; index `(table_name, pk, recorded_at desc)`; index `(winner_seq)`; partial index `(pending_id)` where `pending_id` is not null; check on `conflict_mode`. Only `service_role` holds `SELECT`. Authenticated callers see a journal row only when [pull](#kizunasyncpull) attaches it to a page that already carries the winning row.
+Indexes and constraints: primary key `id`; index `(table_name, pk, recorded_at desc)`; index `(winner_seq)`; partial index `(pending_id)` where `pending_id` is not null; check on `conflict_mode`. Only `service_role` holds `SELECT`. Authenticated callers see a journal row only when [pull](#kizunasyncpull) attaches it to a page that already carries the winning row, and only when `_verdicts` holds an `applied` verdict of theirs for that row: the winning write's own, or one recorded before the journal row.
 
 ### `kizunasync._verdicts`
 
@@ -235,7 +236,7 @@ Per-mutation replay map that turns at-least-once delivery into an exactly-once a
 | `table_name` | `text` | Yes | The mutation's table, which a replay renders the row from. |
 | `pk` | `text` | Yes | The mutation's row key text, which a replay renders the row for. |
 
-Indexes and constraints: primary key `mutation_id`; index `(recorded_at)`.
+Indexes and constraints: primary key `mutation_id`; index `(recorded_at)`; index `(user_id, table_name)`, which [pull](#kizunasyncpull) reads to decide who receives a `conflicts` entry.
 
 ### `kizunasync._reap_state`
 
@@ -261,9 +262,9 @@ Single-row server deployment configuration, not protocol: the push policy, the p
 | `reap_schedule` | `text` | No | UTC crontab [`_schedule_jobs()`](#kizunasync_schedule_jobs) gives `kizunasync-reap-tombstones`. Default `'16 3 * * *'`. |
 | `compact_schedule` | `text` | No | UTC crontab `_schedule_jobs()` gives `kizunasync-compact-changelog`. Default `'47 3 * * *'`. |
 | `client_prune_schedule` | `text` | No | UTC crontab `_schedule_jobs()` gives `kizunasync-prune-clients`. Default `'31 3 * * *'`. |
-| `client_ttl_days` | `integer` | No | Days of silence after which [`prune_clients()`](#kizunasyncprune_clients) deletes a client row and [`compact_changelog()`](#kizunasynccompact_changelog) stops counting its cursor, and the age past which `prune_clients()` deletes a recorded verdict. Default `90`. |
+| `client_ttl_days` | `integer` | No | Days of silence after which [`prune_clients()`](#kizunasyncprune_clients) deletes a client row and [`compact_changelog()`](#kizunasynccompact_changelog) stops counting its cursor, and the age past which `prune_clients()` deletes a recorded verdict. A client inside it holds a superseded changelog row back for at most `tombstone_ttl_days`. Default `90`. |
 | `hlc_max_skew_ms` | `integer` | No | Forward-drift tolerance for an origin HLC, read once per push and clamped by `_apply_hlc`. Default `5000`. |
-| `tombstone_ttl_days` | `integer` | No | Project default tombstone lifetime, applied to a table whose own `_config.tombstone_ttl_days` is `NULL`. Default `30`. |
+| `tombstone_ttl_days` | `integer` | No | Project default tombstone lifetime, applied to a table whose own `_config.tombstone_ttl_days` is `NULL`, and the age past which [`compact_changelog()`](#kizunasynccompact_changelog) deletes a superseded changelog row whatever any client cursor holds. Default `30`. |
 | `max_pull_scan` | `integer` | No | Candidates one [pull](#kizunasyncpull) page examines at most, the rows it withholds included. A page stops there with `has_more` true and continues from the last candidate it examined. Default `5000`. |
 
 Indexes and constraints: primary key `id`; check `id`; check `max_batch_size is null or max_batch_size >= 1`; check `client_ttl_days >= 1`; check `hlc_max_skew_ms >= 0`; check `tombstone_ttl_days >= 1`; check `max_pull_scan >= 1`; each schedule column checks `kizunasync._is_cron_schedule(<column>)`, described under [Scheduled jobs](#scheduled-jobs). The migration seeds `(true, 500, false)` plus the defaults above, and a re-applied pack keeps an existing row.
@@ -289,7 +290,7 @@ Indexes and constraints: primary key `id`; unique index `(bucket_id, object_path
 
 ## Functions
 
-Authenticated callers may execute exactly five functions: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, and `attachment_vacuum`. All five are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker) so a client needs no privilege on private bookkeeping; Kizuna adds a second owner for the application-row helpers, so the caller's own policies decide every row regardless. `reap_tombstones`, `compact_changelog`, `prune_clients`, and `_schedule_jobs` are maintenance functions granted to `service_role` only, callable by hand through [`kizunasync jobs run`](../cli/cli.md#kizunasync-jobs) or `kizunasync jobs schedule`; `jobs_status` is a fifth `service_role` function beside them, an operator read rather than a maintenance action. The remaining 67 functions are [internal helpers](#internal-helpers), including the five trigger functions also listed under [Triggers](#triggers).
+Authenticated callers may execute exactly six functions: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, `attachment_removable`, and `attachment_vacuum`. All six are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker) so a client needs no privilege on private bookkeeping; Kizuna adds a second owner for the application-row helpers, so the caller's own policies decide every row regardless. `reap_tombstones`, `compact_changelog`, `prune_clients`, and `_schedule_jobs` are maintenance functions granted to `service_role` only, callable by hand through [`kizunasync jobs run`](../cli/cli.md#kizunasync-jobs) or `kizunasync jobs schedule`; `jobs_status` is a fifth `service_role` function beside them, an operator read rather than a maintenance action. The remaining 67 functions are [internal helpers](#internal-helpers), including the five trigger functions also listed under [Triggers](#triggers).
 
 ### `kizunasync.pull`
 
@@ -494,7 +495,7 @@ Raised rather than returned as verdicts:
 
 | SQLSTATE | Condition |
 |----------|-----------|
-| `22023` (`invalid_parameter_value`) | A mutation in the batch is malformed: a `mutation_id` that is not a uuid, a `pk` that is not a non-empty string, a `pk` that is not the canonical key text of its table (a component the key column's type refuses, a composite that is not a JSON array of as many strings as the key has columns, or a text that decoding, casting to the key types, and rendering back does not reproduce, such as an uppercase uuid or a leading zero), an `op` other than `insert`, `update`, or `delete`, a `table` that is not a string, transforms on an insert or a delete, a transform outside the closed menu or with a non-numeric `by` or an empty `values`, or a mutation of an HLC-mode table without an `hlc` or with one that is not `<rfc3339 milliseconds>\|<counter>\|<node>` with a counter of 1 to 18 digits. The check runs after the schema gate and before any mutation, and its message names the mutation's position in the batch and the problem. |
+| `22023` (`invalid_parameter_value`) | A mutation in the batch is malformed: a `mutation_id` that is not a uuid, a `pk` that is not a non-empty string, a `pk` longer than 2600 bytes of UTF-8, a `pk` that is not the canonical key text of its table (a component the key column's type refuses, a composite that is not a JSON array of as many strings as the key has columns, or a text that decoding, casting to the key types, and rendering back does not reproduce, such as an uppercase uuid or a leading zero), an `op` other than `insert`, `update`, or `delete`, a `table` that is not a string, transforms on an insert or a delete, a transform outside the closed menu or with a non-numeric `by` or an empty `values`, or a mutation of an HLC-mode table without an `hlc` or with one that is not `<rfc3339 milliseconds>\|<counter>\|<node>` with a counter of 1 to 18 digits. The check runs after the schema gate and before any mutation, and its message names the mutation's position in the batch and the problem. |
 | `KZP01` | A mutation targets a `sync_mode = 'pull-only'` table. |
 | `KZP02` | The batch is larger than `_settings.max_batch_size`. |
 | `KZP03` | `_settings.require_atomic` is true but `batch.atomic` is false. |
@@ -565,7 +566,7 @@ select kizunasync.reap_tombstones();
 kizunasync.compact_changelog() returns bigint
 ```
 
-`compact_changelog` takes no arguments and removes superseded changelog rows. A row qualifies when it sits at or below a floor and a newer changelog row or a newer [tombstone](#kizunasync_tombstones) exists for the same `(table_name, pk)`; a row a tombstone supersedes belongs to a deleted row that a pull could only withhold. The same run deletes every [`_conflict_journal`](#kizunasync_conflict_journal) entry whose winning changelog row is gone. It returns the number of deleted changelog rows. The floor is the lowest cursor high-water among clients registered in [`_clients`](#kizunasync_clients) with `last_seen` inside `_settings.client_ttl_days`, leaving out registrations still at cursor `'0'`, which have pulled nothing yet. A client silent past that TTL stops holding the floor back, and [`prune_clients()`](#kizunasyncprune_clients) deletes its row on the same setting. With no live client registered at all, the floor is the current sequence high-water. A project that never turns the registry on therefore still compacts its own superseded rows. The floor never sits below `_reap_state.reaped_seq`, because a checkpoint under that watermark answers `CHECKPOINT_EXPIRED` and rehydrates without the history. It refuses a client-JWT call the same way `reap_tombstones` does. It also runs on a schedule by default, as [Scheduled jobs](#scheduled-jobs) describes.
+`compact_changelog` takes no arguments and removes superseded changelog rows. A row is superseded when a newer changelog row or a newer [tombstone](#kizunasync_tombstones) exists for the same `(table_name, pk)`; a row a tombstone supersedes belongs to a deleted row that a pull could only withhold. A superseded row qualifies when it sits at or below a floor, or when it is older than `_settings.tombstone_ttl_days`, so no client holds one back longer than that. A client below a removed row still receives the newest version of it, because a pull delivers only the latest entry of each key. The same run deletes every [`_conflict_journal`](#kizunasync_conflict_journal) entry whose winning changelog row is gone. It returns the number of deleted changelog rows. The floor is the lowest cursor high-water among clients registered in [`_clients`](#kizunasync_clients) with `last_seen` inside `_settings.client_ttl_days`, leaving out registrations still at cursor `'0'`, which have pulled nothing yet. A client silent past that TTL stops holding the floor back, and [`prune_clients()`](#kizunasyncprune_clients) deletes its row on the same setting. With no live client registered at all, the floor is the current sequence high-water. A project that never turns the registry on therefore still compacts its own superseded rows. The floor never sits below `_reap_state.reaped_seq`, because a checkpoint under that watermark answers `CHECKPOINT_EXPIRED` and rehydrates without the history. It refuses a client-JWT call the same way `reap_tombstones` does. It also runs on a schedule by default, as [Scheduled jobs](#scheduled-jobs) describes.
 
 #### Example
 
@@ -751,6 +752,47 @@ export async function readTodoImageMetadata(path: string): Promise<unknown> {
 }
 ```
 
+### `kizunasync.attachment_removable`
+
+```sql
+-- packages/supabase-pack/supabase/migrations/0001_kizuna_init.sql (excerpt)
+kizunasync.attachment_removable(
+  p_bucket text,
+  p_path   text
+) returns boolean
+```
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `p_bucket` | `text` | — | Supabase Storage bucket id. |
+| `p_path` | `text` | — | Object path, shaped `{owner}/{pk}/{upload_id}.{ext}`. |
+
+`attachment_removable` answers whether the caller's device may delete a Storage object. More than one row can carry the same path, so a device that sees one of them drop it cannot tell whether the object is still in use. The answer is `false` when `auth.uid()` is null or the first folder of the path is not the caller's id.
+
+An object with no `attachments` row for that bucket and path is removable, because no peer can verify or download an object the server never recorded. With such a row, the caller must be its `created_by`, and the function reads the row whose primary key is the path's second segment in the recorded `table_name`. It reads that row as its definer, so a row the caller's policies hide still counts. The answer is `true` only when the row is gone or none of its columns equals `p_path`.
+
+Whatever the function cannot verify answers `false`: a row confirmed without a table, a table `_config` does not declare or that no longer exists, a table whose key a uuid cannot name, a key column that is not a `uuid` under a path segment that is not a lower-case uuid, and a path of another shape. `SECURITY DEFINER` and `stable`.
+
+#### Example
+
+```typescript
+// src/inspect-sync.ts (excerpt)
+import { kizunasyncRpc } from './kizunasync-rpc'
+
+export async function mayDeleteTodoImage(path: string): Promise<boolean> {
+  const { data, error } = await kizunasyncRpc.rpc('attachment_removable', {
+    p_bucket: 'todo-images',
+    p_path: path,
+  })
+
+  if (error !== null) {
+    throw error
+  }
+
+  return data === true
+}
+```
+
 ### `kizunasync.attachment_vacuum`
 
 ```sql
@@ -844,7 +886,7 @@ Sixty-seven further functions carry the engine, and none is granted to `authenti
 | `_decide_mutation(p_mutation jsonb)` | postgres | yes | Turns one mutation into a verdict: the table's config, the column-privilege gate, the `_lock_user_row` lock for an insert or update, the delete-wins check that the row's latest change is a removal (a delete the same transaction queued last, or the pk's newest tombstone when it is newer than its changelog rows, which answers `DELETE_WINS` to a caller holding a grant for its bucket value and `RLS_DENIED` to anyone else), the precondition against the locked or rendered row through `_normalize_cell`, apply, transforms. The precondition runs inside the mutation's own unit, which answers `CONSTRAINT` for a class-23 or class-22 error, a `P0001`, or a `428C9` raised there. An HLC write of a row the caller could not lock answers `RLS_DENIED` before any `_row_hlc` read, and so does an HLC insert over an existing pk. An HLC insert of a new pk waits on the `_row_hlc_lock` of a push inserting the same pk and then looks again: a pk that exists by then is locked like any existing row, or answers `RLS_DENIED` with no row when the caller cannot lock it. A delete that removes no row answers `DELETE_WINS` when a tombstone newer than the row's changelog rows committed while it waited and the caller holds a grant for its bucket value, `PRECONDITION` when the fresh row fails the precondition, and `RLS_DENIED` otherwise. |
 | `_process_mutation(p_mutation jsonb)` | postgres | yes | Replay guard around `_decide_mutation` and the verdict ledger: a recorded id answers `RLS_DENIED` with no row to any user but its owner, and a replayed `applied` answer always carries the row as the owner can read it now, whatever the first answer carried; it leaves `server_row` out only when the owner cannot read the row or the row is gone, and when the table has no `_config` row at the replay. A replayed rejection renders its `server_row` again from the row as it stands, or `null` when the user cannot read it, because the ledger keeps no row copy. An accepted insert the caller can read grants the caller the `(table, bucket value)` pair of the row through `_record_bucket_grants`. |
 | `_register_client(p_session uuid, p_user uuid, p_schema_version integer, p_cursor text default null, p_last_mutation_id uuid default null, p_client_id uuid default null)` | postgres | no | Upserts `_clients`, keyed by `coalesce(p_client_id, p_session)`, after checking session and user against the JWT; refuses a `client_id` already owned by another user, and keeps at most 100 registrations per user by deleting that user's least recently seen rows. |
-| `_conflicts_for_page(p_rows jsonb)` | postgres | no | Selects journal rows whose `winner_seq` and pk are in the delivered page. |
+| `_conflicts_for_page(p_rows jsonb)` | postgres | no | Selects journal rows whose `winner_seq` and pk are in the delivered page, for a caller who made the winning write or whose own write to the row was applied before the overwrite. |
 | `_pull_envelope(p_cursor text, p_has_more boolean, p_rows jsonb, p_tombstones jsonb)` | postgres | no | Builds the pull response and omits `conflicts` when empty. |
 | `_pull_gate(p_buckets jsonb, p_cursor text, p_schema_version integer, out envelope jsonb, out bucket_tables text[])` | postgres | yes | Runs the pull gates in order: the schema check, the bucket policy (`KZL01`), the column policy (`KZL02`), and the reap check, which reads a continuation token's start rather than its position. Returns the `RESET_REQUIRED` or `CHECKPOINT_EXPIRED` envelope, null when no gate fires, with the distinct requested tables. |
 | `_pull_horizon(p_high_water bigint, p_snap pg_snapshot)` | postgres | yes | The horizon under the pull's snapshot: the largest seq visible in it across `_changelog` and `_tombstones`, never below `p_high_water`. |
@@ -993,7 +1035,7 @@ Every pack table keeps its rows until one of the paths below removes them. The t
 | `_provisions` | [`kizunasync deprovision`](../cli/cli.md#kizunasync-deprovision) deletes each row whose object it drops. No job touches the ledger. |
 | `_config` | `kizunasync sync --remove` and `kizunasync deprovision` delete a table's row. No job touches it. |
 | `_clients` | [`prune_clients()`](#kizunasyncprune_clients) deletes the rows silent past `_settings.client_ttl_days`, and each registration deletes that user's least recently seen rows beyond 100. |
-| `_changelog` | [`compact_changelog()`](#kizunasynccompact_changelog) deletes the rows at or below its floor that a newer changelog row or a newer tombstone of the same row supersedes. [`reap_tombstones()`](#kizunasyncreap_tombstones) deletes the rows of a table with no `_config` row once they are older than `_settings.tombstone_ttl_days`, `_relabel_changelog` deletes the rows whose pk the table no longer holds, and `_rekey_changelog` deletes every row of the table it re-keys. |
+| `_changelog` | [`compact_changelog()`](#kizunasynccompact_changelog) deletes the rows that a newer changelog row or a newer tombstone of the same row supersedes, once they are at or below its floor or older than `_settings.tombstone_ttl_days`. [`reap_tombstones()`](#kizunasyncreap_tombstones) deletes the rows of a table with no `_config` row once they are older than `_settings.tombstone_ttl_days`, `_relabel_changelog` deletes the rows whose pk the table no longer holds, and `_rekey_changelog` deletes every row of the table it re-keys. |
 | `_tombstones` | `reap_tombstones()` deletes the markers older than the table's `tombstone_ttl_days`, or the project default when the table declares none or has no `_config` row. `_relabel_changelog` deletes the markers it cannot re-key by the new bucket column, and `_rekey_changelog` deletes every marker of the table it re-keys. |
 | `_bucket_grants` | `prune_clients()` deletes the grants of users `auth.users` no longer holds, `_relabel_changelog` deletes every grant of the table it relabels, `_rekey_changelog` every grant of the table it re-keys, and `_seed_changelog` the grants older than the `_config` row of a table added again. No grant expires by age. |
 | `_change_pending` | [`_stamp_transaction()`](#kizunasync_stamp_transaction) deletes every row as the writing transaction commits, so the table is empty outside an open transaction. `_rekey_changelog` deletes the rows of the table it re-keys. |
@@ -1013,14 +1055,14 @@ The public RPCs are postgres-owned `SECURITY DEFINER` wrappers over private book
 
 | Grantee | Objects |
 |---------|---------|
-| `authenticated` | `usage` on the schema; `select` on `attachments` under RLS; `execute` on `pull`, `push`, `attachment_confirm`, `attachment_metadata`, and `attachment_vacuum` only |
+| `authenticated` | `usage` on the schema; `select` on `attachments` under RLS; `execute` on `pull`, `push`, `attachment_confirm`, `attachment_metadata`, `attachment_removable`, and `attachment_vacuum` only |
 | `service_role` | `usage` on the schema; `select` on `_changelog`, `_tombstones`, `_config`, `_settings`, `_reap_state`, `_clients`, `_provisions`, `_verdicts`, `_row_hlc`, `_conflict_journal`, `_bucket_grants`, and `attachments`; `execute` on `reap_tombstones()`, `compact_changelog()`, `prune_clients()`, `_schedule_jobs()`, and `jobs_status()` |
 | `kizunasync_rls` | Membership in `authenticated`; `create` on the schema only while the migration transfers the helpers to it, revoked after the last transfer and granted again first by a re-run; `execute` on `_require_rpc_context()`, `_readable_columns(text)`, `_normalize_cell(text, text, jsonb)`, `_key_columns(text)`, `_key_types(text, text[])`, `_is_key_type(text)`, `_pk_predicate(text, text[], text[], integer)`, `_pk_locator(text, text, integer)`, and `_pk_object(text[], text)` after the blanket revoke |
 
 ### What `authenticated` deliberately does not get
 
 - No table privilege on any bookkeeping table. `pull` and `push` are `SECURITY DEFINER` and never need a client `SELECT` on the change stream, and the change-capture triggers are `SECURITY DEFINER` too, so no client `INSERT` or `UPDATE` on `_change_pending`, `_changelog`, or `_tombstones` is required.
-- No `EXECUTE` on any internal helper. Only the five public RPCs are granted.
+- No `EXECUTE` on any internal helper. Only the six public RPCs are granted.
 - No `USAGE` on `_change_seq`, so a client cannot burn or forge a sequence number.
 - No `EXECUTE` on `reap_tombstones`, `compact_changelog`, `prune_clients`, `_schedule_jobs`, or `jobs_status`, which cron, `kizunasync jobs run`, or the sync inspector's service-role connection calls instead. All five refuse every claim set that does not carry `role: service_role` regardless, so the `service_role` grant widens the operator surface only.
 - No default-privileges mechanism protects a newly created function. A per-schema default-privileges entry only adds to [PostgreSQL](https://grokipedia.com/page/PostgreSQL)'s built-in defaults, and it cannot subtract the built-in `PUBLIC` execute default. A role-global entry leaks into every other schema in the database. The pack uses one explicit blanket `revoke` instead, and that statement runs after the last `create function`. Any migration that adds a function carries its own revoke. The audit test `packages/supabase-pack/tests/rpc-privilege-lockdown.test.ts` enforces that discipline.
@@ -1031,7 +1073,7 @@ Twenty-five of the internal helpers open with `_require_rpc_context()`, which ra
 
 ### How application-row authorization works
 
-The caller's own Row Level Security is the sole authorization boundary, and the pack holds no ownership opinion. The `kizunasync_rls` owner cannot bypass RLS and inherits `request.jwt.claims`, so [`auth.uid()`](https://supabase.com/docs/guides/database/postgres/row-level-security#authuid) inside a helper is the real caller. A public-read table using `using (true)` returns every row, and a stricter policy filters the result. A tenant table's own policy authorizes against the tenant value, rather than comparing a column to `auth.uid()`. The [bucket](../resources/glossary.md#bucket) column only scopes which permitted rows a pull selects, as [Sync rules and buckets](../sync/sync-rules-and-buckets.md#1-understand-the-two-layers) explains. The three attachment RPCs are the exception in form only. They bypass the `attachments` policies as `DEFINER` and authorize the caller themselves. `attachment_confirm` requires a Storage object the caller owns under its own owner segment, `attachment_vacuum` deletes only a row whose `created_by` is `auth.uid()`, and `attachment_metadata` reads either the caller's own row or the caller's own RLS on the recorded table's row.
+The caller's own Row Level Security is the sole authorization boundary, and the pack holds no ownership opinion. The `kizunasync_rls` owner cannot bypass RLS and inherits `request.jwt.claims`, so [`auth.uid()`](https://supabase.com/docs/guides/database/postgres/row-level-security#authuid) inside a helper is the real caller. A public-read table using `using (true)` returns every row, and a stricter policy filters the result. A tenant table's own policy authorizes against the tenant value, rather than comparing a column to `auth.uid()`. The [bucket](../resources/glossary.md#bucket) column only scopes which permitted rows a pull selects, as [Sync rules and buckets](../sync/sync-rules-and-buckets.md#1-understand-the-two-layers) explains. The four attachment RPCs are the exception in form only. They bypass the `attachments` policies as `DEFINER` and authorize the caller themselves. `attachment_confirm` requires a Storage object the caller owns under its own owner segment, `attachment_vacuum` deletes only a row whose `created_by` is `auth.uid()`, `attachment_metadata` reads either the caller's own row or the caller's own RLS on the recorded table's row, and `attachment_removable` answers only for an object under the caller's own owner segment, reading the recorded table's row as its definer and returning nothing but a boolean.
 
 ### Column-level privileges
 

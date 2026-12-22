@@ -23,7 +23,7 @@ export const FEATURES = [
     icon: ICONS.shieldLock,
     title: 'Your RLS stays in charge',
     body: [
-      'The five public RPCs use SECURITY DEFINER to reach private bookkeeping. User-row reads and writes are delegated through helpers owned by a non-BYPASSRLS role under the caller JWT.',
+      'The six public RPCs use SECURITY DEFINER to reach private bookkeeping. User-row reads and writes are delegated through helpers owned by a non-BYPASSRLS role under the caller JWT.',
       'Buckets select candidate rows; grants and RLS authorize them. A denied mutation returns a typed rejection that the client journals and reconciles.',
     ],
     href: '/docs/consistency-model',

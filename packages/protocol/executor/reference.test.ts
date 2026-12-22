@@ -1245,6 +1245,25 @@ describe('row keys (D-row-key)', () => {
     expect(refusalOf(server, seatPk('1', '12'))).toBeNull()
   })
 
+  test('a pk over 2600 bytes of UTF-8 refuses the push with 22023', () => {
+    const server = seededServer()
+    const refuse = (pk: string): { code?: unknown; message: string } | null => {
+      try {
+        pushOne(server, { columns: { title: 'keyed' }, mutation_id: MUT_1, op: 'update', pk, table: 'todos' })
+
+        return null
+      } catch (error) {
+        return { code: (error as { code?: unknown }).code, message: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const refusal = { code: '22023', message: 'kizunasync.push(): mutation 1 of the batch is malformed: pk is longer than 2600 bytes' }
+
+    expect(refuse('a'.repeat(2600))).toBeNull()
+    expect(refuse('é'.repeat(1300))).toBeNull()
+    expect(refuse('a'.repeat(2601))).toEqual(refusal)
+    expect(refuse(`${'é'.repeat(1300)}a`)).toEqual(refusal)
+  })
+
   test('an integer-keyed row travels under its decimal pk, in seq order rather than pk order', () => {
     const server = seededServer({ tables: { ...NOTICES } })
 

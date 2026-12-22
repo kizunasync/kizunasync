@@ -69,6 +69,8 @@ Those entries travel back with your data. A pull attaches them as an optional `c
 
 A device sees an overwritten value through the pull path. Authenticated callers have no `SELECT` on the journal table itself, and `service_role` reads the audit rows.
 
+An overwritten value belongs to an earlier version of the row, which your policies may have hidden from the person reading it now: a private draft that the same write publishes, or a row that the same write moves to another tenant. A pull therefore gives an entry only to a user whose own earlier write to that row was accepted through push, for as long as the verdict ledger keeps that write ([`client_ttl_days`](../cli/configuration.md#kizunasync_settings)). The author of the winning write qualifies through that write. Two limits follow. A reader who never wrote the row is told of no overwrite. Someone who wrote the row, lost access to it, and regained it can receive a value written in between.
+
 The client side survives the event that carried it: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md) reads the same rows back, newest first, until [`dismissOverwrite(id)`](../reference/javascript/dismiss-overwrite.md) acknowledges each one, and [Reset](../reference/javascript/reset.md) clears the journal along with everything else. Each row carries `winnerSeq`, the changelog sequence of the winning write.
 
 ## Model boundary

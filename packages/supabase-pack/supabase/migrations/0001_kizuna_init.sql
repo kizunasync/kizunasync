@@ -7,9 +7,9 @@
 -- The example's todos fixtures live in
 -- the single DEMO migration 0002_example.sql.
 --
--- This file installs the kizunasync schema: its tables, the five public RPCs
--- (pull, push, attachment_confirm, attachment_metadata, attachment_vacuum), the
--- internal helper functions they call, the change-capture trigger functions, the
+-- This file installs the kizunasync schema: its tables, the six public RPCs
+-- (pull, push, attachment_confirm, attachment_metadata, attachment_removable,
+-- attachment_vacuum), the internal helper functions they call, the change-capture trigger functions, the
 -- once-per-transaction commit-time stamp (kizunasync._stamp_marker and its
 -- triggers), the changelog seed
 -- provisioning runs once it has attached the capture triggers, the relabel it
@@ -334,6 +334,7 @@ create table if not exists kizunasync._verdicts (
 );
 
 create index if not exists _verdicts_recorded_at_idx on kizunasync._verdicts (recorded_at);
+create index if not exists _verdicts_user_table_idx on kizunasync._verdicts (user_id, table_name);
 
 -- MARK: - Row-key columns
 --
@@ -476,7 +477,8 @@ comment on column kizunasync._settings.hlc_max_skew_ms is
 comment on column kizunasync._settings.tombstone_ttl_days is
   'Project default tombstone lifetime. kizunasync.reap_tombstones() applies it to '
   'a _config row whose own tombstone_ttl_days is null and to every tombstone of a '
-  'table that has no _config row at all.';
+  'table that has no _config row at all. kizunasync.compact_changelog() deletes a '
+  'superseded changelog row older than it, whatever any client cursor holds.';
 
 insert into kizunasync._settings (id, max_batch_size, require_atomic)
 values (true, 500, false)
@@ -1679,13 +1681,14 @@ set search_path to ''
 as $$
 begin
   perform kizunasync._require_rpc_context();
-  insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk)
+  insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk, recorded_at)
   values (
     p_mutation_id,
     case when p_verdict ? 'server_row' then p_verdict || jsonb_build_object('server_row', null) else p_verdict end,
     auth.uid(),
     p_table,
-    p_pk
+    p_pk,
+    clock_timestamp()
   );
 end;
 $$;
@@ -2649,6 +2652,12 @@ end $$;
 -- A journal entry names a column, and loser_value is that column's overwritten
 -- value, so an entry for a column the delivered row does not carry is dropped: the
 -- conflict channel never reveals what the projection withheld.
+--
+-- loser_value comes from a version of the row the caller's policies may have
+-- hidden, so an entry also needs an applied write of the caller's to that row. The
+-- winning write qualifies by its mutation id. Any other verdict must have been
+-- recorded before the journal row, on the clock read when each is inserted: a push
+-- opened before the overwrite can still write the row after it.
 create or replace function kizunasync._conflicts_for_page(p_rows jsonb)
 returns jsonb language sql stable security definer set search_path to '' as $$
   select case
@@ -2677,6 +2686,15 @@ returns jsonb language sql stable security definer set search_path to '' as $$
               and r ->> 'table' = j.table_name
               and r ->> 'pk' = j.pk
               and (r -> 'row') ? j.column_name
+          )
+          and exists (
+            select 1
+            from kizunasync._verdicts v
+            where v.user_id = auth.uid()
+              and v.table_name = j.table_name
+              and v.pk = j.pk
+              and v.verdict ->> 'verdict' = 'applied'
+              and (v.mutation_id = j.winner_mutation_id or v.recorded_at < j.recorded_at)
           )
       ) matched
     )
@@ -3227,6 +3245,8 @@ begin
       when not coalesce((v_mutation ->> 'op') in ('insert', 'update', 'delete'), false) then 'op is not insert, update, or delete'
       when jsonb_typeof(v_mutation -> 'table') is distinct from 'string' then 'table is not a string'
       when jsonb_typeof(v_mutation -> 'pk') is distinct from 'string' or (v_mutation ->> 'pk') = '' then 'pk is not a non-empty string'
+      -- Ahead of the canonical check, so an oversized key is never parsed.
+      when octet_length(v_mutation ->> 'pk') > 2600 then 'pk is longer than 2600 bytes'
       when v_keys ? (v_mutation ->> 'table') and not kizunasync._is_canonical_pk(
           v_mutation ->> 'pk',
           array(select jsonb_array_elements_text(v_keys -> (v_mutation ->> 'table') -> 'columns')),
@@ -3525,6 +3545,11 @@ end $$;
 -- sits below the reap horizon: a checkpoint under it answers CHECKPOINT_EXPIRED
 -- and rehydrates, so it needs none of that history.
 --
+-- A superseded row goes when it is at or below the floor, or older than
+-- _settings.tombstone_ttl_days, so no client holds it back longer than that. A
+-- client below it still receives the newest version of the row, because pull
+-- delivers only the latest entry of each key.
+--
 -- A row is superseded by a newer changelog row of its (table, pk), or by a newer
 -- tombstone: the row is gone, and its changelog entry could only be withheld.
 -- A conflict-journal row whose winning changelog row is gone goes as well,
@@ -3535,6 +3560,7 @@ language plpgsql security definer set search_path to '' as $$
 declare
   v_claims  jsonb := nullif(current_setting('request.jwt.claims', true), '')::jsonb;
   v_floor   bigint;
+  v_expired timestamptz;
   v_deleted bigint;
 begin
   if v_claims is not null
@@ -3552,13 +3578,14 @@ begin
         (select last_value from kizunasync._change_seq)
       ),
       kizunasync._reap_horizon()
-    )
-    into v_floor
+    ),
+    now() - make_interval(days => s.tombstone_ttl_days)
+    into v_floor, v_expired
   from kizunasync._settings s;
 
   with superseded as (
     delete from kizunasync._changelog cl
-    where cl.seq <= v_floor
+    where (cl.seq <= v_floor or cl.arrived_at < v_expired)
       and (
         exists (
           select 1 from kizunasync._changelog newer
@@ -3901,6 +3928,81 @@ begin
     where a.bucket_id = p_bucket_id and a.object_path = p_object_path;
 end $$;
 
+-- MARK: - attachment-removable
+--
+-- Whether the caller's device may delete a Storage object. Another row can carry
+-- the path too, so what a device holds only nominates an object and this answers
+-- for it. Only an object under the caller's own folder qualifies. One the server
+-- recorded qualifies when the caller confirmed it and the row the path names, in
+-- the table the confirm recorded, is gone or carries the path in no column. The
+-- row is read as the definer, so a row the caller's policies hide still counts,
+-- and every answer that cannot be verified is false. An object with no metadata
+-- row qualifies, because no peer can verify or download it.
+create or replace function kizunasync.attachment_removable(p_bucket text, p_path text)
+returns boolean
+language plpgsql stable security definer set search_path to '' as $$
+declare
+  v_folders text[];
+  v_owner   uuid;
+  v_pk      uuid;
+  v_record  kizunasync.attachments;
+  v_keys    text[];
+  v_types   text[];
+  v_row     jsonb;
+begin
+  begin
+    v_folders := storage.foldername(p_path);
+    v_owner := v_folders[1]::uuid;
+  exception when others then
+    return false;
+  end;
+  if auth.uid() is null or v_owner is distinct from auth.uid() then
+    return false;
+  end if;
+
+  select * into v_record
+  from kizunasync.attachments a
+  where a.bucket_id = p_bucket and a.object_path = p_path;
+  if not found then
+    return true;
+  end if;
+  if v_record.created_by is distinct from auth.uid() then
+    return false;
+  end if;
+
+  select c.key_columns into v_keys
+  from kizunasync._config c
+  where c.table_name = v_record.table_name;
+  -- The object key is owner/pk/upload, and its one pk segment cannot name a row
+  -- of a composite key.
+  if not found or cardinality(v_folders) <> 2 or cardinality(v_keys) <> 1 then
+    return false;
+  end if;
+
+  begin
+    v_pk := v_folders[2]::uuid;
+    v_types := kizunasync._key_types(v_record.table_name, v_keys);
+    -- A key that is not a uuid compares as spelled, and the cast's lower-case text may name no stored row.
+    if v_types[1] <> 'uuid' and v_folders[2] <> v_pk::text then
+      return false;
+    end if;
+    execute format(
+      'select to_jsonb(t) from %I.%I t where %s',
+      'public',
+      v_record.table_name,
+      kizunasync._pk_predicate('t', v_keys, v_types, 1)
+    ) into v_row using v_pk::text;
+  exception when others then
+    return false;
+  end;
+
+  return v_row is null or not exists (
+    select 1
+    from jsonb_each_text(v_row) as carried(column_name, column_value)
+    where carried.column_value = p_path
+  );
+end $$;
+
 -- MARK: - Grants
 --
 -- Bookkeeping tables: no SELECT/DML for authenticated (privacy + integrity).
@@ -3908,9 +4010,9 @@ end $$;
 -- Direct INSERT into _changelog/_tombstones stays revoked (triggers DEFINER).
 -- Sequence USAGE revoked so clients cannot burn or forge seq numbers.
 --
--- EXECUTE: only the five public RPCs (pull, push, attachment_confirm,
--- attachment_metadata, attachment_vacuum). Internals are not executable by
--- authenticated even with the GUC set via set_config: the GUC remains
+-- EXECUTE: only the six public RPCs (pull, push, attachment_confirm,
+-- attachment_metadata, attachment_removable, attachment_vacuum). Internals are not
+-- executable by authenticated even with the GUC set via set_config: the GUC remains
 -- defense-in-depth for roles that may hold EXECUTE. attachment_* authorize the
 -- caller themselves.
 
@@ -3977,6 +4079,7 @@ grant execute on function kizunasync.pull(jsonb, text, integer, integer, uuid) t
 grant execute on function kizunasync.push(jsonb, uuid, integer, uuid) to authenticated;
 grant execute on function kizunasync.attachment_confirm(text, text, text, bigint, text, text) to authenticated;
 grant execute on function kizunasync.attachment_metadata(text, text) to authenticated;
+grant execute on function kizunasync.attachment_removable(text, text) to authenticated;
 grant execute on function kizunasync.attachment_vacuum(text, text) to authenticated;
 
 -- Maintenance is an operator action: `kizunasync jobs` runs these on a service or
@@ -4150,6 +4253,7 @@ values
   ('function', 'kizunasync.jobs_status',           md5('jobs_status'),           '0.3.0-alpha.1', null),
   ('function', 'kizunasync.attachment_confirm',    md5('attachment_confirm'),    '0.3.0-alpha.1', 'p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text'),
   ('function', 'kizunasync.attachment_metadata',   md5('attachment_metadata'),   '0.3.0-alpha.1', 'p_bucket_id text, p_object_path text'),
+  ('function', 'kizunasync.attachment_removable',  md5('attachment_removable'),  '0.3.0-alpha.1', 'p_bucket text, p_path text'),
   ('function', 'kizunasync.attachment_vacuum',     md5('attachment_vacuum'),     '0.3.0-alpha.1', 'p_bucket text, p_path text'),
   ('policy',   'realtime.messages.kizunasync wakeup receive', md5('kizunasync wakeup receive'), '0.3.0-alpha.1', null),
   ('cron',     'kizunasync-reap-tombstones',       md5('reap-cron'),             '0.3.0-alpha.1', null),

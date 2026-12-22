@@ -75,7 +75,7 @@ interface IActors {
 /** Mutation ids a case pushed, so its cleanup can remove the verdicts they recorded. */
 const pushedMutationIds = new Set<string>()
 
-/** Every signed-in user reads every row and only a row's owner writes it; the journal is on, so an overwrite hands its winner id to every reader of the row. */
+/** Every signed-in user reads every row and only a row's owner writes it; the journal is on, so an overwrite hands its winner id to a reader who had written the row. */
 const provisionFixture = async (session: TConn): Promise<void> => {
   await session.unsafe(`
     create table public.${FIXTURE_TABLE} (
@@ -231,6 +231,10 @@ describe.skipIf(!reachable)('kizunasync.push answers a replayed mutation id for 
   test('a conflict-journal winner id replayed by a second user who can read the row reveals nothing', async () => {
     const result = await inCommittedFixture(async (session, { owner, reader }) => {
       const pk = await seedRow(session, owner, 'original')
+
+      // The second user writes the row once, so the journal hands it the winner id of the write that replaces its title.
+      await session.unsafe(`create policy ro_share on public.${FIXTURE_TABLE} for update to authenticated using (true) with check (true)`)
+      await pushAs(session, reader, mutation({ pk, op: 'update', columns: { title: 'shared' } }))
       const winner = mutation({ pk, op: 'update', columns: { title: 'overwritten' } })
       const winnerVerdict = await pushAs(session, owner, winner)
       const page = await pullAs(session, reader)

@@ -20,7 +20,7 @@ A write that goes to a synced table through supabase-js or SQL still reaches the
 
 ### Do I need to run a sync server?
 
-No. The server half of Kizuna is a SQL pack that `kizunasync init` installs into your own Supabase project: the `kizunasync` schema, five public RPCs (`pull`, `push`, and three attachment calls), three triggers on each synced table, and maintenance jobs that `pg_cron` runs inside the same database. Devices call those RPCs through your project's API with the signed-in user's session, so no service that Kizuna operates sits in the data path. [What Kizuna installs](../cli/whats-installed.md) lists every object the pack creates.
+No. The server half of Kizuna is a SQL pack that `kizunasync init` installs into your own Supabase project: the `kizunasync` schema, six public RPCs (`pull`, `push`, and four attachment calls), three triggers on each synced table, and maintenance jobs that `pg_cron` runs inside the same database. Devices call those RPCs through your project's API with the signed-in user's session, so no service that Kizuna operates sits in the data path. [What Kizuna installs](../cli/whats-installed.md) lists every object the pack creates.
 
 ### Is sync real-time, or does it poll?
 

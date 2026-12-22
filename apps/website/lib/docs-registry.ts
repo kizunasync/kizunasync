@@ -234,7 +234,7 @@ export const DOCS: IDocEntry[] = [
     file: 'docs/cli/whats-installed.md',
     title: 'What Kizuna installs',
     group: 'CLI & provisioning',
-    description: 'The Kizuna schema, internal tables, five public RPCs, per-table triggers, provision ledger, and grants created by the current pack',
+    description: 'The Kizuna schema, internal tables, six public RPCs, per-table triggers, provision ledger, and grants created by the current pack',
   },
   {
     slug: 'manage-synced-tables',
