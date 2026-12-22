@@ -401,7 +401,7 @@ impl SyncEngine {
                 reason: reason.to_string(),
             });
         }
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(doomed.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 }

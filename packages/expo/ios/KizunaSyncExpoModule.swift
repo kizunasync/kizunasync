@@ -130,7 +130,8 @@ public final class KizunaSyncExpoModule: Module, @unchecked Sendable {
     let tag: String
     var inner: [String: Any] = [:]
     switch event {
-    case .localChanged: tag = "LocalChanged"
+    case let .localChanged(tables):
+      tag = "LocalChanged"; inner = tables.map { ["tables": $0] } ?? [:]
     case .checkpointExpired: tag = "CheckpointExpired"
     case let .mutationRejected(mutationId, reason):
       tag = "MutationRejected"; inner = ["mutationId": mutationId, "reason": reason]

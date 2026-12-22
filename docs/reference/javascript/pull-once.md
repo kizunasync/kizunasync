@@ -61,7 +61,7 @@ The request is built from the config: one bucket per configured table carrying t
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED' }` | — | Raised on a boundary that committed rows or replayed the outbox over them. |
+| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED'; tables?: readonly string[] }` | — | Raised on a boundary that committed rows or replayed the outbox over them. `tables` names the tables it touched. A pull that changes no row raises none. |
 | `COLUMN_OVERWRITTEN` | `TEngineEvent` | — | Raised once per journalled overwrite the page delivered, after the row is recorded. |
 | `CHECKPOINT_EXPIRED` | `{ type: 'CHECKPOINT_EXPIRED' }` | — | Raised when the server invalidates the pull token. Staged pages are dropped, the keyset restarts from the beginning on the next call, and that fresh sequence replaces local rows rather than merging into them, so a row the server does not send is dropped locally. |
 | `RESET_REQUIRED` | `{ type: 'RESET_REQUIRED'; reason?: 'reset_required' \| 'identity_changed' }` | — | Raised when the schema version is below the server minimum (`reason: 'reset_required'`) or a token of another user than the one the local database belongs to reached the engine (`reason: 'identity_changed'`). Nothing is applied, the durable cursor is untouched, and the client soft-blocks until [Reset](./reset.md) resolves it. |

@@ -108,6 +108,7 @@ type TRustEvent = {
   loser_value?: unknown
   winner_mutation_id?: string
   conflict_mode?: string
+  tables?: string[]
 }
 
 type TRustCheckpoint = {
@@ -127,7 +128,7 @@ function isRustEvent(value: unknown): value is TRustEvent {
 const toEngineEvent = (raw: TRustEvent): TEngineEvent | null => {
   switch (raw.type) {
     case EEngineEventType.LOCAL_CHANGED:
-      return { type: EEngineEventType.LOCAL_CHANGED }
+      return toLocalChanged(raw)
     case EEngineEventType.QUEUE_DEPTH:
       return { type: EEngineEventType.QUEUE_DEPTH, depth: raw.depth ?? 0 }
     case EEngineEventType.MUTATION_REJECTED:
@@ -145,6 +146,14 @@ const toEngineEvent = (raw: TRustEvent): TEngineEvent | null => {
     default:
       return null
   }
+}
+
+function toLocalChanged(raw: TRustEvent): TEngineEvent {
+  if (raw.tables === undefined) {
+    return { type: EEngineEventType.LOCAL_CHANGED }
+  }
+
+  return { type: EEngineEventType.LOCAL_CHANGED, tables: raw.tables }
 }
 
 function toMutationRejected(raw: TRustEvent): TEngineEvent {

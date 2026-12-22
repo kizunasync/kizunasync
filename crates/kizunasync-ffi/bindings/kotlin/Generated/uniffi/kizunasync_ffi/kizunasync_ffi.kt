@@ -3692,8 +3692,17 @@ sealed class FfiEngineEvent {
     /**
      * The local store changed; re-read what is on screen.
      */
-    object LocalChanged : FfiEngineEvent()
-    
+    data class LocalChanged(
+        /**
+         * The tables whose rows may have changed, in name order. `None` when every table may have, as after a reset.
+         */
+        val `tables`: List<kotlin.String>?) : FfiEngineEvent()
+        
+    {
+        
+
+        companion object
+    }
     
     /**
      * The server refused one mutation, which is now in the journal.
@@ -3841,7 +3850,9 @@ sealed class FfiEngineEvent {
 public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineEvent>{
     override fun read(buf: ByteBuffer): FfiEngineEvent {
         return when(buf.getInt()) {
-            1 -> FfiEngineEvent.LocalChanged
+            1 -> FfiEngineEvent.LocalChanged(
+                FfiConverterOptionalSequenceString.read(buf),
+                )
             2 -> FfiEngineEvent.MutationRejected(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -3878,6 +3889,7 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
+                + FfiConverterOptionalSequenceString.allocationSize(value.`tables`)
             )
         }
         is FfiEngineEvent.MutationRejected -> {
@@ -3942,6 +3954,7 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
         when(value) {
             is FfiEngineEvent.LocalChanged -> {
                 buf.putInt(1)
+                FfiConverterOptionalSequenceString.write(value.`tables`, buf)
                 Unit
             }
             is FfiEngineEvent.MutationRejected -> {
@@ -4133,6 +4146,38 @@ public object FfiConverterOptionalTypeFfiAttachmentStatus: FfiConverterRustBuffe
         } else {
             buf.put(1)
             FfiConverterTypeFfiAttachmentStatus.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceString: FfiConverterRustBuffer<List<kotlin.String>?> {
+    override fun read(buf: ByteBuffer): List<kotlin.String>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceString.read(buf)
+    }
+
+    override fun allocationSize(value: List<kotlin.String>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<kotlin.String>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceString.write(value, buf)
         }
     }
 }

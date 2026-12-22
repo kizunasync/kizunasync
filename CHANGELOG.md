@@ -37,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Moved the Rust dependencies to their newest stable releases, including reqwest 0.13, keyring 4, napi 3, jiff 1 and toml 1.
 - Dropped the libdbus requirement for building the CLI on Linux.
 - Raised the Node.js floor to 22.12.
+- Re-read a live query only when its own table changes.
+- Named the changed tables on the `LOCAL_CHANGED` event, and on `localChanged` in Swift and `LocalChanged` in Kotlin.
 
 ### Fixed
 
@@ -92,6 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed the types of the npm package in TypeScript projects on `nodenext` module resolution, where its exports came out as `any`.
 - Kept a cached attachment file that a queued row still needs when its path was spelled another way.
 - Refused an unusable `regexMatch` pattern on every read and write, even when no row reached it.
+- Stopped raising `LOCAL_CHANGED` after a pull that changes no row.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

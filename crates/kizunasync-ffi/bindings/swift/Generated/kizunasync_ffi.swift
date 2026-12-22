@@ -2445,7 +2445,11 @@ public enum FfiEngineEvent: Equatable, Hashable {
     /**
      * The local store changed; re-read what is on screen.
      */
-    case localChanged
+    case localChanged(
+        /**
+         * The tables whose rows may have changed, in name order. `None` when every table may have, as after a reset.
+         */tables: [String]?
+    )
     /**
      * The server refused one mutation, which is now in the journal.
      */
@@ -2545,7 +2549,8 @@ public struct FfiConverterTypeFfiEngineEvent: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .localChanged
+        case 1: return .localChanged(tables: try FfiConverterOptionSequenceString.read(from: &buf)
+        )
         
         case 2: return .mutationRejected(mutationId: try FfiConverterString.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
         )
@@ -2575,9 +2580,10 @@ public struct FfiConverterTypeFfiEngineEvent: FfiConverterRustBuffer {
         switch value {
         
         
-        case .localChanged:
+        case let .localChanged(tables):
             writeInt(&buf, Int32(1))
-        
+            FfiConverterOptionSequenceString.write(tables, into: &buf)
+            
         
         case let .mutationRejected(mutationId,reason):
             writeInt(&buf, Int32(2))
@@ -2773,6 +2779,30 @@ fileprivate struct FfiConverterOptionTypeFfiAttachmentStatus: FfiConverterRustBu
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiAttachmentStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceString.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

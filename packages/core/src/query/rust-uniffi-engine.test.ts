@@ -423,7 +423,7 @@ describe('the UniFFI observer', () => {
       seen.push(event)
     })
 
-    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged })
+    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged, inner: {} })
     fake.emit({ tag: EUniffiEngineEventTag.QueueDepth, inner: { depth: 3 } })
     fake.emit({
       tag: EUniffiEngineEventTag.MutationRejected,
@@ -457,8 +457,28 @@ describe('the UniFFI observer', () => {
     ])
 
     off()
-    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged })
+    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged, inner: {} })
     expect(seen).toHaveLength(4)
+    kizunasync.dispose()
+  })
+
+  test('a LocalChanged carries the tables the engine named, and leaves the key out when it named none', () => {
+    const fake = observableHandle()
+    const seen: TEngineEvent[] = []
+    const kizunasync = createKizunaSync({ databasePath: '/tmp/kizunasync-uniffi-tables.sqlite' }, remote, config, {
+      uniffiHandle: fake.handle,
+      nativeHttpRemote: { url: 'https://example.supabase.co', publishableKey: 'pub' },
+      pollIntervalMs: 0,
+      inspector: false,
+    })
+
+    kizunasync.on((event) => {
+      seen.push(event)
+    })
+    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged, inner: { tables: ['todos'] } })
+    fake.emit({ tag: EUniffiEngineEventTag.LocalChanged, inner: { tables: undefined } })
+
+    expect(seen).toStrictEqual([{ type: EEngineEventType.LOCAL_CHANGED, tables: ['todos'] }, { type: EEngineEventType.LOCAL_CHANGED }])
     kizunasync.dispose()
   })
 

@@ -69,7 +69,7 @@ class KizunaSyncInspectorTest {
 
         inspector.record(FfiEngineEvent.MutationRejected("m1", "rls"))
         inspector.record(FfiEngineEvent.BatchAborted("m2", "conflict"))
-        inspector.record(FfiEngineEvent.LocalChanged)
+        inspector.record(FfiEngineEvent.LocalChanged(listOf("items")))
 
         val recorded = inspector.verdicts()
         assertEquals(2, recorded.size, "only a refusal joins the ring")

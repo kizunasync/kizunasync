@@ -225,10 +225,10 @@ impl SyncEngine {
     /// no-intermediate-commit).
     fn commit_staged_pull(&self, rehydrating: bool) -> Result<(), EngineError> {
         let staged: Vec<PullResponse> = self.read_staged_pages()?;
-        let conflicts = self
+        let (conflicts, changed) = self
             .store
             .transaction(|| self.commit_staged_rows(&staged, rehydrating))?;
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(changed);
         for conflict in conflicts {
             self.emit(&EngineEvent::ColumnOverwritten {
                 table: conflict.table,
@@ -242,14 +242,15 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// The staged checkpoint's writes, answering the conflicts it journalled.
+    /// The staged checkpoint's writes, answering the conflicts it journalled
+    /// and the tables whose rows it replaced, deleted, or dropped.
     /// Runs inside [`commit_staged_pull`]'s transaction: never call it outside
     /// one.
     fn commit_staged_rows(
         &self,
         staged: &[PullResponse],
         rehydrating: bool,
-    ) -> Result<Vec<Conflict>, EngineError> {
+    ) -> Result<(Vec<Conflict>, BTreeSet<String>), EngineError> {
         let now = (self.deps.now)();
         let mut final_cursor = self.store.get_cursor()?;
 
@@ -273,7 +274,8 @@ impl SyncEngine {
         let conflicts = self.close_checkpoint(&final_cursor, staged)?;
         self.store.overlay_pending(&reset, &now)?;
         self.settle_dropped_refs(&dropped, &left, &now)?;
-        Ok(conflicts)
+        let changed = reset.into_iter().map(|(table, _)| table).collect();
+        Ok((conflicts, changed))
     }
 
     /// The rehydration drop: every row of a configured table that the fresh

@@ -69,7 +69,7 @@ Composables in this package, and the client members each one wraps:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `useQuery` | `(build, opts?) => IUseQueryResult<T>` | — | Wraps `from(table).select(...)` and re-reads on every engine event. See [useQuery](./use-query.md). |
+| `useQuery` | `(build, opts?) => IUseQueryResult<T>` | — | Wraps `from(table).select(...)` and re-reads when the table changes. See [useQuery](./use-query.md). |
 | `useMutation` | `(opts?) => IUseMutationResult` | — | Wraps any write run against `from(table)`. See [useMutation](./use-mutation.md). |
 | `useSyncStatus` | `(opts?) => IUseSyncStatusResult` | — | Wraps `getOutboxDepth`, `getCheckpoint`, `getSyncHealth`, `onSyncHealth`, and `sync`. See [useSyncStatus](./use-sync-status.md). |
 | `useAttachment` | `(ref, opts?) => IUseAttachmentResult` | — | Wraps `attachments.getStatus`, `attachments.watch`, and `attachments.resolveDownload`. See [useAttachment](./use-attachment.md). |

@@ -263,12 +263,12 @@ export type TEngineEventType = (typeof EEngineEventType)[keyof typeof EEngineEve
 
 export type TEngineEvent =
   /**
-   * Emitted whenever the local row store changes, either because a local
-   * optimistic write was applied or because a pull applied incoming rows, so
-   * reactive bindings re-read. Carries no payload: subscribers re-query the
-   * local store.
+   * Rows of the local store changed: a local write, a revert, a pull that
+   * brought or removed rows, or a reset. `tables` names the tables whose rows
+   * may have changed, so a subscriber re-reads only what it shows; it is
+   * absent when every table may have, as after a reset.
    */
-  | { type: typeof EEngineEventType.LOCAL_CHANGED }
+  | { type: typeof EEngineEventType.LOCAL_CHANGED; tables?: readonly string[] }
   | { type: typeof EEngineEventType.MUTATION_REJECTED; mutationId: TUuid; reason: TRejectReason }
   | { type: typeof EEngineEventType.BATCH_ABORTED; offenderMutationId: TUuid; reason: TRejectReason }
   | { type: typeof EEngineEventType.CHECKPOINT_EXPIRED }

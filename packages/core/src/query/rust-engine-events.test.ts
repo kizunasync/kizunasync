@@ -87,6 +87,17 @@ describe('the event callback never throws back into the addon', () => {
     ])
   })
 
+  test('a local change carries the tables the engine named, and leaves the key out when it named none', () => {
+    const run = harness()
+    const seen: TEngineEvent[] = []
+
+    run.engine.subscribe((event) => seen.push(event))
+    run.emit(JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED, tables: ['notes', 'todos'] }))
+    run.emit(JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED }))
+
+    expect(seen).toStrictEqual([{ type: EEngineEventType.LOCAL_CHANGED, tables: ['notes', 'todos'] }, { type: EEngineEventType.LOCAL_CHANGED }])
+  })
+
   test.each(UNREADABLE_EVENTS)('%s is dropped as an unreadable event with a debug log', (eventJson) => {
     const run = harness()
     const seen: TEngineEvent[] = []

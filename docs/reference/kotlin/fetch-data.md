@@ -128,7 +128,7 @@ The operators and modifiers keep the meaning Supabase documents for [`select()`]
 
 [Row Level Security](https://grokipedia.com/page/Row-level_security) decides which rows ever arrive, but it does so during the pull, not during this call. A row the policy hides is never delivered, so it cannot be read here.
 
-There is no live query on the native clients. Re-run `query` or [`from(table).select()`](https://supabase.com/docs/reference/kotlin/select#parameters) after `LOCAL_CHANGED` from [Subscribe to events](./on.md#returns) to refresh a screen.
+There is no live query on the native clients. Re-run `query` or [`from(table).select()`](https://supabase.com/docs/reference/kotlin/select#parameters) after `LOCAL_CHANGED` from [Subscribe to events](./on.md#returns), when its `tables` names the table or is `null`, to refresh a screen.
 
 ## Related reference
 

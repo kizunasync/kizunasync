@@ -82,7 +82,7 @@ The method takes one row map. supabase-js also accepts an array of rows on [`.in
 |---|---|---|---|
 | Local row | `TLocalRow` | — | Committed immediately, with the owner column filled as above, so every local read sees it before any sync runs. |
 | Outbox entry | `TOutboxEntry` | — | Enqueued in the same transaction, carrying the operation, the columns including a filled owner column, and a null pre-image so a dead letter reverts to no row. Read the count with [Outbox depth](./outbox-depth.md). |
-| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED' }` | — | Raised after the transaction commits, so reactive bindings re-read. |
+| `LOCAL_CHANGED` | `{ type: 'LOCAL_CHANGED'; tables?: readonly string[] }` | — | Raised after the transaction commits, naming the table, so reactive bindings re-read. |
 | `QUEUE_DEPTH` | `{ type: 'QUEUE_DEPTH'; depth: number }` | — | Raised with the new depth right after `LOCAL_CHANGED`. Both arrive through [Subscribe to events](./on.md). |
 
 ## Errors

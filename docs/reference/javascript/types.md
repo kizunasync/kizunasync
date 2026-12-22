@@ -47,7 +47,7 @@ import type { IKizunaSync, ISyncHealth, TKizunaSyncConfig, TOverwriteRecord, TRe
 | `ILocalFromBuilder` | `interface` | — | What `from(table)` returns. |
 | `ILocalSelectBuilder<TRow, THead>` | `interface` | — | The read chain on [Fetch data](./fetch-data.md), generic over its row type (default `TColumnValues`) and over whether `select()` asked for `head` (default `false`). `returns()` and `overrideTypes()` change `TRow`; nothing changes at runtime. |
 | `ISelectOptions` | `interface` | — | The `count` and `head` options `select()` takes. |
-| `ISelectSingleQuery<TRow>` and `ISelectMaybeSingleQuery<TRow>` | `interface` | — | What `single()` and `maybeSingle()` return: a query evaluated only when awaited, carrying `cardinality` (`'single'` or `'maybeSingle'`) so a binding can pick its initial data before the read runs. |
+| `ISelectSingleQuery<TRow>` and `ISelectMaybeSingleQuery<TRow>` | `interface` | — | What `single()` and `maybeSingle()` return: a query evaluated only when awaited, carrying `cardinality` (`'single'` or `'maybeSingle'`) so a binding can pick its initial data before the read runs, and `table`, the table it reads. |
 | `ISelectCsvQuery` | `interface` | — | What `csv()` returns, evaluated when awaited. |
 | `ISelectResult`, `ISelectOneResult`, `ISelectMaybeOneResult`, `ISelectCsvResult` | `interface` | — | The read envelopes, for the default await, the two one-row terminals, and `csv()`. Each carries `count`, `null` unless `select()` asked for one. |
 | `ITypeMismatch` | `interface` | — | What `returns()` and `overrideTypes()` produce when the new type contradicts the result shape, such as a row type on a list. It is no query, so a mismatch fails to compile where the result is used. |

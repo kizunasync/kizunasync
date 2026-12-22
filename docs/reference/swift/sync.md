@@ -73,7 +73,7 @@ A scheduler built with no `sync` closure calls this client's `sync()` on every r
 
 ## Notes
 
-A run raises `LOCAL_CHANGED` when the pull boundary commits, `MUTATION_REJECTED` once per refused write, `BATCH_ABORTED` for an atomic batch the server refused, `DEAD_LETTER` when the retry budget drops a write, `COLUMN_OVERWRITTEN` for each column-level conflict, and `CHECKPOINT_EXPIRED` or `RESET_REQUIRED` for a lifecycle signal. Subscribe with [Subscribe to events](./on.md) to refresh a screen when one arrives.
+A run raises `LOCAL_CHANGED` when the pull boundary commits rows, `MUTATION_REJECTED` once per refused write, `BATCH_ABORTED` for an atomic batch the server refused, `DEAD_LETTER` when the retry budget drops a write, `COLUMN_OVERWRITTEN` for each column-level conflict, and `CHECKPOINT_EXPIRED` or `RESET_REQUIRED` for a lifecycle signal. Subscribe with [Subscribe to events](./on.md) to refresh a screen when one arrives.
 
 The client has no timer of its own. On Swift, [Host scheduler](./scheduler.md) owns the poll interval, the network path, the foreground signal, and the wake after every local write, and it refreshes the Supabase session before each run so a run never rides a dead Bearer. An app that runs it calls `sync()` directly only where the gate and the refresh do not matter, such as a test; a **Sync now** button calls the scheduler's `wake()` instead. [Protocol overview](../../sync/protocol-overview.md#pull) describes the two halves on the wire, and [Consistency model](../../sync/consistency-model.md#checkpoints) explains what a closed checkpoint guarantees.
 

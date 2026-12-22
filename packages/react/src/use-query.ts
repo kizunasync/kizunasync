@@ -1,7 +1,7 @@
 /**
  * Local reads go through the async driver SPI (a worker + OPFS on web), so the
  * builder is awaited, not read synchronously. On mount AND on every engine
- * event that can change what a row read would return (`reReadsRows`), run the
+ * event that can change its table (`reReadsBuild`), run the
  * (async) build + read and commit the result when it resolves. A burst of such
  * events in the same microtask (a pull committing several rows, a local write
  * riding alongside its own QUEUE_DEPTH) is coalesced into one queued read. A
@@ -18,7 +18,7 @@
 // MARK: - useQuery
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { createEmptyQueryData, isSingleRow, isSingleRowBuild, reReadsRows, resolveDataAfterFailure, type ILocalSelectBuilder, type IKizunaSync, type TColumnValues, type TQuery, type TQueryBuild, type TQueryData, type TSingleRowQuery } from '@kizunasync/core'
+import { createEmptyQueryData, isSingleRow, isSingleRowBuild, reReadsBuild, resolveDataAfterFailure, type ILocalSelectBuilder, type IKizunaSync, type TColumnValues, type TQuery, type TQueryBuild, type TQueryData, type TSingleRowQuery } from '@kizunasync/core'
 import { useKizunaSync, type IClientOption } from './provider'
 
 export interface IQueryResult<T> {
@@ -127,7 +127,7 @@ export function useQuery<T>(build: TQueryBuild<T> | TQueryBuild, opts?: IQueryOp
     activeRef.current = true
     read()
     const unsubscribe = client.on((event) => {
-      if (reReadsRows(event)) {
+      if (reReadsBuild(event, buildRef.current, client)) {
         scheduleRead()
       }
     })

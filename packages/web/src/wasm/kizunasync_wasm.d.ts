@@ -91,8 +91,8 @@ export interface InitOutput {
     readonly register_uuid7_ts: (a: number) => number;
     readonly register_uuid_blob: (a: number) => number;
     readonly register_uuid_str: (a: number) => number;
-    readonly __wasm_bindgen_func_elem_9199: (a: number, b: number, c: number, d: any) => void;
-    readonly __wasm_bindgen_func_elem_9216: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_9217: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_9234: (a: number, b: number, c: any, d: any) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number, b: number, c: number) => void;

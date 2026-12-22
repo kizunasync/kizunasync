@@ -125,7 +125,7 @@ The filter behind [React: useQuery](../react/use-query.md) and [Vue: useQuery](.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `reReadsRows(event)` | `(event: TEngineEvent) => boolean` | — | `true` for `LOCAL_CHANGED`, `RESET_REQUIRED`, and `CHECKPOINT_EXPIRED`, the events that carry a row change of their own or gate/rehydrate the local snapshot. Every other event either carries no row change (`QUEUE_DEPTH`, a verdict) or rides a `LOCAL_CHANGED` from the same commit (`COLUMN_OVERWRITTEN`). |
+| `reReadsRows(event, table?)` | `(event: TEngineEvent, table?: string) => boolean` | — | `true` for `LOCAL_CHANGED`, `RESET_REQUIRED`, and `CHECKPOINT_EXPIRED`, the events that carry a row change of their own or gate/rehydrate the local snapshot. Every other event either carries no row change (`QUEUE_DEPTH`, a verdict) or rides a `LOCAL_CHANGED` from the same commit (`COLUMN_OVERWRITTEN`). With `table`, a `LOCAL_CHANGED` that names other tables answers `false`. |
 
 ## Logging
 

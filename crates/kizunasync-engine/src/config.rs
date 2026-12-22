@@ -8,7 +8,7 @@ use kizunasync_protocol::{
     ColumnValues, ConflictMode, PullRequest, PullResponse, PushRequest, PushResponse,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One attachment column: which Storage bucket holds the object, and which row
@@ -146,8 +146,14 @@ const fn default_attachment_attempts() -> i64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EngineEvent {
-    /// A local write (apply, revert, or pull commit) changed `_kizunasync_rows`.
-    LocalChanged,
+    /// Rows of the local store changed: a local write, a revert, a committed
+    /// pull, or a reset.
+    LocalChanged {
+        /// The tables whose rows may have changed. Left out on the wire when
+        /// every table may have, as after a reset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tables: Option<BTreeSet<String>>,
+    },
     /// A queued write was journalled to `_kizunasync_rejections` (dead-lettered or
     /// otherwise rejected) without being dead-lettered itself.
     MutationRejected {
@@ -216,7 +222,7 @@ impl EngineEvent {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
-            Self::LocalChanged => "LOCAL_CHANGED",
+            Self::LocalChanged { .. } => "LOCAL_CHANGED",
             Self::MutationRejected { .. } => "MUTATION_REJECTED",
             Self::QueueDepth { .. } => "QUEUE_DEPTH",
             Self::ResetRequired { .. } => "RESET_REQUIRED",

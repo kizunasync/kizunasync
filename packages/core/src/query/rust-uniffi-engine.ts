@@ -34,7 +34,7 @@ export const EUniffiEngineEventTag = {
 export type TUniffiEngineEventTag = (typeof EUniffiEngineEventTag)[keyof typeof EUniffiEngineEventTag]
 
 export type TUniffiEngineEvent =
-  | { tag: typeof EUniffiEngineEventTag.LocalChanged }
+  | { tag: typeof EUniffiEngineEventTag.LocalChanged; inner: { tables?: string[] } }
   | { tag: typeof EUniffiEngineEventTag.MutationRejected; inner: { mutationId: string; reason: string } }
   | { tag: typeof EUniffiEngineEventTag.QueueDepth; inner: { depth: number } }
   | { tag: typeof EUniffiEngineEventTag.ResetRequired; inner: { reason?: string } }
@@ -107,7 +107,7 @@ function assertNever(value: never): never {
 function toTaggedEventJson(event: TUniffiEngineEvent): string {
   switch (event.tag) {
     case EUniffiEngineEventTag.LocalChanged:
-      return JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED })
+      return JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED, tables: event.inner.tables })
     case EUniffiEngineEventTag.ResetRequired:
       return JSON.stringify({ type: EEngineEventType.RESET_REQUIRED, reason: event.inner.reason })
     case EUniffiEngineEventTag.CheckpointExpired:

@@ -69,7 +69,7 @@ fn engine_event_names_match_the_protocol_list() {
         .collect();
     assert_eq!(EngineEvent::all_names(), producer.as_slice());
     let from_variants = [
-        EngineEvent::LocalChanged.name(),
+        EngineEvent::LocalChanged { tables: None }.name(),
         EngineEvent::MutationRejected {
             mutation_id: String::new(),
             reason: String::new(),
