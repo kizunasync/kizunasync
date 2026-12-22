@@ -3041,45 +3041,6 @@ fn project_ref_dry_run_exposes_nothing_applies_nothing_writes_nothing() {
     );
 }
 
-#[test]
-fn project_ref_non_interactive_without_yes_refuses_to_apply() {
-    let pack_files = init_pack_files();
-    let (result, _, transport) = provision_remotely_with(
-        &remote_flags(false),
-        FakeManagementTransport::new(),
-        None,
-        &pack_files,
-    );
-
-    assert_eq!(result.unwrap(), UNUSABLE);
-    assert!(!transport.calls().contains(&"apply-pack-sql".to_owned()));
-}
-
-#[test]
-fn project_ref_a_declined_confirm_applies_nothing_and_leaves_schemas_untouched() {
-    let pack_files = init_pack_files();
-    let prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Mode(WizardMode::Recommended),
-        Answer::Confirm(false),
-    ]);
-    let (result, _, transport) = provision_remotely_with(
-        &remote_flags(false),
-        FakeManagementTransport::new(),
-        Some(prompter),
-        &pack_files,
-    );
-
-    assert_eq!(result.unwrap(), OK);
-    assert!(!transport.calls().contains(&"apply-pack-sql".to_owned()));
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema"))
-    );
-}
-
 /// The questions the remote wizard asks before its confirmation, for the one
 /// table the fake catalog holds.
 fn remote_wizard_answers() -> Vec<Answer> {
@@ -3098,25 +3059,6 @@ fn nothing_applied(transport: &FakeManagementTransport) {
         !calls.iter().any(|call| call.starts_with("expose-schema")),
         "{calls:?}"
     );
-}
-
-/// Ctrl+C at the confirmation cancels the run: nothing applied, exit 0, as
-/// `cli.md` documents for every prompt.
-#[test]
-fn project_ref_ctrl_c_at_the_confirm_exits_zero_and_applies_nothing() {
-    let pack_files = init_pack_files();
-    let mut answers = remote_wizard_answers();
-    answers.push(Answer::Cancel);
-    let (result, capture, transport) = provision_remotely_with(
-        &remote_flags(false),
-        FakeManagementTransport::new(),
-        Some(ScriptedPrompter::new(answers)),
-        &pack_files,
-    );
-
-    assert_eq!(result.unwrap(), OK);
-    assert!(capture.stderr().contains(CANCELLED), "{}", capture.stderr());
-    nothing_applied(&transport);
 }
 
 /// A confirmation the session turns out unable to ask is a usage error.
@@ -5807,54 +5749,297 @@ fn project_ref_allow_no_cron_carries_a_failed_schedule_after_the_reapply_on_to_t
     assert!(transport.calls().contains(&"introspect".to_owned()));
 }
 
-// MARK: - the exposed-schema patch
+/// The exit code `file` gives, between backticks, right after `sentence`.
+fn documented_exit(file: &str, sentence: &str) -> i32 {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+    let (_, after) = text
+        .split_once(sentence)
+        .unwrap_or_else(|| panic!("{file} lost the sentence {sentence:?}"));
+    let code = after.trim_start().strip_prefix('`').unwrap();
 
-/// The install is one transaction: a failure rolls it back, and the schema is
-/// never exposed for a pack that is not there.
-#[test]
-fn project_ref_a_failed_install_sends_no_schema_exposure_patch() {
-    let (result, _, transport) = provision_remotely_with(
-        &remote_flags(true),
-        FakeManagementTransport::new().with_failing_install(),
-        None,
+    code.split('`').next().unwrap().parse().unwrap()
+}
+
+/// The three walks of the remote wizard, each with whether its first question
+/// is the offer to re-apply a stale pack.
+fn full_remote_walks() -> [(Vec<Answer>, bool); 3] {
+    let recommended = vec![
+        Answer::Tables(vec!["todos".to_owned()]),
+        Answer::Mode(WizardMode::Recommended),
+        Answer::Confirm(true),
+    ];
+    let customized = vec![
+        Answer::Tables(vec!["todos".to_owned()]),
+        Answer::Mode(WizardMode::Customize),
+        Answer::Customize(TableProposal {
+            tombstone_ttl_days: Some(9),
+            ..TableProposal::derived("todos", None, "[auto] no RLS policies found")
+        }),
+        Answer::Section(SectionChoice::Custom),
+        Answer::Maintenance(reaping_at("0 4 * * *")),
+        Answer::Section(SectionChoice::Custom),
+        Answer::PushPolicy(push_cap(20)),
+        Answer::CronPolicy(false),
+        Answer::Confirm(true),
+    ];
+    let reapplied = std::iter::once(Answer::Confirm(true))
+        .chain(recommended.clone())
+        .collect();
+
+    [(recommended, false), (customized, false), (reapplied, true)]
+}
+
+/// Cancel in place of the question after `answered`: the run exits with the
+/// documented code, says so once, and writes nothing the answers did not ask
+/// for.
+fn assert_cancel_stops(answered: &[Answer], stale: bool, exit: i32) {
+    let mut answers = answered.to_vec();
+    answers.push(Answer::Cancel);
+    let transport = if stale {
+        stale_remote()
+    } else {
+        FakeManagementTransport::new()
+    };
+    let mut prompter = ScriptedPrompter::new(answers);
+    let (result, capture, transport) = provision_remotely_lent(
+        &remote_flags(false),
+        transport,
+        Some(&mut prompter),
         &init_pack_files(),
     );
-    let Err(crate::error::Error::Provision(message)) = result else {
-        panic!("a failed install is a provisioning failure");
-    };
+    let stderr = capture.stderr();
+    let calls = transport.calls();
+    let case = format!("cancelled after {answered:?}: {calls:?}\n{stderr}");
+    let reapplied = stale && !answered.is_empty();
 
-    assert!(message.contains("installing the pack failed"), "{message}");
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema")),
-        "{:?}",
-        transport.calls()
-    );
-    assert!(!transport.exposed_schemas().contains(&SCHEMA.to_owned()));
+    assert_eq!(result.unwrap(), exit, "{case}");
+    assert_eq!(prompter.unused(), 0, "{case}");
+    assert_eq!(stderr.matches("  cancelled").count(), 1, "{case}");
+    let line = if reapplied {
+        REAPPLIED_THEN_CANCELLED
+    } else {
+        CANCELLED
+    };
+    assert!(stderr.contains(line), "{case}");
+    let written: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            ["apply-pack-sql", "apply-config-sql", "reconcile-pack"].contains(&call.as_str())
+                || call.starts_with("expose-schema")
+        })
+        .collect();
+    let expected: &[&str] = if reapplied { &["reconcile-pack"] } else { &[] };
+    assert_eq!(written, expected, "{case}");
 }
 
 #[test]
-fn project_ref_the_exposed_schema_patch_follows_the_committed_install() {
-    let (result, _, transport) = provision_remotely_with(
-        &remote_flags(true),
-        FakeManagementTransport::new(),
-        None,
-        &init_pack_files(),
+fn cancelling_at_any_question_exits_with_the_documented_code() {
+    let exit = documented_exit("README.md", "Cancelling a prompt writes nothing and exits");
+    let page = documented_exit(
+        "../../docs/cli/cli.md",
+        "at a prompt cancels it instead and exits",
     );
+    assert_eq!(exit, page, "the README and the CLI page differ");
 
-    assert_eq!(result.unwrap(), OK);
+    let mut cuts = 0;
+    for (walk, stale) in full_remote_walks() {
+        for answered in 0..walk.len() {
+            assert_cancel_stops(&walk[..answered], stale, exit);
+            cuts += 1;
+        }
+    }
+    assert_eq!(cuts, 16);
+}
+
+// MARK: - the exposed-schema patch
+
+/// What the ledger of the project holds before the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordedPack {
+    Nothing,
+    ThisPack,
+    StaleHashes,
+    ObjectsWithoutAPackFile,
+}
+
+/// What the last question of the wizard meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastAnswer {
+    NoPrompter,
+    Yes,
+    No,
+    Cancel,
+    TerminalGone,
+}
+
+/// One `init --project-ref` run and the project it meets.
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switch is one independent fact of the run"
+)]
+struct RemoteRun {
+    yes: bool,
+    dry_run: bool,
+    answer: LastAnswer,
+    ledger: RecordedPack,
+    install_fails: bool,
+    already_exposed: bool,
+}
+
+fn every_remote_run() -> Vec<RemoteRun> {
+    use LastAnswer::{Cancel, No, NoPrompter, TerminalGone, Yes};
+    use RecordedPack::{Nothing, ObjectsWithoutAPackFile, StaleHashes, ThisPack};
+
+    let mut runs = Vec::new();
+    for switches in 0..16_u8 {
+        for answer in [NoPrompter, Yes, No, Cancel, TerminalGone] {
+            for ledger in [Nothing, ThisPack, StaleHashes, ObjectsWithoutAPackFile] {
+                runs.push(RemoteRun {
+                    yes: switches & 1 != 0,
+                    dry_run: switches & 2 != 0,
+                    answer,
+                    ledger,
+                    install_fails: switches & 4 != 0,
+                    already_exposed: switches & 8 != 0,
+                });
+            }
+        }
+    }
+
+    runs
+}
+
+fn remote_project(run: RemoteRun, pack_files: &[PackFile]) -> FakeManagementTransport {
+    let recorded: Vec<(&str, &str, String)> = match run.ledger {
+        RecordedPack::Nothing => Vec::new(),
+        RecordedPack::ThisPack => pack_files
+            .iter()
+            .map(|file| ("pack-file", file.name.as_str(), hash_pack_file(&file.sql)))
+            .collect(),
+        RecordedPack::StaleHashes => pack_files
+            .iter()
+            .map(|file| ("pack-file", file.name.as_str(), "a-stale-hash".to_owned()))
+            .collect(),
+        RecordedPack::ObjectsWithoutAPackFile => {
+            vec![("function", "kizunasync.pull", "seeded".to_owned())]
+        }
+    };
+    let rows: Vec<(&str, &str, &str)> = recorded
+        .iter()
+        .map(|(kind, name, hash)| (*kind, *name, hash.as_str()))
+        .collect();
+    let mut transport = FakeManagementTransport::new().with_ledger_rows(&rows);
+    if run.install_fails {
+        transport = transport.with_failing_install();
+    }
+    if run.already_exposed {
+        transport = transport.with_exposed(&["public", SCHEMA]);
+    }
+
+    transport
+}
+
+/// The wizard's answers up to its last question. A stale ledger asks about the
+/// re-apply first, and the script refuses it.
+fn remote_script(run: RemoteRun) -> Option<ScriptedPrompter> {
+    let last = match run.answer {
+        LastAnswer::NoPrompter => return None,
+        LastAnswer::Yes => Answer::Confirm(true),
+        LastAnswer::No => Answer::Confirm(false),
+        LastAnswer::Cancel => Answer::Cancel,
+        LastAnswer::TerminalGone => Answer::NotInteractive,
+    };
+    let mut answers = remote_wizard_answers();
+    answers.push(last);
+    if run.ledger == RecordedPack::StaleHashes {
+        answers.insert(0, Answer::Confirm(false));
+    }
+
+    Some(ScriptedPrompter::new(answers))
+}
+
+/// The exposure waits for the committed transaction, and nothing on the project
+/// changes before the confirmation.
+fn assert_exposure_follows_a_confirmed_install(run: RemoteRun, pack_files: &[PackFile]) {
+    let flags = InitFlags {
+        dry_run: run.dry_run,
+        ..remote_flags(run.yes)
+    };
+    let mut prompter = remote_script(run);
+    let (result, _, transport) = provision_remotely_lent(
+        &flags,
+        remote_project(run, pack_files),
+        prompter.as_mut(),
+        pack_files,
+    );
     let calls = transport.calls();
-    let installed_at = calls
-        .iter()
-        .position(|call| call == "apply-pack-sql")
-        .unwrap();
-    let patch_at = calls
-        .iter()
-        .position(|call| call == "expose-schema kizunasync")
-        .unwrap();
-    assert!(patch_at > installed_at, "{calls:?}");
+    let case = format!("{run:?}: {calls:?}");
+    let is_apply = |call: &String| call == "apply-config-sql" || call == "apply-pack-sql";
+    let exposures: Vec<usize> = (0..calls.len())
+        .filter(|at| calls[*at].starts_with("expose-schema"))
+        .collect();
+
+    let stale = run.ledger == RecordedPack::StaleHashes;
+    let asked = !run.yes && !run.dry_run;
+    let confirmed = !run.dry_run && (run.yes || (run.answer == LastAnswer::Yes && !stale));
+    let failed = run.install_fails && run.ledger == RecordedPack::Nothing;
+    let installs = matches!(run.ledger, RecordedPack::Nothing | RecordedPack::ThisPack);
+
+    assert!(exposures.len() <= 1, "{case}");
+    if !confirmed || failed || run.already_exposed {
+        assert!(exposures.is_empty(), "{case}");
+    } else if installs {
+        assert_eq!(exposures.len(), 1, "{case}");
+    }
+    if let Some(&at) = exposures.first() {
+        assert!(calls[..at].iter().any(is_apply), "{case}");
+    }
+    assert_eq!(
+        transport.exposed_schemas().contains(&SCHEMA.to_owned()),
+        run.already_exposed || !exposures.is_empty(),
+        "{case}"
+    );
+    if !confirmed {
+        assert!(!calls.iter().any(is_apply), "{case}");
+        assert!(!calls.contains(&"reconcile-pack".to_owned()), "{case}");
+    }
+    if asked && !stale {
+        let exit = match run.answer {
+            LastAnswer::Yes if failed => None,
+            LastAnswer::Yes | LastAnswer::No | LastAnswer::Cancel => Some(OK),
+            LastAnswer::NoPrompter | LastAnswer::TerminalGone => Some(UNUSABLE),
+        };
+        assert_eq!(result.as_ref().ok().copied(), exit, "{case}");
+        assert_eq!(prompter.map_or(0, |script| script.unused()), 0, "{case}");
+    }
+    if confirmed && failed {
+        assert!(
+            matches!(&result, Err(crate::error::Error::Provision(message)) if message.contains("installing the pack failed")),
+            "{case}: {result:?}"
+        );
+    } else if confirmed && installs {
+        assert_eq!(result.ok(), Some(OK), "{case}");
+    }
+}
+
+#[test]
+fn the_schema_is_exposed_only_after_a_confirmed_install() {
+    let pack_files = init_pack_files();
+    let runs = every_remote_run();
+
+    assert_eq!(runs.len(), 320);
+    // Every run hashes the shipped pack, too slow for one thread in an unoptimized build.
+    std::thread::scope(|scope| {
+        for share in runs.chunks(runs.len() / 4) {
+            let pack_files = &pack_files;
+            scope.spawn(move || {
+                for &run in share {
+                    assert_exposure_follows_a_confirmed_install(run, pack_files);
+                }
+            });
+        }
+    });
 }
 
 // MARK: - row level security, unscoped deletes, and the scan cap

@@ -35,40 +35,61 @@ fn a_fresh_project_reads_as_not_provisioned() {
     assert_eq!(pack.state, NOT_PROVISIONED);
 }
 
-#[test]
-fn an_unversioned_ledger_with_the_core_rpcs_present_names_the_missing_pack_file_row() {
-    let applier = FakeApplier::new().answer(
-        "pg_proc",
-        vec![
-            text_row(&[("proname", "pull")]),
-            text_row(&[("proname", "push")]),
-        ],
-    );
-    let plan = Plan::ProvisionedUnversioned {
-        files: vec![plan_file("0001.sql")],
-        recorded_objects: 3,
-    };
+/// The catalog answers to try: every subset of the two RPCs a client calls
+/// (`docs/reference/sql-pack.md`) and an unrelated function, in both row orders
+/// and with a duplicated row.
+fn catalog_answers() -> Vec<Vec<&'static str>> {
+    let mut answers = Vec::new();
+    for members in 0..8_u8 {
+        let held: Vec<&str> = ["pull", "push", "touch_updated_at"]
+            .into_iter()
+            .enumerate()
+            .filter(|(bit, _)| members & (1 << bit) != 0)
+            .map(|(_, name)| name)
+            .collect();
+        let reversed: Vec<&str> = held.iter().rev().copied().collect();
+        let mut duplicated = held.clone();
+        duplicated.extend(held.first().copied());
+        answers.extend([held, reversed, duplicated]);
+    }
 
-    assert_eq!(
-        describe_pack(&plan, &applier).unwrap().state,
-        "provisioned (no pack-file row: not installed by kizunasync init)"
-    );
+    answers
 }
 
 #[test]
-fn an_unversioned_ledger_missing_an_rpc_is_drift_that_names_it() {
-    let applier = FakeApplier::new().answer("pg_proc", vec![text_row(&[("proname", "pull")])]);
-    let plan = Plan::ProvisionedUnversioned {
-        files: vec![plan_file("0001.sql")],
-        recorded_objects: 3,
-    };
-    let pack = describe_pack(&plan, &applier).unwrap();
+fn an_unversioned_ledger_is_provisioned_only_with_both_core_rpcs() {
+    for held in catalog_answers() {
+        let missing: Vec<String> = ["pull", "push"]
+            .iter()
+            .filter(|rpc| !held.contains(rpc))
+            .map(|rpc| format!("kizunasync.{rpc}"))
+            .collect();
+        for recorded_objects in [1, 3, 200] {
+            let rows = held
+                .iter()
+                .map(|name| text_row(&[("proname", name)]))
+                .collect();
+            let applier = FakeApplier::new().answer("pg_proc", rows);
+            let plan = Plan::ProvisionedUnversioned {
+                files: vec![plan_file("0001.sql")],
+                recorded_objects,
+            };
+            let pack = describe_pack(&plan, &applier).unwrap();
+            let case = format!("{held:?} over {recorded_objects} object(s)");
 
-    assert_eq!(pack.state, "drift (missing core RPCs: kizunasync.push)");
-    assert_eq!(
-        pack.offenders.as_deref(),
-        Some(["kizunasync.push".to_owned()].as_slice())
-    );
+            if missing.is_empty() {
+                assert_eq!(
+                    pack.state, "provisioned (no pack-file row: not installed by kizunasync init)",
+                    "{case}"
+                );
+                assert_eq!(pack.offenders, None, "{case}");
+            } else {
+                let named = format!("drift (missing core RPCs: {})", missing.join(", "));
+                assert_eq!(pack.state, named, "{case}");
+                assert_eq!(pack.offenders.as_ref(), Some(&missing), "{case}");
+            }
+        }
+    }
 }
 
 #[test]

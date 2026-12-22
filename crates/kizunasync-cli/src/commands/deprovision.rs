@@ -1543,12 +1543,15 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
     use serde_json::Value;
 
     use super::*;
     use crate::applier::fake::{FakeApplier, row, text_row};
     use crate::config::KizunaSyncConfig;
     use crate::error::Error;
+    use crate::ledger::drop_for_row;
     use crate::management::ExposeOutcome;
     use crate::migration_history::AppliedMigration;
     use crate::migration_history::fake::recorded;
@@ -2027,44 +2030,68 @@ mod tests {
         assert!(sql.contains("Your tables and data are untouched."));
     }
 
-    #[test]
-    fn purge_needs_the_target_typed_out_and_yes_is_not_enough() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            purge: Some(purge_request(None)),
-            ..DeprovisionFlags::default()
-        };
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
+    /// `--purge` as a run can carry it (`None` without the flag), each with
+    /// whether that leaves the target typed out.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer level is the flag, the inner one its typed target"
+    )]
+    const PURGES: [(Option<Option<&str>>, bool); 5] = [
+        (None, true),
+        (Some(None), false),
+        (Some(Some("abcdefghijklmnop")), false),
+        (Some(Some("local")), true),
+        (Some(Some("  local  ")), true),
+    ];
 
-        assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("--yes alone does not apply it"));
-        assert!(capture.stderr().contains("--confirm local"));
-        assert!(recorder.applied.borrow().is_empty());
+    /// The guards of `docs/cli/removing.md` and the exit codes of
+    /// `docs/cli/cli.md`: a dry run exits 0, an authorised run exits 0 after one
+    /// script, every other run exits 2, and only the authorised one writes.
+    fn assert_guarded_run(flags: &DeprovisionFlags, variable: Option<&str>, typed_out: bool) {
+        let env = variable.map_or_else(Env::default, |value| {
+            Env::from_pairs(&[("KSYNC_ALLOW_DEPROVISION", value)])
+        });
+        let recorder = Recorder::new(false);
+        let (code, capture) = drive(&ledgered_todos(), flags, &env, &recorder);
+        let applied = recorder.applied.borrow();
+        let case = format!("{flags:?} with KSYNC_ALLOW_DEPROVISION={variable:?}");
+        let authorised = flags.yes || variable == Some("1");
+
+        if flags.dry_run {
+            assert_eq!((code, applied.len()), (0, 0), "{case}");
+        } else if authorised && typed_out {
+            assert_eq!((code, applied.len()), (0, 1), "{case}");
+            assert!(applied[0].contains("begin;"), "{case}");
+            let stderr = capture.stderr();
+            assert!(stderr.contains("deprovisioned 3 object(s)."), "{case}");
+        } else {
+            assert_eq!((code, applied.len()), (2, 0), "{case}");
+            let stderr = capture.stderr();
+            if authorised {
+                assert!(stderr.contains("--yes alone does not apply it"), "{case}");
+                assert!(stderr.contains("--confirm local"), "{case}");
+            } else {
+                assert!(stderr.contains("this is destructive"), "{case}");
+            }
+        }
     }
 
     #[test]
-    fn a_confirmation_for_another_target_is_refused() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            purge: Some(purge_request(Some("abcdefghijklmnop"))),
-            ..DeprovisionFlags::default()
-        };
-        let (code, _) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, UNUSABLE);
-        assert!(recorder.applied.borrow().is_empty());
+    fn every_guard_combination_applies_only_what_was_authorised() {
+        let variables = [None, Some(""), Some("0"), Some("1"), Some("true")];
+        for (dry_run, yes) in [(false, false), (false, true), (true, false), (true, true)] {
+            for variable in variables {
+                for (purge, typed_out) in PURGES {
+                    let flags = DeprovisionFlags {
+                        dry_run,
+                        yes,
+                        purge: purge.map(purge_request),
+                        ..DeprovisionFlags::default()
+                    };
+                    assert_guarded_run(&flags, variable, typed_out);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2234,56 +2261,6 @@ mod tests {
                 .stderr()
                 .contains("ledger mixes object_name formats")
         );
-    }
-
-    #[test]
-    fn without_a_guard_the_apply_is_refused() {
-        let recorder = Recorder::new(false);
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &DeprovisionFlags::default(),
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("this is destructive"));
-        assert!(recorder.applied.borrow().is_empty());
-    }
-
-    #[test]
-    fn the_environment_escape_hatch_allows_the_apply() {
-        let recorder = Recorder::new(false);
-        let env = Env::from_pairs(&[("KSYNC_ALLOW_DEPROVISION", "1")]);
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &DeprovisionFlags::default(),
-            &env,
-            &recorder,
-        );
-
-        assert_eq!(code, OK);
-        assert!(capture.stderr().contains("deprovisioned 1 object(s)."));
-        assert_eq!(recorder.applied.borrow().len(), 1);
-    }
-
-    #[test]
-    fn yes_applies_the_generated_down_migration_exactly_once() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            ..DeprovisionFlags::default()
-        };
-        let (code, _) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, OK);
-        assert_eq!(recorder.applied.borrow().len(), 1);
-        assert!(recorder.applied.borrow()[0].contains("begin;"));
     }
 
     fn ledgered_role() -> Vec<ProvisionRow> {
@@ -3918,5 +3895,187 @@ mod tests {
 
         assert_eq!(seeded, created);
         assert!(!seeded.is_empty());
+    }
+
+    // MARK: - teardown quoting
+
+    /// What a ledger name may carry besides ordinary characters.
+    const FRAGMENTS: [&str; 6] = [
+        "$",
+        "$$",
+        "$kizunasync$",
+        "$kizunasync1$",
+        "$kizunasync2$",
+        "end $$; select 1; --",
+    ];
+
+    fn name_part() -> impl Strategy<Value = String> {
+        let fragment = (
+            prop::sample::select(FRAGMENTS.to_vec()),
+            any::<prop::sample::Index>(),
+        );
+        (
+            "[a-zA-Z '\";]{1,24}",
+            prop::collection::vec(fragment, 0..=3),
+        )
+            .prop_map(|(mut name, fragments)| {
+                for (fragment, at) in fragments {
+                    name.insert_str(at.index(name.len() + 1), fragment);
+                }
+
+                name
+            })
+    }
+
+    fn ledger_row() -> impl Strategy<Value = ProvisionRow> {
+        let kinds = ["trigger", "policy", "config", "pack-file", "cron", "role"];
+        (
+            prop::sample::select(kinds.to_vec()),
+            [name_part(), name_part(), name_part()],
+        )
+            .prop_map(|(kind, [schema, table, object])| {
+                let name = match kind {
+                    "trigger" | "policy" => format!("{schema}.{table}.{object}"),
+                    "config" => format!("{schema}.{object}"),
+                    "role" => format!("kizunasync{object}"),
+                    _ => object,
+                };
+
+                provision(kind, &name)
+            })
+    }
+
+    /// The length of the string or identifier `text` opens with, where a doubled
+    /// quote stands for itself.
+    fn quoted_length(text: &str, quote: char) -> usize {
+        let mut chars = text.char_indices().skip(1).peekable();
+        while let Some((at, found)) = chars.next() {
+            if found == quote && chars.next_if(|(_, next)| *next == quote).is_none() {
+                return at + 1;
+            }
+        }
+
+        text.len()
+    }
+
+    /// The `$tag$` that `text` opens with.
+    fn dollar_tag(text: &str) -> Option<&str> {
+        let (tag, _) = text.strip_prefix('$')?.split_once('$')?;
+        let plain = tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+
+        (plain && !tag.starts_with(|c: char| c.is_ascii_digit())).then(|| &text[..tag.len() + 2])
+    }
+
+    fn dollar_quoted_length(text: &str) -> usize {
+        dollar_tag(text).map_or(1, |tag| {
+            text[tag.len()..]
+                .find(tag)
+                .map_or(text.len(), |at| at + 2 * tag.len())
+        })
+    }
+
+    /// The statements of a script as Postgres splits them: a `;` ends one unless
+    /// it sits in a string, a quoted identifier, or a dollar-quoted body, and a
+    /// `--` comment is none of any.
+    fn split_statements(sql: &str) -> Vec<String> {
+        let mut statements = Vec::new();
+        let mut current = String::new();
+        let mut rest = sql;
+        while let Some(first) = rest.chars().next() {
+            if rest.starts_with("--") {
+                rest = rest.find('\n').map_or("", |at| &rest[at..]);
+                continue;
+            }
+            let length = match first {
+                '\'' | '"' => quoted_length(rest, first),
+                '$' => dollar_quoted_length(rest),
+                _ => first.len_utf8(),
+            };
+            current.push_str(&rest[..length]);
+            rest = &rest[length..];
+            if first == ';' {
+                statements.push(current.trim().to_owned());
+                current.clear();
+            }
+        }
+        if !current.trim().is_empty() {
+            statements.push(current.trim().to_owned());
+        }
+
+        statements
+    }
+
+    /// The body of a `do` statement that closes on its own tag and ends there.
+    fn read_do_body(statement: &str) -> std::result::Result<&str, TestCaseError> {
+        let broken = || TestCaseError::fail(format!("not one whole do block: {statement:?}"));
+        let opened = statement.strip_prefix("do ").ok_or_else(broken)?;
+        let tag = dollar_tag(opened).ok_or_else(broken)?;
+        let (body, tail) = opened[tag.len()..].split_once(tag).ok_or_else(broken)?;
+        prop_assert_eq!(tail, ";", "text follows the closing tag: {:?}", statement);
+
+        Ok(body.trim())
+    }
+
+    fn check_teardown_blocks(rows: &[ProvisionRow]) -> std::result::Result<(), TestCaseError> {
+        let in_own_block =
+            |row: &ProvisionRow| matches!(row.object_kind, ObjectKind::Cron | ObjectKind::Role);
+        let refused = |row: &ProvisionRow| in_own_block(row) && row.object_name.contains('$');
+        let (dropped_by_hand, remaining): (Vec<&ProvisionRow>, Vec<&ProvisionRow>) =
+            rows.iter().partition(|row| refused(row));
+        let warnings = build_drop_plan(rows).warnings;
+        prop_assert_eq!(warnings.len(), dropped_by_hand.len(), "{:?}", warnings);
+        prop_assert!(warnings.iter().all(|warning| refused(&warning.row)));
+
+        let mut statements = split_statements(&render_deprovision_migration(rows, None));
+        let cleanup = remaining
+            .iter()
+            .any(|row| row.object_kind != ObjectKind::PackFile);
+        prop_assert_eq!(
+            statements.len(),
+            remaining.len() + usize::from(cleanup),
+            "{:?}",
+            statements
+        );
+        for statement in &statements {
+            read_do_body(statement)?;
+        }
+        for row in remaining {
+            let sql = drop_for_row(row).map(|drop| drop.sql);
+            let sql = sql.map_err(|warning| TestCaseError::fail(warning.reason))?;
+            let guarded_end = format!(" then {sql} end if; end");
+            let found = statements.iter().position(|statement| {
+                if in_own_block(row) {
+                    return *statement == sql;
+                }
+                read_do_body(statement)
+                    .is_ok_and(|body| body.starts_with("begin if ") && body.ends_with(&guarded_end))
+            });
+            let at = found.ok_or_else(|| {
+                TestCaseError::fail(format!("no block runs {sql:?}: {statements:?}"))
+            })?;
+            statements.remove(at);
+        }
+        for statement in &statements {
+            let body = read_do_body(statement)?;
+            prop_assert!(body.contains(" then delete from kizunasync._provisions where "));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn every_teardown_block_reads_back_to_the_body_it_was_given() {
+        check_teardown_blocks(&[
+            provision("policy", "public.todos.a $kizunasync$ and $kizunasync1$"),
+            provision("cron", "reap $$ now"),
+        ])
+        .unwrap();
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(&prop::collection::vec(ledger_row(), 1..=6), |rows| {
+                check_teardown_blocks(&rows)
+            })
+            .unwrap();
     }
 }

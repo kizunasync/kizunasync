@@ -547,6 +547,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use proptest::prelude::*;
 
     struct FakeTransport {
         answers: Vec<(String, HttpResponse)>,
@@ -1049,5 +1050,106 @@ mod tests {
 
         assert!(!rendered.contains(token), "{rendered}");
         assert!(rendered.contains("Env"), "{rendered}");
+    }
+
+    // MARK: - Echoed tokens
+
+    /// Response bodies a server can echo a token into.
+    const ECHO_BODIES: [&str; 6] = [
+        "upstream refused the request",
+        r#"{"message":"invalid token provided","db_schema":"public"}"#,
+        r#"{"db_schema":"public","hint":"x"}"#,
+        r#"[{"id":"abcdefgh","name":"todos","region":"eu-west-1"}]"#,
+        r#"{"message":"Failed to run sql query: ERROR:  42501: permission denied"}"#,
+        r#"{"message":"cut off in the midd"#,
+    ];
+
+    fn access_token() -> impl Strategy<Value = String> {
+        (
+            prop_oneof![Just("sbp_"), Just("sbp_oauth_"), Just("sbp_v0_")],
+            "[a-f0-9]{40}",
+        )
+            .prop_map(|(prefix, secret)| format!("{prefix}{secret}"))
+    }
+
+    /// `body` with `token` inserted at each of `places`; equal places leave two
+    /// tokens side by side.
+    fn echoed(body: &str, token: &str, places: &[prop::sample::Index]) -> String {
+        let mut at: Vec<usize> = places
+            .iter()
+            .map(|place| place.index(body.len() + 1))
+            .collect();
+        at.sort_unstable();
+        let mut echoed = body.to_owned();
+        for place in at.into_iter().rev() {
+            echoed.insert_str(place, token);
+        }
+
+        echoed
+    }
+
+    fn check_no_echo<T: std::fmt::Debug>(
+        result: &Result<T>,
+        token: &str,
+        status: u16,
+    ) -> std::result::Result<(), TestCaseError> {
+        let shown = format!("{result:?}");
+        prop_assert!(!shown.contains(token), "{shown}");
+        if let Err(cause) = result {
+            let message = cause.to_string();
+            prop_assert!(!message.contains(token), "{message}");
+            if status >= 300 && status != UNAUTHORIZED {
+                prop_assert!(message.contains(&status.to_string()), "{message}");
+            }
+        }
+
+        Ok(())
+    }
+
+    fn echoing(status: u16, body: &str) -> FakeTransport {
+        ["GET", "POST", "PATCH"]
+            .into_iter()
+            .fold(FakeTransport::new(), |transport, method| {
+                transport.answer(method, status, body)
+            })
+            .answer("https://", status, body)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn an_echoed_token_never_leaves_the_management_client(
+            token in access_token(),
+            status in prop::sample::select(vec![200_u16, 201, 204, 400, 401, 403, 404, 500, 503]),
+            body in prop::sample::select(ECHO_BODIES.to_vec()),
+            places in prop::collection::vec(any::<prop::sample::Index>(), 1..=4),
+        ) {
+            let body = echoed(body, &token, &places);
+            let client = || {
+                ManagementApi::new(
+                    echoing(status, &body),
+                    &token,
+                    &ProjectRef::parse("abcd").unwrap(),
+                    Some("https://api.test/"),
+                )
+            };
+
+            let queried = client();
+            check_no_echo(&queried.run_query("select 1;"), &token, status)?;
+            let read = client();
+            check_no_echo(&read.exposed_schemas(), &token, status)?;
+            let exposed = client();
+            check_no_echo(&exposed.expose_schema("kizunasync"), &token, status)?;
+            let listing = echoing(status, &body);
+            let listed = list_projects(&listing, &token, Some("https://api.test/"));
+            check_no_echo(&listed, &token, status)?;
+
+            for transport in [&queried.transport, &read.transport, &exposed.transport, &listing] {
+                let bearers = transport.bearer.borrow();
+                prop_assert!(!bearers.is_empty());
+                prop_assert!(bearers.iter().all(|bearer| *bearer == token));
+            }
+        }
     }
 }

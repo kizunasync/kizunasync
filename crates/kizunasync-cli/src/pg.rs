@@ -387,6 +387,9 @@ fn add_pem_roots(roots: &mut RootCertStore, pem: &[u8]) -> std::result::Result<(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
 
     #[test]
@@ -401,29 +404,97 @@ mod tests {
         config.get_password().map(<[u8]>::to_vec)
     }
 
-    /// A URL with no password connects with the one `PGPASSWORD` carries, the
-    /// way libpq reads it, so a printed `PGPASSWORD=… kizunasync … --db-url`
-    /// command runs as printed.
-    #[test]
-    fn a_url_without_a_password_takes_the_one_pgpassword_carries() {
-        let url = "postgresql://postgres@127.0.0.1:55322/postgres";
-
-        assert_eq!(filled(url, Some("from-env")), Some(b"from-env".to_vec()));
+    /// `value` with every byte that is not a letter or a digit written `%XX`.
+    fn encode_secret(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
     }
 
-    #[test]
-    fn a_password_in_the_url_wins_over_pgpassword() {
-        let url = "postgresql://postgres:in-url@127.0.0.1:55322/postgres";
+    /// A direct URL over a loopback or hosted host, its password in the user
+    /// part or the `password` parameter.
+    fn connection_url() -> impl Strategy<Value = (String, Option<String>)> {
+        let hosts = [
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "db.abcdefghijklmnopqrst.supabase.co",
+            "aws-0-eu-central-1.pooler.supabase.com",
+        ];
+        (
+            prop::option::of("[ -~éàüñçß]{1,24}"),
+            any::<bool>(),
+            prop::sample::select(hosts.to_vec()),
+        )
+            .prop_map(|(password, in_query, host)| {
+                let encoded = password.as_deref().map(encode_secret);
+                let (user_part, query) = match encoded {
+                    Some(secret) if in_query => (String::new(), format!("?password={secret}")),
+                    Some(secret) => (format!(":{secret}"), String::new()),
+                    None => (String::new(), String::new()),
+                };
 
-        assert_eq!(filled(url, Some("from-env")), Some(b"in-url".to_vec()));
+                (
+                    format!("postgresql://postgres{user_part}@{host}:5432/postgres{query}"),
+                    password,
+                )
+            })
     }
 
-    #[test]
-    fn an_unset_or_empty_pgpassword_leaves_the_url_without_one() {
-        let url = "postgresql://postgres@127.0.0.1:55322/postgres";
+    fn check_password(
+        url: &str,
+        in_url: Option<&str>,
+        pgpassword: Option<&str>,
+    ) -> std::result::Result<(), TestCaseError> {
+        let expected = in_url.or(pgpassword.filter(|password| !password.is_empty()));
+        prop_assert_eq!(
+            filled(url, pgpassword),
+            expected.map(|password| password.as_bytes().to_vec()),
+            "{} with PGPASSWORD={:?}",
+            url,
+            pgpassword
+        );
 
-        assert_eq!(filled(url, None), None);
-        assert_eq!(filled(url, Some("")), None);
+        Ok(())
+    }
+
+    /// libpq reads `PGPASSWORD` for a URL that names no password, so a printed
+    /// `PGPASSWORD=… kizunasync … --db-url` command runs as printed.
+    #[test]
+    fn the_connection_password_follows_libpq_order() {
+        let bare = "postgresql://postgres@127.0.0.1:55322/postgres";
+        let with_password = "postgresql://postgres:in-url@127.0.0.1:55322/postgres";
+        for (url, in_url, pgpassword) in [
+            (bare, None, Some("from-env")),
+            (with_password, Some("in-url"), Some("from-env")),
+            (bare, None, None),
+            (bare, None, Some("")),
+        ] {
+            check_password(url, in_url, pgpassword).unwrap();
+        }
+
+        let pgpassword = prop_oneof![
+            Just(None),
+            Just(Some(String::new())),
+            Just(Some(" ".to_owned())),
+            ".{1,24}".prop_map(Some),
+        ];
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(
+                &(connection_url(), pgpassword),
+                |((url, in_url), pgpassword)| {
+                    check_password(&url, in_url.as_deref(), pgpassword.as_deref())
+                },
+            )
+            .unwrap();
     }
 
     /// `postgres::DbError` has no public constructor, so the parts a server
