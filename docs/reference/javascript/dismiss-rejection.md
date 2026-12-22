@@ -10,7 +10,7 @@ audience: app-developer
 
 # JavaScript: Dismiss a rejection
 
-`dismissRejection(mutationId)` flags one journal entry as acknowledged. It stops appearing in [List rejections](./rejections.md) unless that call asks for dismissed entries too.
+`dismissRejection(mutationId)` acknowledges one rejection and clears its submitted values from the journal. Save any draft you need from [List rejections](./rejections.md) first.
 
 ## Examples
 
@@ -45,19 +45,19 @@ for (const record of await kizunasync.rejections()) {
 
 ## Returns
 
-`Promise<void>` that settles once the flag is written. The entry stays in the journal with `dismissed` set to true, so a later call that passes `includeDismissed` returns it regardless.
+The `Promise<void>` resolves after the update. A later call to `rejections({ includeDismissed: true })` returns the entry with `dismissed: true` and `columns: null`. The column names, reason and server response remain available.
 
 ## Errors
 
-This method throws nothing. An id that matches no entry updates no rows and settles normally, so dismissing twice is safe.
+An unknown ID or a second dismissal succeeds without changing the journal. The promise rejects if the engine cannot update the local store.
 
 ## Notes
 
-Dismissing is an acknowledgement, not a retry. The write is already gone. The verdict clears its outbox entry on arrival and reverts the local row to the server state. Only a new write recovers the change, once the app fixes whatever the reason names. [Read the journal in the app](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows both halves.
+Dismissal leaves the local row and outbox alone. To submit a corrected edit, let the user review the draft and make a new write. [Read the journal in the app](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows the steps.
 
 [React: useRejections](../react/use-rejections.md) returns this method beside the journal rows, so a component lists and acknowledges through one hook.
 
-The flag is client-local, like the journal itself. It is not pushed, another device does not learn about it, and [Reset](./reset.md) deletes the entry along with everything else.
+Dismissal applies only to this device. It leaves the separate dead-letter history intact. [Reset](./reset.md) clears both histories.
 
 ## Related reference
 

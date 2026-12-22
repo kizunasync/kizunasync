@@ -21,6 +21,7 @@ const makeRecord = (mutationId: string, dismissed = false): TRejectionRecord => 
   kind: ERejectionKind.REJECTED,
   reason: ERejectReason.RLS_DENIED,
   changedColumns: ['title'],
+  columns: dismissed ? null : { title: 'draft' },
   serverRow: null,
   at: 0,
   dismissed,
@@ -51,7 +52,7 @@ const makeFakeKizunaSync = (initial: TRejectionRecord[]): {
       if (dismissFailure !== null) {
         return Promise.reject(dismissFailure)
       }
-      records = records.map((r) => (r.mutationId === mutationId ? { ...r, dismissed: true } : r))
+      records = records.map((r) => (r.mutationId === mutationId ? { ...r, dismissed: true, columns: null } : r))
 
       return Promise.resolve()
     },
@@ -79,6 +80,7 @@ describe('useRejections', () => {
     await flush()
     expect(result.isLoading.value).toBe(false)
     expect(result.rejections.value.map((r) => r.mutationId)).toEqual(['m1'])
+    expect(result.rejections.value[0]?.columns).toEqual({ title: 'draft' })
     scope.stop()
   })
 
@@ -126,6 +128,7 @@ describe('useRejections', () => {
     })
     await flush()
     expect(result.rejections.value.map((r) => r.mutationId)).toEqual(['m4'])
+    expect(result.rejections.value[0]?.columns).toBeNull()
     scope.stop()
   })
 

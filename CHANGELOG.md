@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
 - Ordered file picks across tabs even when a slow read delayed the import.
 - Preserved the order of imports, resets and later writes and released downloads that lost their queue entry.
 - Gave each in-memory browser client its own worker and outbox.

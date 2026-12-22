@@ -331,7 +331,12 @@ export type FfiRejection = {
     /**
      * `true` once the host dismissed it.
      */
-    dismissed: boolean
+    dismissed: boolean,
+    /**
+     * The submitted values as a JSON object, or an empty string after
+     * dismissal or when the journal has no saved copy.
+     */
+    columnsJson: string
 }
 
 /**
@@ -339,6 +344,7 @@ export type FfiRejection = {
  */
 export const FfiRejection = (() => {
     const defaults = () => ({
+        columnsJson: ""
     });
     const create = (() => {
         return uniffiCreateRecord<FfiRejection, ReturnType<typeof defaults>>(defaults);
@@ -363,7 +369,8 @@ const FfiConverterTypeFfiRejection = (() => {
                 changedColumns: FfiConverterSequenceString.readFromCursor(c), 
                 serverRowJson: FfiConverterString.readFromCursor(c), 
                 at: FfiConverterInt64.readFromCursor(c), 
-                dismissed: FfiConverterBool.readFromCursor(c)
+                dismissed: FfiConverterBool.readFromCursor(c), 
+                columnsJson: FfiConverterString.readFromCursor(c)
             };
         }
         writeIntoCursor(value: TypeName, c: UniffiCursor): void {
@@ -376,6 +383,7 @@ const FfiConverterTypeFfiRejection = (() => {
             FfiConverterString.writeIntoCursor(value.serverRowJson, c);
             FfiConverterInt64.writeIntoCursor(value.at, c);
             FfiConverterBool.writeIntoCursor(value.dismissed, c);
+            FfiConverterString.writeIntoCursor(value.columnsJson, c);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.mutationId) +
@@ -386,7 +394,8 @@ const FfiConverterTypeFfiRejection = (() => {
              FfiConverterSequenceString.allocationSize(value.changedColumns) +
              FfiConverterString.allocationSize(value.serverRowJson) +
              FfiConverterInt64.allocationSize(value.at) +
-             FfiConverterBool.allocationSize(value.dismissed);
+             FfiConverterBool.allocationSize(value.dismissed) +
+             FfiConverterString.allocationSize(value.columnsJson);
             
         }
     };

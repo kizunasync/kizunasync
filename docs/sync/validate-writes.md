@@ -283,9 +283,11 @@ export function watchRejections(refresh: () => void): () => void {
 ```
 :::
 
-[`dismiss(mutationId)`](../reference/javascript/dismiss-rejection.md) acknowledges one entry. It stops appearing in the default `rejections()` read and stays queryable with `{ includeDismissed: true }`, because nothing in the journal is deleted for you. You should now see one entry per refused write, and the row back at the value the server holds.
+For the rejected budget edit in step 2, `entry.columns?.budget` holds the amount the user entered. Compare it with `entry.serverRow?.budget` if the server returned a row. You can put the rejected amount back in the editor even if the server hid the row.
 
-The Swift and Kotlin tabs above use [Swift: List rejections](../reference/swift/rejections.md#returns) and [Kotlin: List rejections](../reference/kotlin/rejections.md#returns), whose Returns tables list the same fields.
+Save any draft you need before calling [`dismiss(mutationId)`](../reference/javascript/dismiss-rejection.md). The entry disappears from the default list. A history view that uses `{ includeDismissed: true }` still shows the reason and column names, with `columns` set to `null`.
+
+In [Swift](../reference/swift/rejections.md#returns) and [Kotlin](../reference/kotlin/rejections.md#returns), decode `entry.columnsJson` to read the submitted values. An empty string means the draft is unavailable.
 
 ## 5. Test it offline
 

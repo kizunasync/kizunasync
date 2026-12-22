@@ -1,6 +1,6 @@
 ---
 title: List rejections
-description: Read the durable journal of every write the server refused.
+description: Recover a rejected edit from the local journal and compare it with the row the server returned.
 status: alpha
 docType: reference
 library: javascript
@@ -10,7 +10,7 @@ audience: app-developer
 
 # JavaScript: List rejections
 
-`rejections(options?)` reads the durable journal of writes the server refused, newest first. The matching engine events are fire-and-forget, so this journal is what an app reads after a reload to explain a write that disappeared.
+`rejections(options?)` lists writes the server refused or the client dropped, newest first. An app can recover a draft from `columns` even after a restart or when a rejected insert has disappeared from the local table.
 
 ## Examples
 
@@ -23,16 +23,20 @@ import { kizunasync } from './kizunasync'
 const records = await kizunasync.rejections()
 ```
 
-### Show the row the server kept
+### Recover a rejected title
+
+Look up the mutation by ID. Two edits to the same todo can have different titles, and an empty string can be an intentional edit.
 
 ```ts
 // src/todo-list.ts
 import { kizunasync } from './kizunasync'
 
-for (const record of await kizunasync.rejections()) {
-  if (record.reason === 'PRECONDITION' && record.serverRow !== null) {
-    console.info(`The server kept ${record.table} ${record.pk} as`, record.serverRow)
-  }
+export async function readTodoDraft(mutationId: string): Promise<string | null> {
+  const records = await kizunasync.rejections()
+  const record = records.find((r) => r.table === 'todos' && r.mutationId === mutationId)
+  const title = record?.columns?.title
+
+  return typeof title === 'string' ? title : null
 }
 ```
 
@@ -53,8 +57,9 @@ for (const record of await kizunasync.rejections()) {
 | `pk` | `TRowKey` | — | The row the mutation targeted. |
 | `kind` | `TRejectionKind` | — | How the write died, from the four values below. |
 | `reason` | `string` | — | The verdict reason for the first three kinds, one of `CONSTRAINT`, `COLUMN_DENIED`, `DELETE_WINS`, `PRECONDITION`, `RLS_DENIED`, and `SUPERSEDED`. A dead letter carries `PERMANENT_TRANSPORT`, or the server's own message when the server refused an atomic batch's size (`KZP02`), which drops the batch at once rather than counting toward the budget. |
-| `changedColumns` | `string[]` | — | The columns the mutation carried, which is the mask the server compared. Empty for a delete. |
-| `serverRow` | `TColumnValues \| null` | — | The authoritative row the verdict carried, and the value the local row was reverted to. `null` when the verdict carried none, in which case the local row was deleted instead. |
+| `changedColumns` | `string[]` | — | The names of the submitted columns. These remain available after dismissal. |
+| `columns` | `TColumnValues \| null` | — | The values the client submitted. An update contains only the patch. A delete or a write with only transforms returns `{}`. Dismissed entries and older entries without a saved copy return `null`. |
+| `serverRow` | `TColumnValues \| null` | — | The row the server returned with the verdict, or `null` if it sent none. A rejected insert can have a complete draft in `columns` while `serverRow` is `null`. |
 | `at` | `number` | — | Epoch milliseconds the entry was recorded. |
 | `dismissed` | `boolean` | — | Whether the entry was acknowledged. |
 
@@ -71,9 +76,11 @@ The same four kinds are listed project-wide under [Rejection kinds](../status-ta
 
 ## Notes
 
-Each entry lands in the same transaction as the compensating revert, so the journal and the local row can never disagree about what happened. The event stream carries the same news first, through `MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER` on [Subscribe to events](./on.md), and a listener that is not mounted at the time misses it.
+The engine saves the entry in the same transaction that reverts the local write. Read the journal when you receive `MUTATION_REJECTED`, `BATCH_ABORTED`, or `DEAD_LETTER` through [Subscribe to events](./on.md). The events omit the draft.
 
-The journal stays on the client. No push carries it, and only two calls clear it: [Dismiss a rejection](./dismiss-rejection.md), which flags one entry, and [Reset](./reset.md), which deletes every one.
+The journal stays on this device. Entries can contain private text, so keep the full record out of logs. Save any draft you need before you [dismiss the entry](./dismiss-rejection.md).
+
+Dismissal clears the journal's copy of the submitted values. Dead letters have a separate local copy that the journal can also read for undismissed entries from older versions. [Reset](./reset.md) clears both histories.
 
 [Read the journal in the app](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows the pattern end to end, from a server-side rule to the message a user sees. React apps read the same rows through [React: useRejections](../react/use-rejections.md), which returns them newest first alongside the action that dismisses one.
 

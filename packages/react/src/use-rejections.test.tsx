@@ -21,6 +21,7 @@ const makeRecord = (mutationId: string, dismissed = false): TRejectionRecord => 
   kind: ERejectionKind.REJECTED,
   reason: ERejectReason.RLS_DENIED,
   changedColumns: ['title'],
+  columns: dismissed ? null : { title: 'draft' },
   serverRow: null,
   at: 0,
   dismissed,
@@ -51,7 +52,7 @@ const makeClient = (initial: TRejectionRecord[]): {
       if (dismissFailure !== null) {
         return Promise.reject(dismissFailure)
       }
-      records = records.map((r) => (r.mutationId === mutationId ? { ...r, dismissed: true } : r))
+      records = records.map((r) => (r.mutationId === mutationId ? { ...r, dismissed: true, columns: null } : r))
 
       return Promise.resolve()
     },
@@ -85,6 +86,7 @@ describe('useRejections', () => {
     })
     expect(latest?.isLoading).toBe(false)
     expect(latest?.rejections.map((r) => r.mutationId)).toEqual(['m1'])
+    expect(latest?.rejections[0]?.columns).toEqual({ title: 'draft' })
   })
 
   test('re-reads when a MUTATION_REJECTED event fires', async () => {
@@ -122,6 +124,7 @@ describe('useRejections', () => {
       render(React.createElement(Probe, { client, includeDismissed: true }))
     })
     expect(latest?.rejections.map((r) => r.mutationId)).toEqual(['m4'])
+    expect(latest?.rejections[0]?.columns).toBeNull()
   })
 
   test('a failed read surfaces the error instead of an empty journal', async () => {

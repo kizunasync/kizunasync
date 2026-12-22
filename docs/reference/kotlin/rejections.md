@@ -10,7 +10,7 @@ audience: app-developer
 
 # Kotlin: List rejections
 
-`rejections(includeDismissed)` reads the local journal a run writes when a write does not survive: the server refused it, an atomic batch it belonged to was aborted, or the retry budget dropped it. Each entry carries the row the server had at the time, so a screen can explain what happened and offer the user a choice.
+`rejections(includeDismissed)` lists writes the server refused or the client dropped, newest first. Your app can recover a draft from `columnsJson` even when the server returned no row.
 
 ## Examples
 
@@ -24,14 +24,14 @@ for (entry in entries) {
 }
 ```
 
-### Show the server's version of the row
+### Read the latest rejected todo draft
 
 ```kotlin
 // app/src/main/kotlin/com/example/todo/TodoScreen.kt (excerpt)
 import org.json.JSONObject
 
-val entry = kizunasync.rejections().firstOrNull() ?: return
-val serverRow = if (entry.serverRowJson.isEmpty()) null else JSONObject(entry.serverRowJson)
+val entry = kizunasync.rejections().firstOrNull { it.table == "todos" && it.columnsJson.isNotEmpty() } ?: return
+val draft = JSONObject(entry.columnsJson)
 ```
 
 ## Parameters
@@ -52,6 +52,7 @@ val serverRow = if (entry.serverRowJson.isEmpty()) null else JSONObject(entry.se
 | `kind` | `String` | — | `REJECTED` for an ordinary refusal, `SUPERSEDED` when a newer write won, `BATCH_ABORTED` for the offender of an atomic batch, and `DEAD_LETTER` for a write the retry budget dropped. |
 | `reason` | `String` | — | `RLS_DENIED`, `COLUMN_DENIED`, `CONSTRAINT`, `PRECONDITION`, `DELETE_WINS`, or `SUPERSEDED` from the server, and `PERMANENT_TRANSPORT` on a dead letter, except a batch-too-large refusal (`KZP02`) of an atomic batch, whose reason is the server's own message. |
 | `changedColumns` | `List<String>` | — | The column names the refused write carried. |
+| `columnsJson` | `String` | — | The submitted values as a JSON object. An update contains only the patch. A write without literal values returns `"{}"`. Dismissed entries and older entries without a saved copy return an empty string. |
 | `serverRowJson` | `String` | — | The row as the server's own policies rendered it, encoded as JSON. Empty when the server sent none, for example because the row is hidden from this user. |
 | `at` | `Long` | — | When the entry was journalled, in milliseconds since the Unix epoch. |
 | `dismissed` | `Boolean` | — | Whether the entry has been acknowledged. Always `false` unless `includeDismissed` is `true`. |
@@ -65,9 +66,9 @@ val serverRow = if (entry.serverRowJson.isEmpty()) null else JSONObject(entry.se
 
 ## Notes
 
-The engine reverts a refused write before it appears here. The local row already holds the server's version, so the journal is a record rather than a queue to drain. Re-journalling the same mutation id replaces the entry and clears its dismissal.
+The engine saves the entry in the same transaction that reverts the local write. Save any draft you need before you [dismiss the entry](./dismiss-rejection.md). If the same mutation ID fails again, the new entry replaces the old one and appears in the default list.
 
-`MUTATION_REJECTED` on [Subscribe to events](./on.md#returns) fires as each entry lands, which is the cue to re-read this list. [Validate writes](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows the screen this list is meant for, and Supabase documents the policies behind a `RLS_DENIED` under [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does).
+Read the journal again when you receive `MutationRejected`, `BatchAborted`, or `DeadLetter` through [Subscribe to events](./on.md#returns). [Validate writes](../../sync/validate-writes.md#4-read-the-journal-in-the-app) shows how to handle a refused edit.
 
 ## Related reference
 

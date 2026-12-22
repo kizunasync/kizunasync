@@ -328,11 +328,8 @@ export const ERejectionKind = {
 export type TRejectionKind = (typeof ERejectionKind)[keyof typeof ERejectionKind]
 
 /**
- * One journalled rejection (a row of _kizunasync_rejections). The events above are
- * fire-and-forget; the app reads this row to explain a lost write after the
- * fact. changedColumns are the columns the mutation carried; serverRow is the
- * authoritative row the verdict carried (null when it carried none); at is
- * ms epoch; dismissed is the user's acknowledgement.
+ * A rejection survives a missed event. `changedColumns` lists the submitted keys,
+ * `serverRow` holds the server's response, and `at` is in epoch milliseconds.
  */
 export type TRejectionRecord = {
   mutationId: TUuid
@@ -341,6 +338,14 @@ export type TRejectionRecord = {
   kind: TRejectionKind
   reason: string
   changedColumns: string[]
+
+  /**
+   * The submitted values, limited to the patch for an update. An empty object
+   * means the mutation had no literal values. Dismissed entries and older
+   * records without a saved copy return null.
+   */
+  columns: TColumnValues | null
+
   serverRow: TColumnValues | null
   at: number
   dismissed: boolean

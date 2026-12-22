@@ -54,6 +54,7 @@ type TRustRejection = {
   kind: string
   reason: string
   changed_columns: string[]
+  columns?: TColumnValues | null
   server_row: TColumnValues | null
   at: number
   dismissed: boolean
@@ -216,6 +217,7 @@ const toRejectionRecord = (raw: TRustRejection): TRejectionRecord => ({
   kind: (REJECTION_KINDS.has(raw.kind) ? raw.kind : ERejectionKind.REJECTED) as TRejectionKind,
   reason: raw.reason,
   changedColumns: raw.changed_columns,
+  columns: raw.columns ?? null,
   serverRow: raw.server_row,
   at: raw.at,
   dismissed: raw.dismissed,

@@ -50,7 +50,7 @@ Kotlin's `eq`, `neq`, `isValue`, and `inValues` take `Any?` and accept `null` di
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `KizunaSyncCheckpoint` | `struct` | — | `cursor`, `softBlocked`, and `softBlockReason`. See [Checkpoint](./checkpoint.md#returns). |
-| `KizunaSyncRejection` | `struct` | — | `mutationId`, `table`, `pk`, `kind`, `reason`, `changedColumns`, `serverRowJson`, `at`, `dismissed`. See [List rejections](./rejections.md#returns). |
+| `KizunaSyncRejection` | `struct` | — | `mutationId`, `table`, `pk`, `kind`, `reason`, `changedColumns`, `serverRowJson`, `at`, `dismissed`, `columnsJson`. See [List rejections](./rejections.md#returns). |
 | `KizunaSyncOverwrite` | `struct` | — | `id`, `table`, `pk`, `column`, `loserValueJson`, `winnerMutationId`, `conflictMode`, `winnerSeq`, `at`, `dismissed`. See [List overwrites](./overwrites.md#returns). |
 | `KizunaSyncAttachmentStatus` | `struct` | — | `state`, `progress`, `error`, `localPath`, `permanent`, `errorCode`. `state` is `queued`, `uploading`, `downloading`, `synced`, `failed`, `orphaned`, `evicted` (this device dropped its copy and the object stays in Storage), or `missing`. `errorCode` (`String?`) is the catalog code of the last recorded failure, and nil while the row records none. See [Get attachment status](./get-status.md#returns). |
 | `KizunaSyncFromFileResult` | `struct` | — | `reference`, `sha256`, `size`, `mediaType`, `localPath`. See [Attach a file](./from-file.md#returns). |
