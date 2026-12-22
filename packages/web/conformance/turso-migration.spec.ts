@@ -12,6 +12,37 @@ const fixture = (name: string): number[] =>
     ),
   )
 
+/** Writes `files` in the previous SQLite layout when given, and answers how many records that layout holds for `name`. */
+async function legacyStore(
+  page: Page,
+  data: { name: string; backend: 'opfs' | 'idb'; files?: { suffix: string; bytes: number[] }[] },
+): Promise<number> {
+  return page.evaluate(
+    (data) =>
+      new Promise<number>((resolve, reject) => {
+        const worker = new Worker('/legacy-storage-worker.js', {
+          type: 'module',
+        })
+
+        worker.onerror = (error) => {
+          worker.terminate()
+          reject(new Error(error.message))
+        }
+        worker.onmessage = ({ data: result }) => {
+          worker.terminate()
+
+          if (result.ok) {
+            resolve(result.count)
+          } else {
+            reject(new Error(result.message))
+          }
+        }
+        worker.postMessage(data)
+      }),
+    data,
+  )
+}
+
 async function seed(
   page: Page,
   name: string,
@@ -27,27 +58,7 @@ async function seed(
 
   if (dirty)
     files.push({ suffix: '-wal', bytes: fixture('dirty-wal.fixture-wal') })
-  await page.evaluate(
-    (data) =>
-      new Promise<void>((resolve, reject) => {
-        const worker = new Worker('/legacy-storage-worker.js', {
-          type: 'module',
-        })
-
-        worker.onerror = (error) => {
-          worker.terminate()
-          reject(new Error(error.message))
-        }
-        worker.onmessage = ({ data: result }) => {
-          worker.terminate()
-
-          if (result.ok) resolve()
-          else reject(new Error(result.message))
-        }
-        worker.postMessage(data)
-      }),
-    { name, backend, files },
-  )
+  await legacyStore(page, { name, backend, files })
 }
 
 for (const [backend, dirty] of [
@@ -87,6 +98,34 @@ for (const [backend, dirty] of [
     expect(await readStoreKindOn(page, name)).toMatchObject({
       kind: backend === 'opfs' ? 'opfs-sahpool' : 'relaxed-idb',
     })
+  })
+}
+
+for (const backend of ['opfs', 'idb'] as const) {
+  test(`a reset removes the imported ${backend} store and a reload does not bring its rows back`, async ({
+    page,
+  }) => {
+    const name = `reset-${backend}`
+    const neighbour = `neighbour-${backend}`
+    const opened = { name, databasePath: name, table: 'todos' }
+
+    await page.goto(PAGE_PATH)
+    await seed(page, neighbour, backend)
+    await seed(page, name, backend)
+    await openEngine(page, opened)
+    expect(await readRowIds(page, name, 'todos')).toHaveLength(10)
+    expect(await legacyStore(page, { name, backend })).toBeGreaterThan(0)
+    await callEngineOn(page, name, 'reset')
+    expect(await legacyStore(page, { name, backend })).toBe(0)
+    expect(await legacyStore(page, { name: neighbour, backend })).toBeGreaterThan(0)
+    await closeEngines(page)
+    await page.reload()
+    await openEngine(page, opened)
+    expect(await readRowIds(page, name, 'todos')).toEqual([])
+    expect(await callEngineOn(page, name, 'outbox_depth')).toBe(0)
+    expect(await callEngineOn(page, name, 'checkpoint')).toMatchObject({ cursor: '0' })
+    expect(await legacyStore(page, { name, backend })).toBe(0)
+    await closeEngines(page)
   })
 }
 

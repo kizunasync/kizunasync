@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { closeStorage, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, flushStorageLease, markReady, openStorage } from '../src/browser-storage.js'
+import { closeStorage, discardImportedStore, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, flushStorageLease, markReady, openMemoryStorage, openStorage } from '../src/browser-storage.js'
 
 const fixture = (name) =>
   readFileSync(
@@ -238,10 +238,14 @@ function createOpfs() {
 
         return fileHandle(child, `${path}/${name}`)
       },
-      async removeEntry(name) {
+      async removeEntry(name, options = {}) {
         if (hooks.failRemove === name) throw new Error("removal denied")
 
         if (!node.children.has(name)) throw notFound()
+
+        if (node.children.get(name).children?.size && !options.recursive) {
+          throw new Error('directory is not empty')
+        }
 
         node.children.delete(name)
         ops.push({ type: 'remove', path: `${path}/${name}` })
@@ -304,6 +308,24 @@ function createIdb() {
 
   function storeApi(store, tx) {
     return {
+      openCursor() {
+        const request = {}
+        const entries = [...store.entries()]
+        let index = 0
+        const step = () =>
+          queueMicrotask(() => {
+            const entry = entries[index++]
+
+            request.result = entry
+              ? { value: clone(entry[1]), delete: () => storeApi(store, tx).delete(entry[0]), continue: step }
+              : null
+            request.onsuccess?.()
+          })
+
+        step()
+
+        return request
+      },
       get(key) {
         gets.push(String(key))
         const request = {}
@@ -3082,3 +3104,133 @@ test('a busy sync handle opens after any wait inside the documented budget and i
   }
   expect(failures).toEqual([])
 }, 30_000)
+
+// MARK: - Discarding the imported store
+
+async function publish(env) {
+  const opened = await openStorage(env.name, env.path, env.legacy)
+
+  markReady(opened.id)
+  await flushStorage()
+
+  return opened
+}
+function seedBlocks(env) {
+  env.idb.seed(env.legacy, 'blocks', [
+    ['main', { path: `/${env.name}`, offset: 0, data: closed.slice() }],
+    ['wal', { path: `/${env.name}-wal`, offset: 0, data: filled(16, 9) }],
+    ['neighbour', { path: '/neighbour', offset: 0, data: filled(8) }],
+  ])
+}
+
+test('a discard removes the imported OPFS pool of its own database and the replica reopens', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    env.opfs.seed('.kizunasync/neighbour-abcd/.opaque/legacy-0', opaque('neighbour', '', closed))
+    const opened = await publish(env)
+
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).toBeNull()
+    expect(env.opfs.read('.kizunasync/neighbour-abcd/.opaque/legacy-0')).not.toBeNull()
+    expect(same(env.opfs.read(turso(env, 'database')), closed)).toBe(true)
+    await discardImportedStore(opened.id)
+    await closeSettled(opened.id)
+    const again = await openStorage(env.name, env.path, env.legacy)
+
+    expect(again.ready).toBe(true)
+    expect(fileSize(again.id, 'database')).toBe(closed.length)
+    await closeSettled(again.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard removes the imported IndexedDB blocks of its own database only', async () => {
+  const env = install()
+
+  try {
+    seedBlocks(env)
+    const opened = await publish(env)
+
+    await discardImportedStore(opened.id)
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeUndefined()
+    expect(env.idb.read(env.legacy, 'blocks', 'wal')).toBeUndefined()
+    expect(env.idb.read(env.legacy, 'blocks', 'neighbour')).toBeDefined()
+    expect(same(env.idb.read(env.modern, 'files', 'database'), closed)).toBe(true)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard keeps the older store until the placement records name the replica', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    const opened = await openStorage(env.name, env.path, env.legacy)
+
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).not.toBeNull()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a failed removal of the OPFS pool rejects and the next discard removes it', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    const opened = await publish(env)
+
+    env.opfs.hooks.failRemove = '.opaque'
+    await expect(discardImportedStore(opened.id)).rejects.toThrow('removal denied')
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).not.toBeNull()
+    env.opfs.hooks.failRemove = null
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).toBeNull()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a failed removal of the IndexedDB blocks rejects and the next discard removes them', async () => {
+  const env = install()
+
+  try {
+    seedBlocks(env)
+    const opened = await publish(env)
+
+    env.idb.hooks.failDelete = 'wal'
+    await expect(discardImportedStore(opened.id)).rejects.toThrow('cleanup failed')
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeDefined()
+    env.idb.hooks.failDelete = null
+    await discardImportedStore(opened.id)
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeUndefined()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard on a memory store or a database never imported changes nothing', async () => {
+  const env = install()
+
+  try {
+    await discardImportedStore(openMemoryStorage())
+    const opened = await publish(env)
+
+    env.opfs.ops.length = 0
+    await discardImportedStore(opened.id)
+    expect(mutations(env)).toEqual([])
+    expect(env.idb.has(env.legacy)).toBe(false)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})

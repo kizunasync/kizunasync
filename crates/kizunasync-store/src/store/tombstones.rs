@@ -173,4 +173,24 @@ impl LocalStore {
         tx.commit()?;
         Ok(paths)
     }
+
+    /// Delete the copy of the database that the upgrade from the `SQLite` store left on the device, which [`Self::reset`] does not reach.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when the readiness marker is invalid or a copy cannot be deleted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_pre_upgrade_copy(&self) -> Result<(), StoreError> {
+        Ok(self.conn.discard_pre_upgrade_copy()?)
+    }
+
+    /// Delete the browser store this database was imported from, which [`Self::reset`] does not reach.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when the replica cannot be flushed or the older store cannot be deleted.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn discard_pre_upgrade_copy(&self) -> Result<(), StoreError> {
+        Ok(self.conn.discard_pre_upgrade_copy().await?)
+    }
 }

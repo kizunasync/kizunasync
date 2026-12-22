@@ -34,6 +34,7 @@ mod push_response_shape;
 mod query_paths;
 mod reconcile_atomicity;
 mod remote_envelope;
+mod reset;
 mod row_keys;
 mod rpc_methods;
 mod soft_delete;

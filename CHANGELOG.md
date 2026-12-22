@@ -107,6 +107,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Limited the size of a demo todo and the number of refused writes per visitor.
 - Built the published packages without a shared cache and tied each release job to the checked commit.
 - Refused requests to the local inspector from another host name.
+- Deleted the pre-upgrade copy of the database on reset.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

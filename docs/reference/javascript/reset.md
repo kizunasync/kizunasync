@@ -51,6 +51,8 @@ When you call `reset()`, the client waits for pending imports before wiping the 
 
 Keep the client open until the promise settles. If a file check or deletion fails, the client still visits the other paths and rejects the promise after the database wipe. Fix the storage problem and retry cleanup on the same client with [Vacuum attachments](./vacuum.md) when signed in and online, or retry the reset before adding new data.
 
+`reset()` also deletes [the copy of the database an upgrade keeps](../../operations/turso-migration.md#recovery) once the rows are wiped, and rejects if that copy cannot be deleted, so the next `reset()` tries again.
+
 After a browser or Expo upgrade, a reset leaves [older shared attachments](../../operations/turso-migration.md#recovering-attachments) in place because another database may still need them. A reset alone cannot guarantee complete erasure on those devices.
 
 | Name | Type | Required | Description |
