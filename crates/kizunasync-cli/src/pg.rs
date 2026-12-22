@@ -43,7 +43,7 @@ use crate::tls_url::{self, TlsChoice};
 /// must print
 /// `80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA`,
 /// the fingerprint the tests pin.
-const SUPABASE_ROOT_PEM: &str = include_str!("../certs/supabase-root-2021.pem");
+pub(crate) const SUPABASE_ROOT_PEM: &str = include_str!("../certs/supabase-root-2021.pem");
 
 /// What a chain rustls refuses as `UnknownIssuer` means here, and the way out.
 const UNKNOWN_ISSUER_REMEDY: &str = "the server's certificate chain is signed by a CA the client does not trust; hosted Supabase chains end at the embedded Supabase Root 2021 CA, so re-check the host; for another CA pass `sslrootcert=<path to its PEM>` in the URL";

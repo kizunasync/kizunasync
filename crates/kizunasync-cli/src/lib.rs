@@ -70,6 +70,7 @@ pub mod solution;
 pub mod supabase_cli;
 pub mod supabase_config;
 pub mod sync_delta;
+mod target_url;
 mod tls_url;
 pub mod token;
 pub mod ui;
