@@ -109,7 +109,7 @@ CI and local development both work without it, because Turbo falls back to cachi
 
 A maintainer who wants Vercel Remote Cache for faster CI runs sets it up once. Run `turbo login` to authenticate. Run `turbo link` to connect this repository to the Vercel team. Then add `TURBO_TOKEN` (a secret) and `TURBO_TEAM` (the team slug, a plain variable) under the repository's GitHub Settings → Secrets and variables → Actions.
 
-Once both are present, `ci.yml` picks them up automatically on every turbo invocation.
+Once both are present, the `turbo run` step of the `js` job in `ci.yml` reads and writes that cache. No other step receives the token. The `package` job, which builds the published npm packages, sets both variables to an empty string and builds with `--force`, so no `dist` it packs comes from a Turbo cache.
 
 ## Making changes
 

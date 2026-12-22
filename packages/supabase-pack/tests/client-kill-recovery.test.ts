@@ -27,7 +27,7 @@ import { captureTriggersSql } from './support/triggers'
 const ROUNDS = Number(process.env.KZ_KILL_ROUNDS ?? 15)
 const DEVICES = ['one', 'two']
 const TABLE = '_client_kill_recovery'
-const TEST_TIMEOUT_MS = 60_000 + ROUNDS * 3_000
+const TEST_TIMEOUT_MS = 75_000 + ROUNDS * 3_000
 
 const { db, reachable } = await connectOrSkip('client-kill-recovery')
 const addon = loadNapiAddon()

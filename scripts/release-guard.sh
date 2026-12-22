@@ -17,4 +17,4 @@ if [[ "$version" == *-* ]]; then
   npm_tag="${version#*-}" npm_tag="${npm_tag%%.*}" prerelease=true
   [[ "$npm_tag" =~ ^[a-z][a-z-]*$ ]] || refuse "The prerelease must start with a word, as in 1.0.0-rc.1"
 fi
-printf '%s\n' "version=$version" "npm_tag=$npm_tag" "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+printf '%s\n' "version=$version" "npm_tag=$npm_tag" "prerelease=$prerelease" "commit=$commit" >> "$GITHUB_OUTPUT"
