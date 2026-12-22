@@ -1,13 +1,13 @@
 //! The engine thread.
 //!
-//! [`SyncEngine`] is `Send` and not `Sync` (its store owns a
-//! `rusqlite::Connection`), so calls cannot share it across the threads Node
-//! hands us. It lives on one owned thread instead and every call is a message
-//! the thread runs as its own task on a `LocalSet`, over an `Rc<SyncEngine>`.
-//! A local read or write therefore answers while a `pull` or `push` awaits the
-//! promise the JS remote returns; the engine's own gate runs the calls that
-//! pull or push one at a time. The JS side never blocks on `SQLite`, and the
-//! engine never touches the JS thread.
+//! [`SyncEngine`] is `Send` and not `Sync` (its store owns the one database
+//! connection), so calls cannot share it across the threads Node hands us. It
+//! lives on one owned thread instead and every call is a message the thread
+//! runs as its own task on a `LocalSet`, over an `Rc<SyncEngine>`. A local read
+//! or write therefore answers while a `pull` or `push` awaits the promise the
+//! JS remote returns; the engine's own gate runs the calls that pull or push one
+//! at a time. The JS side never blocks on the database, and the engine never
+//! touches the JS thread.
 
 use crate::remote::{JsRemote, RemoteCallback};
 use crate::rpc;

@@ -29,6 +29,7 @@ use serde_json::Value;
 use crate::applier::Applier;
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::https::https_config;
 use crate::project_ref::ProjectRef;
 use crate::row::Row;
 use crate::token::{ACCESS_TOKEN_ENV, is_valid_token};
@@ -85,6 +86,7 @@ impl ReqwestTransport {
     /// Returns [`Error::Transport`] when the HTTP client cannot be constructed.
     pub fn new() -> Result<Self> {
         reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(https_config()?)
             .build()
             .map(|client| Self { client })
             .map_err(|cause| Error::Transport(format!("could not build an HTTP client: {cause}")))

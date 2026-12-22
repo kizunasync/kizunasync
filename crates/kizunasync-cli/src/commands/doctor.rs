@@ -22,6 +22,7 @@ use crate::constants::{INTERNAL_CONFIG, SCHEMA};
 use crate::env::Env;
 use crate::env_file::EnvFileValues;
 use crate::error::{Error, Result};
+use crate::https::https_config;
 use crate::management::{HttpTransport, ReqwestTransport};
 use crate::pack::{PackFile, read_pack_files, resolve_pack_dir};
 use crate::project_ref::ProjectRef;
@@ -450,6 +451,7 @@ pub struct ReqwestProbe;
 impl DataApiProbe for ReqwestProbe {
     fn get(&self, url: &str, apikey: &str, profile: &str) -> Result<(u16, String)> {
         let response = reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(https_config()?)
             .build()
             .map_err(|cause| Error::Transport(cause.to_string()))?
             .get(url)

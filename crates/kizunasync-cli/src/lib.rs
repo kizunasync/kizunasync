@@ -49,6 +49,7 @@ pub mod emit;
 pub mod env;
 pub mod env_file;
 pub mod error;
+mod https;
 pub mod interrupt;
 pub mod ledger;
 pub mod lint;

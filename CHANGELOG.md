@@ -33,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Raised the Kotlin floor of the Kotlin libraries to 2.2.
 - Let `kizunasync upgrade --yes` move a project that an older release installed to the current SQL pack.
 - Checked the website's feedback rate limit without scanning every visitor on each request.
+- Moved the Rust dependencies to their newest stable releases, including reqwest 0.13, keyring 4, napi 3, jiff 1 and toml 1.
+- Dropped the libdbus requirement for building the CLI on Linux.
 
 ### Fixed
 
@@ -83,6 +85,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused a native `apply` whose members have the wrong type instead of dropping them.
 - Found the Kotlin client in a version catalog that names it by `group` and `name`, and ignored commented-out dependencies.
 - Kept `supabase/config.toml` valid when `init` met an unusual spelling of its `[api]` table.
+- Kept the Node and Bun process alive when a `pull` or `push` callback threw synchronously or returned no promise, and left the queued write in the queue.
+- Read the token `supabase login` stores on Windows.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 
