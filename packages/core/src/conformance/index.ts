@@ -18,3 +18,5 @@ export { FIXED_NOW, makeTransportClient, type ITransportClientOptions } from './
  */
 export { parseCallEnvelope } from '../query/engine-envelope'
 export { type IProtocolClient, type TLocalMutationSpec, type TReadableRow, type TTranscriptStep } from './client-contract'
+/** Lets a suite in another workspace skip when the addon is not built. */
+export { loadNapiAddon } from '../query/napi-loader'

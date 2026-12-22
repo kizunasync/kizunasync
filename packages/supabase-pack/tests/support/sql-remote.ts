@@ -1,8 +1,11 @@
-// MARK: - The push and pull RPCs over SQL, with a faulty network
-// Calls the pack's functions as a signed-in user. With `faults`, some requests
-// never leave, and some pushes commit but their reply never arrives.
+/**
+ * The push and pull RPCs over SQL, with a faulty network. Calls the pack's
+ * functions as a signed-in user. When `faultLog` is given, some requests never
+ * leave, and some pushes commit but their reply never arrives. The first
+ * committed push while that log does not exist yet always loses its reply.
+ */
 
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { SQL } from 'bun'
 import type { IProtocolRemote, TPullResponse, TPushResponse } from '@kizunasync/core'
 import { DB_URL } from './pg'
@@ -13,9 +16,10 @@ const REPLY_SLOW = 0.2
 
 const lost = (what: string): Error => Object.assign(new Error(what), { retryable: true })
 
-export function sqlRemote(input: { user: string; faults: boolean }): IProtocolRemote {
+export function sqlRemote(input: { user: string; faultLog?: string }): IProtocolRemote & { close(): Promise<void> } {
   const db = new SQL(DB_URL, { max: 1 })
   let queue: Promise<unknown> = Promise.resolve()
+  const faults = input.faultLog !== undefined
 
   // One connection, one transaction at a time.
   const asUser = <T>(body: (tx: SQL) => Promise<T>): Promise<T> => {
@@ -37,7 +41,7 @@ export function sqlRemote(input: { user: string; faults: boolean }): IProtocolRe
 
   return {
     pull: async (request) => {
-      if (input.faults && Math.random() < DROPPED) {
+      if (faults && Math.random() < DROPPED) {
         throw lost('request dropped')
       }
       return asUser(async (tx) => {
@@ -49,7 +53,7 @@ export function sqlRemote(input: { user: string; faults: boolean }): IProtocolRe
       })
     },
     push: async (request) => {
-      const fault = input.faults ? Math.random() : 1
+      const fault = faults ? Math.random() : 1
 
       if (fault < DROPPED) {
         throw lost('request dropped')
@@ -63,16 +67,18 @@ export function sqlRemote(input: { user: string; faults: boolean }): IProtocolRe
       })
 
       // The transaction above is committed from here on.
-      if (fault < DROPPED + REPLY_LOST) {
-        if (process.env.KZ_FAULT_LOG !== undefined) {
-          appendFileSync(process.env.KZ_FAULT_LOG, 'reply-lost\n')
-        }
+      if (input.faultLog !== undefined && (!existsSync(input.faultLog) || fault < DROPPED + REPLY_LOST)) {
+        appendFileSync(input.faultLog, 'reply-lost\n')
+
         throw lost('reply lost after commit')
       }
       if (fault < DROPPED + REPLY_LOST + REPLY_SLOW) {
         await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 250))
       }
       return response
+    },
+    close: async () => {
+      await db.end()
     },
   }
 }

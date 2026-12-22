@@ -2,9 +2,11 @@
  * The client killed with SIGKILL while it writes and syncs, against real
  * Postgres. Two devices of one account are started and killed again and again
  * over a network that drops requests and loses replies after the server has
- * committed. Then both drain. Every write the app was told is saved must be on
- * the server, at that version or a later one, and both devices must match it.
- * Skips loudly when no DB is reachable or the native addon is not built.
+ * committed. Each keeps changing the rows it wrote before earlier kills, and
+ * both edit one shared row. Then both drain. Every acknowledged insert or update
+ * must be on the server at that version or later, every acknowledged delete must
+ * stay gone, and both devices must match the server. Skips loudly when no DB is
+ * reachable or the native addon is not built.
  *
  * KZ_KILL_ROUNDS sets the kills per device.
  */
@@ -14,7 +16,8 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createKizunaSync, defineConfig, type IKizunaSync } from '@kizunasync/core'
-import { loadNapiAddon } from '../../core/src/query/napi-loader'
+import { loadNapiAddon } from '@kizunasync/core/conformance'
+import { readKillLog } from './support/kill-log'
 import { connectOrSkip, DB_URL } from './support/pg'
 import { sqlRemote } from './support/sql-remote'
 
@@ -24,15 +27,20 @@ const TABLE = '_client_kill_recovery'
 const TEST_TIMEOUT_MS = 60_000 + ROUNDS * 3_000
 
 const { db, reachable } = await connectOrSkip('client-kill-recovery')
+const addon = loadNapiAddon()
+
+if (reachable && addon === null) {
+  console.warn('[client-kill-recovery] SKIPPED: no native addon. Run `bun run cargo:napi`.')
+}
 
 afterAll(async () => {
   await db?.end()
 })
 
 /** Starts a device, lets it work for a random moment, kills it. */
-async function killOnce(args: string[], faultLog: string): Promise<NodeJS.Signals | number | null> {
+async function killOnce(args: string[]): Promise<NodeJS.Signals | number | null> {
   const child = Bun.spawn(['bun', join(import.meta.dir, 'support/kill-device.ts'), ...args], {
-    env: { ...process.env, SUPABASE_DB_URL: DB_URL, KZ_FAULT_LOG: faultLog },
+    env: { ...process.env, SUPABASE_DB_URL: DB_URL },
     stdout: 'ignore',
     stderr: 'inherit',
   })
@@ -44,7 +52,7 @@ async function killOnce(args: string[], faultLog: string): Promise<NodeJS.Signal
   return child.signalCode
 }
 
-describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while syncing', () => {
+describe.skipIf(!reachable || addon === null)('a client killed while syncing', () => {
   test(
     'keeps every acknowledged write through repeated SIGKILLs',
     async () => {
@@ -52,7 +60,9 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
       const dir = mkdtempSync(join(tmpdir(), 'kz-kill-'))
       const faultLog = join(dir, 'faults.log')
       const user = crypto.randomUUID()
+      const shared = crypto.randomUUID()
       const apps: IKizunaSync[] = []
+      const remotes: Array<ReturnType<typeof sqlRemote>> = []
 
       await sql.unsafe(`
         drop table if exists public.${TABLE} cascade;
@@ -71,6 +81,7 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
         values (${TABLE}, 'read-write', null, 1, false)
         on conflict (table_name) do nothing`
       await sql`insert into auth.users (id, is_anonymous) values (${user}::uuid, true)`
+      await sql.unsafe(`insert into public.${TABLE} (id, user_id, body) values ($1::uuid, $2::uuid, 'v0')`, [shared, user])
 
       try {
         const signals = await Promise.all(
@@ -79,7 +90,16 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
 
             for (let round = 0; round < ROUNDS; round++) {
               appendFileSync(join(dir, `${device}.log`), '')
-              seen.push(await killOnce([join(dir, `${device}.db`), join(dir, `${device}.log`), user, TABLE], faultLog))
+              seen.push(
+                await killOnce([
+                  join(dir, `${device}.db`),
+                  join(dir, `${device}.log`),
+                  faultLog,
+                  user,
+                  TABLE,
+                  shared,
+                ]),
+              )
             }
             return seen
           }),
@@ -88,25 +108,31 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
         // A child that died on its own would make the run prove nothing.
         expect(signals.flat().filter((signal) => signal === 'SIGKILL')).toHaveLength(DEVICES.length * ROUNDS)
 
-        const acknowledged = new Map<string, number>()
+        const versions = new Map<string, number>()
+        const deleted = new Set<string>()
 
         for (const device of DEVICES) {
-          for (const line of readFileSync(join(dir, `${device}.log`), 'utf8').split('\n')) {
-            const [id, version] = line.split(' ')
+          const log = readKillLog(join(dir, `${device}.log`))
 
-            if (id && version) {
-              acknowledged.set(id, Math.max(acknowledged.get(id) ?? 0, Number(version)))
-            }
+          for (const [id, version] of log.versions) {
+            versions.set(id, Math.max(versions.get(id) ?? 0, version))
+          }
+          for (const id of log.deleted) {
+            deleted.add(id)
           }
         }
-        expect(acknowledged.size).toBeGreaterThan(0)
+        expect(versions.size).toBeGreaterThan(0)
+        expect(deleted.size).toBeGreaterThan(0)
         expect(existsSync(faultLog)).toBe(true)
 
         const config = defineConfig({ tables: { [TABLE]: { sync: 'read-write' } } })
 
         for (const device of DEVICES) {
+          const remote = sqlRemote({ user })
+
+          remotes.push(remote)
           apps.push(
-            createKizunaSync({ databasePath: join(dir, `${device}.db`) }, sqlRemote({ user, faults: false }), config, {
+            createKizunaSync({ databasePath: join(dir, `${device}.db`) }, remote, config, {
               shouldSyncAutomatically: () => false,
             }),
           )
@@ -125,18 +151,22 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
 
         const rows = await sql.unsafe(`select id::text as id, body from public.${TABLE} where user_id = $1`, [user])
         const server = new Map<string, string>(rows.map((row: { id: string; body: string }) => [row.id, row.body]))
-        const lostWrites = [...acknowledged].filter(([id]) => !server.has(id))
-        const oldVersions = [...acknowledged].filter(
+        const lostWrites = [...versions].filter(([id]) => !server.has(id))
+        const oldVersions = [...versions].filter(
           ([id, version]) => server.has(id) && Number(server.get(id)!.slice(1)) < version,
         )
+        const resurrected = [...deleted].filter((id) => server.has(id))
 
         console.log(
-          `[client-kill-recovery] ${DEVICES.length * ROUNDS} kills, ${acknowledged.size} rows acknowledged, ` +
-            `${server.size} on the server, ${readFileSync(faultLog, 'utf8').trim().split('\n').length} replies lost, ` +
+          `[client-kill-recovery] ${DEVICES.length * ROUNDS} kills, ${versions.size} rows acknowledged, ` +
+            `${deleted.size} deleted, ${server.size} on the server, ${readFileSync(faultLog, 'utf8').trim().split('\n').length} replies lost, ` +
             `queued at restart: ${queued.join(' and ')}`,
         )
         expect(lostWrites).toEqual([])
         expect(oldVersions).toEqual([])
+        expect(resurrected).toEqual([])
+        expect(server.has(shared)).toBe(true)
+        expect(server.get(shared)).not.toBe('v0')
 
         for (const app of apps) {
           expect(await app.getOutboxDepth()).toBe(0)
@@ -149,6 +179,9 @@ describe.skipIf(!reachable || loadNapiAddon() === null)('a client killed while s
       } finally {
         for (const app of apps) {
           app.dispose()
+        }
+        for (const remote of remotes) {
+          await remote.close()
         }
         await sql.unsafe(`drop table if exists public.${TABLE} cascade`)
         await sql`delete from kizunasync._changelog where table_name = ${TABLE}`
