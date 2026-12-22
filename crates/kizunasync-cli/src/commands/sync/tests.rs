@@ -1,28 +1,28 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+use tempfile::TempDir;
+
 use crate::applier::fake::{FakeApplier, text_row};
 use crate::catalog::SchemaSource;
+use crate::catalog::fake::{FakeSource, catalog};
 use crate::commands::FAILURE;
 use crate::commands::history_gate::fake::KIZUNASYNC_WROTE;
 use crate::commands::init::{DirectConnection, STEP_BACK};
-use crate::config::{KizunaSyncConfig, ProjectSettings};
+use crate::config::ProjectSettings;
 use crate::constants::{INTERNAL_CONFIG, INTERNAL_SETTINGS};
 use crate::discovery::ConnectionCandidate;
 use crate::env::Env;
-use crate::migration_history::AppliedMigration;
-use crate::migration_history::fake::recorded;
 use crate::project_ref::ProjectRef;
 use crate::prompts::{
     Answer, Ask, Entry, Prompter, ScriptedPrompter, SectionChoice, ServerSection, WizardMode,
 };
 use crate::proposals::{
-    Bucket, BucketAnswer, ConflictMode, PolicyRow, PrimaryKey, SchemaCatalog, SyncMode,
-    TableProposal,
+    Bucket, BucketAnswer, ConflictMode, PrimaryKey, SchemaCatalog, SyncMode, TableProposal,
 };
-use crate::server_facts::ServerFacts;
-use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli};
+use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli, failed, pushed};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
+use crate::ui::says::Says;
 use crate::ui::{Capture, Ui};
 use crate::workdir::ProjectPaths;
 
@@ -63,241 +63,22 @@ fn synced_set(applier: FakeApplier) -> FakeApplier {
     )
 }
 
-/// The DB surface this command needs: the synced set it already carries, plus
-/// the catalog the checkbox proposes from. `todos` carries an owner-keyed RLS
-/// policy, `notes` and `widgets` do not. `history` is what each read of the
-/// migration history answers, in order, the last answer repeating.
-struct FakeSchemas {
-    probe_err: Option<String>,
-    config: FakeApplier,
-    history: RefCell<Vec<std::result::Result<Vec<AppliedMigration>, String>>>,
-    ledger: Vec<crate::provision::LedgerRow>,
-    rls_disabled: std::collections::BTreeSet<String>,
-    /// Tables whose key is not the uuid `id` every other table carries, each
-    /// with the key it has instead, if any.
-    unkeyed: Vec<(String, Option<PrimaryKey>)>,
-    /// What the database lacks once the delta applied: nothing, unless a
-    /// test says so.
-    gaps: Vec<String>,
+/// The project every test starts from: `todos`, `notes`, and `widgets`, the
+/// first two synced.
+fn project_schemas() -> FakeSource {
+    FakeSource::new(catalog(&["todos", "notes", "widgets"])).with_config(config_rows())
 }
 
-impl FakeSchemas {
-    fn ok() -> Self {
-        Self {
-            probe_err: None,
-            config: config_rows(),
-            history: RefCell::new(vec![Ok(Vec::new())]),
-            ledger: Vec::new(),
-            rls_disabled: std::collections::BTreeSet::new(),
-            unkeyed: Vec::new(),
-            gaps: Vec::new(),
-        }
-    }
-
-    /// The same project, whose catalog keys `table` by `key` instead.
-    fn with_key(mut self, table: &str, key: Option<PrimaryKey>) -> Self {
-        self.unkeyed.push((table.to_owned(), key));
-
-        self
-    }
-
-    /// The same project, whose catalog reports `tables` with row level
-    /// security disabled.
-    fn with_rls_disabled(self, tables: &[&str]) -> Self {
-        Self {
-            rls_disabled: tables.iter().map(|table| (*table).to_owned()).collect(),
-            ..self
-        }
-    }
-
-    /// The same project, whose provision ledger holds `ledger`.
-    fn with_ledger(self, ledger: Vec<crate::provision::LedgerRow>) -> Self {
-        Self { ledger, ..self }
-    }
-
-    fn probe_failing(reason: &str) -> Self {
-        Self {
-            probe_err: Some(reason.to_owned()),
-            ..Self::ok()
-        }
-    }
-
-    /// A project whose `kizunasync._config` cannot be read at all.
-    fn config_failing(reason: &str) -> Self {
-        Self {
-            config: FakeApplier::new().fail(INTERNAL_CONFIG, reason),
-            ..Self::ok()
-        }
-    }
-
-    /// A project with the pack installed and nothing synced yet.
-    fn nothing_synced() -> Self {
-        Self {
-            config: FakeApplier::new(),
-            ..Self::ok()
-        }
-    }
-
-    /// The same project, its migration history recording `entries`, each
-    /// written as [`recorded`] reads it.
-    fn with_history(self, entries: &[&str]) -> Self {
-        self.with_history_reads(&[Ok(entries)])
-    }
-
-    /// The same project, whose migration history answers `reads` in order,
-    /// the last one repeating. An `Err` is a read that fails with that cause.
-    fn with_history_reads(self, reads: &[std::result::Result<&[&str], &str>]) -> Self {
-        let reads = reads
-            .iter()
-            .map(|read| match read {
-                Ok(entries) => Ok(recorded(entries)),
-                Err(cause) => Err((*cause).to_owned()),
-            })
-            .collect();
-
-        Self {
-            history: RefCell::new(reads),
-            ..self
-        }
-    }
+/// The same project over a catalog that holds no table: a flag-driven add
+/// reads the catalog only to check the keys of the tables it names, and leaves
+/// one the catalog does not hold to the push.
+fn unlisted_schemas() -> FakeSource {
+    FakeSource::new(SchemaCatalog::default()).with_config(config_rows())
 }
 
-/// What every fake connection test answers.
-fn test_facts() -> ServerFacts {
-    ServerFacts {
-        version: "17.4".to_owned(),
-        database: "postgres".to_owned(),
-        user: "postgres".to_owned(),
-    }
-}
-
-impl SchemaSource for FakeSchemas {
-    fn probe(&self, _url: &str) -> crate::error::Result<ServerFacts> {
-        self.probe_err.as_ref().map_or_else(
-            || Ok(test_facts()),
-            |reason| Err(crate::error::Error::Db(reason.clone())),
-        )
-    }
-
-    fn introspect(&self, _url: &str, _schema: &str) -> crate::error::Result<SchemaCatalog> {
-        let mut catalog = SchemaCatalog {
-            tables: vec!["todos".to_owned(), "notes".to_owned(), "widgets".to_owned()],
-            policies: vec![PolicyRow {
-                table: "todos".to_owned(),
-                qual: "(auth.uid() = user_id)".to_owned(),
-            }],
-            rls_disabled: self.rls_disabled.clone(),
-            ..Default::default()
-        }
-        .keyed_by_uuid_id();
-        for (table, key) in &self.unkeyed {
-            catalog.primary_keys.remove(table);
-            if let Some(key) = key {
-                catalog.primary_keys.insert(table.clone(), key.clone());
-            }
-        }
-
-        Ok(catalog)
-    }
-
-    fn read_config(&self, _url: &str) -> crate::error::Result<KizunaSyncConfig> {
-        crate::config::load_config_from_db(&self.config)
-    }
-
-    fn pg_cron_present(&self, _url: &str) -> crate::error::Result<bool> {
-        Ok(true)
-    }
-
-    fn applied_migrations(&self, _url: &str) -> crate::error::Result<Vec<AppliedMigration>> {
-        let mut history = self.history.borrow_mut();
-        let read = if history.len() > 1 {
-            history.remove(0)
-        } else {
-            history[0].clone()
-        };
-
-        read.map_err(crate::error::Error::Db)
-    }
-
-    fn ledger_rows(&self, _url: &str) -> crate::error::Result<Vec<crate::provision::LedgerRow>> {
-        Ok(self.ledger.clone())
-    }
-
-    fn pack_applier(&self, _url: &str) -> Box<dyn crate::applier::Applier + '_> {
-        Box::new(Lent(&self.config))
-    }
-
-    fn provisioning_gaps(
-        &self,
-        _url: &str,
-        _expected: &crate::verify::Expectation,
-    ) -> crate::error::Result<Vec<String>> {
-        Ok(self.gaps.clone())
-    }
-}
-
-/// The fake's own applier, lent to the pack gate so a test reads back what it
-/// was sent.
-struct Lent<'a>(&'a FakeApplier);
-
-impl crate::applier::Applier for Lent<'_> {
-    fn run_query(&self, sql: &str) -> crate::error::Result<Vec<crate::row::Row>> {
-        self.0.run_query(sql)
-    }
-}
-
-/// A `SchemaSource` that answers the connection test, the synced set, an
-/// empty migration history, and a catalog that holds no table: a flag-driven
-/// add reads the catalog only to check the keys of the tables it names, and
-/// leaves one the catalog does not hold to the push.
-struct EmptyCatalog {
-    config: FakeApplier,
-}
-
-impl EmptyCatalog {
-    fn new() -> Self {
-        Self {
-            config: config_rows(),
-        }
-    }
-}
-
-impl SchemaSource for EmptyCatalog {
-    fn probe(&self, _url: &str) -> crate::error::Result<ServerFacts> {
-        Ok(test_facts())
-    }
-
-    fn introspect(&self, _url: &str, _schema: &str) -> crate::error::Result<SchemaCatalog> {
-        Ok(SchemaCatalog::default())
-    }
-
-    fn read_config(&self, _url: &str) -> crate::error::Result<KizunaSyncConfig> {
-        crate::config::load_config_from_db(&self.config)
-    }
-
-    fn pg_cron_present(&self, _url: &str) -> crate::error::Result<bool> {
-        Ok(true)
-    }
-
-    fn applied_migrations(&self, _url: &str) -> crate::error::Result<Vec<AppliedMigration>> {
-        Ok(Vec::new())
-    }
-
-    fn ledger_rows(&self, _url: &str) -> crate::error::Result<Vec<crate::provision::LedgerRow>> {
-        Ok(Vec::new())
-    }
-
-    fn pack_applier(&self, _url: &str) -> Box<dyn crate::applier::Applier + '_> {
-        panic!("sync never re-applies the pack")
-    }
-
-    fn provisioning_gaps(
-        &self,
-        _url: &str,
-        _expected: &crate::verify::Expectation,
-    ) -> crate::error::Result<Vec<String>> {
-        Ok(Vec::new())
-    }
+/// The same project, whose `kizunasync._config` cannot be read at all.
+fn unreadable_config(reason: &str) -> FakeSource {
+    project_schemas().with_config(FakeApplier::new().fail(INTERNAL_CONFIG, reason))
 }
 
 /// A linked connector no test here expects to reach: it answers with the
@@ -326,7 +107,58 @@ fn scripted_env() -> Env {
     Env::from_pairs(&[("KSYNC_DB_URL", FAKE_DB_URL)])
 }
 
-fn project() -> tempfile::TempDir {
+/// `--add <table>`.
+fn add(table: &str) -> SyncFlags {
+    SyncFlags {
+        add: vec![table.to_owned()],
+        ..flags()
+    }
+}
+
+/// [`add`] as a `--local-only --yes` run.
+fn local_add(table: &str) -> SyncFlags {
+    SyncFlags {
+        local_only: true,
+        yes: true,
+        ..add(table)
+    }
+}
+
+/// `--remove <table> --local-only --yes`.
+fn local_remove(table: &str) -> SyncFlags {
+    SyncFlags {
+        remove: vec![table.to_owned()],
+        local_only: true,
+        yes: true,
+        ..flags()
+    }
+}
+
+fn local() -> SyncFlags {
+    SyncFlags {
+        local_only: true,
+        ..flags()
+    }
+}
+
+fn local_yes() -> SyncFlags {
+    SyncFlags {
+        local_only: true,
+        yes: true,
+        ..flags()
+    }
+}
+
+/// A `--local-only` wizard run over the database the flag names.
+fn wizard_flags() -> SyncFlags {
+    SyncFlags {
+        db_url: Some(FAKE_DB_URL.to_owned()),
+        local_only: true,
+        ..flags()
+    }
+}
+
+fn project() -> TempDir {
     tempfile::tempdir().unwrap()
 }
 
@@ -432,50 +264,73 @@ fn run_in_env_at<'a>(
     (code, capture)
 }
 
+/// A run that nobody is asked anything on and that must not reach the
+/// Supabase CLI.
+fn run_flags(dir: &TempDir, flags: &SyncFlags, schemas: &dyn SchemaSource) -> (i32, Capture) {
+    run_in(dir.path(), flags, schemas, &UnreachableCli, None)
+}
+
+/// [`run_flags`] in a terminal that `prompter` answers.
+fn run_wizard(
+    dir: &TempDir,
+    flags: &SyncFlags,
+    schemas: &dyn SchemaSource,
+    prompter: &mut ScriptedPrompter,
+) -> (i32, Capture) {
+    run_in(dir.path(), flags, schemas, &UnreachableCli, Some(prompter))
+}
+
+/// A `--local-only` wizard run that neither a flag nor the environment gives a
+/// connection, so the picker looks for one.
+fn run_discovering(
+    dir: &TempDir,
+    schemas: &dyn SchemaSource,
+    prompter: &mut ScriptedPrompter,
+) -> (i32, Capture) {
+    run_in_env(
+        dir.path(),
+        &local(),
+        &Env::default(),
+        schemas,
+        &NoopCli,
+        Some(prompter),
+    )
+}
+
 // MARK: - the synced set comes from the database
 
 #[test]
 fn the_synced_set_is_read_from_the_config_table_and_reported() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             yes: true,
-            ..flags()
+            ..add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("2 in kizunasync._config"));
-    assert!(capture.stderr().contains("todos is already synced"));
+    capture.says("2 in kizunasync._config");
+    capture.says("todos is already synced");
 }
 
 #[test]
 fn an_unreadable_config_table_is_exit_two_and_names_the_local_stack() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &FakeSchemas::config_failing("connection refused"),
-        &UnreachableCli,
-        None,
+        &unreadable_config("connection refused"),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("could not read kizunasync._config")
-    );
-    assert!(capture.stderr().contains("supabase start"));
+    capture.says("could not read kizunasync._config");
+    capture.says("supabase start");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -485,43 +340,31 @@ fn a_database_that_cannot_be_resolved_at_all_is_exit_two() {
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
         &Env::default(),
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &UnreachableCli,
         None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("could not resolve a database connection")
-    );
+    capture.says("could not resolve a database connection");
 }
 
 #[test]
 fn a_project_with_nothing_synced_can_still_add_its_first_table() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["todos".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::nothing_synced(),
-        &UnreachableCli,
-        None,
+    let (code, capture) = run_flags(
+        &dir,
+        &local_add("todos"),
+        &project_schemas().with_config(FakeApplier::new()),
     );
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("0 in kizunasync._config"));
-    assert!(migration_sql(dir.path()).contains("'todos', 'pull-only'"));
+    capture.says("0 in kizunasync._config");
+    migration_sql(dir.path()).says("'todos', 'pull-only'");
 }
 
 // MARK: - flag-driven adds and removes
@@ -529,29 +372,18 @@ fn a_project_with_nothing_synced_can_still_add_its_first_table() {
 #[test]
 fn add_emits_the_delta_that_provisions_the_table() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, _) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
 
     assert_eq!(code, OK);
     let names = migrations(dir.path());
     assert_eq!(names.len(), 1);
     assert!(is_sync_migration_name(&names[0]), "{names:?}");
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("'widgets', 'pull-only', null, null, 'arrival', false, false, null, 1"));
-    assert!(sql.contains("create trigger kizunasync_track_change"));
-    assert!(sql.contains("('config',  'public.widgets',"));
-    assert!(sql.contains("begin;"));
-    assert!(sql.contains("commit;"));
+    sql.says("'widgets', 'pull-only', null, null, 'arrival', false, false, null, 1");
+    sql.says("create trigger kizunasync_track_change");
+    sql.says("('config',  'public.widgets',");
+    sql.says("begin;");
+    sql.says("commit;");
 }
 
 /// A delta written in the same second as a migration already on disk takes
@@ -566,18 +398,7 @@ fn a_delta_written_in_the_same_second_as_another_migration_takes_the_next_one() 
         crate::clock::migration_version(FIXED_NOW)
     );
     std::fs::write(migrations_dir(dir.path()).join(&taken), "").unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, _) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
 
     assert_eq!(code, OK);
     assert_eq!(
@@ -591,10 +412,9 @@ fn a_delta_written_in_the_same_second_as_another_migration_takes_the_next_one() 
 #[test]
 fn the_per_table_flags_decide_the_contract_an_added_table_is_provisioned_with() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 bucket_column: Some("workspace_id".to_owned()),
@@ -605,20 +425,15 @@ fn the_per_table_flags_decide_the_contract_an_added_table_is_provisioned_with() 
                 min_schema_version: Some(2),
                 tombstone_ttl_days: Some(14),
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
-    assert!(migration_sql(dir.path()).contains(
-        "'widgets', 'read-write', 'workspace_id', 'deleted_at', 'hlc', true, true, 14, 2"
-    ));
-    assert!(capture.stderr().contains("with per-table options"));
+    migration_sql(dir.path())
+        .says("'widgets', 'read-write', 'workspace_id', 'deleted_at', 'hlc', true, true, 14, 2");
+    capture.says("with per-table options");
 }
 
 /// The retention an added table inherits is the project's own, not the
@@ -626,110 +441,73 @@ fn the_per_table_flags_decide_the_contract_an_added_table_is_provisioned_with() 
 #[test]
 fn an_added_table_with_no_retention_of_its_own_inherits_the_projects() {
     let dir = project();
-    let schemas = FakeSchemas {
-        config: FakeApplier::new().answer(
-            INTERNAL_CONFIG,
-            vec![text_row(&[
-                ("table_name", "todos"),
-                ("sync_mode", "read-write"),
-                ("tombstone_ttl_days", "7"),
-            ])],
-        ),
-        ..FakeSchemas::ok()
-    };
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        None,
-    );
+    let schemas = project_schemas().with_config(FakeApplier::new().answer(
+        INTERNAL_CONFIG,
+        vec![text_row(&[
+            ("table_name", "todos"),
+            ("sync_mode", "read-write"),
+            ("tombstone_ttl_days", "7"),
+        ])],
+    ));
+    let (code, _) = run_flags(&dir, &local_add("widgets"), &schemas);
 
     assert_eq!(code, OK);
     // The server inherits: a null retention is what makes the project default
     // apply, rather than a copy of whatever the first table happened to carry.
-    assert!(migration_sql(dir.path()).contains("'arrival', false, false, null, 1"));
+    migration_sql(dir.path()).says("'arrival', false, false, null, 1");
 }
 
 #[test]
 fn remove_emits_the_ledger_exact_unwind() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            remove: vec!["notes".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_remove("notes"), &unlisted_schemas());
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("drop trigger if exists kizunasync_track_change on public.\"notes\";"));
-    assert!(sql.contains("drop trigger if exists kizunasync_track_delete on public.\"notes\";"));
-    assert!(sql.contains("drop trigger if exists kizunasync_track_truncate on public.\"notes\";"));
-    assert!(sql.contains("delete from kizunasync._config where table_name = 'notes';"));
-    assert!(sql.contains("('trigger', 'public.notes.kizunasync_track_delete')"));
-    assert!(sql.contains("('trigger', 'public.notes.kizunasync_track_truncate')"));
-    assert!(capture.stderr().contains("changelog and tombstone rows"));
+    sql.says("drop trigger if exists kizunasync_track_change on public.\"notes\";");
+    sql.says("drop trigger if exists kizunasync_track_delete on public.\"notes\";");
+    sql.says("drop trigger if exists kizunasync_track_truncate on public.\"notes\";");
+    sql.says("delete from kizunasync._config where table_name = 'notes';");
+    sql.says("('trigger', 'public.notes.kizunasync_track_delete')");
+    sql.says("('trigger', 'public.notes.kizunasync_track_truncate')");
+    capture.says("changelog and tombstone rows");
 }
 
 #[test]
 fn one_run_can_add_and_remove_at_once() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
+    let (code, _) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             remove: vec!["notes".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("'widgets', 'pull-only'"));
-    assert!(sql.contains("delete from kizunasync._config where table_name = 'notes';"));
+    sql.says("'widgets', 'pull-only'");
+    sql.says("delete from kizunasync._config where table_name = 'notes';");
 }
 
 #[test]
 fn adding_an_already_synced_table_or_removing_a_non_synced_one_is_a_stated_no_op() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             remove: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
-    assert!(
-        capture
-            .stderr()
-            .contains("todos is already synced, nothing to add.")
-    );
-    assert!(capture.stderr().contains("widgets is not synced"));
-    assert!(capture.stderr().contains("nothing to change."));
+    capture.says("todos is already synced, nothing to add.");
+    capture.says("widgets is not synced");
+    capture.says("nothing to change.");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -739,47 +517,34 @@ fn adding_an_already_synced_table_or_removing_a_non_synced_one_is_a_stated_no_op
 #[test]
 fn adding_an_already_synced_table_with_an_option_flag_updates_its_config_row() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::PullOnly),
                 register_clients: Some(true),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
-    assert!(
-        capture
-            .stderr()
-            .contains("todos is already synced: updating the options this run named.")
-    );
-    assert!(
-        capture
-            .stderr()
-            .contains("~ todos   updated: sync_mode = 'pull-only', register_clients = true")
-    );
+    capture.says("todos is already synced: updating the options this run named.");
+    capture.says("~ todos   updated: sync_mode = 'pull-only', register_clients = true");
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("update kizunasync._config set"));
-    assert!(sql.contains("  sync_mode = 'pull-only',"));
-    assert!(sql.contains("  register_clients = true"));
-    assert!(sql.contains("where table_name = 'todos';"));
+    sql.says("update kizunasync._config set");
+    sql.says("  sync_mode = 'pull-only',");
+    sql.says("  register_clients = true");
+    sql.says("where table_name = 'todos';");
     // Only the options: the row, its three triggers and the ledger rows are already
     // provisioned.
-    assert!(!sql.contains("insert into kizunasync._config"));
-    assert!(!sql.contains("create trigger"));
-    assert!(!sql.contains("drop trigger"));
-    assert!(!sql.contains("kizunasync._provisions"));
-    assert!(!sql.contains("bucket_column"));
+    sql.never_says("insert into kizunasync._config");
+    sql.never_says("create trigger");
+    sql.never_says("drop trigger");
+    sql.never_says("kizunasync._provisions");
+    sql.never_says("bucket_column");
 }
 
 /// The flags decide which half of `--add` a synced table takes, so a run that
@@ -787,47 +552,29 @@ fn adding_an_already_synced_table_with_an_option_flag_updates_its_config_row() {
 #[test]
 fn adding_an_already_synced_table_with_no_option_flag_stays_a_no_op() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["todos".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_add("todos"), &unlisted_schemas());
 
     assert_eq!(code, OK);
-    assert!(
-        capture
-            .stderr()
-            .contains("todos is already synced, nothing to add.")
-    );
-    assert!(capture.stderr().contains("nothing to change."));
+    capture.says("todos is already synced, nothing to add.");
+    capture.says("nothing to change.");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
 #[test]
 fn the_same_table_on_both_sides_is_a_contradiction() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             remove: vec!["todos".to_owned()],
             yes: true,
-            ..flags()
+            ..add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("both --add and --remove"));
+    capture.says("both --add and --remove");
 }
 
 /// A contradiction is refused before a database is even resolved: nothing
@@ -838,18 +585,17 @@ fn an_invalid_table_name_refuses_before_the_database_is_touched() {
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
-            add: vec!["drop table;".to_owned()],
             yes: true,
-            ..flags()
+            ..add("drop table;")
         },
         &Env::default(),
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &UnreachableCli,
         None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("invalid table name(s)"));
+    capture.says("invalid table name(s)");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -867,20 +613,19 @@ fn an_invalid_bucket_column_refuses_before_the_database_is_touched() {
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             yes: true,
             options,
-            ..flags()
+            ..add("todos")
         },
         &Env::default(),
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &UnreachableCli,
         None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("--bucket-column"));
-    assert!(capture.stderr().contains("not a valid Postgres identifier"));
+    capture.says("--bucket-column");
+    capture.says("not a valid Postgres identifier");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -895,19 +640,18 @@ fn an_invalid_soft_delete_column_refuses_before_the_database_is_touched() {
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             yes: true,
             options,
-            ..flags()
+            ..add("todos")
         },
         &Env::default(),
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &UnreachableCli,
         None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("--soft-delete"));
+    capture.says("--soft-delete");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -917,49 +661,33 @@ fn an_invalid_soft_delete_column_refuses_before_the_database_is_touched() {
 #[test]
 fn a_run_that_names_no_settings_flag_does_not_touch_the_policy() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, _) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
 
     assert_eq!(code, OK);
-    assert!(!migration_sql(dir.path()).contains("kizunasync._settings"));
+    migration_sql(dir.path()).never_says("kizunasync._settings");
 }
 
 #[test]
 fn a_changed_push_policy_is_emitted_in_the_delta_and_reported() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             settings: SettingsOptions {
                 max_batch_size: Some(50),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("update kizunasync._settings set"));
-    assert!(sql.contains("  max_batch_size = 50"));
-    assert!(!sql.contains("require_atomic"));
-    assert!(capture.stderr().contains("max 50 per push"));
+    sql.says("update kizunasync._settings set");
+    sql.says("  max_batch_size = 50");
+    sql.never_says("require_atomic");
+    capture.says("max 50 per push");
 }
 
 /// A run that names a settings flag has work to do whatever the table set is,
@@ -969,38 +697,31 @@ fn a_changed_push_policy_is_emitted_in_the_delta_and_reported() {
 #[test]
 fn a_settings_only_run_writes_what_it_declared_without_a_table_flag() {
     let dir = project();
-    let schemas = FakeSchemas {
-        config: config_rows().answer(
-            INTERNAL_SETTINGS,
-            vec![text_row(&[
-                ("max_batch_size", "50"),
-                ("require_atomic", "t"),
-            ])],
-        ),
-        ..FakeSchemas::ok()
-    };
-    let (code, capture) = run_in(
-        dir.path(),
+    let schemas = project_schemas().with_config(config_rows().answer(
+        INTERNAL_SETTINGS,
+        vec![text_row(&[
+            ("max_batch_size", "50"),
+            ("require_atomic", "t"),
+        ])],
+    ));
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
             settings: SettingsOptions {
                 max_batch_size: Some(50),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_yes()
         },
         &schemas,
-        &UnreachableCli,
-        None,
     );
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  max_batch_size = 50"), "{sql}");
-    assert!(!sql.contains("require_atomic"), "{sql}");
-    assert!(!sql.contains("insert into kizunasync._config"));
-    assert!(capture.stderr().contains("max 50 per push"));
+    sql.says("  max_batch_size = 50");
+    sql.never_says("require_atomic");
+    sql.never_says("insert into kizunasync._config");
+    capture.says("max 50 per push");
 }
 
 /// One committed delta surface, byte for byte. A deliberate change is a
@@ -1027,10 +748,9 @@ fn assert_golden_sql(actual: &str, golden_name: &str) {
 #[test]
 fn the_flag_path_emits_the_committed_delta() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
+    let (code, _) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             remove: vec!["notes".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
@@ -1052,13 +772,9 @@ fn the_flag_path_emits_the_committed_delta() {
                 max_pull_scan: Some(2500),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
@@ -1092,7 +808,7 @@ fn a_project_ref_run_applies_the_delta_through_the_api_and_writes_no_migration()
     let (mut ui, capture) = Ui::capture();
     let mut ports = SyncPorts {
         prompter: None,
-        schemas: &EmptyCatalog::new(),
+        schemas: &unlisted_schemas(),
         supabase: &UnreachableCli,
         now_unix: FIXED_NOW,
         tokens: &crate::token::NoTokenStore,
@@ -1100,10 +816,9 @@ fn a_project_ref_run_applies_the_delta_through_the_api_and_writes_no_migration()
     };
     let code = run(
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             project_ref: Some(ProjectRef::parse("abcdefghijklmnopqrst").unwrap()),
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
         &ProjectPaths::rooted_at(dir.path().to_path_buf()),
         &Env::default(),
@@ -1123,11 +838,7 @@ fn a_project_ref_run_applies_the_delta_through_the_api_and_writes_no_migration()
             .any(|sql| sql.contains("insert into kizunasync._config") && sql.contains("'widgets'")),
         "{applied:?}"
     );
-    assert!(
-        capture.stderr().contains("applied over the Management API"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("applied over the Management API");
 }
 
 /// A push that applies nothing (a migration the history already recorded)
@@ -1136,17 +847,14 @@ fn a_project_ref_run_applies_the_delta_through_the_api_and_writes_no_migration()
 #[test]
 fn a_push_that_left_the_database_without_the_delta_fails_naming_what_is_missing() {
     let dir = project();
-    let schemas = FakeSchemas {
-        gaps: vec!["kizunasync._config has no row for widgets".to_owned()],
-        ..FakeSchemas::ok()
-    };
+    let mut schemas = project_schemas();
+    schemas.gaps = vec!["kizunasync._config has no row for widgets".to_owned()];
     let cli = RecordingCli::new();
     let (code, capture) = run_in(
         dir.path(),
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
         &schemas,
         &cli,
@@ -1155,13 +863,8 @@ fn a_push_that_left_the_database_without_the_delta_fails_naming_what_is_missing(
     let stderr = capture.stderr();
 
     assert_eq!(code, FAILURE, "{stderr}");
-    assert!(
-        stderr.contains(
-            "the migrations applied, but the database does not hold what they provision:\n    - kizunasync._config has no row for widgets"
-        ),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("applied via supabase db push"), "{stderr}");
+    stderr.says("the migrations applied, but the database does not hold what they provision:\n    - kizunasync._config has no row for widgets");
+    stderr.never_says("applied via supabase db push");
     assert_eq!(cli.pushes.borrow().len(), 1);
 }
 
@@ -1171,28 +874,17 @@ fn a_push_that_left_the_database_without_the_delta_fails_naming_what_is_missing(
 #[test]
 fn a_run_naming_a_schema_the_pack_does_not_support_is_refused() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             schema: "billing".to_owned(),
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--schema billing is not supported"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--schema billing is not supported");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -1201,61 +893,45 @@ fn a_run_naming_a_schema_the_pack_does_not_support_is_refused() {
 #[test]
 fn a_declared_schedule_writes_only_that_column_and_reschedules_the_jobs() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
+    let (code, _) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             settings: SettingsOptions {
                 reap_schedule: Some("0 4 * * *".to_owned()),
                 client_ttl_days: Some(30),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  reap_schedule = '0 4 * * *',"));
-    assert!(sql.contains("  client_ttl_days = 30"));
-    assert!(!sql.contains("max_batch_size"));
-    assert!(!sql.contains("require_atomic"));
-    assert!(sql.contains("select kizunasync._schedule_jobs();"));
+    sql.says("  reap_schedule = '0 4 * * *',");
+    sql.says("  client_ttl_days = 30");
+    sql.never_says("max_batch_size");
+    sql.never_says("require_atomic");
+    sql.says("select kizunasync._schedule_jobs();");
 }
 
 #[test]
 fn a_schedule_the_pack_would_refuse_is_refused_before_anything_is_written() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             settings: SettingsOptions {
                 reap_schedule: Some("0 0 * * MON".to_owned()),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--reap-schedule \"0 0 * * MON\" is not a five-field UTC crontab"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--reap-schedule \"0 0 * * MON\" is not a five-field UTC crontab");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -1264,64 +940,53 @@ fn a_schedule_the_pack_would_refuse_is_refused_before_anything_is_written() {
 #[test]
 fn a_policy_change_alone_is_enough_to_emit_a_migration() {
     let dir = project();
-    let (code, _) = run_in(
-        dir.path(),
+    let (code, _) = run_flags(
+        &dir,
         &SyncFlags {
-            remove: vec!["nothing_synced_here".to_owned()],
             settings: SettingsOptions {
                 max_batch_size: Some(10),
                 require_atomic: false,
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_remove("nothing_synced_here")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  max_batch_size = 10"), "{sql}");
-    assert!(!sql.contains("insert into kizunasync._config"));
+    sql.says("  max_batch_size = 10");
+    sql.never_says("insert into kizunasync._config");
 }
 
 /// A `_settings` row carrying `policy`, so a test can name what the project
 /// already has.
-fn live_policy(max_batch_size: Option<&str>, require_atomic: &str) -> FakeSchemas {
+fn live_policy(max_batch_size: Option<&str>, require_atomic: &str) -> FakeSource {
     let mut row = vec![("require_atomic", require_atomic)];
     if let Some(size) = max_batch_size {
         row.push(("max_batch_size", size));
     }
 
-    FakeSchemas {
-        config: config_rows().answer(INTERNAL_SETTINGS, vec![text_row(&row)]),
-        ..FakeSchemas::ok()
-    }
+    project_schemas().with_config(config_rows().answer(INTERNAL_SETTINGS, vec![text_row(&row)]))
 }
 
 /// A project whose `kizunasync._settings` carries exactly the values the pack
 /// seeds, which is what the wizard's steps open on.
-fn live_pack_defaults() -> FakeSchemas {
-    FakeSchemas {
-        config: config_rows().answer(
-            INTERNAL_SETTINGS,
-            vec![text_row(&[
-                ("max_batch_size", "500"),
-                ("require_atomic", "f"),
-                ("reap_schedule", "16 3 * * *"),
-                ("compact_schedule", "47 3 * * *"),
-                ("client_prune_schedule", "31 3 * * *"),
-                ("client_ttl_days", "90"),
-                ("hlc_max_skew_ms", "5000"),
-                ("tombstone_ttl_days", "30"),
-                ("max_pull_scan", "5000"),
-            ])],
-        ),
-        ..FakeSchemas::ok()
-    }
+fn live_pack_defaults() -> FakeSource {
+    project_schemas().with_config(config_rows().answer(
+        INTERNAL_SETTINGS,
+        vec![text_row(&[
+            ("max_batch_size", "500"),
+            ("require_atomic", "f"),
+            ("reap_schedule", "16 3 * * *"),
+            ("compact_schedule", "47 3 * * *"),
+            ("client_prune_schedule", "31 3 * * *"),
+            ("client_ttl_days", "90"),
+            ("hlc_max_skew_ms", "5000"),
+            ("tombstone_ttl_days", "30"),
+            ("max_pull_scan", "5000"),
+        ])],
+    ))
 }
 
 /// Customize walks the two server sections here too, and every step opens on
@@ -1332,11 +997,7 @@ fn the_wizard_writes_only_the_settings_the_user_changed() {
     let schemas = live_pack_defaults();
     let answered = TableProposal::derived("widgets", None, "[auto] no RLS policies found");
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Customize),
         Answer::Customize(answered),
         Answer::Section(SectionChoice::Custom),
@@ -1348,26 +1009,16 @@ fn the_wizard_writes_only_the_settings_the_user_changed() {
         Answer::PushPolicy(ProjectSettings::pack_defaults()),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  reap_schedule = '0 5 * * *'"), "{sql}");
-    assert!(!sql.contains("compact_schedule"), "{sql}");
-    assert!(!sql.contains("client_ttl_days"), "{sql}");
-    assert!(!sql.contains("max_batch_size"), "{sql}");
-    assert!(!sql.contains("require_atomic"), "{sql}");
-    assert!(sql.contains("select kizunasync._schedule_jobs();"), "{sql}");
+    sql.says("  reap_schedule = '0 5 * * *'");
+    sql.never_says("compact_schedule");
+    sql.never_says("client_ttl_days");
+    sql.never_says("max_batch_size");
+    sql.never_says("require_atomic");
+    sql.says("select kizunasync._schedule_jobs();");
     assert!(
         !prompter
             .asked()
@@ -1384,33 +1035,23 @@ fn accepting_every_recommended_value_changes_nothing_at_all() {
     let dir = project();
     let schemas = live_pack_defaults();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
+        Answer::tables(&["todos", "notes"]),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("nothing to change"));
+    capture.says("nothing to change");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
 /// The migration a settings-only run emits.
-fn policy_sql(dir: &Path, flags: &SyncFlags, schemas: &FakeSchemas) -> (i32, String) {
-    let (code, _) = run_in(dir, flags, schemas, &UnreachableCli, None);
-    let sql = if migrations(dir).is_empty() {
+fn policy_sql(dir: &TempDir, flags: &SyncFlags, schemas: &FakeSource) -> (i32, String) {
+    let (code, _) = run_flags(dir, flags, schemas);
+    let sql = if migrations(dir.path()).is_empty() {
         String::new()
     } else {
-        migration_sql(dir)
+        migration_sql(dir.path())
     };
 
     (code, sql)
@@ -1418,11 +1059,8 @@ fn policy_sql(dir: &Path, flags: &SyncFlags, schemas: &FakeSchemas) -> (i32, Str
 
 fn policy_flags(settings: SettingsOptions) -> SyncFlags {
     SyncFlags {
-        add: vec!["widgets".to_owned()],
         settings,
-        yes: true,
-        local_only: true,
-        ..flags()
+        ..local_add("widgets")
     }
 }
 
@@ -1431,7 +1069,7 @@ fn policy_flags(settings: SettingsOptions) -> SyncFlags {
 fn naming_the_cap_alone_keeps_the_live_atomic_guard() {
     let dir = project();
     let (code, sql) = policy_sql(
-        dir.path(),
+        &dir,
         &policy_flags(SettingsOptions {
             max_batch_size: Some(100),
             ..SettingsOptions::default()
@@ -1440,10 +1078,10 @@ fn naming_the_cap_alone_keeps_the_live_atomic_guard() {
     );
 
     assert_eq!(code, OK);
-    assert!(sql.contains("  max_batch_size = 100"), "{sql}");
+    sql.says("  max_batch_size = 100");
     // The column nobody named is not in the statement at all, which is what
     // keeps the guard where the project put it.
-    assert!(!sql.contains("require_atomic"), "{sql}");
+    sql.never_says("require_atomic");
 }
 
 /// `--require-atomic` is refused: ordinary writes would dead-letter.
@@ -1451,7 +1089,7 @@ fn naming_the_cap_alone_keeps_the_live_atomic_guard() {
 fn require_atomic_is_refused() {
     let dir = project();
     let (code, sql) = policy_sql(
-        dir.path(),
+        &dir,
         &policy_flags(SettingsOptions {
             require_atomic: true,
             ..SettingsOptions::default()
@@ -1470,7 +1108,7 @@ fn require_atomic_is_refused() {
 fn no_require_atomic_is_how_a_run_says_permissive_on_purpose() {
     let dir = project();
     let (code, sql) = policy_sql(
-        dir.path(),
+        &dir,
         &policy_flags(SettingsOptions {
             no_require_atomic: true,
             ..SettingsOptions::default()
@@ -1479,15 +1117,15 @@ fn no_require_atomic_is_how_a_run_says_permissive_on_purpose() {
     );
 
     assert_eq!(code, OK);
-    assert!(sql.contains("  require_atomic = false"), "{sql}");
-    assert!(!sql.contains("max_batch_size"), "{sql}");
+    sql.says("  require_atomic = false");
+    sql.never_says("max_batch_size");
 }
 
 #[test]
 fn no_max_batch_size_clears_the_cap_and_leaves_the_guard() {
     let dir = project();
     let (code, sql) = policy_sql(
-        dir.path(),
+        &dir,
         &policy_flags(SettingsOptions {
             no_max_batch_size: true,
             ..SettingsOptions::default()
@@ -1496,8 +1134,8 @@ fn no_max_batch_size_clears_the_cap_and_leaves_the_guard() {
     );
 
     assert_eq!(code, OK);
-    assert!(sql.contains("  max_batch_size = null"), "{sql}");
-    assert!(!sql.contains("require_atomic"), "{sql}");
+    sql.says("  max_batch_size = null");
+    sql.never_says("require_atomic");
 }
 
 /// A declaration is not a diff: a negative that names what the project already
@@ -1507,7 +1145,7 @@ fn no_max_batch_size_clears_the_cap_and_leaves_the_guard() {
 fn a_negative_flag_declares_the_column_even_when_it_already_matches() {
     let dir = project();
     let (code, sql) = policy_sql(
-        dir.path(),
+        &dir,
         &policy_flags(SettingsOptions {
             no_require_atomic: true,
             ..SettingsOptions::default()
@@ -1516,7 +1154,7 @@ fn a_negative_flag_declares_the_column_even_when_it_already_matches() {
     );
 
     assert_eq!(code, OK);
-    assert!(sql.contains("  require_atomic = false"), "{sql}");
+    sql.says("  require_atomic = false");
 }
 
 // MARK: - numbers the server would refuse
@@ -1524,55 +1162,38 @@ fn a_negative_flag_declares_the_column_even_when_it_already_matches() {
 #[test]
 fn a_batch_size_below_one_is_refused_before_anything_is_written() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &policy_flags(SettingsOptions {
             max_batch_size: Some(0),
             ..SettingsOptions::default()
         }),
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
     // The bound, plus this command's own way to ask for unlimited.
-    assert!(
-        capture.stderr().contains(
-            "--max-batch-size 0 is out of range: at least 1 mutation per push. Use --no-max-batch-size for unlimited."
-        ),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--max-batch-size 0 is out of range: at least 1 mutation per push. Use --no-max-batch-size for unlimited.");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
 #[test]
 fn a_retention_below_a_day_is_refused_before_anything_is_written() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             options: TableOptions {
                 tombstone_ttl_days: Some(0),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--tombstone-ttl-days 0 is out of range: at least 1 day")
-    );
+    capture.says("--tombstone-ttl-days 0 is out of range: at least 1 day");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -1581,22 +1202,19 @@ fn a_retention_below_a_day_is_refused_before_anything_is_written() {
 #[test]
 fn dry_run_prints_the_plan_and_the_sql_but_writes_nothing() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             dry_run: true,
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK);
-    assert!(capture.stdout().contains("'widgets', 'pull-only'"));
-    assert!(capture.stderr().contains("nothing was written"));
+    capture.stdout().says("'widgets', 'pull-only'");
+    capture.says("nothing was written");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -1606,66 +1224,45 @@ fn dry_run_prints_the_plan_and_the_sql_but_writes_nothing() {
 #[test]
 fn a_dry_run_compares_the_migration_history_and_reports_drift_with_the_real_runs_exit() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             dry_run: true,
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &FakeSchemas::ok().with_history(&[REMOTE_ONLY]),
-        &UnreachableCli,
-        None,
+        &project_schemas().with_history(&[REMOTE_ONLY]),
     );
     let stderr = capture.stderr();
 
     assert_no_step_back(code);
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(capture.stdout().contains("'widgets', 'pull-only'"));
-    assert!(
-        stderr.contains(&format!(
-            "records 1 version(s) with no file in supabase/migrations:\n    - {REMOTE_ONLY}"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "supabase migration repair --status reverted {REMOTE_ONLY}"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("--dry-run: nothing was written."),
-        "{stderr}"
-    );
+    capture.stdout().says("'widgets', 'pull-only'");
+    stderr.says(&format!(
+        "records 1 version(s) with no file in supabase/migrations:\n    - {REMOTE_ONLY}"
+    ));
+    stderr.says(&format!(
+        "supabase migration repair --status reverted {REMOTE_ONLY}"
+    ));
+    stderr.says("--dry-run: nothing was written.");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
 #[test]
 fn a_dry_run_over_a_matching_history_says_so_and_exits_zero() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             dry_run: true,
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        None,
+        &project_schemas(),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("migration history: matches (0 applied)"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("migration history: matches (0 applied)");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -1673,44 +1270,34 @@ fn a_dry_run_over_a_matching_history_says_so_and_exits_zero() {
 #[test]
 fn a_local_only_dry_run_reads_no_migration_history() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             dry_run: true,
             local_only: true,
-            ..flags()
+            ..add("widgets")
         },
-        &FakeSchemas::ok().with_history_reads(&[Err(HISTORY_UNREAD)]),
-        &UnreachableCli,
-        None,
+        &project_schemas().with_history_reads(&[Err(HISTORY_UNREAD)]),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(!capture.stderr().contains("migration history"));
+    capture.never_says("migration history");
 }
 
 #[test]
 fn no_yes_and_no_tty_refuses_to_write() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             local_only: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to write without confirmation")
-    );
+    capture.says("refusing to write without confirmation");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -1718,56 +1305,37 @@ fn no_yes_and_no_tty_refuses_to_write() {
 fn declining_the_interactive_confirm_writes_nothing() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_wizard(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             local_only: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        Some(&mut prompter),
+        &unlisted_schemas(),
+        &mut prompter,
     );
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains(CANCELLED));
+    capture.says(CANCELLED);
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
 #[test]
 fn neither_flag_nor_a_tty_prints_the_usage_and_exits() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &flags(),
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &flags(), &unlisted_schemas());
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("--add <table>"));
+    capture.says("--add <table>");
 }
 
 #[test]
 fn local_only_writes_the_migration_and_never_pushes() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("NOT applied"));
+    capture.says("NOT applied");
     assert_eq!(migrations(dir.path()).len(), 1);
 }
 
@@ -1778,11 +1346,10 @@ fn without_local_only_it_applies_through_the_injected_push_port() {
     let (code, capture) = run_in(
         dir.path(),
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &cli,
         None,
     );
@@ -1792,12 +1359,8 @@ fn without_local_only_it_applies_through_the_injected_push_port() {
         cli.pushes.borrow().as_slice(),
         [PushTarget::DbUrl(FAKE_DB_URL.to_owned())]
     );
-    assert!(
-        capture
-            .stderr()
-            .contains("applied via supabase db push --db-url")
-    );
-    assert!(capture.stderr().contains("kizunasync status"));
+    capture.says("applied via supabase db push --db-url");
+    capture.says("kizunasync status");
 }
 
 // MARK: - the connection picker
@@ -1807,30 +1370,17 @@ fn without_local_only_it_applies_through_the_injected_push_port() {
 
 /// The answers the wizard needs after the connection is settled.
 fn wizard_tail() -> Vec<Answer> {
-    vec![
-        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
-        Answer::Confirm(true),
-    ]
+    vec![Answer::tables(&["todos", "notes"]), Answer::Confirm(true)]
 }
 
 #[test]
 fn an_empty_ladder_offers_the_picker_instead_of_a_bare_prompt() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut answers = vec![Answer::DbUrl(FAKE_DB_URL.to_owned())];
     answers.extend(wizard_tail());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &schemas,
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &schemas, &mut prompter);
 
     assert_eq!(code, OK);
     // Nothing is discoverable here: an `.env` URL or a local config.toml
@@ -1851,7 +1401,7 @@ fn an_empty_ladder_offers_the_picker_instead_of_a_bare_prompt() {
         })
     );
     assert_eq!(prompter.asked().get(2), Some(&Ask::DbUrl { current: None }));
-    assert!(capture.stderr().contains("(entered)"));
+    capture.says("(entered)");
 }
 
 /// Like [`run_in`], but with the project's own `.env` files loaded. An empty
@@ -1930,14 +1480,11 @@ fn write_env_file(dir: &Path) -> ConnectionCandidate {
 #[test]
 fn the_process_environment_still_decides_without_a_picker() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter = ScriptedPrompter::new(wizard_tail());
     let (code, capture) = run_in_env(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
+        &local(),
         &scripted_env(),
         &schemas,
         &NoopCli,
@@ -1953,15 +1500,7 @@ fn the_process_environment_still_decides_without_a_picker() {
         "an explicit connection must not be put to a vote: {:?}",
         prompter.asked()
     );
-    assert!(capture.stderr().contains("env:KSYNC_DB_URL"));
-}
-
-fn candidate_lists(prompter: &ScriptedPrompter) -> usize {
-    prompter
-        .asked()
-        .iter()
-        .filter(|ask| matches!(ask, Ask::Candidate { .. }))
-        .count()
+    capture.says("env:KSYNC_DB_URL");
 }
 
 /// Backspace at the masked entry erases it and offers the list again; the
@@ -1969,24 +1508,19 @@ fn candidate_lists(prompter: &ScriptedPrompter) -> usize {
 #[test]
 fn backspace_at_the_masked_entry_offers_the_list_again() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut answers = vec![Answer::Back, Answer::DbUrl(FAKE_DB_URL.to_owned())];
     answers.extend(wizard_tail());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &schemas,
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &schemas, &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(candidate_lists(&prompter), 2, "{:?}", prompter.asked());
+    assert_eq!(
+        prompter.candidate_lists().len(),
+        2,
+        "{:?}",
+        prompter.asked()
+    );
     assert!(
         prompter
             .asked()
@@ -1995,7 +1529,7 @@ fn backspace_at_the_masked_entry_offers_the_list_again() {
         "the run carries on to the tables: {:?}",
         prompter.asked()
     );
-    assert!(capture.stderr().contains("(entered)"));
+    capture.says("(entered)");
 }
 
 /// Backspace at the `.env` confirm does the same: the list comes back and
@@ -2004,7 +1538,7 @@ fn backspace_at_the_masked_entry_offers_the_list_again() {
 fn backspace_at_the_env_file_confirm_offers_the_list_again() {
     let dir = project();
     let candidate = write_env_file(dir.path());
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut answers = vec![
         Answer::Candidate(candidate.clone()),
         Answer::Back,
@@ -2013,18 +1547,15 @@ fn backspace_at_the_env_file_confirm_offers_the_list_again() {
     ];
     answers.extend(wizard_tail());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_with_env_files(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_with_env_files(dir.path(), &local(), &schemas, Some(&mut prompter));
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(candidate_lists(&prompter), 2, "{:?}", prompter.asked());
+    assert_eq!(
+        prompter.candidate_lists().len(),
+        2,
+        "{:?}",
+        prompter.asked()
+    );
     assert!(
         prompter
             .asked()
@@ -2033,16 +1564,13 @@ fn backspace_at_the_env_file_confirm_offers_the_list_again() {
         "the run carries on to the tables: {:?}",
         prompter.asked()
     );
-    assert!(capture.stderr().contains("DATABASE_URL from .env"));
+    capture.says("DATABASE_URL from .env");
 }
 
 /// A checkbox answer that unchecks `notes`, then the write confirmation, so
 /// the run writes a delta and every answer is used.
 fn removing_notes() -> Vec<Answer> {
-    vec![
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Confirm(true),
-    ]
+    vec![Answer::tables(&["todos"]), Answer::Confirm(true)]
 }
 
 /// The connection-step questions a run asked, in order, named by kind.
@@ -2080,11 +1608,8 @@ fn backspace_on_the_picker_returns_to_the_solution_question() {
     let mut prompter = ScriptedPrompter::new(answers);
     let (code, capture) = run_with_env_files(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
+        &local(),
+        &project_schemas(),
         Some(&mut prompter),
     );
 
@@ -2119,11 +1644,8 @@ fn backspace_on_the_checkbox_reopens_the_env_file_confirm() {
     let mut prompter = ScriptedPrompter::new(answers);
     let (code, capture) = run_with_env_files(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
+        &local(),
+        &project_schemas(),
         Some(&mut prompter),
     );
 
@@ -2140,7 +1662,7 @@ fn backspace_on_the_checkbox_reopens_the_env_file_confirm() {
             "tables"
         ]
     );
-    assert!(capture.stderr().contains("DATABASE_URL from .env"));
+    capture.says("DATABASE_URL from .env");
 }
 
 /// A typed connection string comes back on the one entered: an empty answer
@@ -2155,17 +1677,7 @@ fn backspace_on_the_checkbox_reopens_the_connection_string_on_the_one_entered() 
     ];
     answers.extend(removing_notes());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &FakeSchemas::ok(),
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &project_schemas(), &mut prompter);
     let openings: Vec<Option<String>> = prompter
         .asked()
         .iter()
@@ -2195,17 +1707,7 @@ fn backspace_on_the_connection_string_with_no_picker_reopens_the_solution_questi
     let mut answers = vec![Answer::Back, Answer::DbUrl(FAKE_DB_URL.to_owned())];
     answers.extend(removing_notes());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &FakeSchemas::ok(),
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &project_schemas(), &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
@@ -2237,17 +1739,7 @@ fn backspace_on_the_reopened_connection_string_with_no_picker_reopens_the_soluti
     ];
     answers.extend(removing_notes());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &FakeSchemas::ok(),
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &project_schemas(), &mut prompter);
     let openings: Vec<Option<String>> = prompter
         .asked()
         .iter()
@@ -2289,19 +1781,11 @@ fn backspace_on_the_reopened_connection_string_with_no_picker_reopens_the_soluti
 fn an_env_file_url_is_offered_as_a_candidate_and_confirmed() {
     let dir = project();
     let candidate = write_env_file(dir.path());
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut answers = vec![Answer::Candidate(candidate.clone()), Answer::Confirm(true)];
     answers.extend(wizard_tail());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_with_env_files(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_with_env_files(dir.path(), &local(), &schemas, Some(&mut prompter));
 
     assert_eq!(code, OK);
     assert_eq!(
@@ -2323,9 +1807,9 @@ fn an_env_file_url_is_offered_as_a_candidate_and_confirmed() {
         prompter.asked().get(2),
         Some(Ask::Confirm { message, default: true }) if message.contains("Use DATABASE_URL from .env?")
     ));
-    assert!(!capture.stdout().contains(ENV_FILE_PASSWORD));
-    assert!(!capture.stderr().contains(ENV_FILE_PASSWORD));
-    assert!(capture.stderr().contains("postgres:***@db.example"));
+    capture.stdout().never_says(ENV_FILE_PASSWORD);
+    capture.never_says(ENV_FILE_PASSWORD);
+    capture.says("postgres:***@db.example");
 }
 
 const LINKED_REF: &str = "abcdefghijklmnopqrst";
@@ -2359,7 +1843,7 @@ fn the_linked_project_is_offered_and_reached_over_a_temporary_login() {
     let dir = project();
     let linked_candidate = write_linked_ref(dir.path());
     let env_candidate = write_env_file(dir.path());
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let asked = std::cell::RefCell::new(Vec::new());
     let linked = |project_ref: &ProjectRef, token: Option<&str>| {
         asked
@@ -2379,10 +1863,7 @@ fn the_linked_project_is_offered_and_reached_over_a_temporary_login() {
     let mut prompter = ScriptedPrompter::new(answers);
     let (code, capture) = run_with_linked(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
+        &local(),
         &schemas,
         Some(&mut prompter),
         &HoldingStore,
@@ -2401,11 +1882,11 @@ fn the_linked_project_is_offered_and_reached_over_a_temporary_login() {
         asked.borrow().as_slice(),
         [(LINKED_REF.to_owned(), Some(LINKED_PAT.to_owned()))]
     );
-    assert!(capture.stderr().contains(&format!(
+    capture.says(&format!(
         "postgresql://cli_login_postgres:***@db.{LINKED_REF}.supabase.co:5432/postgres?sslmode=require (linked project {LINKED_REF}, direct host)"
-    )));
-    assert!(!capture.stderr().contains(MINTED_PASSWORD));
-    assert!(!capture.stderr().contains(LINKED_PAT));
+    ));
+    capture.never_says(MINTED_PASSWORD);
+    capture.never_says(LINKED_PAT);
 }
 
 /// A login that cannot be opened says why in one line, then the picker comes
@@ -2415,7 +1896,7 @@ fn a_failed_linked_login_names_the_reason_and_reopens_the_picker_without_it() {
     let dir = project();
     let linked_candidate = write_linked_ref(dir.path());
     let env_candidate = write_env_file(dir.path());
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let linked = |_: &ProjectRef, _: Option<&str>| {
         Err(crate::error::Error::Transport(
             "could not open a temporary database login (HTTP 403)".to_owned(),
@@ -2430,10 +1911,7 @@ fn a_failed_linked_login_names_the_reason_and_reopens_the_picker_without_it() {
     let mut prompter = ScriptedPrompter::new(answers);
     let (code, capture) = run_with_linked(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
+        &local(),
         &schemas,
         Some(&mut prompter),
         &HoldingStore,
@@ -2441,20 +1919,13 @@ fn a_failed_linked_login_names_the_reason_and_reopens_the_picker_without_it() {
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(capture.stderr().contains(&format!(
+    capture.says(&format!(
         "linked project {LINKED_REF}: could not open a temporary database login (HTTP 403); choose another connection"
-    )));
-    let lists: Vec<&Vec<ConnectionCandidate>> = prompter
-        .asked()
-        .iter()
-        .filter_map(|ask| match ask {
-            Ask::Candidate { candidates, .. } => Some(candidates),
-            _ => None,
-        })
-        .collect();
+    ));
+    let lists = prompter.candidate_lists();
     assert_eq!(lists.len(), 2);
     assert!(lists[0].contains(&linked_candidate));
-    assert_eq!(*lists[1], vec![env_candidate, ConnectionCandidate::Manual]);
+    assert_eq!(lists[1], [env_candidate, ConnectionCandidate::Manual]);
 }
 
 /// Every run reads `kizunasync._config`, so an empty entry ends the run: this
@@ -2462,22 +1933,12 @@ fn a_failed_linked_login_names_the_reason_and_reopens_the_picker_without_it() {
 #[test]
 fn an_empty_entry_keeps_this_commands_own_abort_message() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter = ScriptedPrompter::new(vec![Answer::DbUrl(String::new())]);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &schemas,
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &schemas, &mut prompter);
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("cannot read the synced tables"));
+    capture.says("cannot read the synced tables");
 }
 
 /// The other half of the ruling: a local stack is something this command
@@ -2499,21 +1960,11 @@ fn a_local_stack_is_offered_instead_of_resolved_silently() {
         port,
         reachable: true,
     };
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut answers = vec![Answer::Candidate(candidate.clone())];
     answers.extend(wizard_tail());
     let mut prompter = ScriptedPrompter::new(answers);
-    let (code, capture) = run_in_env(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &Env::default(),
-        &schemas,
-        &NoopCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_discovering(&dir, &schemas, &mut prompter);
 
     assert_eq!(code, OK);
     assert_eq!(
@@ -2523,28 +1974,20 @@ fn a_local_stack_is_offered_instead_of_resolved_silently() {
             current: None,
         })
     );
-    assert!(capture.stderr().contains("local-config"));
+    capture.says("local-config");
 }
 
 #[test]
 fn declining_the_offered_connection_cancels_cleanly_and_writes_nothing() {
     let dir = project();
     let candidate = write_env_file(dir.path());
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter =
         ScriptedPrompter::new(vec![Answer::Candidate(candidate), Answer::Confirm(false)]);
-    let (code, capture) = run_with_env_files(
-        dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_with_env_files(dir.path(), &local(), &schemas, Some(&mut prompter));
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("cancelled"));
+    capture.says("cancelled");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -2553,24 +1996,14 @@ fn declining_the_offered_connection_cancels_cleanly_and_writes_nothing() {
 #[test]
 fn the_checkbox_pre_checks_the_synced_set_and_its_result_drives_one_add_and_one_remove() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter = ScriptedPrompter::new(vec![
         // keep todos, drop notes, add widgets.
-        Answer::Tables(vec!["todos".to_owned(), "widgets".to_owned()]),
+        Answer::tables(&["todos", "widgets"]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, _) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK);
     assert!(prompter.asked().iter().any(|ask| matches!(
@@ -2598,8 +2031,8 @@ fn the_checkbox_pre_checks_the_synced_set_and_its_result_drives_one_add_and_one_
     );
 
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("'widgets', 'pull-only'"));
-    assert!(sql.contains("delete from kizunasync._config where table_name = 'notes';"));
+    sql.says("'widgets', 'pull-only'");
+    sql.says("delete from kizunasync._config where table_name = 'notes';");
 }
 
 /// A flag the user typed decides the same field the wizard asks about, so an
@@ -2608,20 +2041,15 @@ fn the_checkbox_pre_checks_the_synced_set_and_its_result_drives_one_add_and_one_
 #[test]
 fn the_per_table_flags_reach_the_interactive_adds() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_wizard(
+        &dir,
         &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 conflict: Some(ConflictMode::Hlc),
@@ -2632,30 +2060,22 @@ fn the_per_table_flags_reach_the_interactive_adds() {
                 register_clients: None,
                 min_schema_version: None,
             },
-            local_only: true,
-            ..flags()
+            ..wizard_flags()
         },
         &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
+        &mut prompter,
     );
 
     assert_eq!(code, OK);
-    assert!(
-        migration_sql(dir.path())
-            .contains("'widgets', 'read-write', null, 'deleted_at', 'hlc', true, false, 14, 1")
-    );
-    assert!(
-        capture
-            .stderr()
-            .contains("per-table flags applied to 1 added table")
-    );
+    migration_sql(dir.path())
+        .says("'widgets', 'read-write', null, 'deleted_at', 'hlc', true, false, 14, 1");
+    capture.says("per-table flags applied to 1 added table");
     // Every flag the run named is accounted for on that line, none silently dropped.
-    assert!(capture.stderr().contains("--sync read-write"));
-    assert!(capture.stderr().contains("--soft-delete deleted_at"));
-    assert!(capture.stderr().contains("--conflict hlc"));
-    assert!(capture.stderr().contains("--conflict-journal"));
-    assert!(capture.stderr().contains("--tombstone-ttl-days 14"));
+    capture.says("--sync read-write");
+    capture.says("--soft-delete deleted_at");
+    capture.says("--conflict hlc");
+    capture.says("--conflict-journal");
+    capture.says("--tombstone-ttl-days 14");
     // Five of six leaves something to ask, so the ladder still ran.
     assert!(
         prompter
@@ -2672,17 +2092,13 @@ fn the_per_table_flags_reach_the_interactive_adds() {
 #[test]
 fn an_interactive_answer_wins_over_the_flag_that_pre_filled_it() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let answered = TableProposal {
         bucket: BucketAnswer::Answered(Bucket::ByColumn("workspace_id".to_owned())),
         ..TableProposal::derived("widgets", None, "[auto] no RLS policies found")
     };
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Customize),
         Answer::Customize(answered),
         Answer::Section(SectionChoice::Custom),
@@ -2691,20 +2107,17 @@ fn an_interactive_answer_wins_over_the_flag_that_pre_filled_it() {
         Answer::PushPolicy(ProjectSettings::pack_defaults()),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_in(
-        dir.path(),
+    let (code, _) = run_wizard(
+        &dir,
         &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
             options: TableOptions {
                 bucket_column: Some("owner_id".to_owned()),
                 ..TableOptions::default()
             },
-            local_only: true,
-            ..flags()
+            ..wizard_flags()
         },
         &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
+        &mut prompter,
     );
 
     assert_eq!(code, OK);
@@ -2726,19 +2139,14 @@ fn an_interactive_answer_wins_over_the_flag_that_pre_filled_it() {
 #[test]
 fn five_flags_skip_the_per_table_ladder_entirely() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
+    let schemas = project_schemas();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_wizard(
+        &dir,
         &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 bucket_column: Some("workspace_id".to_owned()),
@@ -2749,18 +2157,15 @@ fn five_flags_skip_the_per_table_ladder_entirely() {
                 min_schema_version: Some(2),
                 tombstone_ttl_days: Some(14),
             },
-            local_only: true,
-            ..flags()
+            ..wizard_flags()
         },
         &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
+        &mut prompter,
     );
 
     assert_eq!(code, OK);
-    assert!(migration_sql(dir.path()).contains(
-        "'widgets', 'read-write', 'workspace_id', 'deleted_at', 'hlc', true, true, 14, 2"
-    ));
+    migration_sql(dir.path())
+        .says("'widgets', 'read-write', 'workspace_id', 'deleted_at', 'hlc', true, true, 14, 2");
     assert!(
         !prompter
             .asked()
@@ -2769,50 +2174,27 @@ fn five_flags_skip_the_per_table_ladder_entirely() {
         "nothing is left to ask: {:?}",
         prompter.asked()
     );
-    assert!(capture.stderr().contains("--bucket-column workspace_id"));
+    capture.says("--bucket-column workspace_id");
 }
 
 #[test]
 fn an_unchecked_nothing_interactive_run_changes_nothing() {
     let dir = project();
-    let schemas = FakeSchemas::ok();
-    let mut prompter = ScriptedPrompter::new(vec![Answer::Tables(vec![
-        "todos".to_owned(),
-        "notes".to_owned(),
-    ])]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let schemas = project_schemas();
+    let mut prompter = ScriptedPrompter::new(vec![Answer::tables(&["todos", "notes"])]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("nothing to change."));
+    capture.says("nothing to change.");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
 #[test]
 fn a_failed_probe_stops_before_any_write() {
     let dir = project();
-    let schemas = FakeSchemas::probe_failing("connection refused");
+    let schemas = project_schemas().failing_probes(&["connection refused"]);
     let mut prompter = ScriptedPrompter::new(Vec::new());
-    let (code, _) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, _) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, UNUSABLE);
     assert!(!migrations_dir(dir.path()).exists());
@@ -2836,55 +2218,38 @@ fn a_settled_linked_connection_pushes_with_linked() {
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
             connection: Some(DirectConnection {
                 url: FAKE_DB_URL.to_owned(),
                 push: PushTarget::Linked,
             }),
-            ..flags()
+            ..add("widgets")
         },
         &Env::default(),
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &cli,
         None,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(cli.pushes.borrow().as_slice(), [PushTarget::Linked]);
-    assert!(
-        capture
-            .stderr()
-            .contains("applied via supabase db push --linked. Run `kizunasync status` to verify.")
-    );
+    capture.says("applied via supabase db push --linked. Run `kizunasync status` to verify.");
 }
 
 #[test]
 fn the_history_gate_runs_before_the_write_confirm() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            ..flags()
-        },
-        &FakeSchemas::ok().with_history(&[KIZUNASYNC_WROTE]),
-        &UnreachableCli,
-        Some(&mut prompter),
+    let (code, capture) = run_wizard(
+        &dir,
+        &add("widgets"),
+        &project_schemas().with_history(&[KIZUNASYNC_WROTE]),
+        &mut prompter,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    let confirms: Vec<&str> = prompter
-        .asked()
-        .iter()
-        .filter_map(|ask| match ask {
-            Ask::Confirm { message, .. } => Some(message.as_str()),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        confirms,
+        prompter.confirms(),
         ["Mark them reverted in the history now (supabase migration repair --status reverted …)?"],
         "the write confirm is never reached"
     );
@@ -2894,24 +2259,17 @@ fn the_history_gate_runs_before_the_write_confirm() {
 #[test]
 fn a_failed_connection_test_on_the_scripted_path_exits_two() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &FakeSchemas::probe_failing("connection refused"),
-        &UnreachableCli,
-        None,
+        &project_schemas().failing_probes(&["connection refused"]),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("could not connect to the database:\n    connection refused")
-    );
+    capture.says("could not connect to the database:\n    connection refused");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -2921,26 +2279,17 @@ fn the_scripted_path_reports_the_connection_test() {
     let (code, capture) = run_in(
         dir.path(),
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
+        &unlisted_schemas(),
         &NoopCli,
         None,
     );
 
     assert_eq!(code, OK);
-    assert!(
-        capture
-            .stderr()
-            .contains("  connected:        PostgreSQL 17.4, database postgres as postgres")
-    );
-    assert!(
-        capture
-            .stderr()
-            .contains("migration history: matches (0 applied)")
-    );
+    capture.says("  connected:        PostgreSQL 17.4, database postgres as postgres");
+    capture.says("migration history: matches (0 applied)");
 }
 
 // MARK: - an unreadable history and a refused push
@@ -2954,39 +2303,6 @@ const REPAIR_QUESTION: &str =
 /// A fixed clock that sits after [`REMOTE_ONLY`], so the migration the drift
 /// scenario writes is newer than the remote-only version it records.
 const REPORTED_NOW: i64 = 1_790_424_000;
-
-fn push_failing(stderr: &str) -> crate::supabase_cli::CliResult {
-    crate::supabase_cli::CliResult {
-        ok: false,
-        stderr: stderr.to_owned(),
-    }
-}
-
-fn push_ok() -> crate::supabase_cli::CliResult {
-    crate::supabase_cli::CliResult {
-        ok: true,
-        stderr: String::new(),
-    }
-}
-
-fn confirm_messages(prompter: &ScriptedPrompter) -> Vec<String> {
-    prompter
-        .asked()
-        .iter()
-        .filter_map(|ask| match ask {
-            Ask::Confirm { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// `--add widgets` with the write asked in the terminal.
-fn interactive_add() -> SyncFlags {
-    SyncFlags {
-        add: vec!["widgets".to_owned()],
-        ..flags()
-    }
-}
 
 /// [`run_in`] on the reported run's clock.
 fn run_reported<'a>(
@@ -3014,15 +2330,15 @@ fn an_unreadable_history_stops_a_scripted_sync_before_anything_is_written() {
         dir.path(),
         &SyncFlags {
             yes: true,
-            ..interactive_add()
+            ..add("widgets")
         },
-        &FakeSchemas::ok().with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &project_schemas().with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         None,
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(capture.stderr().contains(HISTORY_UNREAD));
+    capture.says(HISTORY_UNREAD);
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -3032,14 +2348,14 @@ fn an_unreadable_history_in_a_terminal_continues_only_on_an_explicit_yes() {
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
     let (code, capture) = run_reported(
         dir.path(),
-        &interactive_add(),
-        &FakeSchemas::ok().with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &add("widgets"),
+        &project_schemas().with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         Some(&mut prompter),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(confirm_messages(&prompter), [CONTINUE_UNREAD]);
+    assert_eq!(prompter.confirms(), [CONTINUE_UNREAD]);
     assert!(matches!(
         prompter.asked().last(),
         Some(Ask::Confirm { default: false, .. })
@@ -3050,12 +2366,12 @@ fn an_unreadable_history_in_a_terminal_continues_only_on_an_explicit_yes() {
 #[test]
 fn a_refused_sync_push_offers_the_repair_then_pushes_again() {
     let dir = project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED), push_ok()]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED), pushed()]);
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(true), Answer::Confirm(true)]);
     let (code, capture) = run_reported(
         dir.path(),
-        &interactive_add(),
-        &FakeSchemas::ok().with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
+        &add("widgets"),
+        &project_schemas().with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         Some(&mut prompter),
     );
@@ -3069,7 +2385,7 @@ fn a_refused_sync_push_offers_the_repair_then_pushes_again() {
         )]
     );
     assert_eq!(cli.pushes.borrow().len(), 2);
-    let confirms = confirm_messages(&prompter);
+    let confirms = prompter.confirms();
     assert_eq!(confirms.len(), 2, "{confirms:?}");
     assert_eq!(
         confirms[1], REPAIR_QUESTION,
@@ -3080,12 +2396,12 @@ fn a_refused_sync_push_offers_the_repair_then_pushes_again() {
 #[test]
 fn a_refused_sync_push_over_an_unreadable_history_stops_without_a_retry() {
     let dir = project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(true)]);
     let (code, capture) = run_reported(
         dir.path(),
-        &interactive_add(),
-        &FakeSchemas::ok().with_history_reads(&[Ok(&[]), Err(HISTORY_UNREAD)]),
+        &add("widgets"),
+        &project_schemas().with_history_reads(&[Ok(&[]), Err(HISTORY_UNREAD)]),
         &cli,
         Some(&mut prompter),
     );
@@ -3093,31 +2409,28 @@ fn a_refused_sync_push_over_an_unreadable_history_stops_without_a_retry() {
     assert_eq!(code, FAILURE, "{}", capture.stderr());
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert_eq!(prompter.unused(), 0);
-    assert!(!confirm_messages(&prompter).contains(&"Retry?".to_owned()));
+    assert!(!prompter.confirms().contains(&"Retry?"));
     let written = migrations(dir.path());
     assert_eq!(written.len(), 1);
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!(
+    stderr.says(&format!(
             "supabase db push failed, and some of the files this run wrote may have been applied: {}. Check with `supabase migration list --db-url {PRINTED_DB_URL}`",
             written[0]
-        )),
-        "{stderr}"
-    );
-    assert!(stderr.contains(HISTORY_UNREAD), "{stderr}");
-    assert!(!stderr.contains("IS written"), "{stderr}");
-    assert!(!stderr.contains("nothing was applied"), "{stderr}");
+        ));
+    stderr.says(HISTORY_UNREAD);
+    stderr.never_says("IS written");
+    stderr.never_says("nothing was applied");
 }
 
 #[test]
 fn a_refused_sync_push_over_a_version_another_tool_wrote_stops_without_asking() {
     let dir = project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(true)]);
     let (code, capture) = run_reported(
         dir.path(),
-        &interactive_add(),
-        &FakeSchemas::ok().with_history_reads(&[Ok(&[]), Ok(&[USER_WROTE])]),
+        &add("widgets"),
+        &project_schemas().with_history_reads(&[Ok(&[]), Ok(&[USER_WROTE])]),
         &cli,
         Some(&mut prompter),
     );
@@ -3127,28 +2440,15 @@ fn a_refused_sync_push_over_a_version_another_tool_wrote_stops_without_asking() 
     assert!(cli.repairs.borrow().is_empty());
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert_eq!(prompter.unused(), 0);
-    assert_eq!(
-        confirm_messages(&prompter).len(),
-        1,
-        "only the write is asked"
-    );
+    assert_eq!(prompter.confirms().len(), 1, "only the write is asked");
     let written = migrations(dir.path());
-    assert!(
-        stderr.contains(&format!("    not applied: {}", written[0])),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {PRINTED_DB_URL}\n"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "`supabase migration list --db-url {PRINTED_DB_URL}`"
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!("    not applied: {}", written[0]));
+    stderr.says(&format!(
+        "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {PRINTED_DB_URL}\n"
+    ));
+    stderr.says(&format!(
+        "`supabase migration list --db-url {PRINTED_DB_URL}`"
+    ));
 }
 
 /// `--yes` never prompts, even on a terminal: an unreadable history stops the
@@ -3161,16 +2461,16 @@ fn sync_yes_on_a_terminal_never_asks_past_an_unreadable_history() {
         dir.path(),
         &SyncFlags {
             yes: true,
-            ..interactive_add()
+            ..add("widgets")
         },
-        &FakeSchemas::ok().with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &project_schemas().with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         Some(&mut prompter),
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
-    assert!(capture.stderr().contains(HISTORY_UNREAD));
+    capture.says(HISTORY_UNREAD);
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -3179,15 +2479,15 @@ fn sync_yes_on_a_terminal_never_asks_past_an_unreadable_history() {
 #[test]
 fn sync_yes_on_a_terminal_never_asks_after_a_refused_push() {
     let dir = project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::default();
     let (code, capture) = run_reported(
         dir.path(),
         &SyncFlags {
             yes: true,
-            ..interactive_add()
+            ..add("widgets")
         },
-        &FakeSchemas::ok().with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
+        &project_schemas().with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         Some(&mut prompter),
     );
@@ -3198,44 +2498,35 @@ fn sync_yes_on_a_terminal_never_asks_after_a_refused_push() {
     assert!(cli.repairs.borrow().is_empty());
     assert_eq!(cli.pushes.borrow().len(), 1);
     let written = migrations(dir.path());
-    assert!(
-        stderr.contains(&format!("    not applied: {}", written[0])),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
+    stderr.says(&format!("    not applied: {}", written[0]));
+    stderr.says(&format!(
             "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {PRINTED_DB_URL}` or `supabase db pull`, then run `supabase db push --db-url {PRINTED_DB_URL}`."
-        )),
-        "{stderr}"
-    );
+        ));
 }
 
 #[test]
 fn a_failed_sync_push_over_a_clean_history_offers_a_retry() {
     let dir = project();
-    let cli = RecordingCli::pushing(vec![push_failing("connection reset by peer"), push_ok()]);
+    let cli = RecordingCli::pushing(vec![failed("connection reset by peer"), pushed()]);
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(true), Answer::Confirm(true)]);
     let (code, capture) = run_reported(
         dir.path(),
-        &interactive_add(),
-        &FakeSchemas::ok(),
+        &add("widgets"),
+        &project_schemas(),
         &cli,
         Some(&mut prompter),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(cli.pushes.borrow().len(), 2);
-    assert_eq!(
-        confirm_messages(&prompter).last().map(String::as_str),
-        Some("Retry?")
-    );
+    assert_eq!(prompter.confirms().last().copied(), Some("Retry?"));
 }
 
 // MARK: - back navigation through the wizard
 
 /// The checkbox as the scripted prompter was shown it: each table with its
 /// pre-check state.
-fn table_lists(prompter: &ScriptedPrompter) -> Vec<Vec<(String, bool)>> {
+fn checked_table_lists(prompter: &ScriptedPrompter) -> Vec<Vec<(String, bool)>> {
     prompter
         .asked()
         .iter()
@@ -3272,14 +2563,10 @@ fn reaping_at(schedule: &str) -> ProjectSettings {
 /// from the push policy down to the checkbox (the custom maintenance values,
 /// then their select, then the table), then answers again with `notes`
 /// unchecked and every step given a new answer.
-fn run_backed_out_sync(dir: &Path) -> (i32, Capture, ScriptedPrompter) {
+fn run_backed_out_sync(dir: &TempDir) -> (i32, Capture, ScriptedPrompter) {
     let schemas = live_pack_defaults();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Customize),
         Answer::Customize(widgets_by_workspace()),
         Answer::Section(SectionChoice::Custom),
@@ -3290,7 +2577,7 @@ fn run_backed_out_sync(dir: &Path) -> (i32, Capture, ScriptedPrompter) {
         Answer::Back,
         Answer::Back,
         Answer::Back,
-        Answer::Tables(vec!["todos".to_owned(), "widgets".to_owned()]),
+        Answer::tables(&["todos", "widgets"]),
         Answer::Mode(WizardMode::Customize),
         Answer::Customize(TableProposal {
             min_schema_version: Some(4),
@@ -3305,17 +2592,7 @@ fn run_backed_out_sync(dir: &Path) -> (i32, Capture, ScriptedPrompter) {
         }),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir,
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(dir, &wizard_flags(), &schemas, &mut prompter);
 
     (code, capture, prompter)
 }
@@ -3323,12 +2600,12 @@ fn run_backed_out_sync(dir: &Path) -> (i32, Capture, ScriptedPrompter) {
 #[test]
 fn a_back_at_every_sync_step_reopens_the_one_before_on_its_last_answer() {
     let dir = project();
-    let (code, capture, prompter) = run_backed_out_sync(dir.path());
+    let (code, capture, prompter) = run_backed_out_sync(&dir);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
     assert_eq!(
-        table_lists(&prompter),
+        checked_table_lists(&prompter),
         [
             vec![
                 ("notes".to_owned(), true),
@@ -3408,23 +2685,15 @@ fn a_back_at_every_sync_step_reopens_the_one_before_on_its_last_answer() {
 #[test]
 fn the_sync_plan_after_backing_out_carries_the_answers_given_last() {
     let dir = project();
-    let (code, capture, _) = run_backed_out_sync(dir.path());
+    let (code, capture, _) = run_backed_out_sync(&dir);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let sql = migration_sql(dir.path());
-    assert!(
-        sql.contains(
-            "'widgets', 'pull-only', 'workspace_id', null, 'arrival', false, false, null, 4"
-        ),
-        "{sql}"
-    );
-    assert!(
-        sql.contains("delete from kizunasync._config where table_name = 'notes';"),
-        "{sql}"
-    );
-    assert!(sql.contains("  reap_schedule = '0 6 * * *'"), "{sql}");
-    assert!(sql.contains("  max_batch_size = 60"), "{sql}");
-    assert!(!sql.contains("0 4 * * *"), "{sql}");
+    sql.says("'widgets', 'pull-only', 'workspace_id', null, 'arrival', false, false, null, 4");
+    sql.says("delete from kizunasync._config where table_name = 'notes';");
+    sql.says("  reap_schedule = '0 6 * * *'");
+    sql.says("  max_batch_size = 60");
+    sql.never_says("0 4 * * *");
 }
 
 fn push_capped_at(size: i64) -> ProjectSettings {
@@ -3436,7 +2705,8 @@ fn push_capped_at(size: i64) -> ProjectSettings {
 
 /// The confirms a run asked, by message.
 fn write_confirms(prompter: &ScriptedPrompter) -> usize {
-    confirm_messages(prompter)
+    prompter
+        .confirms()
         .iter()
         .filter(|message| message.starts_with("Write "))
         .count()
@@ -3449,11 +2719,7 @@ fn write_confirms(prompter: &ScriptedPrompter) -> usize {
 fn a_back_on_the_sync_write_confirm_reopens_the_push_policy_on_its_answer() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Customize),
         Answer::Customize(widgets_by_workspace()),
         Answer::Section(SectionChoice::Custom),
@@ -3464,17 +2730,7 @@ fn a_back_on_the_sync_write_confirm_reopens_the_push_policy_on_its_answer() {
         Answer::PushPolicy(push_capped_at(60)),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &live_pack_defaults(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &live_pack_defaults(), &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
@@ -3493,41 +2749,24 @@ fn a_back_on_the_sync_write_confirm_reopens_the_push_policy_on_its_answer() {
         Some(crate::config::MaxBatchSize::Mutations(30)),
         "the push value reopens on the answer it gave"
     );
-    assert_eq!(table_lists(&prompter).len(), 1);
+    assert_eq!(prompter.table_lists().len(), 1);
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  max_batch_size = 60"), "{sql}");
-    assert!(sql.contains("  reap_schedule = '0 4 * * *'"), "{sql}");
-    assert!(
-        sql.contains("'widgets', 'pull-only', 'workspace_id'"),
-        "{sql}"
-    );
+    sql.says("  max_batch_size = 60");
+    sql.says("  reap_schedule = '0 4 * * *'");
+    sql.says("'widgets', 'pull-only', 'workspace_id'");
 }
 
 #[test]
 fn a_back_on_the_recommended_sync_write_confirm_reopens_the_mode_on_its_answer() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Back,
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &project_schemas(), &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
@@ -3547,8 +2786,8 @@ fn a_back_on_the_recommended_sync_write_confirm_reopens_the_mode_on_its_answer()
             },
         ]
     );
-    assert_eq!(table_lists(&prompter).len(), 1);
-    assert!(migration_sql(dir.path()).contains("'widgets', 'pull-only'"));
+    assert_eq!(prompter.table_lists().len(), 1);
+    migration_sql(dir.path()).says("'widgets', 'pull-only'");
 }
 
 /// A run that only removes a table asks nothing between the checkbox and the
@@ -3557,27 +2796,17 @@ fn a_back_on_the_recommended_sync_write_confirm_reopens_the_mode_on_its_answer()
 fn a_back_on_the_write_confirm_after_the_checkbox_alone_reopens_the_checkbox() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned()]),
+        Answer::tables(&["todos"]),
         Answer::Back,
-        Answer::Tables(vec!["todos".to_owned()]),
+        Answer::tables(&["todos"]),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &project_schemas(), &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
     assert_eq!(
-        table_lists(&prompter),
+        checked_table_lists(&prompter),
         [
             vec![
                 ("notes".to_owned(), true),
@@ -3592,10 +2821,7 @@ fn a_back_on_the_write_confirm_after_the_checkbox_alone_reopens_the_checkbox() {
         ],
         "the checkbox reopens as it was answered"
     );
-    assert!(
-        migration_sql(dir.path())
-            .contains("delete from kizunasync._config where table_name = 'notes';")
-    );
+    migration_sql(dir.path()).says("delete from kizunasync._config where table_name = 'notes';");
 }
 
 /// A flag-driven run has no step before its write confirmation, so
@@ -3604,20 +2830,18 @@ fn a_back_on_the_write_confirm_after_the_checkbox_alone_reopens_the_checkbox() {
 fn a_back_on_a_flag_driven_sync_write_confirm_declines() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![Answer::Back]);
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_wizard(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             local_only: true,
-            ..flags()
+            ..add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        Some(&mut prompter),
+        &unlisted_schemas(),
+        &mut prompter,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(capture.stderr().contains(CANCELLED));
+    capture.says(CANCELLED);
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -3626,21 +2850,9 @@ fn a_back_on_a_flag_driven_sync_write_confirm_declines() {
 #[test]
 fn a_back_on_the_sync_checkbox_with_no_connection_question_reopens_it() {
     let dir = project();
-    let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Back,
-        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
-    ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let mut prompter =
+        ScriptedPrompter::new(vec![Answer::Back, Answer::tables(&["todos", "notes"])]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &project_schemas(), &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(prompter.unused(), 0);
@@ -3652,8 +2864,8 @@ fn a_back_on_the_sync_checkbox_with_no_connection_question_reopens_it() {
             .count(),
         2
     );
-    assert!(!capture.stderr().contains(CANCELLED));
-    assert!(capture.stderr().contains("nothing to change."));
+    capture.never_says(CANCELLED);
+    capture.says("nothing to change.");
     assert!(!migrations_dir(dir.path()).exists());
 }
 
@@ -3674,11 +2886,8 @@ fn ctrl_c_on_the_sync_picker_closes_the_wizard_with_its_cancel_outro() {
     let mut prompter = ScriptedPrompter::new(vec![Answer::Cancel]);
     let (code, capture) = run_with_env_files(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
+        &local(),
+        &project_schemas(),
         Some(&mut prompter),
     );
 
@@ -3689,17 +2898,7 @@ fn ctrl_c_on_the_sync_picker_closes_the_wizard_with_its_cancel_outro() {
 fn ctrl_c_on_the_sync_checkbox_closes_the_wizard_with_its_cancel_outro() {
     let dir = project();
     let mut prompter = ScriptedPrompter::new(vec![Answer::Cancel]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &project_schemas(), &mut prompter);
 
     assert_cancelled(code, &prompter, &capture, dir.path());
 }
@@ -3707,21 +2906,8 @@ fn ctrl_c_on_the_sync_checkbox_closes_the_wizard_with_its_cancel_outro() {
 #[test]
 fn ctrl_c_on_the_sync_write_confirm_closes_the_wizard_with_its_cancel_outro() {
     let dir = project();
-    let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Cancel,
-    ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok(),
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let mut prompter = ScriptedPrompter::new(vec![Answer::tables(&["todos"]), Answer::Cancel]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &project_schemas(), &mut prompter);
 
     assert_cancelled(code, &prompter, &capture, dir.path());
 }
@@ -3744,13 +2930,10 @@ fn assert_refused_as_newer(code: i32, capture: &Capture) {
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "recorded by kizunasync {NEWER_PACK}, newer than this build"
-        )),
-        "{stderr}"
-    );
-    assert!(stderr.contains("update kizunasync"), "{stderr}");
+    stderr.says(&format!(
+        "recorded by kizunasync {NEWER_PACK}, newer than this build"
+    ));
+    stderr.says("update kizunasync");
     assert!(capture.stdout().is_empty(), "{}", capture.stdout());
 }
 
@@ -3760,28 +2943,21 @@ fn assert_refused_as_newer(code: i32, capture: &Capture) {
 fn a_ledger_a_newer_build_wrote_refuses_the_sync_before_anything_is_written() {
     for flags in [
         SyncFlags {
-            add: vec!["widgets".to_owned()],
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
         SyncFlags {
-            add: vec!["widgets".to_owned()],
             dry_run: true,
-            ..flags()
+            ..add("widgets")
         },
-        SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
+        local_add("widgets"),
     ] {
         let dir = project();
         let cli = RecordingCli::new();
         let (code, capture) = run_in(
             dir.path(),
             &flags,
-            &FakeSchemas::ok().with_ledger(newer_ledger()),
+            &project_schemas().with_ledger(newer_ledger()),
             &cli,
             None,
         );
@@ -3817,13 +2993,6 @@ fn changed_ledger() -> Vec<crate::provision::LedgerRow> {
     }]
 }
 
-fn add_widgets() -> SyncFlags {
-    SyncFlags {
-        add: vec!["widgets".to_owned()],
-        ..flags()
-    }
-}
-
 /// `--yes` never asks, so a ledger that records another hash of the pack
 /// stops the run before `_config` is read or anything is written, naming the
 /// file and the re-apply over the same connection, its password left to
@@ -3832,12 +3001,12 @@ fn add_widgets() -> SyncFlags {
 fn a_differing_pack_stops_a_yes_run_naming_the_reapply_over_its_connection() {
     let dir = project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemas::ok().with_ledger(changed_ledger());
+    let schemas = project_schemas().with_ledger(changed_ledger());
     let (code, capture) = run_in_env(
         dir.path(),
         &SyncFlags {
             yes: true,
-            ..add_widgets()
+            ..add("widgets")
         },
         &pack_env(),
         &schemas,
@@ -3847,16 +3016,8 @@ fn a_differing_pack_stops_a_yes_run_naming_the_reapply_over_its_connection() {
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("! 0001_kizuna_init.sql: ledger md5 a-stale-hash, pack md5 "),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(
-            "`PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url postgresql://postgres@127.0.0.1:54322/postgres`"
-        ),
-        "{stderr}"
-    );
+    stderr.says("! 0001_kizuna_init.sql: ledger md5 a-stale-hash, pack md5 ");
+    stderr.says("`PGPASSWORD=… kizunasync upgrade --reapply --yes --db-url postgresql://postgres@127.0.0.1:54322/postgres`");
     assert!(schemas.config.executed.borrow().is_empty());
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
     assert!(cli.pushes.borrow().is_empty());
@@ -3868,11 +3029,11 @@ fn a_differing_pack_stops_a_yes_run_naming_the_reapply_over_its_connection() {
 fn a_declined_reapply_writes_nothing() {
     let dir = project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemas::ok().with_ledger(changed_ledger());
+    let schemas = project_schemas().with_ledger(changed_ledger());
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
     let (code, capture) = run_in_env(
         dir.path(),
-        &add_widgets(),
+        &add("widgets"),
         &pack_env(),
         &schemas,
         &cli,
@@ -3887,7 +3048,7 @@ fn a_declined_reapply_writes_nothing() {
             default: false,
         }]
     );
-    assert!(capture.stderr().contains("nothing applied."));
+    capture.says("nothing applied.");
     assert!(
         !schemas
             .config
@@ -3906,35 +3067,26 @@ fn a_declined_reapply_writes_nothing() {
 fn a_confirmed_reapply_runs_then_the_sync_carries_on() {
     let dir = project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemas {
-        config: config_rows().answer(
+    let schemas = project_schemas()
+        .with_config(config_rows().answer(
             "_schedule_jobs()::text",
             vec![text_row(&[(
                 "schedules",
                 r#"{"jobs": {"kizunasync-reap-tombstones": "16 3 * * *"}, "pg_cron": true}"#,
             )])],
-        ),
-        ..FakeSchemas::ok()
-    }
-    .with_ledger(changed_ledger());
+        ))
+        .with_ledger(changed_ledger());
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(true), Answer::Confirm(false)]);
     let (code, capture) = run_in_env(
         dir.path(),
-        &add_widgets(),
+        &add("widgets"),
         &pack_env(),
         &schemas,
         &cli,
         Some(&mut prompter),
     );
     let stderr = capture.stderr();
-    let confirms: Vec<String> = prompter
-        .asked()
-        .iter()
-        .filter_map(|ask| match ask {
-            Ask::Confirm { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect();
+    let confirms = prompter.confirms();
 
     assert_eq!(code, OK, "{stderr}");
     assert_eq!(confirms.len(), 2, "{confirms:?}");
@@ -3950,10 +3102,7 @@ fn a_confirmed_reapply_runs_then_the_sync_carries_on() {
         "{:?}",
         schemas.config.executed.borrow()
     );
-    assert!(
-        stderr.contains("re-applied 1 pack file(s) and recorded their hashes."),
-        "{stderr}"
-    );
+    stderr.says("re-applied 1 pack file(s) and recorded their hashes.");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -3964,26 +3113,22 @@ fn a_dry_run_or_a_local_only_run_over_a_differing_pack_is_not_gated() {
     for flags in [
         SyncFlags {
             dry_run: true,
-            ..add_widgets()
+            ..add("widgets")
         },
-        SyncFlags {
-            yes: true,
-            local_only: true,
-            ..add_widgets()
-        },
+        local_add("widgets"),
     ] {
         let dir = project();
         let (code, capture) = run_in_env(
             dir.path(),
             &flags,
             &pack_env(),
-            &FakeSchemas::ok().with_ledger(changed_ledger()),
+            &project_schemas().with_ledger(changed_ledger()),
             &UnreachableCli,
             None,
         );
 
         assert_eq!(code, OK, "{}", capture.stderr());
-        assert!(!capture.stderr().contains("upgrade --reapply"));
+        capture.never_says("upgrade --reapply");
     }
 }
 
@@ -4008,7 +3153,7 @@ fn a_project_ref_yes_run_over_a_differing_pack_names_the_reapply_over_the_projec
     let (mut ui, capture) = Ui::capture();
     let mut ports = SyncPorts {
         prompter: None,
-        schemas: &EmptyCatalog::new(),
+        schemas: &unlisted_schemas(),
         supabase: &UnreachableCli,
         now_unix: FIXED_NOW,
         tokens: &crate::token::NoTokenStore,
@@ -4018,7 +3163,7 @@ fn a_project_ref_yes_run_over_a_differing_pack_names_the_reapply_over_the_projec
         &SyncFlags {
             project_ref: Some(ProjectRef::parse("abcdefghijklmnopqrst").unwrap()),
             yes: true,
-            ..add_widgets()
+            ..add("widgets")
         },
         &ProjectPaths::rooted_at(dir.path().to_path_buf()),
         &Env::from_pairs(&[("KSYNC_PACK_DIR", pack_dir().to_string_lossy().as_ref())]),
@@ -4030,12 +3175,7 @@ fn a_project_ref_yes_run_over_a_differing_pack_names_the_reapply_over_the_projec
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(
-            "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref abcdefghijklmnopqrst`"
-        ),
-        "{stderr}"
-    );
+    stderr.says("`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref abcdefghijklmnopqrst`");
     assert!(
         !api.executed
             .borrow()
@@ -4066,7 +3206,7 @@ fn a_project_ref_sync_over_a_ledger_a_newer_build_wrote_refuses_before_anything_
     let (mut ui, capture) = Ui::capture();
     let mut ports = SyncPorts {
         prompter: None,
-        schemas: &EmptyCatalog::new(),
+        schemas: &unlisted_schemas(),
         supabase: &UnreachableCli,
         now_unix: FIXED_NOW,
         tokens: &crate::token::NoTokenStore,
@@ -4074,10 +3214,9 @@ fn a_project_ref_sync_over_a_ledger_a_newer_build_wrote_refuses_before_anything_
     };
     let code = run(
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             project_ref: Some(ProjectRef::parse("abcdefghijklmnopqrst").unwrap()),
             yes: true,
-            ..flags()
+            ..add("widgets")
         },
         &ProjectPaths::rooted_at(dir.path().to_path_buf()),
         &Env::default(),
@@ -4111,23 +3250,17 @@ fn a_link_file_that_holds_no_valid_ref_is_refused_before_the_sync_picker_opens()
     let mut prompter = ScriptedPrompter::new(vec![Answer::Candidate(ConnectionCandidate::Manual)]);
     let (code, capture) = run_in_env(
         dir.path(),
-        &SyncFlags {
-            local_only: true,
-            ..flags()
-        },
+        &local(),
         &Env::default(),
-        &FakeSchemas::ok(),
+        &project_schemas(),
         &UnreachableCli,
         Some(&mut prompter),
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(
-            "supabase/.temp/project-ref holds \"evil.example/x#\", which is not a Supabase project ref"
-        ),
-        "{stderr}"
+    stderr.says(
+        "supabase/.temp/project-ref holds \"evil.example/x#\", which is not a Supabase project ref",
     );
     assert!(
         !prompter
@@ -4145,27 +3278,10 @@ fn a_link_file_that_holds_no_valid_ref_is_refused_before_the_sync_picker_opens()
 #[test]
 fn a_flag_driven_add_says_it_does_not_check_row_level_security() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("--add does not check row level security on widgets."),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--add does not check row level security on widgets.");
 }
 
 /// The checkbox read the catalog, so a table it adds with row level security
@@ -4173,31 +3289,14 @@ fn a_flag_driven_add_says_it_does_not_check_row_level_security() {
 #[test]
 fn the_checkbox_refuses_to_add_a_table_whose_row_level_security_is_disabled() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_rls_disabled(&["widgets"]);
-    let mut prompter = ScriptedPrompter::new(vec![Answer::Tables(vec![
-        "todos".to_owned(),
-        "notes".to_owned(),
-        "widgets".to_owned(),
-    ])]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let schemas = project_schemas().with_rls_disabled(&["widgets"]);
+    let mut prompter = ScriptedPrompter::new(vec![Answer::tables(&["todos", "notes", "widgets"])]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("refusing to sync widgets: row level security is disabled on it"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("--allow-no-rls"), "{stderr}");
+    stderr.says("refusing to sync widgets: row level security is disabled on it");
+    stderr.says("--allow-no-rls");
     assert!(
         !prompter
             .asked()
@@ -4239,22 +3338,19 @@ fn add_refuses_a_table_the_pack_cannot_key_and_writes_nothing() {
             "refusing to sync widgets: it has no primary key, and the pack keys every change by the table's primary key.",
         ),
     ] {
-        let (code, capture) = run_in(
-            dir.path(),
+        let (code, capture) = run_flags(
+            &dir,
             &SyncFlags {
-                add: vec!["widgets".to_owned()],
                 yes: true,
-                ..flags()
+                ..add("widgets")
             },
-            &FakeSchemas::ok().with_key("widgets", key.clone()),
-            &UnreachableCli,
-            None,
+            &project_schemas().with_key("widgets", key.clone()),
         );
         let stderr = capture.stderr();
 
         assert_eq!(code, UNUSABLE, "{key:?}: {stderr}");
-        assert!(stderr.contains(named), "{stderr}");
-        assert!(!stderr.contains("alter table"), "{stderr}");
+        stderr.says(named);
+        stderr.never_says("alter table");
         assert!(migrations(dir.path()).is_empty(), "{key:?}");
     }
 }
@@ -4288,29 +3384,18 @@ fn add_records_a_composite_or_integer_key_in_the_delta() {
         ),
     ] {
         let dir = project();
-        let (code, capture) = run_in(
-            dir.path(),
-            &SyncFlags {
-                add: vec!["widgets".to_owned()],
-                yes: true,
-                local_only: true,
-                ..flags()
-            },
-            &FakeSchemas::ok().with_key("widgets", Some(key)),
-            &UnreachableCli,
-            None,
+        let (code, capture) = run_flags(
+            &dir,
+            &local_add("widgets"),
+            &project_schemas().with_key("widgets", Some(key)),
         );
         let stderr = capture.stderr();
 
         assert_eq!(code, OK, "{stderr}");
-        assert!(stderr.contains(planned), "{stderr}");
-        assert!(
-            migration_sql(dir.path()).contains(&format!(
-                "'widgets', 'pull-only', null, null, 'arrival', false, false, null, 1, {recorded}"
-            )),
-            "{}",
-            migration_sql(dir.path())
-        );
+        stderr.says(planned);
+        migration_sql(dir.path()).says(&format!(
+            "'widgets', 'pull-only', null, null, 'arrival', false, false, null, 1, {recorded}"
+        ));
     }
 }
 
@@ -4322,7 +3407,7 @@ fn add_refuses_a_read_write_table_keyed_by_a_generated_always_identity() {
     use crate::proposals::{Identity, KeyColumn};
 
     let schemas = || {
-        FakeSchemas::ok().with_key(
+        project_schemas().with_key(
             "widgets",
             Some(PrimaryKey::over(
                 "widgets_pkey",
@@ -4331,44 +3416,23 @@ fn add_refuses_a_read_write_table_keyed_by_a_generated_always_identity() {
         )
     };
     let refused_dir = project();
-    let (refused, refused_capture) = run_in(
-        refused_dir.path(),
+    let (refused, refused_capture) = run_flags(
+        &refused_dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
         &schemas(),
-        &UnreachableCli,
-        None,
     );
     let pull_only_dir = project();
-    let (pull_only, pull_only_capture) = run_in(
-        pull_only_dir.path(),
-        &SyncFlags {
-            add: vec!["widgets".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &schemas(),
-        &UnreachableCli,
-        None,
-    );
+    let (pull_only, pull_only_capture) =
+        run_flags(&pull_only_dir, &local_add("widgets"), &schemas());
 
     assert_eq!(refused, UNUSABLE, "{}", refused_capture.stderr());
-    assert!(
-        refused_capture
-            .stderr()
-            .contains("refusing to sync widgets read-write: its key column id is generated always as identity, so devices cannot supply its value."),
-        "{}",
-        refused_capture.stderr()
-    );
+    refused_capture.says("refusing to sync widgets read-write: its key column id is generated always as identity, so devices cannot supply its value.");
     assert_eq!(migrations(refused_dir.path()), Vec::<String>::new());
     assert_eq!(pull_only, OK, "{}", pull_only_capture.stderr());
 }
@@ -4380,19 +3444,16 @@ fn add_notes_what_offline_inserts_provide_when_the_key_has_a_database_default() 
     use crate::proposals::KeyColumn;
 
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &FakeSchemas::ok().with_key(
+        &project_schemas().with_key(
             "widgets",
             Some(PrimaryKey::over(
                 "widgets_pkey",
@@ -4403,18 +3464,11 @@ fn add_notes_what_offline_inserts_provide_when_the_key_has_a_database_default() 
                 ],
             )),
         ),
-        &UnreachableCli,
-        None,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains(
-            "  note: widgets is read-write and its key has a database default: offline inserts must provide seat.\n"
-        ),
-        "{stderr}"
-    );
+    stderr.says("  note: widgets is read-write and its key has a database default: offline inserts must provide seat.\n");
 }
 
 // MARK: - a synced table whose key moved
@@ -4425,60 +3479,33 @@ fn add_notes_what_offline_inserts_provide_when_the_key_has_a_database_default() 
 #[test]
 fn a_pull_only_tables_moved_key_is_recorded_only_with_a_schema_bump() {
     let schemas = || {
-        FakeSchemas::ok().with_key(
+        project_schemas().with_key(
             "notes",
             Some(PrimaryKey::of("notes_pkey", &[("slug", "text")])),
         )
     };
     let refused_dir = project();
-    let (refused, refused_capture) = run_in(
-        refused_dir.path(),
-        &SyncFlags {
-            add: vec!["notes".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &schemas(),
-        &UnreachableCli,
-        None,
-    );
+    let (refused, refused_capture) = run_flags(&refused_dir, &local_add("notes"), &schemas());
     let bumped_dir = project();
-    let (bumped, bumped_capture) = run_in(
-        bumped_dir.path(),
+    let (bumped, bumped_capture) = run_flags(
+        &bumped_dir,
         &SyncFlags {
-            add: vec!["notes".to_owned()],
             options: TableOptions {
                 min_schema_version: Some(2),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("notes")
         },
         &schemas(),
-        &UnreachableCli,
-        None,
     );
     let stderr = bumped_capture.stderr();
 
     assert_eq!(refused, UNUSABLE, "{}", refused_capture.stderr());
-    assert!(
-        refused_capture.stderr().contains(
-            "refusing to record the key slug of notes without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap notes again. Run `kizunasync sync --add notes --min-schema-version 2`."
-        ),
-        "{}",
-        refused_capture.stderr()
-    );
+    refused_capture.says("refusing to record the key slug of notes without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap notes again. Run `kizunasync sync --add notes --min-schema-version 2`.");
     assert_eq!(migrations(refused_dir.path()), Vec::<String>::new());
     assert_eq!(bumped, OK, "{stderr}");
-    assert!(
-        stderr.contains(
-            "  notes: its primary key is slug, and kizunasync._config records id: recording the current key."
-        ),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("nothing to add"), "{stderr}");
+    stderr.says("  notes: its primary key is slug, and kizunasync._config records id: recording the current key.");
+    stderr.never_says("nothing to add");
     let sql = migration_sql(bumped_dir.path());
     let update = sql
         .find("update kizunasync._config set\n  min_schema_version = 2,\n  key_columns = '{slug}'\nwhere table_name = 'notes';")
@@ -4493,7 +3520,7 @@ fn a_pull_only_tables_moved_key_is_recorded_only_with_a_schema_bump() {
 #[test]
 fn a_read_write_tables_moved_key_is_recorded_only_with_a_schema_bump() {
     let schemas = || {
-        FakeSchemas::ok().with_key(
+        project_schemas().with_key(
             "todos",
             Some(PrimaryKey::of(
                 "todos_pkey",
@@ -4502,57 +3529,27 @@ fn a_read_write_tables_moved_key_is_recorded_only_with_a_schema_bump() {
         )
     };
     let refused_dir = project();
-    let (refused, refused_capture) = run_in(
-        refused_dir.path(),
-        &SyncFlags {
-            add: vec!["todos".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &schemas(),
-        &UnreachableCli,
-        None,
-    );
+    let (refused, refused_capture) = run_flags(&refused_dir, &local_add("todos"), &schemas());
     let bumped_dir = project();
-    let (bumped, bumped_capture) = run_in(
-        bumped_dir.path(),
+    let (bumped, bumped_capture) = run_flags(
+        &bumped_dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 min_schema_version: Some(2),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
         &schemas(),
-        &UnreachableCli,
-        None,
     );
 
     assert_eq!(refused, UNUSABLE, "{}", refused_capture.stderr());
-    assert!(
-        refused_capture.stderr().contains(
-            "refusing to record the key (user_id, slug) of todos without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap todos again. Run `kizunasync sync --add todos --min-schema-version 2`."
-        ),
-        "{}",
-        refused_capture.stderr()
-    );
+    refused_capture.says("refusing to record the key (user_id, slug) of todos without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap todos again. Run `kizunasync sync --add todos --min-schema-version 2`.");
     assert_eq!(migrations(refused_dir.path()), Vec::<String>::new());
     assert_eq!(bumped, OK, "{}", bumped_capture.stderr());
     let sql = migration_sql(bumped_dir.path());
-    assert!(
-        sql.contains(
-            "update kizunasync._config set\n  min_schema_version = 2,\n  key_columns = '{user_id,slug}'\nwhere table_name = 'todos';\n\n-- re-key the changelog by the new key"
-        ),
-        "{sql}"
-    );
-    assert!(
-        sql.contains("select kizunasync._rekey_changelog('todos');"),
-        "{sql}"
-    );
+    sql.says("update kizunasync._config set\n  min_schema_version = 2,\n  key_columns = '{user_id,slug}'\nwhere table_name = 'todos';\n\n-- re-key the changelog by the new key");
+    sql.says("select kizunasync._rekey_changelog('todos');");
 }
 
 /// A synced table whose key moved to one the pack cannot key by is refused
@@ -4560,33 +3557,20 @@ fn a_read_write_tables_moved_key_is_recorded_only_with_a_schema_bump() {
 #[test]
 fn a_synced_tables_key_that_moved_to_an_unkeyable_one_is_refused() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            add: vec!["notes".to_owned()],
-            yes: true,
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok().with_key(
+    let (code, capture) = run_flags(
+        &dir,
+        &local_add("notes"),
+        &project_schemas().with_key(
             "notes",
             Some(PrimaryKey::of(
                 "notes_pkey",
                 &[("at", "timestamp with time zone")],
             )),
         ),
-        &UnreachableCli,
-        None,
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to sync notes: its key column at is timestamp with time zone"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to sync notes: its key column at is timestamp with time zone");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -4595,12 +3579,7 @@ fn a_synced_tables_key_that_moved_to_an_unkeyable_one_is_refused() {
 /// records the key; unchecking the table still removes it.
 #[test]
 fn the_checkbox_refuses_a_kept_table_whose_key_moved_and_names_the_command() {
-    let answers = || {
-        vec![
-            Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
-            Answer::Confirm(true),
-        ]
-    };
+    let answers = || vec![Answer::tables(&["todos", "notes"]), Answer::Confirm(true)];
     for (table, key, command) in [
         (
             "notes",
@@ -4615,48 +3594,33 @@ fn the_checkbox_refuses_a_kept_table_whose_key_moved_and_names_the_command() {
     ] {
         let dir = project();
         let mut prompter = ScriptedPrompter::new(answers());
-        let (code, capture) = run_in(
-            dir.path(),
-            &SyncFlags {
-                db_url: Some(FAKE_DB_URL.to_owned()),
-                local_only: true,
-                ..flags()
-            },
-            &FakeSchemas::ok().with_key(table, Some(key)),
-            &UnreachableCli,
-            Some(&mut prompter),
+        let (code, capture) = run_wizard(
+            &dir,
+            &wizard_flags(),
+            &project_schemas().with_key(table, Some(key)),
+            &mut prompter,
         );
 
         assert_eq!(code, UNUSABLE, "{table}: {}", capture.stderr());
-        assert!(capture.stderr().contains(command), "{}", capture.stderr());
+        capture.says(command);
         assert!(migrations(dir.path()).is_empty(), "{table}");
     }
 
     let dir = project();
-    let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Confirm(true),
-    ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &FakeSchemas::ok().with_key(
+    let mut prompter =
+        ScriptedPrompter::new(vec![Answer::tables(&["todos"]), Answer::Confirm(true)]);
+    let (code, capture) = run_wizard(
+        &dir,
+        &wizard_flags(),
+        &project_schemas().with_key(
             "notes",
             Some(PrimaryKey::of("notes_pkey", &[("slug", "text")])),
         ),
-        &UnreachableCli,
-        Some(&mut prompter),
+        &mut prompter,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        migration_sql(dir.path())
-            .contains("delete from kizunasync._config where table_name = 'notes';")
-    );
+    migration_sql(dir.path()).says("delete from kizunasync._config where table_name = 'notes';");
 }
 
 /// The checkbox lists a table the pack cannot key as unavailable, unchecked,
@@ -4664,22 +3628,12 @@ fn the_checkbox_refuses_a_kept_table_whose_key_moved_and_names_the_command() {
 #[test]
 fn the_checkbox_lists_an_unkeyed_table_as_unavailable_with_its_reason() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_key("widgets", Some(composite_key()));
+    let schemas = project_schemas().with_key("widgets", Some(composite_key()));
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
+        Answer::tables(&["todos", "notes"]),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let offered = prompter
@@ -4713,22 +3667,10 @@ fn the_checkbox_lists_an_unkeyed_table_as_unavailable_with_its_reason() {
 #[test]
 fn the_checkbox_keeps_an_unkeyed_synced_table_on_offer() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_key("todos", Some(composite_key()));
-    let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["notes".to_owned()]),
-        Answer::Confirm(true),
-    ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let schemas = project_schemas().with_key("todos", Some(composite_key()));
+    let mut prompter =
+        ScriptedPrompter::new(vec![Answer::tables(&["notes"]), Answer::Confirm(true)]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let offered = prompter
@@ -4745,37 +3687,23 @@ fn the_checkbox_keeps_an_unkeyed_synced_table_on_offer() {
         .unwrap();
     assert!(!todos.unavailable);
     assert!(todos.checked);
-    assert!(migration_sql(dir.path()).contains("'todos'"));
+    migration_sql(dir.path()).says("'todos'");
 }
 
 /// A table the checkbox could not have offered is refused all the same.
 #[test]
 fn the_checkbox_refuses_an_unkeyed_table_it_was_answered_with() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_key("widgets", Some(composite_key()));
+    let schemas = project_schemas().with_key("widgets", Some(composite_key()));
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(capture.stderr().contains("refusing to sync widgets"));
+    capture.says("refusing to sync widgets");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
@@ -4784,60 +3712,38 @@ fn the_checkbox_refuses_an_unkeyed_table_it_was_answered_with() {
 #[test]
 fn the_checkbox_does_not_refuse_a_table_that_is_already_synced() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_rls_disabled(&["todos"]);
-    let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Confirm(true),
-    ]);
-    let (code, capture) = run_in(
-        dir.path(),
-        &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
-            ..flags()
-        },
-        &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
-    );
+    let schemas = project_schemas().with_rls_disabled(&["todos"]);
+    let mut prompter =
+        ScriptedPrompter::new(vec![Answer::tables(&["todos"]), Answer::Confirm(true)]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(!capture.stderr().contains("row level security"));
+    capture.never_says("row level security");
 }
 
 #[test]
 fn allow_no_rls_adds_the_table_and_names_it_in_a_warning() {
     let dir = project();
-    let schemas = FakeSchemas::ok().with_rls_disabled(&["widgets"]);
+    let schemas = project_schemas().with_rls_disabled(&["widgets"]);
     let mut prompter = ScriptedPrompter::new(vec![
-        Answer::Tables(vec![
-            "todos".to_owned(),
-            "notes".to_owned(),
-            "widgets".to_owned(),
-        ]),
+        Answer::tables(&["todos", "notes", "widgets"]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_wizard(
+        &dir,
         &SyncFlags {
-            db_url: Some(FAKE_DB_URL.to_owned()),
-            local_only: true,
             allow_no_rls: true,
-            ..flags()
+            ..wizard_flags()
         },
         &schemas,
-        &UnreachableCli,
-        Some(&mut prompter),
+        &mut prompter,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains("--allow-no-rls: syncing widgets with row level security disabled"),
-        "{stderr}"
-    );
-    assert!(migration_sql(dir.path()).contains("'widgets', 'pull-only'"));
+    stderr.says("--allow-no-rls: syncing widgets with row level security disabled");
+    migration_sql(dir.path()).says("'widgets', 'pull-only'");
 }
 
 /// Moving a synced table to another bucket column relabels its changelog and
@@ -4846,57 +3752,39 @@ fn allow_no_rls_adds_the_table_and_names_it_in_a_warning() {
 #[test]
 fn a_bucket_column_change_without_a_schema_bump_is_refused_with_the_reason() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 bucket_column: Some("team_id".to_owned()),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(
-            "refusing to change the bucket column of todos to team_id without raising --min-schema-version above 1"
-        ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("every device has to bootstrap todos again"),
-        "{stderr}"
-    );
+    stderr.says("refusing to change the bucket column of todos to team_id without raising --min-schema-version above 1");
+    stderr.says("every device has to bootstrap todos again");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
 #[test]
 fn a_schema_bump_to_the_current_version_is_not_a_bump() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 bucket_column: Some("team_id".to_owned()),
                 min_schema_version: Some(1),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
@@ -4908,52 +3796,36 @@ fn a_schema_bump_to_the_current_version_is_not_a_bump() {
 #[test]
 fn giving_an_unbucketed_table_a_bucket_column_needs_the_bump_too() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["notes".to_owned()],
             options: TableOptions {
                 bucket_column: Some("team_id".to_owned()),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("notes")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to change the bucket column of notes to team_id"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to change the bucket column of notes to team_id");
 }
 
 #[test]
 fn a_bucket_column_change_with_a_schema_bump_relabels_after_the_update() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 bucket_column: Some("team_id".to_owned()),
                 min_schema_version: Some(2),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
@@ -4973,81 +3845,62 @@ fn a_bucket_column_change_with_a_schema_bump_relabels_after_the_update() {
 #[test]
 fn restating_the_current_bucket_column_relabels_nothing() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["todos".to_owned()],
             options: TableOptions {
                 bucket_column: Some("user_id".to_owned()),
                 register_clients: Some(true),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("todos")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(!migration_sql(dir.path()).contains("_relabel_changelog"));
+    migration_sql(dir.path()).never_says("_relabel_changelog");
 }
 
 #[test]
 fn a_pull_scan_cap_below_one_is_refused_before_anything_is_read() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
             settings: SettingsOptions {
                 max_pull_scan: Some(0),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_yes()
         },
-        &FakeSchemas::config_failing("unreachable in this test"),
-        &UnreachableCli,
-        None,
+        &unreadable_config("unreachable in this test"),
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--max-pull-scan 0 is out of range: at least 1 candidate."),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--max-pull-scan 0 is out of range: at least 1 candidate.");
     assert_eq!(migrations(dir.path()), Vec::<String>::new());
 }
 
 #[test]
 fn a_declared_pull_scan_cap_reaches_the_settings_update() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
             settings: SettingsOptions {
                 max_pull_scan: Some(2000),
                 ..SettingsOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_yes()
         },
         &live_pack_defaults(),
-        &UnreachableCli,
-        None,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let sql = migration_sql(dir.path());
-    assert!(sql.contains("  max_pull_scan = 2000\nwhere id;"), "{sql}");
-    assert!(!sql.contains("max_batch_size"), "{sql}");
+    sql.says("  max_pull_scan = 2000\nwhere id;");
+    sql.never_says("max_batch_size");
 }
 
 /// An unbucketed read-write table's tombstones reach every user who pulled
@@ -5055,32 +3908,22 @@ fn a_declared_pull_scan_cap_reaches_the_settings_update() {
 #[test]
 fn a_read_write_table_without_a_bucket_or_a_soft_delete_column_is_warned_about() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["widgets".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("widgets")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains(
-            "widgets is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it"
-        ),
-        "{stderr}"
-    );
-    assert!(stderr.contains("--soft-delete <column>"), "{stderr}");
+    stderr.says("widgets is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it");
+    stderr.says("--soft-delete <column>");
 }
 
 #[test]
@@ -5099,18 +3942,13 @@ fn a_bucket_or_a_soft_delete_column_leaves_no_warning() {
         TableOptions::default(),
     ] {
         let dir = project();
-        let (code, capture) = run_in(
-            dir.path(),
+        let (code, capture) = run_flags(
+            &dir,
             &SyncFlags {
-                add: vec!["widgets".to_owned()],
                 options: options.clone(),
-                yes: true,
-                local_only: true,
-                ..flags()
+                ..local_add("widgets")
             },
-            &EmptyCatalog::new(),
-            &UnreachableCli,
-            None,
+            &unlisted_schemas(),
         );
 
         assert_eq!(code, OK, "{}", capture.stderr());
@@ -5127,31 +3965,20 @@ fn a_bucket_or_a_soft_delete_column_leaves_no_warning() {
 #[test]
 fn an_update_that_makes_an_unbucketed_table_read_write_is_warned_about() {
     let dir = project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &SyncFlags {
-            add: vec!["notes".to_owned()],
             options: TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 ..TableOptions::default()
             },
-            yes: true,
-            local_only: true,
-            ..flags()
+            ..local_add("notes")
         },
-        &EmptyCatalog::new(),
-        &UnreachableCli,
-        None,
+        &unlisted_schemas(),
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("notes is read-write with no bucket column and no soft-delete column"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("notes is read-write with no bucket column and no soft-delete column");
 }
 
 const SHIPPED_FILE: &str = "0001_kizuna_init.sql";
@@ -5188,20 +4015,19 @@ fn a_sync_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
         for history in histories {
             let dry_dir = project();
             let real_dir = project();
-            let dry_schemas = FakeSchemas::ok()
+            let dry_schemas = project_schemas()
                 .with_ledger(ledger.clone())
                 .with_history(history);
-            let real_schemas = FakeSchemas::ok()
+            let real_schemas = project_schemas()
                 .with_ledger(ledger.clone())
                 .with_history(history);
             let (dry, dry_capture) = run_in(
                 dry_dir.path(),
                 &SyncFlags {
-                    add: vec!["widgets".to_owned()],
                     dry_run: true,
                     yes: true,
                     db_url: Some(FAKE_DB_URL.to_owned()),
-                    ..flags()
+                    ..add("widgets")
                 },
                 &dry_schemas,
                 &NoopCli,
@@ -5210,10 +4036,9 @@ fn a_sync_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
             let (real, real_capture) = run_in(
                 real_dir.path(),
                 &SyncFlags {
-                    add: vec!["widgets".to_owned()],
                     yes: true,
                     db_url: Some(FAKE_DB_URL.to_owned()),
-                    ..flags()
+                    ..add("widgets")
                 },
                 &real_schemas,
                 &NoopCli,
@@ -5275,17 +4100,13 @@ fn linked_dry_run_answers(
     let mut answers = vec![Answer::Candidate(candidate)];
     match change {
         "add" => {
-            answers.push(Answer::Tables(vec![
-                "todos".to_owned(),
-                "notes".to_owned(),
-                "widgets".to_owned(),
-            ]));
+            answers.push(Answer::tables(&["todos", "notes", "widgets"]));
             answers.push(Answer::Mode(WizardMode::Recommended));
         }
-        "remove" => answers.push(Answer::Tables(vec!["todos".to_owned()])),
+        "remove" => answers.push(Answer::tables(&["todos"])),
         _ => {
             flags.settings.max_batch_size = Some(10);
-            answers.push(Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]));
+            answers.push(Answer::tables(&["todos", "notes"]));
         }
     }
     answers
@@ -5390,9 +4211,7 @@ fn a_linked_dry_run_mints_a_read_only_login_and_writes_nothing_else() {
             };
             let mut args_flags = SyncFlags {
                 dry_run: true,
-                yes: true,
-                local_only: true,
-                ..flags()
+                ..local_yes()
             };
             let answers = linked_dry_run_answers(change, linked_candidate, &mut args_flags);
             let before = files_under(dir.path());
@@ -5400,7 +4219,7 @@ fn a_linked_dry_run_mints_a_read_only_login_and_writes_nothing_else() {
             let (code, capture) = run_with_linked(
                 dir.path(),
                 &args_flags,
-                &FakeSchemas::ok(),
+                &project_schemas(),
                 Some(&mut prompter),
                 &HoldingStore,
                 &linked,

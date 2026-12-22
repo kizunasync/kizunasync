@@ -302,10 +302,19 @@ pub(crate) mod fake {
 
     use super::{CliResult, PushTarget, SupabaseCli};
 
-    fn ok() -> CliResult {
+    /// A call that succeeds.
+    pub(crate) fn pushed() -> CliResult {
         CliResult {
             ok: true,
             stderr: String::new(),
+        }
+    }
+
+    /// A call that fails, printing `stderr`.
+    pub(crate) fn failed(stderr: &str) -> CliResult {
+        CliResult {
+            ok: false,
+            stderr: stderr.to_owned(),
         }
     }
 
@@ -314,7 +323,7 @@ pub(crate) mod fake {
 
     impl SupabaseCli for NoopCli {
         fn push(&self, _target: &PushTarget, _workdir: &Path) -> CliResult {
-            ok()
+            pushed()
         }
 
         fn repair_reverted(
@@ -323,7 +332,7 @@ pub(crate) mod fake {
             _workdir: &Path,
             _versions: &[String],
         ) -> CliResult {
-            ok()
+            pushed()
         }
     }
 
@@ -366,7 +375,7 @@ pub(crate) mod fake {
     impl RecordingCli {
         /// Both calls succeed.
         pub(crate) fn new() -> Self {
-            Self::answering(ok(), ok())
+            Self::answering(pushed(), pushed())
         }
 
         /// Both calls answer with the given results.
@@ -415,7 +424,7 @@ pub(crate) mod fake {
                 return results.remove(0);
             }
 
-            results.first().cloned().unwrap_or_else(ok)
+            results.first().cloned().unwrap_or_else(pushed)
         }
 
         fn repair_reverted(
