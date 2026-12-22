@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
+
+## [0.3.0-alpha.1] - 2026-12-16
+
 ### Added
 
 - Added `openReactNativeDriver` in `kizunasync/react-native` for bare apps that link the UniFFI Turbo Module.
@@ -34,7 +40,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
 - Ordered file picks across tabs even when a slow read delayed the import.
 - Preserved the order of imports, resets and later writes and released downloads that lost their queue entry.
 - Gave each in-memory browser client its own worker and outbox.
