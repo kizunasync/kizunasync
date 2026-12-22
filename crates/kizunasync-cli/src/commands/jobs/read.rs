@@ -4,47 +4,20 @@ use crate::applier::Applier;
 use crate::config::settings_query;
 use crate::constants::SCHEMA;
 use crate::error::{Error, Result};
-use crate::row::{optional_bool, optional_string, require_bool, require_number, require_string};
+use crate::provision::read_pg_cron_present;
+use crate::row::{optional_bool, optional_string, require_number, require_string, single_row};
 
-use super::{Job, JobRun, JobStatus, JobsReport, ScheduleOutcome};
-
-/// pg_cron is optional at install time, so every read that touches the `cron`
-/// schema asks this first: selecting from `cron.job` where the extension is
-/// absent is a missing-relation error, which is not the same news as "no job is
-/// scheduled".
-fn pg_cron_query() -> String {
-    "select exists (select 1 from pg_extension where extname = 'pg_cron') as present;".to_owned()
-}
+use super::{Job, JobRun, JobStatus, JobsReport, ScheduleOutcome, job_names_sql};
 
 /// The three jobs with the latest run of each. `left join lateral` keeps a job
 /// that has never run in the result with null run columns, which is a state the
 /// report distinguishes from a failed run.
 fn cron_jobs_query() -> String {
-    let names = Job::ALL
-        .iter()
-        .map(|job| format!("'{}'", job.job_name()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = job_names_sql();
 
     format!(
         "select\n  j.jobname,\n  j.schedule,\n  j.active,\n  d.start_time::text as last_start,\n  d.status as last_status,\n  d.return_message as last_message\nfrom cron.job j\nleft join lateral (\n  select r.start_time, r.status, r.return_message\n  from cron.job_run_details r\n  where r.jobid = j.jobid\n  order by r.start_time desc nulls last\n  limit 1\n) d on true\nwhere j.jobname in ({names})\norder by j.jobname;"
     )
-}
-
-/// Whether pg_cron is installed on this database.
-///
-/// # Errors
-/// Returns the transport's own failure, or [`Error::Boundary`] when the probe
-/// answers a shape it was not asked for.
-pub fn has_pg_cron(applier: &dyn Applier) -> Result<bool> {
-    let rows = applier.run_query(&pg_cron_query())?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the pg_cron probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
-
-    require_bool(row, "present")
 }
 
 /// One job's settings schedule and its `cron.job` row, merged.
@@ -63,7 +36,7 @@ struct CronRow {
 /// Returns the transport's own failure, or [`Error::Boundary`] when a row is
 /// missing a column this reader asked for.
 pub fn read_jobs(applier: &dyn Applier) -> Result<JobsReport> {
-    let pg_cron = has_pg_cron(applier)?;
+    let pg_cron = read_pg_cron_present(applier)?;
     let declared = read_settings_schedules(applier)?;
     let scheduled = if pg_cron {
         read_cron_rows(applier)?
@@ -144,12 +117,7 @@ pub fn run_jobs(applier: &dyn Applier, jobs: &[Job]) -> Result<Vec<JobRun>> {
         let rows = applier
             .run_query(&format!("select {}() as count;", job.function()))
             .map_err(|cause| Error::Db(format!("{}() failed: {cause}", job.function())))?;
-        let Some(row) = rows.first() else {
-            return Err(Error::Boundary(format!(
-                "{}() returned no row, expected exactly 1",
-                job.function()
-            )));
-        };
+        let row = single_row(&rows, &format!("{}()", job.function()))?;
 
         runs.push(JobRun {
             job: job.label().to_owned(),
@@ -174,11 +142,7 @@ fn schedule_jobs_query() -> String {
 /// function answers something that is not the documented object.
 pub fn apply_schedules(applier: &dyn Applier) -> Result<ScheduleOutcome> {
     let rows = applier.run_query(&schedule_jobs_query())?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "kizunasync._schedule_jobs() returned no row, expected exactly 1".to_owned(),
-        ));
-    };
+    let row = single_row(&rows, "kizunasync._schedule_jobs()")?;
 
     parse_schedule_outcome(&require_string(row, "schedules")?)
 }

@@ -210,12 +210,15 @@ pub(crate) mod fake {
         probe_errors: RefCell<VecDeque<String>>,
         catalog: SchemaCatalog,
         /// Answers the config read, and is the applier a re-apply of the pack
-        /// is sent through, so a test reads back what it was sent.
+        /// is sent through unless [`Self::with_applier`] set another, so a test
+        /// reads back what it was sent.
         pub(crate) config: FakeApplier,
+        applier: Option<FakeApplier>,
         history: RefCell<Vec<std::result::Result<Vec<AppliedMigration>, String>>>,
         ledger: Vec<LedgerRow>,
         /// What the database lacks once a run's migrations applied.
         pub(crate) gaps: Vec<String>,
+        pg_cron: bool,
     }
 
     impl FakeSource {
@@ -225,9 +228,11 @@ pub(crate) mod fake {
                 probe_errors: RefCell::new(VecDeque::new()),
                 catalog,
                 config: FakeApplier::new(),
+                applier: None,
                 history: RefCell::new(vec![Ok(Vec::new())]),
                 ledger: Vec::new(),
                 gaps: Vec::new(),
+                pg_cron: true,
             }
         }
 
@@ -245,6 +250,28 @@ pub(crate) mod fake {
         /// The same database, its config reads answered by `config`.
         pub(crate) fn with_config(self, config: FakeApplier) -> Self {
             Self { config, ..self }
+        }
+
+        /// The same database, a re-apply of the pack sent through `applier`
+        /// instead of the one that answers its config reads.
+        pub(crate) fn with_applier(self, applier: FakeApplier) -> Self {
+            Self {
+                applier: Some(applier),
+                ..self
+            }
+        }
+
+        /// The applier a re-apply of the pack is sent through.
+        pub(crate) fn applier(&self) -> &FakeApplier {
+            self.applier.as_ref().unwrap_or(&self.config)
+        }
+
+        /// The same database, without `pg_cron`.
+        pub(crate) fn without_pg_cron(self) -> Self {
+            Self {
+                pg_cron: false,
+                ..self
+            }
         }
 
         /// The same database, whose provision ledger holds `ledger`.
@@ -315,7 +342,7 @@ pub(crate) mod fake {
         }
 
         fn pg_cron_present(&self, _url: &str) -> Result<bool> {
-            Ok(true)
+            Ok(self.pg_cron)
         }
 
         fn applied_migrations(&self, _url: &str) -> Result<Vec<AppliedMigration>> {
@@ -334,7 +361,7 @@ pub(crate) mod fake {
         }
 
         fn pack_applier(&self, _url: &str) -> Box<dyn Applier + '_> {
-            Box::new(Lent(&self.config))
+            Box::new(Lent(self.applier()))
         }
 
         fn provisioning_gaps(&self, _url: &str, _expected: &Expectation) -> Result<Vec<String>> {
@@ -342,7 +369,7 @@ pub(crate) mod fake {
         }
     }
 
-    /// The fake's own applier, lent to the pack gate.
+    /// The fake's applier, lent to the pack gate.
     struct Lent<'a>(&'a FakeApplier);
 
     impl Applier for Lent<'_> {

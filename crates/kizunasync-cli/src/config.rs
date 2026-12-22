@@ -237,14 +237,6 @@ impl ProjectSettings {
             max_pull_scan: changed(self.max_pull_scan, live.max_pull_scan.as_ref()),
         }
     }
-
-    /// The same settings with every field this one leaves undeclared taken from
-    /// `other`: how the wizard's sections each answer their own half of one
-    /// declaration without clobbering the half answered before them.
-    #[must_use]
-    pub fn or(&self, other: &Self) -> Self {
-        self.merged_with(Some(other))
-    }
 }
 
 /// A declared column, when it says something the project does not already say.
@@ -445,6 +437,7 @@ pub(crate) fn settings_query() -> String {
 mod tests {
     use super::*;
     use crate::applier::fake::{FakeApplier, text_row};
+    use crate::ui::says::Says;
 
     fn applier() -> FakeApplier {
         FakeApplier::new()
@@ -727,10 +720,8 @@ mod tests {
         let config = load_config_from_db(&applier).unwrap();
 
         assert_eq!(config.tables["todos"].min_schema_version, 2);
-        assert!(
-            crate::config_sql::render_config_sql(&config, crate::config_sql::CronGate::Optional)
-                .contains("  'todos', 'read-write', null, null, 'arrival', false, false, 30, 2")
-        );
+        crate::config_sql::render_config_sql(&config, crate::config_sql::CronGate::Optional)
+            .says("  'todos', 'read-write', null, null, 'arrival', false, false, 30, 2");
     }
 
     /// Every other column in the loop propagates a shape we did not ask for, and

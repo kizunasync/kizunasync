@@ -352,6 +352,7 @@ mod tests {
     use super::*;
     use crate::error::Result;
     use crate::management::HttpResponse;
+    use crate::ui::says::Says;
 
     const TOKEN: &str = "sbp_0000000000000000000000000000000000000001";
     const REF: &str = "abcdefghijklmnopqrst";
@@ -734,11 +735,9 @@ mod tests {
             target.url_origin,
             "project zyxwvutsrqponmlkjihg (--project-ref)"
         );
-        assert!(
-            management.seen.borrow()[0]
-                .0
-                .contains("/zyxwvutsrqponmlkjihg/api-keys")
-        );
+        management.seen.borrow()[0]
+            .0
+            .says("/zyxwvutsrqponmlkjihg/api-keys");
     }
 
     #[test]
@@ -820,7 +819,7 @@ mod tests {
             line,
             "live Data API probe skipped: could not read the project's API keys: GET failed: connection refused for ***"
         );
-        assert!(!line.contains(TOKEN));
+        line.never_says(TOKEN);
     }
 
     /// `supabase/.temp/project-ref` is read here, so a value that is not a

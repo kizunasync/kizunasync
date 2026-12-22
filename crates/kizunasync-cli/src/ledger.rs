@@ -491,6 +491,7 @@ pub fn audit_object_names(rows: &[ProvisionRow]) -> CanonicalizationReport {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::ui::says::Says;
 
     fn row(kind: &str, name: &str) -> ProvisionRow {
         ProvisionRow {
@@ -531,7 +532,7 @@ mod tests {
         function.object_args = Some("text); drop table users; --".to_owned());
 
         let warning = drop_for_row(&function).unwrap_err();
-        assert!(warning.reason.contains("unsafe object_args signature"));
+        warning.reason.says("unsafe object_args signature");
     }
 
     #[test]
@@ -568,23 +569,21 @@ mod tests {
         assert!(sql.starts_with(
             "do $$ begin if exists (select 1 from pg_extension where extname = 'pg_cron')"
         ));
-        assert!(sql.contains("cron.unschedule('kizunasync_retention')"));
+        sql.says("cron.unschedule('kizunasync_retention')");
 
         let warning = drop_for_row(&row("cron", "job$$evil")).unwrap_err();
-        assert!(warning.reason.contains("dollar quoting"));
+        warning.reason.says("dollar quoting");
     }
 
     #[test]
     fn a_role_drops_owned_then_the_role_guarded_and_refuses_a_dollar() {
         let sql = sql_of("role", "kizunasync_rls");
-        assert!(
-            sql.contains("if exists (select 1 from pg_roles r where r.rolname = 'kizunasync_rls'")
-        );
-        assert!(sql.contains("drop owned by \"kizunasync_rls\";"));
-        assert!(sql.contains("drop role \"kizunasync_rls\";"));
+        sql.says("if exists (select 1 from pg_roles r where r.rolname = 'kizunasync_rls'");
+        sql.says("drop owned by \"kizunasync_rls\";");
+        sql.says("drop role \"kizunasync_rls\";");
 
         let warning = drop_for_row(&row("role", "kizunasync_ev$$il")).unwrap_err();
-        assert!(warning.reason.contains("dollar quoting"));
+        warning.reason.says("dollar quoting");
     }
 
     /// The role is a cluster object: `drop owned by` clears it from this
@@ -625,7 +624,7 @@ mod tests {
 
         let plan = build_drop_plan(&[row("role", "postgres"), row("role", "kizunasync_rls")]);
         assert_eq!(plan.statements.len(), 1);
-        assert!(plan.statements[0].sql.contains("\"kizunasync_rls\""));
+        plan.statements[0].sql.says("\"kizunasync_rls\"");
         assert_eq!(plan.warnings.len(), 1);
     }
 

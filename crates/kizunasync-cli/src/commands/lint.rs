@@ -108,6 +108,7 @@ mod tests {
     use crate::applier::fake::{FakeApplier, text_row};
     use crate::constants::INTERNAL_CONFIG;
     use crate::ui::Capture;
+    use crate::ui::says::Says;
 
     fn paths_for(root: &Path) -> ProjectPaths {
         ProjectPaths::rooted_at(root.to_path_buf())
@@ -148,11 +149,7 @@ mod tests {
         let (code, capture) = run_in(&todos(), dir.path());
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("no supabase/migrations directory")
-        );
+        capture.says("no supabase/migrations directory");
     }
 
     #[test]
@@ -162,12 +159,8 @@ mod tests {
         let (code, capture) = run_in(&applier, &root);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            capture
-                .stderr()
-                .contains("could not read kizunasync._config")
-        );
-        assert!(capture.stderr().contains("supabase start"));
+        capture.says("could not read kizunasync._config");
+        capture.says("supabase start");
     }
 
     #[test]
@@ -176,7 +169,7 @@ mod tests {
         let (code, capture) = run_in(&FakeApplier::new(), &root);
 
         assert_eq!(code, OK);
-        assert!(capture.stderr().contains("declares no synced tables"));
+        capture.says("declares no synced tables");
     }
 
     #[test]
@@ -185,11 +178,7 @@ mod tests {
         let (code, capture) = run_in(&todos(), &root);
 
         assert_eq!(code, OK);
-        assert!(
-            capture
-                .stderr()
-                .contains("no schema changes touch a synced table")
-        );
+        capture.says("no schema changes touch a synced table");
     }
 
     #[test]
@@ -198,12 +187,8 @@ mod tests {
         let (code, capture) = run_in(&todos(), &root);
 
         assert_eq!(code, OK);
-        assert!(capture.stderr().contains("additive  0001.sql  [todos]"));
-        assert!(
-            capture
-                .stderr()
-                .contains("1 additive change(s), 0 breaking")
-        );
+        capture.says("additive  0001.sql  [todos]");
+        capture.says("1 additive change(s), 0 breaking");
     }
 
     #[test]
@@ -212,19 +197,11 @@ mod tests {
         let (code, capture) = run_in(&todos(), &root);
 
         assert_eq!(code, FAILURE);
-        assert!(capture.stderr().contains("BREAKING  0001.sql  [todos]"));
-        assert!(capture.stderr().contains("1 breaking change(s)"));
+        capture.says("BREAKING  0001.sql  [todos]");
+        capture.says("1 breaking change(s)");
         // Both knobs, because bumping one without the other blocks nothing.
-        assert!(
-            capture
-                .stderr()
-                .contains("`kizunasync sync --min-schema-version N` on the server")
-        );
-        assert!(
-            capture
-                .stderr()
-                .contains("`schemaVersion` in `defineConfig` on the clients")
-        );
+        capture.says("`kizunasync sync --min-schema-version N` on the server");
+        capture.says("`schemaVersion` in `defineConfig` on the clients");
     }
 
     /// The whole classification, as a growing project tree walks it. The
@@ -236,9 +213,9 @@ mod tests {
         let (code, capture) = run_in(&todos(), &root);
 
         assert_eq!(code, OK);
-        assert!(capture.stderr().contains("1 synced table(s): todos"));
-        assert!(capture.stderr().contains("additive  0001.sql  [todos]"));
-        assert!(capture.stderr().contains("0 breaking"));
+        capture.says("1 synced table(s): todos");
+        capture.says("additive  0001.sql  [todos]");
+        capture.says("0 breaking");
         assert_eq!(capture.stdout(), "");
 
         std::fs::write(
@@ -249,8 +226,8 @@ mod tests {
         let (code, capture) = run_in(&todos(), &root);
 
         assert_eq!(code, FAILURE);
-        assert!(capture.stderr().contains("BREAKING  0002.sql  [todos]"));
-        assert!(capture.stderr().contains("1 breaking change(s)"));
+        capture.says("BREAKING  0002.sql  [todos]");
+        capture.says("1 breaking change(s)");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::applier::fake::{FakeApplier, text_row};
+use crate::catalog::fake::{FakeSource, catalog, facts};
 use crate::catalog::{PgSchemaSource, SchemaSource};
 use crate::commands::history_gate::fake::KIZUNASYNC_WROTE;
 use crate::commands::{FAILURE, OK, UNUSABLE};
@@ -12,8 +13,6 @@ use crate::constants::SCHEMA;
 use crate::discovery::ConnectionCandidate;
 use crate::env::Env;
 use crate::management::{HttpResponse, HttpTransport, ManagementApi, ProjectSummary};
-use crate::migration_history::AppliedMigration;
-use crate::migration_history::fake::recorded;
 use crate::pack::{self, PackFile};
 use crate::project_ref::ProjectRef;
 use crate::prompts::{
@@ -23,10 +22,12 @@ use crate::proposals::TableProposal;
 use crate::proposals::{ConflictMode, PolicyRow, SchemaCatalog, SyncMode};
 use crate::provision::hash_pack_file;
 use crate::server_facts::ServerFacts;
-use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli};
-use crate::supabase_cli::{CliResult, PushTarget, SupabaseCli};
+use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli, failed, pushed};
+use crate::supabase_cli::{PushTarget, SupabaseCli};
 use crate::token::TokenStore;
-use crate::ui::Ui;
+use crate::ui::says::Says;
+use crate::ui::{Capture, Ui};
+use tempfile::TempDir;
 
 use super::*;
 
@@ -36,19 +37,10 @@ fn fixed_now() -> i64 {
     TEST_NOW.load(Ordering::Relaxed)
 }
 
-/// What every fake connection test answers.
-fn test_facts() -> ServerFacts {
-    ServerFacts {
-        version: "17.4".to_owned(),
-        database: "postgres".to_owned(),
-        user: "postgres".to_owned(),
-    }
-}
-
 /// The Management API connection test, answered without a socket.
 #[expect(clippy::unnecessary_wraps)] // Matches the fallible port signature.
 fn remote_facts_ok(_project_ref: &ProjectRef, _token: &str) -> crate::error::Result<ServerFacts> {
-    Ok(test_facts())
+    Ok(facts())
 }
 
 /// A ref the tests know to be valid, checked the way the CLI checks one.
@@ -173,59 +165,85 @@ fn base_flags() -> InitFlags {
     }
 }
 
+fn local_yes() -> InitFlags {
+    InitFlags {
+        yes: true,
+        local_only: true,
+        ..base_flags()
+    }
+}
+
+fn local_dry_run() -> InitFlags {
+    InitFlags {
+        dry_run: true,
+        local_only: true,
+        ..base_flags()
+    }
+}
+
+fn yes_url() -> InitFlags {
+    InitFlags {
+        yes: true,
+        ..flag_url()
+    }
+}
+
+fn dry_run_url() -> InitFlags {
+    InitFlags {
+        dry_run: true,
+        ..flag_url()
+    }
+}
+
+/// [`run_in`] with no prompter.
+fn run_flags(dir: &TempDir, flags: &InitFlags) -> (i32, Capture) {
+    run_in(dir.path(), flags, None)
+}
+
+/// [`run_with_cli`] with no prompter and a recording CLI.
+fn push_flags(
+    dir: &TempDir,
+    flags: &InitFlags,
+    schemas: &dyn SchemaSource,
+    cli: &RecordingCli,
+) -> (i32, Capture) {
+    run_with_cli(dir.path(), flags, None, schemas, cli)
+}
+
+#[track_caller]
+fn assert_nothing_written(dir: &TempDir) {
+    assert!(!dir.path().join("supabase/migrations").exists());
+}
+
 #[test]
 fn dry_run_local_only_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            dry_run: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let dir = wizard_project();
+    let (code, _) = run_flags(&dir, &local_dry_run());
 
     assert_eq!(code, OK);
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 #[test]
 fn local_only_without_yes_refuses() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
             local_only: true,
             ..base_flags()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to write without confirmation")
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("refusing to write without confirmation");
+    assert_nothing_written(&dir);
 }
 
 #[test]
 fn yes_local_only_emits_the_pack_and_the_config_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let dir = wizard_project();
+    let (code, _) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     let migrations = std::fs::read_dir(dir.path().join("supabase/migrations"))
@@ -244,62 +262,49 @@ fn yes_local_only_emits_the_pack_and_the_config_migration() {
 /// gates the config migration it emits on `pg_cron`.
 #[test]
 fn a_non_interactive_run_gates_the_config_migration_on_pg_cron_by_default() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let dir = wizard_project();
+    let (code, _) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
-    assert!(config_migration_sql(dir.path()).contains("pg_cron is not enabled"));
+    config_migration_sql(dir.path()).says("pg_cron is not enabled");
 }
 
 /// `--allow-no-cron` emits the config migration without the gate: the run
 /// asked to install without scheduled retention.
 #[test]
 fn allow_no_cron_emits_the_config_migration_without_the_gate() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, _) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             allow_no_cron: true,
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
 
     assert_eq!(code, OK);
-    assert!(!config_migration_sql(dir.path()).contains("pg_cron is not enabled"));
+    config_migration_sql(dir.path()).never_says("pg_cron is not enabled");
 }
 
 #[test]
 fn project_ref_and_local_only_are_mutually_exclusive() {
     let dir = tempfile::tempdir().unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
             local_only: true,
             project_ref: Some(valid_ref("abcd")),
             ..base_flags()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("mutually exclusive"));
+    capture.says("mutually exclusive");
 }
 
 /// One committed config-migration surface, byte for byte. A deliberate change
 /// to the emitted SQL is a one-word fix: rerun with `KSYNC_BLESS_GOLDEN=1`.
+#[track_caller]
 fn assert_golden_sql(actual: &str, golden_name: &str) {
     let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
@@ -331,7 +336,7 @@ fn pg_cron_present_is_reported_and_the_run_continues() {
     let (mut ui, capture) = Ui::capture();
 
     assert_eq!(verify_pg_cron(&pg_cron(true), false, &mut ui), OK);
-    assert!(capture.stderr().contains("pg_cron:          enabled"));
+    capture.says("pg_cron:          enabled");
 }
 
 /// The exact sentence, because it is what tells a user where the switch is.
@@ -340,13 +345,7 @@ fn pg_cron_absent_fails_the_install_and_names_the_dashboard_page() {
     let (mut ui, capture) = Ui::capture();
 
     assert_eq!(verify_pg_cron(&pg_cron(false), false, &mut ui), FAILURE);
-    assert!(
-        capture.stderr().contains(
-            "pg_cron is not enabled: enable it under Integrations > Cron in the Supabase dashboard, then rerun; pass --allow-no-cron to install without scheduled retention"
-        ),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("pg_cron is not enabled: enable it under Integrations > Cron in the Supabase dashboard, then rerun; pass --allow-no-cron to install without scheduled retention");
 }
 
 #[test]
@@ -355,10 +354,10 @@ fn allow_no_cron_installs_and_names_the_three_functions_to_run_by_hand() {
 
     assert_eq!(verify_pg_cron(&pg_cron(false), true, &mut ui), OK);
     let printed = capture.stderr();
-    assert!(printed.contains("select kizunasync.reap_tombstones();"));
-    assert!(printed.contains("select kizunasync.compact_changelog();"));
-    assert!(printed.contains("select kizunasync.prune_clients();"));
-    assert!(printed.contains("kizunasync jobs run all"));
+    printed.says("select kizunasync.reap_tombstones();");
+    printed.says("select kizunasync.compact_changelog();");
+    printed.says("select kizunasync.prune_clients();");
+    printed.says("kizunasync jobs run all");
 }
 
 /// A check that cannot run is a failure, not a silent pass: "no pg_cron" and
@@ -370,179 +369,11 @@ fn a_pg_cron_check_that_cannot_run_stops_the_install_unless_it_was_waived() {
     let (mut waived, _) = Ui::capture();
 
     assert_eq!(verify_pg_cron(&unreadable(), false, &mut strict), FAILURE);
-    assert!(
-        strict_capture
-            .stderr()
-            .contains("could not check whether pg_cron is enabled")
-    );
+    strict_capture.says("could not check whether pg_cron is enabled");
     assert_eq!(verify_pg_cron(&unreadable(), true, &mut waived), OK);
 }
 
-// MARK: - wizard fakes
-
-/// A [`SchemaSource`] fake for wizard tests: scripted answers, no network.
-/// `probe_errors` makes [`SchemaSource::probe`] fail instead of the catalog
-/// read, since a failed probe must abort before that is ever called: one
-/// entry per probe, in order, and every probe after the last one answers.
-/// `history` is what each read of the migration history answers, in order,
-/// the last answer repeating; `ledger` is what the provision ledger holds,
-/// `pg_cron` is what the presence probe answers, and `applier` records what
-/// the run sends over the connection itself.
-struct FakeSchemaSource {
-    probe_errors: RefCell<Vec<String>>,
-    catalog: SchemaCatalog,
-    history: RefCell<Vec<std::result::Result<Vec<AppliedMigration>, String>>>,
-    ledger: Vec<crate::provision::LedgerRow>,
-    pg_cron: bool,
-    applier: FakeApplier,
-    /// What `kizunasync._config` answers, apart from the applier a re-apply
-    /// is sent through.
-    recorded: FakeApplier,
-    /// What the database lacks once the run's migrations applied: nothing,
-    /// unless a test says so.
-    gaps: Vec<String>,
-}
-
-impl FakeSchemaSource {
-    fn ok(catalog: SchemaCatalog) -> Self {
-        Self {
-            probe_errors: RefCell::new(Vec::new()),
-            catalog,
-            history: RefCell::new(vec![Ok(Vec::new())]),
-            ledger: Vec::new(),
-            pg_cron: true,
-            applier: FakeApplier::new(),
-            recorded: FakeApplier::new(),
-            gaps: Vec::new(),
-        }
-    }
-
-    fn failing_probe(message: &str) -> Self {
-        Self::failing_probes(&[message], SchemaCatalog::default())
-    }
-
-    /// The first probes fail with `messages`, in order; every later one
-    /// answers.
-    fn failing_probes(messages: &[&str], catalog: SchemaCatalog) -> Self {
-        Self {
-            probe_errors: RefCell::new(
-                messages
-                    .iter()
-                    .rev()
-                    .map(|message| (*message).to_owned())
-                    .collect(),
-            ),
-            catalog,
-            history: RefCell::new(vec![Ok(Vec::new())]),
-            ledger: Vec::new(),
-            pg_cron: true,
-            applier: FakeApplier::new(),
-            recorded: FakeApplier::new(),
-            gaps: Vec::new(),
-        }
-    }
-
-    /// The same database, without `pg_cron`.
-    fn without_pg_cron(self) -> Self {
-        Self {
-            pg_cron: false,
-            ..self
-        }
-    }
-
-    /// The same database, whose provision ledger holds `ledger`.
-    fn with_ledger(self, ledger: Vec<crate::provision::LedgerRow>) -> Self {
-        Self { ledger, ..self }
-    }
-
-    /// The same database, its migration history recording `entries`, each
-    /// written as [`recorded`] reads it.
-    fn with_history(self, entries: &[&str]) -> Self {
-        self.with_history_reads(&[Ok(entries)])
-    }
-
-    /// The same database, whose migration history answers `reads` in order,
-    /// the last one repeating. An `Err` is a read that fails with that cause.
-    fn with_history_reads(self, reads: &[std::result::Result<&[&str], &str>]) -> Self {
-        let reads = reads
-            .iter()
-            .map(|read| match read {
-                Ok(entries) => Ok(recorded(entries)),
-                Err(cause) => Err((*cause).to_owned()),
-            })
-            .collect();
-
-        Self {
-            history: RefCell::new(reads),
-            ..self
-        }
-    }
-}
-
-impl SchemaSource for FakeSchemaSource {
-    fn probe(&self, _url: &str) -> crate::error::Result<ServerFacts> {
-        self.probe_errors.borrow_mut().pop().map_or_else(
-            || Ok(test_facts()),
-            |message| Err(crate::error::Error::Db(message)),
-        )
-    }
-
-    fn introspect(&self, _url: &str, _schema: &str) -> crate::error::Result<SchemaCatalog> {
-        Ok(self.catalog.clone())
-    }
-
-    /// `init` provisions the synced set rather than reading it, so nothing on
-    /// its path may ask for one.
-    /// What the fixture records in `kizunasync._config`: nothing synced
-    /// unless it recorded a row.
-    fn read_config(&self, _url: &str) -> crate::error::Result<crate::config::KizunaSyncConfig> {
-        crate::config::load_config_from_db(&self.recorded)
-    }
-
-    /// The gate a provisioned project passes, unless the fixture removed
-    /// the extension: the absent message has its own tests against the
-    /// applier.
-    fn pg_cron_present(&self, _url: &str) -> crate::error::Result<bool> {
-        Ok(self.pg_cron)
-    }
-
-    fn applied_migrations(&self, _url: &str) -> crate::error::Result<Vec<AppliedMigration>> {
-        let mut history = self.history.borrow_mut();
-        let read = if history.len() > 1 {
-            history.remove(0)
-        } else {
-            history[0].clone()
-        };
-
-        read.map_err(crate::error::Error::Db)
-    }
-
-    fn ledger_rows(&self, _url: &str) -> crate::error::Result<Vec<crate::provision::LedgerRow>> {
-        Ok(self.ledger.clone())
-    }
-
-    fn pack_applier(&self, _url: &str) -> Box<dyn crate::applier::Applier + '_> {
-        Box::new(Lent(&self.applier))
-    }
-
-    fn provisioning_gaps(
-        &self,
-        _url: &str,
-        _expected: &crate::verify::Expectation,
-    ) -> crate::error::Result<Vec<String>> {
-        Ok(self.gaps.clone())
-    }
-}
-
-/// The fake's own applier, lent to the run so the test reads back what it
-/// was sent.
-struct Lent<'a>(&'a FakeApplier);
-
-impl crate::applier::Applier for Lent<'_> {
-    fn run_query(&self, sql: &str) -> crate::error::Result<Vec<crate::row::Row>> {
-        self.0.run_query(sql)
-    }
-}
+// MARK: - wizard fixtures
 
 /// A ledger that records a stale md5 of the shipped pack's first file, written
 /// by this build.
@@ -588,15 +419,7 @@ fn config_migration_sql(root: &Path) -> String {
 /// `todos` carries an owner-inferring RLS policy, `notes` has none: the same
 /// shape the wizard fixture uses.
 fn wizard_catalog() -> SchemaCatalog {
-    SchemaCatalog {
-        tables: vec!["todos".to_owned(), "notes".to_owned()],
-        policies: vec![PolicyRow {
-            table: "todos".to_owned(),
-            qual: "(auth.uid() = user_id)".to_owned(),
-        }],
-        ..Default::default()
-    }
-    .keyed_by_uuid_id()
+    catalog(&["todos", "notes"])
 }
 
 // MARK: - wizard
@@ -606,33 +429,19 @@ fn wizard_catalog() -> SchemaCatalog {
 
 #[test]
 fn wizard_writes_the_derived_config_and_pack_then_applies_via_push() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, capture) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, capture) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
     let config_sql = config_migration_sql(dir.path());
-    assert!(
-        config_sql
-            .contains("  'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1")
-    );
-    assert!(
-        config_sql.contains("  'notes', 'pull-only', null, null, 'arrival', false, false, null, 1")
-    );
+    config_sql.says("  'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1");
+    config_sql.says("  'notes', 'pull-only', null, null, 'arrival', false, false, null, 1");
     let migrations = std::fs::read_dir(dir.path().join("supabase/migrations"))
         .unwrap()
         .filter_map(|entry| {
@@ -646,14 +455,13 @@ fn wizard_writes_the_derived_config_and_pack_then_applies_via_push() {
             .iter()
             .any(|name| name.ends_with("_kizunasync_init.sql"))
     );
-    assert!(capture.stderr().contains("applied via supabase db push"));
+    capture.says("applied via supabase db push");
 }
 
 #[test]
 fn wizard_customize_provisions_the_answered_hlc_conflict_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let mut custom = TableProposal::derived("todos", Some("user_id"), "[auto]");
     custom.conflict = Some(crate::proposals::ConflictMode::Hlc);
     let prompter = ScriptedPrompter::new(vec![
@@ -667,45 +475,25 @@ fn wizard_customize_provisions_the_answered_hlc_conflict_mode() {
         Answer::CronPolicy(false),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, _) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
     let config_sql = config_migration_sql(dir.path());
-    assert!(
-        config_sql
-            .contains("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, null, 1")
-    );
+    config_sql.says("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, null, 1");
 }
 
 /// The Recommended path, whole: two tables as the inference proposes them, and
 /// no `_settings` statement at all, because nothing declared one.
 #[test]
 fn the_recommended_wizard_emits_the_committed_config_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned(), "notes".to_owned()]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, _) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
     assert_golden_sql(&config_migration_sql(dir.path()), "config-recommended.sql");
@@ -715,9 +503,8 @@ fn the_recommended_wizard_emits_the_committed_config_migration() {
 /// project knob declared, which is what brings the scheduler call with it.
 #[test]
 fn the_customize_wizard_emits_the_committed_config_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let todos = TableProposal {
         conflict: Some(crate::proposals::ConflictMode::Hlc),
         conflict_journal: true,
@@ -748,15 +535,7 @@ fn the_customize_wizard_emits_the_committed_config_migration() {
         Answer::CronPolicy(true),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, _) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
     assert_golden_sql(&config_migration_sql(dir.path()), "config-customize.sql");
@@ -766,13 +545,10 @@ fn the_customize_wizard_emits_the_committed_config_migration() {
 /// migration would have held, and every settings flag reaches it.
 #[test]
 fn a_dry_run_on_the_flag_path_prints_the_committed_config_sql() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
-            dry_run: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 max_batch_size: Some(100),
                 reap_schedule: Some("0 4 * * *".to_owned()),
@@ -784,9 +560,8 @@ fn a_dry_run_on_the_flag_path_prints_the_committed_config_sql() {
                 max_pull_scan: Some(2500),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_dry_run()
         },
-        None,
     );
 
     assert_eq!(code, OK);
@@ -795,59 +570,45 @@ fn a_dry_run_on_the_flag_path_prints_the_committed_config_sql() {
 
 #[test]
 fn require_atomic_is_refused_on_init() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
-            dry_run: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 require_atomic: true,
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_dry_run()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("Not supported in this release"));
+    capture.says("Not supported in this release");
 }
 
 #[test]
 fn wizard_cancel_at_the_final_confirm_writes_nothing_and_exits_ok() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned()]),
         Answer::Mode(WizardMode::Recommended),
         Answer::Confirm(false),
     ]);
-    let (code, capture) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, capture) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("cancelled"));
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("cancelled");
+    assert_nothing_written(&dir);
 }
 
 /// a connection string entered at the wizard's prompt is masked in
 /// every human-readable output and never lands in the written config.
 #[test]
 fn wizard_masks_an_entered_connection_string_and_never_writes_it() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
     let secret_url = "postgresql://postgres:s3cr3t@127.0.0.1:54322/postgres";
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         // Nothing is discoverable here, so the picker offers the account and manual entry.
         Answer::Candidate(ConnectionCandidate::Manual),
@@ -859,30 +620,21 @@ fn wizard_masks_an_entered_connection_string_and_never_writes_it() {
     let (code, capture) = run_with_schemas(dir.path(), &base_flags(), Some(prompter), &schemas);
 
     assert_eq!(code, OK);
-    assert!(!capture.stdout().contains("s3cr3t"));
-    assert!(!capture.stderr().contains("s3cr3t"));
-    assert!(capture.stderr().contains("postgres:***@127.0.0.1"));
-    assert!(!config_migration_sql(dir.path()).contains("s3cr3t"));
+    capture.stdout().never_says("s3cr3t");
+    capture.never_says("s3cr3t");
+    capture.says("postgres:***@127.0.0.1");
+    config_migration_sql(dir.path()).never_says("s3cr3t");
 }
 
 #[test]
 fn wizard_failed_probe_aborts_before_any_write() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::failing_probe("connection refused");
+    let dir = wizard_project();
+    let schemas = FakeSource::new(SchemaCatalog::default()).failing_probes(&["connection refused"]);
     let prompter = ScriptedPrompter::new(Vec::new());
-    let (code, _) = run_with_schemas(
-        dir.path(),
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        &schemas,
-    );
+    let (code, _) = run_with_schemas(dir.path(), &flag_url(), Some(prompter), &schemas);
 
     assert_eq!(code, UNUSABLE);
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// Gate: `use_wizard` requires a prompter, so a run with none never enters it
@@ -893,12 +645,11 @@ fn wizard_failed_probe_aborts_before_any_write() {
 /// `--local-only` path; this test pins "no prompter means no wizard".
 #[test]
 fn a_non_interactive_run_never_enters_the_wizard_and_refuses_to_write() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(dir.path(), &base_flags(), None);
+    let dir = wizard_project();
+    let (code, _) = run_flags(&dir, &base_flags());
 
     assert_eq!(code, UNUSABLE);
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 // MARK: - the connection picker
@@ -989,21 +740,26 @@ fn closed_port() -> u16 {
     port
 }
 
-fn choose_connection_in(
-    dir: &Path,
-    flags: &InitFlags,
-    env: &Env,
-    prompter: ScriptedPrompter,
+/// The picker on the bare flags and an empty environment, which lists no
+/// projects.
+fn pick(dir: &TempDir, tokens: &dyn TokenStore, answers: Vec<Answer>) -> ConnectionRun {
+    pick_listing(dir, tokens, &unreachable_projects, answers)
+}
+
+/// [`pick`], with the account's projects answered by `list`.
+fn pick_listing(
+    dir: &TempDir,
     tokens: &dyn TokenStore,
-    list_projects: &dyn Fn(&str) -> crate::error::Result<Vec<ProjectSummary>>,
+    list: &dyn Fn(&str) -> crate::error::Result<Vec<ProjectSummary>>,
+    answers: Vec<Answer>,
 ) -> ConnectionRun {
     choose_connection_with_login(
-        dir,
-        flags,
-        env,
-        prompter,
+        dir.path(),
+        &base_flags(),
+        &Env::default(),
+        ScriptedPrompter::new(answers),
         tokens,
-        list_projects,
+        list,
         &no_browser,
     )
 }
@@ -1023,7 +779,7 @@ fn choose_connection_with_login(
         let prompter_ref: Option<&mut dyn Prompter> = Some(&mut scripted);
         let mut ports = InitPorts {
             prompter: prompter_ref,
-            schemas: &FakeSchemaSource::ok(wizard_catalog()),
+            schemas: &FakeSource::new(wizard_catalog()),
             supabase: &NoopCli,
             now_unix: fixed_now(),
             tokens,
@@ -1087,16 +843,13 @@ fn everything_discoverable(dir: &Path) -> u16 {
 fn the_picker_offers_every_discovered_connection_in_priority_order_with_manual_last() {
     let dir = tempfile::tempdir().unwrap();
     let port = everything_discoverable(dir.path());
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![Answer::Candidate(ConnectionCandidate::Local {
+    let run = pick(
+        &dir,
+        &FixedStore::holding(WIZARD_PAT),
+        vec![Answer::Candidate(ConnectionCandidate::Local {
             port,
             reachable: false,
-        })]),
-        &FixedStore::holding(WIZARD_PAT),
-        &unreachable_projects,
+        })],
     );
     assert_eq!(
         run.prompter.asked().first(),
@@ -1123,14 +876,14 @@ fn the_picker_offers_every_discovered_connection_in_priority_order_with_manual_l
             "Enter a connection string".to_owned(),
         ]
     );
-    assert!(!format!("{candidates:?}").contains("s3cr3t"));
+    format!("{candidates:?}").never_says("s3cr3t");
 }
 
 #[test]
 fn the_flag_still_decides_without_a_question() {
     let dir = tempfile::tempdir().unwrap();
     everything_discoverable(dir.path());
-    let run = choose_connection_in(
+    let run = choose_connection_with_login(
         dir.path(),
         &InitFlags {
             db_url: Some("postgresql://flag/db".to_owned()),
@@ -1140,6 +893,7 @@ fn the_flag_still_decides_without_a_question() {
         ScriptedPrompter::default(),
         &FixedStore::holding(WIZARD_PAT),
         &unreachable_projects,
+        &no_browser,
     );
 
     assert!(matches!(
@@ -1155,13 +909,14 @@ fn the_flag_still_decides_without_a_question() {
 fn the_process_environment_still_decides_without_a_question() {
     let dir = tempfile::tempdir().unwrap();
     everything_discoverable(dir.path());
-    let run = choose_connection_in(
+    let run = choose_connection_with_login(
         dir.path(),
         &base_flags(),
         &Env::from_pairs(&[("KSYNC_DB_URL", "postgresql://env/db")]),
         ScriptedPrompter::default(),
         &FixedStore::empty(),
         &unreachable_projects,
+        &no_browser,
     );
 
     assert!(matches!(
@@ -1181,20 +936,17 @@ fn an_env_file_url_is_confirmed_then_used_unredacted_but_never_printed() {
         "KSYNC_DB_URL=postgresql://postgres:s3cr3t@db.example:5432/postgres\n",
     )
     .unwrap();
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(env_url(
                 "KSYNC_DB_URL",
                 ".env.local",
                 "postgresql://postgres:***@db.example:5432/postgres",
             )),
             Answer::Confirm(true),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(
@@ -1202,8 +954,8 @@ fn an_env_file_url_is_confirmed_then_used_unredacted_but_never_printed() {
         Ok(WizardConnection::Direct(ref direct))
             if direct.url == "postgresql://postgres:s3cr3t@db.example:5432/postgres"
     ));
-    assert!(!run.capture.stderr().contains("s3cr3t"));
-    assert!(run.capture.stderr().contains("postgres:***@db.example"));
+    run.capture.never_says("s3cr3t");
+    run.capture.says("postgres:***@db.example");
     assert!(matches!(
         run.prompter.asked().last(),
         Some(crate::prompts::Ask::Confirm { message, default: true })
@@ -1215,20 +967,17 @@ fn an_env_file_url_is_confirmed_then_used_unredacted_but_never_printed() {
 fn declining_the_env_file_url_writes_nothing_and_exits_clean() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env"), "DATABASE_URL=postgres://x\n").unwrap();
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(env_url("DATABASE_URL", ".env", "postgres://x")),
             Answer::Confirm(false),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Err(OK)));
-    assert!(run.capture.stderr().contains("cancelled"));
+    run.capture.says("cancelled");
 }
 
 #[test]
@@ -1236,31 +985,21 @@ fn the_local_stack_resolves_to_the_same_url_the_ladder_would_have_built() {
     let dir = tempfile::tempdir().unwrap();
     let port = closed_port();
     write_config_toml(dir.path(), port);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::default(),
-        &FixedStore::empty(),
-        &unreachable_projects,
-    );
+    let run = pick(&dir, &FixedStore::empty(), Vec::new());
 
     // Local plus Manual is a real choice, but the script answers neither: the
     // single-candidate shortcut does not apply, so this asserts the picker
     // fails loudly rather than hanging.
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(run.capture.stderr().contains("the wizard could not ask"));
+    run.capture.says("the wizard could not ask");
 
-    let chosen = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![Answer::Candidate(ConnectionCandidate::Local {
+    let chosen = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![Answer::Candidate(ConnectionCandidate::Local {
             port,
             reachable: false,
-        })]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        })],
     );
 
     assert!(matches!(
@@ -1274,16 +1013,10 @@ fn the_local_stack_resolves_to_the_same_url_the_ladder_would_have_built() {
 fn a_linked_project_is_confirmed_and_carries_the_discovered_token() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), LINKED_REF);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
-            Answer::Candidate(linked_candidate()),
-            Answer::Confirm(true),
-        ]),
+    let run = pick(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
-        &unreachable_projects,
+        vec![Answer::Candidate(linked_candidate()), Answer::Confirm(true)],
     );
     let Ok(WizardConnection::Remote {
         project_ref,
@@ -1296,44 +1029,38 @@ fn a_linked_project_is_confirmed_and_carries_the_discovered_token() {
     assert_eq!(project_ref.as_str(), LINKED_REF);
     assert_eq!(credential.token, WIZARD_PAT);
     assert_eq!(credential.origin, "OS credential store (profile supabase)");
-    assert!(!run.capture.stderr().contains(WIZARD_PAT));
+    run.capture.never_says(WIZARD_PAT);
 }
 
 #[test]
 fn declining_the_linked_project_writes_nothing_and_exits_clean() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), LINKED_REF);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::holding(WIZARD_PAT),
+        vec![
             Answer::Candidate(linked_candidate()),
             Answer::Confirm(false),
-        ]),
-        &FixedStore::holding(WIZARD_PAT),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Err(OK)));
-    assert!(run.capture.stderr().contains("cancelled"));
+    run.capture.says("cancelled");
 }
 
 #[test]
 fn a_linked_project_without_a_stored_token_falls_through_to_a_masked_paste() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), LINKED_REF);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(linked_candidate()),
             Answer::Confirm(true),
             Answer::AccessToken(format!("  {WIZARD_PAT}  ")),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
     let Ok(WizardConnection::Remote { credential, .. }) = run.outcome else {
         panic!("the pasted token did not take the Management API path");
@@ -1346,13 +1073,9 @@ fn a_linked_project_without_a_stored_token_falls_through_to_a_masked_paste() {
             .asked()
             .contains(&crate::prompts::Ask::AccessToken)
     );
-    assert!(!run.capture.stderr().contains(WIZARD_PAT));
-    assert!(
-        run.capture
-            .stderr()
-            .contains("Create a token on supabase.com")
-    );
-    assert!(run.capture.stderr().contains(crate::token::TOKENS_PAGE));
+    run.capture.never_says(WIZARD_PAT);
+    run.capture.says("Create a token on supabase.com");
+    run.capture.says(crate::token::TOKENS_PAGE);
 }
 
 #[test]
@@ -1387,52 +1110,46 @@ fn a_missing_token_uses_what_supabase_login_stored_and_never_asks_to_paste() {
             .asked()
             .contains(&crate::prompts::Ask::AccessToken)
     );
-    assert!(!run.capture.stderr().contains(WIZARD_PAT));
+    run.capture.never_says(WIZARD_PAT);
 }
 
 #[test]
 fn an_empty_pasted_token_aborts_instead_of_calling_the_api_with_nothing() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), LINKED_REF);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(linked_candidate()),
             Answer::Confirm(true),
             Answer::AccessToken(String::new()),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(run.capture.stderr().contains("no access token provided"));
+    run.capture.says("no access token provided");
 }
 
 #[test]
 fn a_service_role_shaped_paste_is_rejected_instead_of_sent_to_management() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), LINKED_REF);
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(linked_candidate()),
             Answer::Confirm(true),
             Answer::AccessToken(
                 "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig"
                     .to_owned(),
             ),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(run.capture.stderr().contains("not a Personal Access Token"));
+    run.capture.says("not a Personal Access Token");
 }
 
 #[test]
@@ -1455,16 +1172,14 @@ fn the_account_candidate_lists_projects_with_the_discovered_token_and_binds_the_
             },
         ])
     };
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
-            Answer::Candidate(account_candidate()),
-            Answer::Project(LINKED_REF.to_owned()),
-        ]),
+    let run = pick_listing(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
         &list,
+        vec![
+            Answer::Candidate(account_candidate()),
+            Answer::Project(LINKED_REF.to_owned()),
+        ],
     );
     let Ok(WizardConnection::Remote {
         project_ref,
@@ -1491,26 +1206,19 @@ fn a_listed_project_whose_ref_is_not_valid_is_refused_at_the_picker() {
             region: "eu-central-1".to_owned(),
         }])
     };
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
-            Answer::Candidate(account_candidate()),
-            Answer::Project("Evil.example".to_owned()),
-        ]),
+    let run = pick_listing(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
         &list,
+        vec![
+            Answer::Candidate(account_candidate()),
+            Answer::Project("Evil.example".to_owned()),
+        ],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(
-        run.capture
-            .stderr()
-            .contains("the account listed \"Evil.example\", which is not a Supabase project ref"),
-        "{}",
-        run.capture.stderr()
-    );
+    run.capture
+        .says("the account listed \"Evil.example\", which is not a Supabase project ref");
 }
 
 /// `supabase/.temp/project-ref` is read before the picker opens: a value that
@@ -1519,24 +1227,17 @@ fn a_listed_project_whose_ref_is_not_valid_is_refused_at_the_picker() {
 fn a_link_file_that_holds_no_valid_ref_is_refused_before_the_picker_opens() {
     let dir = tempfile::tempdir().unwrap();
     write_linked_ref(dir.path(), "evil.example/x#\n");
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![Answer::Candidate(ConnectionCandidate::Manual)]),
+    let run = pick(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
-        &unreachable_projects,
+        vec![Answer::Candidate(ConnectionCandidate::Manual)],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(
-        run.capture
-            .stderr()
-            .contains("supabase/.temp/project-ref holds \"evil.example/x#\", which is not a Supabase project ref"),
-        "{}",
-        run.capture.stderr()
+    run.capture.says(
+        "supabase/.temp/project-ref holds \"evil.example/x#\", which is not a Supabase project ref",
     );
-    assert_eq!(candidate_lists(&run.prompter), 0);
+    assert_eq!(run.prompter.candidate_lists().len(), 0);
 }
 
 #[test]
@@ -1547,40 +1248,33 @@ fn a_failed_project_list_names_the_token_source_and_never_the_token() {
             "the API rejected {token}"
         )))
     };
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![Answer::Candidate(account_candidate())]),
+    let run = pick_listing(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
         &list,
+        vec![Answer::Candidate(account_candidate())],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(!run.capture.stderr().contains(WIZARD_PAT));
-    assert!(run.capture.stderr().contains("***"));
-    assert!(
-        run.capture
-            .stderr()
-            .contains("token from OS credential store (profile supabase)")
-    );
+    run.capture.never_says(WIZARD_PAT);
+    run.capture.says("***");
+    run.capture
+        .says("token from OS credential store (profile supabase)");
 }
 
 #[test]
 fn an_account_with_no_projects_says_so_instead_of_binding_an_empty_ref() {
     let dir = tempfile::tempdir().unwrap();
     let list = |_token: &str| Ok(Vec::new());
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![Answer::Candidate(account_candidate())]),
+    let run = pick_listing(
+        &dir,
         &FixedStore::holding(WIZARD_PAT),
         &list,
+        vec![Answer::Candidate(account_candidate())],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(run.capture.stderr().contains("reaches no projects"));
+    run.capture.says("reaches no projects");
 }
 
 /// Nothing discoverable still offers the account, so the manual prompt is a
@@ -1588,16 +1282,13 @@ fn an_account_with_no_projects_says_so_instead_of_binding_an_empty_ref() {
 #[test]
 fn a_project_with_nothing_discoverable_offers_the_account_and_manual_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(ConnectionCandidate::Manual),
             Answer::DbUrl("postgresql://typed/db".to_owned()),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(
@@ -1620,12 +1311,8 @@ fn a_project_with_nothing_discoverable_offers_the_account_and_manual_entry() {
             crate::prompts::Ask::DbUrl { current: None },
         ]
     );
-    assert!(run.capture.stderr().contains("no --db-url"));
-    assert!(
-        run.capture
-            .stderr()
-            .contains("no --db-url / KSYNC_DB_URL / DIRECT_URL / POSTGRES_URL_NON_POOLING / DATABASE_URL / POSTGRES_URL / local config found.\n\n")
-    );
+    run.capture.says("no --db-url");
+    run.capture.says("no --db-url / KSYNC_DB_URL / DIRECT_URL / POSTGRES_URL_NON_POOLING / DATABASE_URL / POSTGRES_URL / local config found.\n\n");
 }
 
 /// The masked entry is shared with `sync`, the copy is not: this command
@@ -1633,20 +1320,17 @@ fn a_project_with_nothing_discoverable_offers_the_account_and_manual_entry() {
 #[test]
 fn an_empty_entry_aborts_with_this_commands_own_message() {
     let dir = tempfile::tempdir().unwrap();
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &FixedStore::empty(),
+        vec![
             Answer::Candidate(ConnectionCandidate::Manual),
             Answer::DbUrl("   ".to_owned()),
-        ]),
-        &FixedStore::empty(),
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Err(UNUSABLE)));
-    assert!(run.capture.stderr().contains(NO_CONNECTION_ENTERED.trim()));
+    run.capture.says(NO_CONNECTION_ENTERED.trim());
     assert!(
         !run.capture.stderr().contains("--add/--remove"),
         "that hint belongs to kizunasync sync, which has a flag path this command does not"
@@ -1659,16 +1343,13 @@ fn an_empty_entry_aborts_with_this_commands_own_message() {
 fn building_the_picker_never_reads_the_credential_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = CountingStore::default();
-    let run = choose_connection_in(
-        dir.path(),
-        &base_flags(),
-        &Env::default(),
-        ScriptedPrompter::new(vec![
+    let run = pick(
+        &dir,
+        &store,
+        vec![
             Answer::Candidate(ConnectionCandidate::Manual),
             Answer::DbUrl("postgresql://typed/db".to_owned()),
-        ]),
-        &store,
-        &unreachable_projects,
+        ],
     );
 
     assert!(matches!(run.outcome, Ok(WizardConnection::Direct(_))));
@@ -1679,14 +1360,13 @@ fn building_the_picker_never_reads_the_credential_store() {
 /// `run`, picking the `.env` candidate, and asserts the run it produced.
 #[test]
 fn the_wizard_end_to_end_takes_the_env_file_candidate_the_user_picked() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
     std::fs::write(
         dir.path().join(".env"),
         "DATABASE_URL=postgresql://postgres:s3cr3t@db.example:5432/postgres\n",
     )
     .unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Candidate(env_url(
             "DATABASE_URL",
@@ -1702,13 +1382,9 @@ fn the_wizard_end_to_end_takes_the_env_file_candidate_the_user_picked() {
 
     assert_eq!(code, OK);
     assert_ne!(config_migration_sql(dir.path()), "");
-    assert!(!capture.stdout().contains("s3cr3t"));
-    assert!(!capture.stderr().contains("s3cr3t"));
-    assert!(
-        capture
-            .stderr()
-            .contains("postgres:***@db.example:5432/postgres (DATABASE_URL from .env)")
-    );
+    capture.stdout().never_says("s3cr3t");
+    capture.never_says("s3cr3t");
+    capture.says("postgres:***@db.example:5432/postgres (DATABASE_URL from .env)");
 }
 
 // MARK: - supabase/config.toml [api].schemas: command-level gaps
@@ -1725,8 +1401,7 @@ const CONFIG_TOML_UNPARSEABLE: &str =
     "project_id = \"demo\"\n\n[api]\nschemas = [\n  \"public\",\n";
 
 fn api_schemas_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
     std::fs::create_dir_all(dir.path().join("supabase")).unwrap();
 
     dir
@@ -1746,21 +1421,20 @@ fn jsonc_dry_run_and_apply_select_the_same_config_and_leave_toml_alone() {
     std::fs::write(&jsonc, body).unwrap();
 
     for dry_run in [true, false] {
-        let (code, capture) = run_in(
-            dir.path(),
+        let (code, capture) = run_flags(
+            &dir,
             &InitFlags {
                 yes: !dry_run,
                 dry_run,
                 local_only: true,
                 ..base_flags()
             },
-            None,
         );
 
         assert_eq!(code, OK, "{}", capture.stderr());
-        assert!(capture.stderr().contains("supabase/config.jsonc"));
-        assert!(capture.stderr().contains("api.schemas"));
-        assert!(!capture.stderr().contains("config.toml"));
+        capture.says("supabase/config.jsonc");
+        capture.says("api.schemas");
+        capture.never_says("config.toml");
         let expected = if dry_run {
             body.to_owned()
         } else {
@@ -1778,19 +1452,11 @@ fn jsonc_dry_run_and_apply_select_the_same_config_and_leave_toml_alone() {
 fn api_schemas_dry_run_plans_the_patch_and_writes_nothing() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), CONFIG_TOML_NOT_EXPOSED).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            dry_run: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_dry_run());
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("supabase/config.toml"));
-    assert!(capture.stderr().contains("[api].schemas"));
+    capture.says("supabase/config.toml");
+    capture.says("[api].schemas");
     assert_eq!(
         std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
         CONFIG_TOML_NOT_EXPOSED
@@ -1801,20 +1467,12 @@ fn api_schemas_dry_run_plans_the_patch_and_writes_nothing() {
 fn api_schemas_yes_patches_the_array_leaving_every_other_line_byte_identical() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), CONFIG_TOML_NOT_EXPOSED).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     let patched = std::fs::read_to_string(config_toml_path(dir.path())).unwrap();
-    assert!(patched.contains(r#"schemas = ["public", "graphql_public", "kizunasync"]"#));
-    assert!(capture.stderr().contains("patched supabase/config.toml"));
+    patched.says(r#"schemas = ["public", "graphql_public", "kizunasync"]"#);
+    capture.says("patched supabase/config.toml");
     let before: Vec<&str> = CONFIG_TOML_NOT_EXPOSED.split('\n').collect();
     let changed: Vec<&str> = patched
         .split('\n')
@@ -1832,15 +1490,7 @@ fn api_schemas_yes_patches_the_array_leaving_every_other_line_byte_identical() {
 fn api_schemas_yes_adds_the_key_when_api_has_no_schemas() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), "[api]\nport = 54321\n").unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, _) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     assert_eq!(
@@ -1853,22 +1503,12 @@ fn api_schemas_yes_adds_the_key_when_api_has_no_schemas() {
 fn api_schemas_yes_appends_an_api_section_when_the_file_has_none() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), "project_id = \"demo\"\n").unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, _) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
-    assert!(
-        std::fs::read_to_string(config_toml_path(dir.path()))
-            .unwrap()
-            .contains("[api]\nschemas = [\"public\", \"graphql_public\", \"kizunasync\"]")
-    );
+    std::fs::read_to_string(config_toml_path(dir.path()))
+        .unwrap()
+        .says("[api]\nschemas = [\"public\", \"graphql_public\", \"kizunasync\"]");
 }
 
 #[test]
@@ -1879,44 +1519,28 @@ fn api_schemas_yes_is_a_no_op_when_kizunasync_is_already_exposed() {
         r#"schemas = ["public", "graphql_public", "kizunasync"]"#,
     );
     std::fs::write(config_toml_path(dir.path()), &exposed).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     assert_eq!(
         std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
         exposed
     );
-    assert!(capture.stderr().contains("already exposes kizunasync"));
+    capture.says("already exposes kizunasync");
 }
 
 #[test]
 fn api_schemas_yes_patches_a_multiline_array_in_place() {
     let dir = api_schemas_dir();
     std::fs::write(config_toml_path(dir.path()), CONFIG_TOML_MULTILINE).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     assert_eq!(
         std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
         "project_id = \"demo\"\n\n[api]\nschemas = [\n  \"public\",\n  \"kizunasync\",\n]\n"
     );
-    assert!(capture.stderr().contains("patched supabase/config.toml"));
+    capture.says("patched supabase/config.toml");
 }
 
 #[test]
@@ -1930,49 +1554,28 @@ fn api_schemas_a_config_toml_it_cannot_edit_is_left_alone_naming_the_reason() {
     ] {
         let dir = api_schemas_dir();
         std::fs::write(config_toml_path(dir.path()), config).unwrap();
-        let (code, capture) = run_in(
-            dir.path(),
-            &InitFlags {
-                yes: true,
-                local_only: true,
-                ..base_flags()
-            },
-            None,
-        );
+        let (code, capture) = run_flags(&dir, &local_yes());
 
         assert_eq!(code, OK);
         assert_eq!(
             std::fs::read_to_string(config_toml_path(dir.path())).unwrap(),
             config
         );
-        assert!(capture.stderr().contains(reason), "{}", capture.stderr());
-        assert!(capture.stderr().contains("supabase config push"));
+        capture.says(reason);
+        capture.says("supabase config push");
     }
 }
 
 #[test]
 fn api_schemas_an_absent_config_toml_is_not_created_and_prints_the_exact_line() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let dir = wizard_project();
+    let (code, capture) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     assert!(!config_toml_path(dir.path()).exists());
-    assert!(capture.stderr().contains("supabase init"));
-    assert!(
-        capture
-            .stderr()
-            .contains(r#"schemas = ["public", "graphql_public", "kizunasync"]"#)
-    );
-    assert!(capture.stderr().contains("supabase config push"));
+    capture.says("supabase init");
+    capture.says(r#"schemas = ["public", "graphql_public", "kizunasync"]"#);
+    capture.says("supabase config push");
 }
 
 // MARK: - the project-config migration
@@ -2001,11 +1604,11 @@ fn migration_names_ending(dir: &Path, suffix: &str) -> Vec<String> {
 /// A wizard run that accepts both proposed tables, with `notes` answered a
 /// soft-delete column so the migration carries more than the inference.
 fn provision_two_tables(dir: &Path) -> i32 {
-    provision_two_tables_over(dir, &FakeSchemaSource::ok(wizard_catalog()))
+    provision_two_tables_over(dir, &FakeSource::new(wizard_catalog()))
 }
 
 /// [`provision_two_tables`] over `schemas`.
-fn provision_two_tables_over(dir: &Path, schemas: &FakeSchemaSource) -> i32 {
+fn provision_two_tables_over(dir: &Path, schemas: &FakeSource) -> i32 {
     let notes = TableProposal {
         soft_delete: Some("deleted_at".to_owned()),
         ..TableProposal::derived("notes", None, "[auto] no RLS policies found")
@@ -2027,15 +1630,7 @@ fn provision_two_tables_over(dir: &Path, schemas: &FakeSchemaSource) -> i32 {
         Answer::CronPolicy(false),
         Answer::Confirm(true),
     ]);
-    let (code, _) = run_with_schemas(
-        dir,
-        &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
-            ..base_flags()
-        },
-        Some(prompter),
-        schemas,
-    );
+    let (code, _) = run_with_schemas(dir, &flag_url(), Some(prompter), schemas);
 
     code
 }
@@ -2043,7 +1638,7 @@ fn provision_two_tables_over(dir: &Path, schemas: &FakeSchemaSource) -> i32 {
 /// A database holding what [`provision_two_tables`] provisions: this build's
 /// pack in the ledger, both tables in `_config` as the run decides them, and
 /// the pack's default settings.
-fn provisioned_two_tables() -> FakeSchemaSource {
+fn provisioned_two_tables() -> FakeSource {
     let shared = [
         ("conflict_mode", "arrival"),
         ("conflict_journal", "f"),
@@ -2053,138 +1648,115 @@ fn provisioned_two_tables() -> FakeSchemaSource {
     ];
     let row = |pairs: &[(&str, &str)]| text_row(&[pairs, &shared[..]].concat());
 
-    FakeSchemaSource {
-        recorded: FakeApplier::new()
-            .answer(
-                "from kizunasync._config",
-                vec![
-                    row(&[
-                        ("table_name", "notes"),
-                        ("sync_mode", "pull-only"),
-                        ("soft_delete_column", "deleted_at"),
-                    ]),
-                    row(&[
-                        ("table_name", "todos"),
-                        ("sync_mode", "read-write"),
-                        ("bucket_column", "user_id"),
-                    ]),
-                ],
-            )
-            .answer(
-                "from kizunasync._settings",
-                vec![text_row(&[
-                    ("max_batch_size", "500"),
-                    ("require_atomic", "f"),
-                    ("reap_schedule", "16 3 * * *"),
-                    ("compact_schedule", "47 3 * * *"),
-                    ("client_prune_schedule", "31 3 * * *"),
-                    ("client_ttl_days", "90"),
-                    ("hlc_max_skew_ms", "5000"),
-                    ("tombstone_ttl_days", "30"),
-                    ("max_pull_scan", "5000"),
-                ])],
-            ),
-        ..FakeSchemaSource::ok(wizard_catalog())
-    }
-    .with_ledger(current_pack_ledger())
+    FakeSource::new(wizard_catalog())
+        .with_config(
+            FakeApplier::new()
+                .answer(
+                    "from kizunasync._config",
+                    vec![
+                        row(&[
+                            ("table_name", "notes"),
+                            ("sync_mode", "pull-only"),
+                            ("soft_delete_column", "deleted_at"),
+                        ]),
+                        row(&[
+                            ("table_name", "todos"),
+                            ("sync_mode", "read-write"),
+                            ("bucket_column", "user_id"),
+                        ]),
+                    ],
+                )
+                .answer(
+                    "from kizunasync._settings",
+                    vec![text_row(&[
+                        ("max_batch_size", "500"),
+                        ("require_atomic", "f"),
+                        ("reap_schedule", "16 3 * * *"),
+                        ("compact_schedule", "47 3 * * *"),
+                        ("client_prune_schedule", "31 3 * * *"),
+                        ("client_ttl_days", "90"),
+                        ("hlc_max_skew_ms", "5000"),
+                        ("tombstone_ttl_days", "30"),
+                        ("max_pull_scan", "5000"),
+                    ])],
+                ),
+        )
+        .with_applier(FakeApplier::new())
+        .with_ledger(current_pack_ledger())
 }
 
 #[test]
 fn the_config_migration_provisions_every_table_the_run_decided() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
 
     assert_eq!(provision_two_tables(dir.path()), OK);
     let names = config_migration_names(dir.path());
     assert_eq!(names.len(), 1);
     let sql = config_migration_sql(dir.path());
-    assert!(
-        sql.contains("'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1")
-    );
-    assert!(
-        sql.contains("'notes', 'pull-only', null, 'deleted_at', 'arrival', false, false, null, 1")
-    );
-    assert!(sql.contains("create trigger kizunasync_track_change"));
-    assert!(sql.contains("on public.\"todos\""));
-    assert!(sql.contains("on public.\"notes\""));
+    sql.says("'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1");
+    sql.says("'notes', 'pull-only', null, 'deleted_at', 'arrival', false, false, null, 1");
+    sql.says("create trigger kizunasync_track_change");
+    sql.says("on public.\"todos\"");
+    sql.says("on public.\"notes\"");
     // Customize answered every server knob, so every one of them is written.
-    assert!(sql.contains("  max_batch_size = 500,"));
-    assert!(sql.contains("  tombstone_ttl_days = 30,"));
-    assert!(sql.contains("  max_pull_scan = 5000"));
+    sql.says("  max_batch_size = 500,");
+    sql.says("  tombstone_ttl_days = 30,");
+    sql.says("  max_pull_scan = 5000");
 }
 
 /// `init` provisions the policy the flags named; the wizard's own answer wins
 /// over the flags that pre-filled it, the same precedence the table flags keep.
 #[test]
 fn the_push_policy_flags_reach_the_settings_update() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, _) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 max_batch_size: Some(25),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
 
     assert_eq!(code, OK);
     let sql = config_migration_sql(dir.path());
-    assert!(sql.contains("update kizunasync._settings set"));
-    assert!(sql.contains("  max_batch_size = 25"));
-    assert!(!sql.contains("require_atomic"));
+    sql.says("update kizunasync._settings set");
+    sql.says("  max_batch_size = 25");
+    sql.never_says("require_atomic");
     // Nothing else was named, so nothing else is written.
-    assert!(!sql.contains("reap_schedule"));
-    assert!(!sql.contains("_schedule_jobs"));
+    sql.never_says("reap_schedule");
+    sql.never_says("_schedule_jobs");
 }
 
 /// Every schedule flag is judged by the pack's own grammar before a file is
 /// written, and the refusal carries the field and the link that reads it back.
 #[test]
 fn a_schedule_flag_the_pack_would_refuse_is_refused_here_first() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 compact_schedule: Some("@daily".to_owned()),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--compact-schedule \"@daily\" is not a five-field UTC crontab"),
-        "{}",
-        capture.stderr()
-    );
-    assert!(
-        capture.stderr().contains("https://crontab.guru/#@daily"),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("--compact-schedule \"@daily\" is not a five-field UTC crontab");
+    capture.says("https://crontab.guru/#@daily");
+    assert_nothing_written(&dir);
 }
 
 /// The per-table flags `init` carries reach every table it provisions.
 #[test]
 fn the_client_registry_and_schema_version_flags_reach_every_provisioned_table() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned()]),
         Answer::Mode(WizardMode::Recommended),
@@ -2193,32 +1765,28 @@ fn the_client_registry_and_schema_version_flags_reach_every_provisioned_table() 
     let (code, _) = run_with_schemas(
         dir.path(),
         &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
             options: crate::commands::sync::TableOptions {
                 register_clients: Some(true),
                 min_schema_version: Some(4),
                 ..crate::commands::sync::TableOptions::default()
             },
-            ..base_flags()
+            ..flag_url()
         },
         Some(prompter),
         &schemas,
     );
 
     assert_eq!(code, OK);
-    assert!(
-        config_migration_sql(dir.path())
-            .contains("  'todos', 'read-write', 'user_id', null, 'arrival', false, true, null, 4")
-    );
+    config_migration_sql(dir.path())
+        .says("  'todos', 'read-write', 'user_id', null, 'arrival', false, true, null, 4");
 }
 
 /// The five flags `sync` already had reach `init` too, so the per-table
 /// columns a scripted install declares are the ones Customize walks.
 #[test]
 fn every_per_table_flag_reaches_every_provisioned_table() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned()]),
         Answer::Mode(WizardMode::Recommended),
@@ -2227,7 +1795,6 @@ fn every_per_table_flag_reaches_every_provisioned_table() {
     let (code, _) = run_with_schemas(
         dir.path(),
         &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
             options: crate::commands::sync::TableOptions {
                 sync: Some(SyncMode::PullOnly),
                 bucket_column: Some("workspace_id".to_owned()),
@@ -2236,7 +1803,7 @@ fn every_per_table_flag_reaches_every_provisioned_table() {
                 conflict_journal: true,
                 ..crate::commands::sync::TableOptions::default()
             },
-            ..base_flags()
+            ..flag_url()
         },
         Some(prompter),
         &schemas,
@@ -2244,84 +1811,56 @@ fn every_per_table_flag_reaches_every_provisioned_table() {
     let sql = config_migration_sql(dir.path());
 
     assert_eq!(code, OK);
-    assert!(
-        sql.contains(
-            "  'todos', 'pull-only', 'workspace_id', 'deleted_at', 'hlc', true, false, null, 1"
-        ),
-        "{sql}"
-    );
+    sql.says("  'todos', 'pull-only', 'workspace_id', 'deleted_at', 'hlc', true, false, null, 1");
 }
 
 #[test]
 fn an_init_batch_size_below_one_is_refused_before_anything_is_written() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 max_batch_size: Some(0),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture.stderr().contains(
-            "--max-batch-size 0 is out of range: at least 1 mutation per push. Use --no-max-batch-size for unlimited."
-        ),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("--max-batch-size 0 is out of range: at least 1 mutation per push. Use --no-max-batch-size for unlimited.");
+    assert_nothing_written(&dir);
 }
 
 /// Unlimited is a value, so an install can declare it. Omitting both halves
 /// declares nothing at all.
 #[test]
 fn no_max_batch_size_declares_unlimited_and_omitting_both_declares_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
+    let dir = wizard_project();
+    let (code, _) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 no_max_batch_size: true,
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
     let sql = config_migration_sql(dir.path());
 
     assert_eq!(code, OK);
-    assert!(sql.contains("  max_batch_size = null"), "{sql}");
-    assert!(!sql.contains("require_atomic"), "{sql}");
+    sql.says("  max_batch_size = null");
+    sql.never_says("require_atomic");
 }
 
 /// A run that declares nothing emits no `_settings` statement at all, so the
 /// row keeps whatever the project carries.
 #[test]
 fn an_init_that_names_no_settings_flag_writes_no_settings_statement() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, _) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let dir = wizard_project();
+    let (code, _) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK);
     assert!(
@@ -2332,9 +1871,8 @@ fn an_init_that_names_no_settings_flag_writes_no_settings_statement() {
 
 #[test]
 fn the_wizards_push_policy_answer_is_what_gets_provisioned() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let schemas = FakeSchemaSource::ok(wizard_catalog());
+    let dir = wizard_project();
+    let schemas = FakeSource::new(wizard_catalog());
     let prompter = ScriptedPrompter::new(vec![
         Answer::Tables(vec!["todos".to_owned()]),
         Answer::Mode(WizardMode::Customize),
@@ -2353,12 +1891,11 @@ fn the_wizards_push_policy_answer_is_what_gets_provisioned() {
     let (code, _) = run_with_schemas(
         dir.path(),
         &InitFlags {
-            db_url: Some("postgresql://wizard/db".to_owned()),
             settings: crate::commands::sync::SettingsOptions {
                 max_batch_size: Some(99),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..flag_url()
         },
         Some(prompter),
         &schemas,
@@ -2366,10 +1903,10 @@ fn the_wizards_push_policy_answer_is_what_gets_provisioned() {
 
     assert_eq!(code, OK);
     let sql = config_migration_sql(dir.path());
-    assert!(sql.contains("  max_batch_size = 5,"));
-    assert!(sql.contains("  require_atomic = false,"));
+    sql.says("  max_batch_size = 5,");
+    sql.says("  require_atomic = false,");
     // Customize answered every schedule, so the scheduler is called too.
-    assert!(sql.contains("  reap_schedule = '16 3 * * *',"));
+    sql.says("  reap_schedule = '16 3 * * *',");
     assert!(
         sql.trim_end()
             .ends_with("select kizunasync._schedule_jobs();")
@@ -2380,8 +1917,7 @@ fn the_wizards_push_policy_answer_is_what_gets_provisioned() {
 /// config writes neither again.
 #[test]
 fn re_running_over_a_database_that_holds_it_does_not_stack_a_second_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
 
     assert_eq!(provision_two_tables(dir.path()), OK);
     assert_eq!(config_migration_names(dir.path()).len(), 1);
@@ -2402,8 +1938,7 @@ fn re_running_over_a_database_that_holds_it_does_not_stack_a_second_migration() 
 /// under fresh names and pushes them.
 #[test]
 fn re_running_over_a_database_that_lost_the_pack_writes_both_again() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let dir = wizard_project();
 
     assert_eq!(provision_two_tables(dir.path()), OK);
     assert_eq!(provision_two_tables(dir.path()), OK);
@@ -2421,33 +1956,17 @@ fn re_running_over_a_database_that_lost_the_pack_writes_both_again() {
 fn a_push_that_left_the_database_without_the_pack_fails_naming_what_is_missing() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource {
-        gaps: vec![
-            "the ledger does not record the pack file 0001_kizuna_init.sql".to_owned(),
-            "kizunasync._config has no row for todos".to_owned(),
-        ],
-        ..FakeSchemaSource::ok(wizard_catalog())
-    };
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &schemas,
-        &cli,
-    );
+    let mut schemas = FakeSource::new(wizard_catalog());
+    schemas.gaps = vec![
+        "the ledger does not record the pack file 0001_kizuna_init.sql".to_owned(),
+        "kizunasync._config has no row for todos".to_owned(),
+    ];
+    let (code, capture) = push_flags(&dir, &yes_url(), &schemas, &cli);
     let stderr = capture.stderr();
 
     assert_eq!(code, FAILURE, "{stderr}");
-    assert!(
-        stderr.contains(
-            "the migrations applied, but the database does not hold what they provision:\n    - the ledger does not record the pack file 0001_kizuna_init.sql\n    - kizunasync._config has no row for todos"
-        ),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("applied via supabase db push"), "{stderr}");
+    stderr.says("the migrations applied, but the database does not hold what they provision:\n    - the ledger does not record the pack file 0001_kizuna_init.sql\n    - kizunasync._config has no row for todos");
+    stderr.never_says("applied via supabase db push");
     assert_eq!(cli.pushes.borrow().len(), 1);
 }
 
@@ -2601,6 +2120,13 @@ impl FakeManagementTransport {
 
     fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
+    }
+
+    /// Whether any call set the exposed schemas.
+    fn exposed(&self) -> bool {
+        self.calls()
+            .iter()
+            .any(|call| call.starts_with("expose-schema"))
     }
 
     fn exposed_schemas(&self) -> Vec<String> {
@@ -2973,23 +2499,44 @@ fn provision_remotely_lent(
     (result, capture, handle)
 }
 
+/// [`provision_over`] a project that holds none of the pack.
+fn provision(
+    flags: &InitFlags,
+    answers: Vec<Answer>,
+) -> (crate::error::Result<i32>, Capture, FakeManagementTransport) {
+    provision_over(flags, FakeManagementTransport::new(), answers)
+}
+
+/// [`provision_remotely_with`] the shipped pack and a scripted prompter.
+fn provision_over(
+    flags: &InitFlags,
+    transport: FakeManagementTransport,
+    answers: Vec<Answer>,
+) -> (crate::error::Result<i32>, Capture, FakeManagementTransport) {
+    provision_remotely_with(
+        flags,
+        transport,
+        Some(ScriptedPrompter::new(answers)),
+        &init_pack_files(),
+    )
+}
+
 #[test]
 fn project_ref_exits_naming_both_pat_sources_when_no_token_is_available() {
     let dir = tempfile::tempdir().unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
             yes: true,
             project_ref: Some(valid_ref(PROJECT_REF)),
             access_token: None,
             ..base_flags()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("--access-token"));
-    assert!(capture.stderr().contains("SUPABASE_ACCESS_TOKEN"));
+    capture.says("--access-token");
+    capture.says("SUPABASE_ACCESS_TOKEN");
 }
 
 #[test]
@@ -3006,19 +2553,10 @@ fn project_ref_dry_run_exposes_nothing_applies_nothing_writes_nothing() {
     );
 
     assert_eq!(result.unwrap(), OK);
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema"))
-    );
+    assert!(!transport.exposed());
     assert!(!transport.calls().contains(&"apply-pack-sql".to_owned()));
-    assert!(capture.stderr().contains(&pack_files[0].name));
-    assert!(
-        capture
-            .stderr()
-            .contains(&hash_pack_file(&pack_files[0].sql))
-    );
+    capture.says(&pack_files[0].name);
+    capture.says(&hash_pack_file(&pack_files[0].sql));
 }
 
 /// The questions the remote wizard asks before its confirmation, for the one
@@ -3030,6 +2568,7 @@ fn remote_wizard_answers() -> Vec<Answer> {
     ]
 }
 
+#[track_caller]
 fn nothing_applied(transport: &FakeManagementTransport) {
     let calls = transport.calls();
 
@@ -3044,24 +2583,12 @@ fn nothing_applied(transport: &FakeManagementTransport) {
 /// A confirmation the session turns out unable to ask is a usage error.
 #[test]
 fn project_ref_a_confirm_that_cannot_be_asked_exits_two_and_applies_nothing() {
-    let pack_files = init_pack_files();
     let mut answers = remote_wizard_answers();
     answers.push(Answer::NotInteractive);
-    let (result, capture, transport) = provision_remotely_with(
-        &remote_flags(false),
-        FakeManagementTransport::new(),
-        Some(ScriptedPrompter::new(answers)),
-        &pack_files,
-    );
+    let (result, capture, transport) = provision(&remote_flags(false), answers);
 
     assert_eq!(result.unwrap(), UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to apply without confirmation"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to apply without confirmation");
     nothing_applied(&transport);
 }
 
@@ -3069,22 +2596,12 @@ fn project_ref_a_confirm_that_cannot_be_asked_exits_two_and_applies_nothing() {
 /// error the local wizard reports, never a transport failure.
 #[test]
 fn project_ref_a_confirm_the_prompter_fails_on_exits_two_and_applies_nothing() {
-    let pack_files = init_pack_files();
     // No answer left for `confirm`: `ScriptedPrompter` answers with
     // `PromptError::Script` exactly there.
-    let (result, capture, transport) = provision_remotely_with(
-        &remote_flags(false),
-        FakeManagementTransport::new(),
-        Some(ScriptedPrompter::new(remote_wizard_answers())),
-        &pack_files,
-    );
+    let (result, capture, transport) = provision(&remote_flags(false), remote_wizard_answers());
 
     assert_eq!(result.unwrap(), UNUSABLE);
-    assert!(
-        capture.stderr().contains("the wizard could not ask"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("the wizard could not ask");
     nothing_applied(&transport);
 }
 
@@ -3093,13 +2610,7 @@ fn project_ref_a_confirm_the_prompter_fails_on_exits_two_and_applies_nothing() {
 #[test]
 fn project_ref_the_wizards_own_exits_reach_the_command() {
     for (answer, expected) in [(Answer::Cancel, OK), (Answer::NotInteractive, UNUSABLE)] {
-        let pack_files = init_pack_files();
-        let (result, capture, transport) = provision_remotely_with(
-            &remote_flags(false),
-            FakeManagementTransport::new(),
-            Some(ScriptedPrompter::new(vec![answer])),
-            &pack_files,
-        );
+        let (result, capture, transport) = provision(&remote_flags(false), vec![answer]);
 
         assert_eq!(result.unwrap(), expected, "{}", capture.stderr());
         nothing_applied(&transport);
@@ -3207,8 +2718,8 @@ fn project_ref_a_back_on_the_customize_confirm_reopens_the_cron_policy_and_keeps
     let applied = transport.applied();
     assert_eq!(applied.len(), 1, "{:?}", transport.calls());
     let script = &applied[0];
-    assert!(script.contains("  max_batch_size = 20"), "{script}");
-    assert!(script.contains("reap_schedule = '0 4 * * *'"), "{script}");
+    script.says("  max_batch_size = 20");
+    script.says("reap_schedule = '0 4 * * *'");
     assert!(
         script.contains("pg_cron is not enabled"),
         "the second answer stops the install without pg_cron: {script}"
@@ -3234,13 +2745,9 @@ fn project_ref_yes_refuses_a_changed_pack_without_asking_even_on_a_terminal() {
 
     assert_eq!(result.unwrap(), UNUSABLE);
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
-    assert!(
-        capture.stderr().contains(&format!(
-            "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
-        )),
-        "{}",
-        capture.stderr()
-    );
+    capture.says(&format!(
+        "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
+    ));
     nothing_applied(&transport);
 }
 
@@ -3258,7 +2765,7 @@ fn project_ref_yes_never_offers_a_retry_after_a_failed_pg_cron_check() {
 
     assert_eq!(result.unwrap(), FAILURE);
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
-    assert!(capture.stderr().contains("pg_cron is not enabled"));
+    capture.says("pg_cron is not enabled");
     assert_eq!(
         transport
             .calls()
@@ -3286,7 +2793,7 @@ fn project_ref_a_terminal_without_yes_is_offered_a_retry() {
     assert_eq!(result.unwrap(), FAILURE);
     assert!(prompter.asked().contains(&Ask::Confirm {
         message: "Retry?".to_owned(),
-        default: true,
+        default: true
     }));
 }
 
@@ -3321,14 +2828,8 @@ fn project_ref_dry_run_reports_the_pack_gate_refusal_with_the_real_runs_code() {
 
     assert_eq!(result.unwrap(), UNUSABLE);
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains("! 0002_b.sql: not recorded in the ledger"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("kizunasync upgrade --reapply --yes --project-ref"),
-        "{stderr}"
-    );
+    stderr.says("! 0002_b.sql: not recorded in the ledger");
+    stderr.says("kizunasync upgrade --reapply --yes --project-ref");
     assert_eq!(capture.stdout(), "", "no config SQL for a refused plan");
     nothing_applied(&transport);
 }
@@ -3355,13 +2856,9 @@ fn project_ref_dry_run_over_a_changed_pack_refuses_without_asking() {
 
     assert_eq!(result.unwrap(), UNUSABLE);
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
-    assert!(
-        capture.stderr().contains(&format!(
-            "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
-        )),
-        "{}",
-        capture.stderr()
-    );
+    capture.says(&format!(
+        "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
+    ));
     assert!(!transport.calls().contains(&"synced-tables".to_owned()));
     nothing_applied(&transport);
 }
@@ -3442,10 +2939,10 @@ fn project_ref_a_fresh_project_exposes_the_schema_applies_the_pack_reports_the_l
     assert_eq!(result.unwrap(), OK);
     assert!(transport.exposed_schemas().contains(&SCHEMA.to_owned()));
     assert!(transport.calls().contains(&"apply-pack-sql".to_owned()));
-    assert!(capture.stderr().contains("added"));
-    assert!(capture.stderr().contains(&pack_files[0].name));
-    assert!(capture.stderr().contains("function"));
-    assert!(capture.stderr().contains("29"));
+    capture.says("added");
+    capture.says(&pack_files[0].name);
+    capture.says("function");
+    capture.says("29");
 }
 
 #[test]
@@ -3459,13 +2956,8 @@ fn project_ref_an_already_exposed_schema_is_reported_not_re_patched() {
     );
 
     assert_eq!(result.unwrap(), OK);
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema"))
-    );
-    assert!(capture.stderr().contains("already exposed"));
+    assert!(!transport.exposed());
+    capture.says("already exposed");
 }
 
 #[test]
@@ -3485,7 +2977,7 @@ fn project_ref_an_up_to_date_ledger_applies_nothing() {
 
     assert_eq!(result.unwrap(), OK);
     assert!(!transport.calls().contains(&"apply-pack-sql".to_owned()));
-    assert!(capture.stderr().contains("up to date"));
+    capture.says("up to date");
 }
 
 #[test]
@@ -3504,10 +2996,10 @@ fn project_ref_an_object_only_ledger_reports_already_provisioned_and_never_says_
 
     assert_eq!(result.unwrap(), OK);
     assert!(!transport.calls().contains(&"apply-pack-sql".to_owned()));
-    assert!(capture.stderr().contains("already provisioned"));
-    assert!(capture.stderr().contains("3 objects"));
-    assert!(capture.stderr().contains("kizunasync init"));
-    assert!(!capture.stderr().contains("drift"));
+    capture.says("already provisioned");
+    capture.says("3 objects");
+    capture.says("kizunasync init");
+    capture.never_says("drift");
 }
 
 /// A ledger that records only part of the pack meets the pack gate: with
@@ -3538,21 +3030,10 @@ fn project_ref_a_refused_drift_plan_leaves_the_exposed_schemas_untouched() {
     );
 
     assert_eq!(result.unwrap(), UNUSABLE);
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema"))
-    );
+    assert!(!transport.exposed());
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains("! 0002_b.sql: not recorded in the ledger"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("kizunasync upgrade --reapply --yes --project-ref"),
-        "{stderr}"
-    );
+    stderr.says("! 0002_b.sql: not recorded in the ledger");
+    stderr.says("kizunasync upgrade --reapply --yes --project-ref");
 }
 
 /// A stale ledger hash with no terminal stops before anything is exposed,
@@ -3573,28 +3054,17 @@ fn project_ref_a_changed_pack_without_a_prompter_names_the_reapply_command() {
 
     assert_eq!(result.unwrap(), UNUSABLE);
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!(
-            "! {}: ledger md5 a-stale-hash, pack md5 {}",
-            pack_files[0].name,
-            hash_pack_file(&pack_files[0].sql)
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains(PAT), "{stderr}");
+    stderr.says(&format!(
+        "! {}: ledger md5 a-stale-hash, pack md5 {}",
+        pack_files[0].name,
+        hash_pack_file(&pack_files[0].sql)
+    ));
+    stderr.says(&format!(
+        "`SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`"
+    ));
+    stderr.never_says(PAT);
     assert!(!transport.calls().contains(&"reconcile-pack".to_owned()));
-    assert!(
-        !transport
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("expose-schema"))
-    );
+    assert!(!transport.exposed());
 }
 
 /// A yes whose re-apply leaves the ledger still drifting meets the gate's
@@ -3602,27 +3072,18 @@ fn project_ref_a_changed_pack_without_a_prompter_names_the_reapply_command() {
 #[test]
 fn project_ref_a_re_apply_that_leaves_the_ledger_drifting_meets_the_gates_refusal() {
     let pack_files = init_pack_files();
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new()
             .with_ledger_rows(&[("pack-file", pack_files[0].name.as_str(), "a-stale-hash")])
             .answering_a_reapply(ReapplyAnswer::LeavesTheLedger),
-        Some(ScriptedPrompter::new(vec![Answer::Confirm(true)])),
-        &pack_files,
+        vec![Answer::Confirm(true)],
     );
     let stderr = capture.stderr();
 
     assert_eq!(result.unwrap(), UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "this build's pack differs from the one the ledger records, so nothing was written. Re-apply it first with `SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`."
-        )),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("records only part of this pack"),
-        "{stderr}"
-    );
+    stderr.says(&format!("this build's pack differs from the one the ledger records, so nothing was written. Re-apply it first with `SUPABASE_ACCESS_TOKEN=… kizunasync upgrade --reapply --yes --project-ref {PROJECT_REF}`."));
+    stderr.never_says("records only part of this pack");
     let calls = transport.calls();
     assert!(!calls.contains(&"introspect".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"apply-config-sql".to_owned()), "{calls:?}");
@@ -3634,35 +3095,21 @@ fn project_ref_a_re_apply_that_leaves_the_ledger_drifting_meets_the_gates_refusa
 #[test]
 fn project_ref_a_re_apply_refused_over_a_missing_column_names_a_fresh_install() {
     let pack_files = init_pack_files();
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new()
             .with_ledger_rows(&[("pack-file", pack_files[0].name.as_str(), "a-stale-hash")])
             .answering_a_reapply(ReapplyAnswer::RefusedOverAMissingColumn),
-        Some(ScriptedPrompter::new(vec![Answer::Confirm(true)])),
-        &pack_files,
+        vec![Answer::Confirm(true)],
     );
     let stderr = capture.stderr();
 
     assert_eq!(result.unwrap(), FAILURE, "{stderr}");
-    assert!(
-        stderr.contains("so nothing was applied and the ledger is unchanged"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "the database holds kizunasync tables from an earlier build of the pack, which a re-apply does not reshape. Remove Kizuna with `SUPABASE_ACCESS_TOKEN=… kizunasync deprovision --purge --project-ref {PROJECT_REF}`"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "then install it again with `SUPABASE_ACCESS_TOKEN=… kizunasync init --project-ref {PROJECT_REF}`."
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("--db-url"), "{stderr}");
-    assert!(!stderr.contains(PAT), "{stderr}");
+    stderr.says("so nothing was applied and the ledger is unchanged");
+    stderr.says(&format!("the database holds kizunasync tables from an earlier build of the pack, which a re-apply does not reshape. Remove Kizuna with `SUPABASE_ACCESS_TOKEN=… kizunasync deprovision --purge --project-ref {PROJECT_REF}`"));
+    stderr.says(&format!("then install it again with `SUPABASE_ACCESS_TOKEN=… kizunasync init --project-ref {PROJECT_REF}`."));
+    stderr.never_says("--db-url");
+    stderr.never_says(PAT);
     let calls = transport.calls();
     assert!(!calls.contains(&"schedule-jobs".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"introspect".to_owned()), "{calls:?}");
@@ -3673,21 +3120,19 @@ fn project_ref_a_re_apply_refused_over_a_missing_column_names_a_fresh_install() 
 #[test]
 fn project_ref_a_confirmed_reapply_records_the_hash_and_continues_to_the_tables() {
     let pack_files = init_pack_files();
-    let prompter = ScriptedPrompter::new(vec![
-        Answer::Confirm(true),
-        Answer::Tables(vec!["todos".to_owned()]),
-        Answer::Mode(WizardMode::Recommended),
-        Answer::Confirm(false),
-    ]);
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new().with_ledger_rows(&[(
             "pack-file",
             pack_files[0].name.as_str(),
             "a-stale-hash",
         )]),
-        Some(prompter),
-        &pack_files,
+        vec![
+            Answer::Confirm(true),
+            Answer::Tables(vec!["todos".to_owned()]),
+            Answer::Mode(WizardMode::Recommended),
+            Answer::Confirm(false),
+        ],
     );
 
     assert_eq!(result.unwrap(), OK);
@@ -3701,11 +3146,8 @@ fn project_ref_a_confirmed_reapply_records_the_hash_and_continues_to_the_tables(
     assert!(calls.contains(&"schedule-jobs".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"apply-pack-sql".to_owned()), "{calls:?}");
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains("the ledger already records this pack: up to date"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("refusing to apply"), "{stderr}");
+    stderr.says("the ledger already records this pack: up to date");
+    stderr.never_says("refusing to apply");
 }
 
 /// `run_remote` builds the real HTTP transport, so this drives the fake
@@ -3715,23 +3157,21 @@ fn project_ref_a_confirmed_reapply_records_the_hash_and_continues_to_the_tables(
 #[test]
 fn project_ref_backspace_on_the_reapply_question_exits_zero_and_applies_nothing() {
     let pack_files = init_pack_files();
-    let prompter = ScriptedPrompter::new(vec![Answer::Back]);
-    let (result, _, transport) = provision_remotely_with(
+    let (result, _, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new().with_ledger_rows(&[(
             "pack-file",
             pack_files[0].name.as_str(),
             "a-stale-hash",
         )]),
-        Some(prompter),
-        &pack_files,
+        vec![Answer::Back],
     );
     let code = result.unwrap();
     let (mut ui, capture) = Ui::capture();
 
     assert_eq!(code, STEP_BACK);
     assert_eq!(settle_step_back(code, &mut ui), OK);
-    assert!(capture.stderr().contains(CANCELLED), "{}", capture.stderr());
+    capture.says(CANCELLED);
     let calls = transport.calls();
     assert!(!calls.contains(&"reconcile-pack".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"apply-pack-sql".to_owned()), "{calls:?}");
@@ -3771,11 +3211,8 @@ fn project_ref_the_reapply_note_says_no_local_migration_file_records_it() {
     assert_eq!(result.unwrap(), STEP_BACK);
     let (title, body) = &prompter.notes()[0];
     assert_eq!(title, "Pack changed");
-    assert!(
-        body.contains("this run writes no local migration file for it"),
-        "{body}"
-    );
-    assert!(!body.contains("supabase db push"), "{body}");
+    body.says("this run writes no local migration file for it");
+    body.never_says("supabase db push");
 }
 
 /// No at the pack gate steps back: from `--project-ref` there is no step
@@ -3783,16 +3220,14 @@ fn project_ref_the_reapply_note_says_no_local_migration_file_records_it() {
 #[test]
 fn project_ref_a_declined_reapply_steps_back_and_applies_nothing() {
     let pack_files = init_pack_files();
-    let prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new().with_ledger_rows(&[(
             "pack-file",
             pack_files[0].name.as_str(),
             "a-stale-hash",
         )]),
-        Some(prompter),
-        &pack_files,
+        vec![Answer::Confirm(false)],
     );
 
     let code = result.unwrap();
@@ -3804,7 +3239,7 @@ fn project_ref_a_declined_reapply_steps_back_and_applies_nothing() {
     assert!(!calls.contains(&"reconcile-pack".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"apply-pack-sql".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"introspect".to_owned()), "{calls:?}");
-    assert!(capture.stderr().contains("nothing applied."));
+    capture.says("nothing applied.");
 }
 
 #[test]
@@ -3818,8 +3253,8 @@ fn project_ref_the_access_token_never_reaches_any_output() {
     );
 
     assert_eq!(result.unwrap(), OK);
-    assert!(!capture.stdout().contains(PAT));
-    assert!(!capture.stderr().contains(PAT));
+    capture.stdout().never_says(PAT);
+    capture.never_says(PAT);
 }
 
 // MARK: - push target, migration history, connection test
@@ -3854,25 +3289,6 @@ fn flag_url() -> InitFlags {
     }
 }
 
-fn confirms(prompter: &ScriptedPrompter) -> Vec<String> {
-    prompter
-        .asked()
-        .iter()
-        .filter_map(|ask| match ask {
-            Ask::Confirm { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn candidate_lists(prompter: &ScriptedPrompter) -> usize {
-    prompter
-        .asked()
-        .iter()
-        .filter(|ask| matches!(ask, Ask::Candidate { .. }))
-        .count()
-}
-
 #[test]
 fn picking_the_local_stack_pushes_with_local() {
     let dir = wizard_project();
@@ -3891,21 +3307,18 @@ fn picking_the_local_stack_pushes_with_local() {
         dir.path(),
         &base_flags(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
     assert_eq!(cli.pushes.borrow().as_slice(), [PushTarget::Local]);
     assert!(
-        confirms(&prompter)
-            .contains(&"Write the migrations and run supabase db push --local now?".to_owned())
+        prompter
+            .confirms()
+            .contains(&"Write the migrations and run supabase db push --local now?")
     );
-    assert!(
-        capture
-            .stderr()
-            .contains("applied via supabase db push --local. Run `kizunasync doctor` to verify.")
-    );
+    capture.says("applied via supabase db push --local. Run `kizunasync doctor` to verify.");
 }
 
 #[test]
@@ -3917,7 +3330,7 @@ fn the_db_url_flag_pushes_to_that_url() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
     );
 
@@ -3926,11 +3339,7 @@ fn the_db_url_flag_pushes_to_that_url() {
         cli.pushes.borrow().as_slice(),
         [PushTarget::DbUrl(WIZARD_URL.to_owned())]
     );
-    assert!(
-        capture
-            .stderr()
-            .contains("applied via supabase db push --db-url.")
-    );
+    capture.says("applied via supabase db push --db-url.");
 }
 
 /// The pack migration an earlier `init` wrote, still on disk.
@@ -3970,7 +3379,8 @@ fn init_migrations(root: &Path) -> Vec<String> {
 fn a_changed_pack_is_written_as_a_new_migration_and_pushed_with_the_run() {
     let dir = provisioned_project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource::ok(wizard_catalog())
+    let schemas = FakeSource::new(wizard_catalog())
+        .with_applier(FakeApplier::new())
         .with_ledger(changed_pack_ledger())
         .with_history(&["20200101000000"]);
     let mut prompter = ScriptedPrompter::new(
@@ -3983,7 +3393,7 @@ fn a_changed_pack_is_written_as_a_new_migration_and_pushed_with_the_run() {
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert_eq!(confirms(&prompter)[0], "Re-apply the pack now?");
+    assert_eq!(prompter.confirms()[0], "Re-apply the pack now?");
     let written = init_migrations(dir.path());
     assert_eq!(written.len(), 2, "{written:?}");
     assert_eq!(written[0], EARLIER_INIT);
@@ -4012,15 +3422,12 @@ fn a_changed_pack_is_written_as_a_new_migration_and_pushed_with_the_run() {
         std::fs::read_to_string(migrations.join(EARLIER_INIT)).unwrap(),
         EARLIER_INIT_SQL
     );
-    assert!(
-        stderr.contains(&format!("  emitted {reapplied} (re-applies {})", pack.name)),
-        "{stderr}"
-    );
+    stderr.says(&format!("  emitted {reapplied} (re-applies {})", pack.name));
     assert_eq!(
         cli.pushes.borrow().as_slice(),
         [PushTarget::DbUrl(WIZARD_URL.to_owned())]
     );
-    assert_eq!(*schemas.applier.executed.borrow(), [SYNCED_TABLES_READ]);
+    assert_eq!(*schemas.applier().executed.borrow(), [SYNCED_TABLES_READ]);
     let note = |title: &str| {
         prompter
             .notes()
@@ -4028,16 +3435,8 @@ fn a_changed_pack_is_written_as_a_new_migration_and_pushed_with_the_run() {
             .find(|(shown, _)| shown == title)
             .map_or_else(|| panic!("no {title} note"), |(_, body)| body.clone())
     };
-    assert!(
-        note("Plan").contains(&format!("+ {reapplied}   (re-applies {})", pack.name)),
-        "{}",
-        note("Plan")
-    );
-    assert!(
-        note("Pack changed").contains("written as a new migration in supabase/migrations"),
-        "{}",
-        note("Pack changed")
-    );
+    note("Plan").says(&format!("+ {reapplied}   (re-applies {})", pack.name));
+    note("Pack changed").says("written as a new migration in supabase/migrations");
 }
 
 /// Yes to the re-apply only puts its migration in the plan: declining the plan
@@ -4046,7 +3445,8 @@ fn a_changed_pack_is_written_as_a_new_migration_and_pushed_with_the_run() {
 fn declining_the_plan_after_a_yes_to_the_re_apply_writes_nothing() {
     let dir = provisioned_project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource::ok(wizard_catalog())
+    let schemas = FakeSource::new(wizard_catalog())
+        .with_applier(FakeApplier::new())
         .with_ledger(changed_pack_ledger())
         .with_history(&["20200101000000"]);
     let mut prompter = ScriptedPrompter::new(vec![
@@ -4059,25 +3459,27 @@ fn declining_the_plan_after_a_yes_to_the_re_apply_writes_nothing() {
         run_with_cli(dir.path(), &flag_url(), Some(&mut prompter), &schemas, &cli);
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(capture.stderr().contains(CANCELLED), "{}", capture.stderr());
+    capture.says(CANCELLED);
     assert_eq!(init_migrations(dir.path()), [EARLIER_INIT]);
     assert!(cli.pushes.borrow().is_empty());
-    assert_eq!(*schemas.applier.executed.borrow(), [SYNCED_TABLES_READ]);
+    assert_eq!(*schemas.applier().executed.borrow(), [SYNCED_TABLES_READ]);
 }
 
 #[test]
 fn a_declined_re_apply_of_a_changed_pack_writes_nothing() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource::ok(wizard_catalog()).with_ledger(changed_pack_ledger());
+    let schemas = FakeSource::new(wizard_catalog())
+        .with_applier(FakeApplier::new())
+        .with_ledger(changed_pack_ledger());
     let mut prompter = ScriptedPrompter::new(vec![Answer::Confirm(false)]);
     let (code, capture) =
         run_with_cli(dir.path(), &flag_url(), Some(&mut prompter), &schemas, &cli);
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(*schemas.applier.executed.borrow(), [SYNCED_TABLES_READ]);
+    assert_eq!(*schemas.applier().executed.borrow(), [SYNCED_TABLES_READ]);
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// No at the pack gate returns to the connection question that settled the
@@ -4088,7 +3490,9 @@ fn a_declined_re_apply_returns_to_the_connection_picker() {
     let port = closed_port();
     write_config_toml(dir.path(), port);
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource::ok(wizard_catalog()).with_ledger(changed_pack_ledger());
+    let schemas = FakeSource::new(wizard_catalog())
+        .with_applier(FakeApplier::new())
+        .with_ledger(changed_pack_ledger());
     let mut prompter = ScriptedPrompter::new(vec![
         Answer::Candidate(ConnectionCandidate::Local {
             port,
@@ -4106,11 +3510,11 @@ fn a_declined_re_apply_returns_to_the_connection_picker() {
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(candidate_lists(&prompter), 2);
-    assert_eq!(confirms(&prompter), ["Re-apply the pack now?"]);
-    assert_eq!(*schemas.applier.executed.borrow(), [SYNCED_TABLES_READ]);
+    assert_eq!(prompter.candidate_lists().len(), 2);
+    assert_eq!(prompter.confirms(), ["Re-apply the pack now?"]);
+    assert_eq!(*schemas.applier().executed.borrow(), [SYNCED_TABLES_READ]);
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// `init --yes` cannot ask, so a changed pack stops the run naming the
@@ -4119,29 +3523,18 @@ fn a_declined_re_apply_returns_to_the_connection_picker() {
 fn a_non_interactive_run_over_a_changed_pack_names_the_reapply_command() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let schemas = FakeSchemaSource::ok(wizard_catalog()).with_ledger(changed_pack_ledger());
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &schemas,
-        &cli,
-    );
+    let schemas = FakeSource::new(wizard_catalog())
+        .with_applier(FakeApplier::new())
+        .with_ledger(changed_pack_ledger());
+    let (code, capture) = push_flags(&dir, &yes_url(), &schemas, &cli);
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture.stderr().contains(&format!(
-            "`kizunasync upgrade --reapply --yes --db-url {WIZARD_URL}`"
-        )),
-        "{}",
-        capture.stderr()
-    );
-    assert!(schemas.applier.executed.borrow().is_empty());
+    capture.says(&format!(
+        "`kizunasync upgrade --reapply --yes --db-url {WIZARD_URL}`"
+    ));
+    assert!(schemas.applier().executed.borrow().is_empty());
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -4157,7 +3550,7 @@ fn a_recorded_version_without_a_file_is_repaired_on_yes_then_pushed() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
+        &FakeSource::new(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
         &cli,
     );
 
@@ -4174,7 +3567,7 @@ fn a_recorded_version_without_a_file_is_repaired_on_yes_then_pushed() {
         [PushTarget::DbUrl(WIZARD_URL.to_owned())]
     );
     assert_eq!(
-        confirms(&prompter).first().map(String::as_str),
+        prompter.confirms().first().copied(),
         Some(
             "Mark them reverted in the history now (supabase migration repair --status reverted …)?"
         ),
@@ -4201,7 +3594,7 @@ fn an_install_names_its_migrations_after_every_version_on_disk() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &RecordingCli::new(),
     );
 
@@ -4233,7 +3626,7 @@ fn an_install_names_its_migrations_after_the_versions_the_history_recorded() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
+        &FakeSource::new(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
         &RecordingCli::new(),
     );
     let after = crate::clock::migration_second(REMOTE_ONLY).unwrap() + 1;
@@ -4257,16 +3650,14 @@ fn declining_the_repair_exits_clean_with_nothing_written_or_pushed() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
+        &FakeSource::new(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
         &UnreachableCli,
     );
 
     assert_eq!(code, OK);
-    assert!(!dir.path().join("supabase/migrations").exists());
-    assert_eq!(confirms(&prompter).len(), 1, "the write is never asked");
-    assert!(capture.stderr().contains(&format!(
-        "nothing written. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"
-    )));
+    assert_nothing_written(&dir);
+    assert_eq!(prompter.confirms().len(), 1, "the write is never asked");
+    capture.says(&format!("nothing written. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"));
 }
 
 #[test]
@@ -4281,15 +3672,15 @@ fn a_local_migration_behind_the_history_stops_naming_include_all() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&["20260101000000", REMOTE_ONLY]),
+        &FakeSource::new(wizard_catalog()).with_history(&["20260101000000", REMOTE_ONLY]),
         &UnreachableCli,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains(&format!(
+    capture.says(&format!(
         "supabase db push --include-all --db-url {WIZARD_URL}"
-    )));
-    assert_eq!(confirms(&prompter), Vec::<String>::new());
+    ));
+    assert_eq!(prompter.confirms(), Vec::<String>::new());
     assert_eq!(
         std::fs::read_dir(&migrations).unwrap().count(),
         2,
@@ -4318,21 +3709,17 @@ fn a_failed_connection_test_offers_the_candidates_again() {
         dir.path(),
         &base_flags(),
         Some(&mut prompter),
-        &FakeSchemaSource::failing_probes(&["connection refused"], wizard_catalog()),
+        &FakeSource::new(wizard_catalog()).failing_probes(&["connection refused"]),
         &cli,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(candidate_lists(&prompter), 2);
+    assert_eq!(prompter.candidate_lists().len(), 2);
     assert_eq!(
-        confirms(&prompter).first().map(String::as_str),
+        prompter.confirms().first().copied(),
         Some("Pick another connection?")
     );
-    assert!(
-        capture
-            .stderr()
-            .contains("could not connect to the database:\n    connection refused")
-    );
+    capture.says("could not connect to the database:\n    connection refused");
     assert_eq!(
         cli.pushes.borrow().as_slice(),
         [PushTarget::DbUrl(second.to_owned())]
@@ -4351,49 +3738,31 @@ fn a_failed_connection_test_without_another_pick_exits_two() {
         dir.path(),
         &base_flags(),
         Some(&mut prompter),
-        &FakeSchemaSource::failing_probe("connection refused"),
+        &FakeSource::new(SchemaCatalog::default()).failing_probes(&["connection refused"]),
         &UnreachableCli,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert_eq!(candidate_lists(&prompter), 1);
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_eq!(prompter.candidate_lists().len(), 1);
+    assert_nothing_written(&dir);
 }
 
 #[test]
 fn the_non_interactive_path_tests_the_connection_and_pushes_to_the_db_url() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &FakeSchemaSource::ok(wizard_catalog()),
-        &cli,
-    );
+    let (code, capture) = push_flags(&dir, &yes_url(), &FakeSource::new(wizard_catalog()), &cli);
 
     assert_eq!(code, OK, "{}", capture.stderr());
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains("  connected:        PostgreSQL 17.4, database postgres as postgres"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("migration history: matches (0 applied)"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("proposed 1 synced table(s) from RLS policies"),
-        "{stderr}"
-    );
+    stderr.says("  connected:        PostgreSQL 17.4, database postgres as postgres");
+    stderr.says("migration history: matches (0 applied)");
+    stderr.says("proposed 1 synced table(s) from RLS policies");
     assert_eq!(
         cli.pushes.borrow().as_slice(),
         [PushTarget::DbUrl(WIZARD_URL.to_owned())]
     );
-    assert!(stderr.contains("applied via supabase db push --db-url."));
+    stderr.says("applied via supabase db push --db-url.");
 }
 
 #[test]
@@ -4401,20 +3770,17 @@ fn a_recorded_version_without_a_file_stops_the_non_interactive_path() {
     let dir = wizard_project();
     let (code, capture) = run_with_cli(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[REMOTE_ONLY]),
+        &FakeSource::new(wizard_catalog()).with_history(&[REMOTE_ONLY]),
         &UnreachableCli,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains(&format!(
+    capture.says(&format!(
         "supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}"
-    )));
-    assert!(!dir.path().join("supabase/migrations").exists());
+    ));
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -4422,22 +3788,15 @@ fn a_failed_connection_test_on_the_non_interactive_path_exits_two() {
     let dir = wizard_project();
     let (code, capture) = run_with_cli(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         None,
-        &FakeSchemaSource::failing_probe("connection refused"),
+        &FakeSource::new(SchemaCatalog::default()).failing_probes(&["connection refused"]),
         &UnreachableCli,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("could not connect to the database:\n    connection refused")
-    );
-    assert!(capture.stderr().contains("re-run with --local-only"));
+    capture.says("could not connect to the database:\n    connection refused");
+    capture.says("re-run with --local-only");
 }
 
 #[test]
@@ -4449,7 +3808,7 @@ fn describe_connection_mode_names_the_direct_push_target() {
 
     let mode = describe_connection_mode(&connection, false);
 
-    assert!(mode.contains("supabase db push --local"), "{mode}");
+    mode.says("supabase db push --local");
 }
 
 #[test]
@@ -4464,8 +3823,8 @@ fn describe_connection_mode_names_the_management_api_and_the_project() {
 
     let mode = describe_connection_mode(&connection, false);
 
-    assert!(mode.contains("Management API"), "{mode}");
-    assert!(mode.contains("abcdefghijklmno"), "{mode}");
+    mode.says("Management API");
+    mode.says("abcdefghijklmno");
 }
 
 // MARK: - an unreadable history and a refused push
@@ -4482,20 +3841,6 @@ const WRITE_QUESTION: &str = "Write the migrations and run supabase db push --db
 /// A fixed clock that sits after [`REMOTE_ONLY`], so the migrations the drift
 /// scenario writes are newer than the remote-only version it records.
 const REPORTED_NOW: i64 = 1_790_424_000;
-
-fn push_failing(stderr: &str) -> CliResult {
-    CliResult {
-        ok: false,
-        stderr: stderr.to_owned(),
-    }
-}
-
-fn push_ok() -> CliResult {
-    CliResult {
-        ok: true,
-        stderr: String::new(),
-    }
-}
 
 /// The confirms asked, each with the default Enter alone would have meant.
 fn confirms_with_defaults(prompter: &ScriptedPrompter) -> Vec<(String, bool)> {
@@ -4535,7 +3880,7 @@ fn an_unreadable_history_stops_the_wizard_before_anything_is_written() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         REPORTED_NOW,
     );
@@ -4551,8 +3896,8 @@ fn an_unreadable_history_stops_the_wizard_before_anything_is_written() {
         stderr.contains(HISTORY_UNREAD),
         "the cause is named: {stderr}"
     );
-    assert!(stderr.contains("nothing written"), "{stderr}");
-    assert!(!dir.path().join("supabase/migrations").exists());
+    stderr.says("nothing written");
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -4568,7 +3913,7 @@ fn an_unreadable_history_continues_only_on_an_explicit_yes() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &cli,
         REPORTED_NOW,
     );
@@ -4593,7 +3938,7 @@ fn an_unreadable_history_continues_only_on_an_explicit_yes() {
 #[test]
 fn the_reported_run_stops_after_the_refused_push_without_a_retry_loop() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(
         std::iter::once(Answer::Confirm(true))
             .chain(wizard_plan_answers())
@@ -4603,7 +3948,7 @@ fn the_reported_run_stops_after_the_refused_push_without_a_retry_loop() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &cli,
         REPORTED_NOW,
     );
@@ -4622,35 +3967,20 @@ fn the_reported_run_stops_after_the_refused_push_without_a_retry_loop() {
     let written = written_migrations(dir.path());
     assert_ne!(written, Vec::<String>::new());
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!("supabase db push failed:\n    {PUSH_REFUSED}")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "supabase db push failed, and some of the files this run wrote may have been applied: {}. Check with `supabase migration list --db-url {WIZARD_URL}`, then run `supabase db push --db-url {WIZARD_URL}`.",
-            written.join(", ")
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("ARE written"), "{stderr}");
-    assert!(!stderr.contains("nothing was applied"), "{stderr}");
+    stderr.says(&format!("supabase db push failed:\n    {PUSH_REFUSED}"));
+    stderr.says(&format!("supabase db push failed, and some of the files this run wrote may have been applied: {}. Check with `supabase migration list --db-url {WIZARD_URL}`, then run `supabase db push --db-url {WIZARD_URL}`.", written.join(", ")));
+    stderr.never_says("ARE written");
+    stderr.never_says("nothing was applied");
 }
 
 /// The history re-read after a failed push, as it reports each file this run
 /// wrote: none of them is recorded as applied.
+#[track_caller]
 fn assert_none_recorded_as_applied(stderr: &str, written: &[String]) {
-    assert!(
-        stderr.contains(
-            "the migration history records, of the files this run wrote to supabase/migrations:"
-        ),
-        "{stderr}"
-    );
+    stderr
+        .says("the migration history records, of the files this run wrote to supabase/migrations:");
     for name in written {
-        assert!(
-            stderr.contains(&format!("    not applied: {name}")),
-            "{stderr}"
-        );
+        stderr.says(&format!("    not applied: {name}"));
     }
 }
 
@@ -4661,7 +3991,7 @@ fn assert_none_recorded_as_applied(stderr: &str, written: &[String]) {
 #[test]
 fn the_reported_run_over_a_version_kizunasync_wrote_offers_the_repair_then_pushes_again() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED), push_ok()]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED), pushed()]);
     let mut prompter = ScriptedPrompter::new(
         std::iter::once(Answer::Confirm(true))
             .chain(wizard_plan_answers())
@@ -4672,7 +4002,7 @@ fn the_reported_run_over_a_version_kizunasync_wrote_offers_the_repair_then_pushe
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog())
+        &FakeSource::new(wizard_catalog())
             .with_history_reads(&[Err(HISTORY_UNREAD), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         REPORTED_NOW,
@@ -4697,15 +4027,9 @@ fn the_reported_run_over_a_version_kizunasync_wrote_offers_the_repair_then_pushe
         ],
         "the repair replaces the Retry"
     );
-    assert!(
-        stderr.contains(&format!("    - {REMOTE_ONLY} kizunasync_config")),
-        "{stderr}"
-    );
+    stderr.says(&format!("    - {REMOTE_ONLY} kizunasync_config"));
     assert_none_recorded_as_applied(&stderr, &written_migrations(dir.path()));
-    assert!(
-        stderr.contains("applied via supabase db push --db-url."),
-        "{stderr}"
-    );
+    stderr.says("applied via supabase db push --db-url.");
 }
 
 /// The reported run, end to end, over a version another tool wrote: the
@@ -4715,7 +4039,7 @@ fn the_reported_run_over_a_version_kizunasync_wrote_offers_the_repair_then_pushe
 #[test]
 fn the_reported_run_over_a_version_another_tool_wrote_stops_with_the_commands() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(
         std::iter::once(Answer::Confirm(true))
             .chain(wizard_plan_answers())
@@ -4725,7 +4049,7 @@ fn the_reported_run_over_a_version_another_tool_wrote_stops_with_the_commands() 
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog())
+        &FakeSource::new(wizard_catalog())
             .with_history_reads(&[Err(HISTORY_UNREAD), Ok(&[USER_WROTE])]),
         &cli,
         REPORTED_NOW,
@@ -4745,27 +4069,15 @@ fn the_reported_run_over_a_version_another_tool_wrote_stops_with_the_commands() 
     );
     assert_eq!(prompter.unused(), 0);
     assert_none_recorded_as_applied(&stderr, &written_migrations(dir.path()));
-    assert!(
-        stderr.contains(&format!("    - {REMOTE_ONLY} create_todos")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("`supabase migration list --db-url {WIZARD_URL}`")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}\n"
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("written by kizunasync"), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "Settle each one, then run `supabase db push --db-url {WIZARD_URL}`."
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!("    - {REMOTE_ONLY} create_todos"));
+    stderr.says(&format!("`supabase migration list --db-url {WIZARD_URL}`"));
+    stderr.says(&format!(
+        "    supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}\n"
+    ));
+    stderr.never_says("written by kizunasync");
+    stderr.says(&format!(
+        "Settle each one, then run `supabase db push --db-url {WIZARD_URL}`."
+    ));
 }
 
 /// `--yes` never prompts, even on a terminal: a refused push prints what the
@@ -4773,17 +4085,13 @@ fn the_reported_run_over_a_version_another_tool_wrote_stops_with_the_commands() 
 #[test]
 fn init_yes_on_a_terminal_never_asks_after_a_refused_push() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::default();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog())
-            .with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         REPORTED_NOW,
     );
@@ -4794,12 +4102,7 @@ fn init_yes_on_a_terminal_never_asks_after_a_refused_push() {
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert!(cli.repairs.borrow().is_empty());
     assert_none_recorded_as_applied(&stderr, &written_migrations(dir.path()));
-    assert!(
-        stderr.contains(&format!(
-            "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
 }
 
 #[test]
@@ -4808,35 +4111,29 @@ fn init_yes_on_a_terminal_never_asks_past_an_unreadable_history() {
     let mut prompter = ScriptedPrompter::default();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         REPORTED_NOW,
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
-    assert!(capture.stderr().contains(HISTORY_UNREAD));
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says(HISTORY_UNREAD);
+    assert_nothing_written(&dir);
 }
 
 #[test]
 fn init_yes_on_a_terminal_never_offers_a_retry() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing("connection reset by peer")]);
+    let cli = RecordingCli::pushing(vec![failed("connection reset by peer")]);
     let mut prompter = ScriptedPrompter::default();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
         REPORTED_NOW,
     );
@@ -4844,17 +4141,13 @@ fn init_yes_on_a_terminal_never_offers_a_retry() {
     assert_eq!(code, FAILURE, "{}", capture.stderr());
     assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
     assert_eq!(cli.pushes.borrow().len(), 1);
-    assert!(
-        capture
-            .stderr()
-            .contains("Fix the problem and run `supabase db push --db-url`.")
-    );
+    capture.says("Fix the problem and run `supabase db push --db-url`.");
 }
 
 #[test]
 fn declining_the_repair_after_a_refused_push_names_the_commands_and_fails() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(
         wizard_plan_answers()
             .into_iter()
@@ -4865,8 +4158,7 @@ fn declining_the_repair_after_a_refused_push_names_the_commands_and_fails() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog())
-            .with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         REPORTED_NOW,
     );
@@ -4882,25 +4174,19 @@ fn declining_the_repair_after_a_refused_push_names_the_commands_and_fails() {
         ]
     );
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!(
-            "nothing applied. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!("nothing applied. Run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
 }
 
 #[test]
 fn a_local_file_behind_after_a_refused_push_stops_naming_include_all() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let mut prompter = ScriptedPrompter::new(wizard_plan_answers());
     let (code, capture) = run_with_cli_at(
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog())
-            .with_history_reads(&[Ok(&[]), Ok(&["20991231000000"])]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Ok(&[]), Ok(&["20991231000000"])]),
         &cli,
         REPORTED_NOW,
     );
@@ -4912,24 +4198,18 @@ fn a_local_file_behind_after_a_refused_push_stops_naming_include_all() {
         [(WRITE_QUESTION.to_owned(), false)]
     );
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!(
-            "supabase db push --include-all --db-url {WIZARD_URL}"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "then run `supabase db push --db-url {WIZARD_URL}`."
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!(
+        "supabase db push --include-all --db-url {WIZARD_URL}"
+    ));
+    stderr.says(&format!(
+        "then run `supabase db push --db-url {WIZARD_URL}`."
+    ));
 }
 
 #[test]
 fn a_push_that_fails_over_a_clean_history_offers_a_retry() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing("connection reset by peer"), push_ok()]);
+    let cli = RecordingCli::pushing(vec![failed("connection reset by peer"), pushed()]);
     let mut prompter = ScriptedPrompter::new(
         wizard_plan_answers()
             .into_iter()
@@ -4940,7 +4220,7 @@ fn a_push_that_fails_over_a_clean_history_offers_a_retry() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
         REPORTED_NOW,
     );
@@ -4961,19 +4241,16 @@ fn an_unreadable_history_stops_init_yes_before_anything_is_written() {
     let dir = wizard_project();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         REPORTED_NOW,
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(capture.stderr().contains(HISTORY_UNREAD));
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says(HISTORY_UNREAD);
+    assert_nothing_written(&dir);
 }
 
 /// A dry run makes the comparison the real run makes before it writes: drift
@@ -4984,35 +4261,23 @@ fn a_dry_run_compares_the_migration_history_and_reports_drift_with_the_real_runs
     let dir = wizard_project();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            dry_run: true,
-            ..flag_url()
-        },
+        &dry_run_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
+        &FakeSource::new(wizard_catalog()).with_history(&[KIZUNASYNC_WROTE]),
         &UnreachableCli,
         REPORTED_NOW,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("--dry-run: nothing will be written."),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "records 1 version(s) with no file in supabase/migrations:\n    - {REMOTE_ONLY}"
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"
-        )),
-        "{stderr}"
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    stderr.says("--dry-run: nothing will be written.");
+    stderr.says(&format!(
+        "records 1 version(s) with no file in supabase/migrations:\n    - {REMOTE_ONLY}"
+    ));
+    stderr.says(&format!(
+        "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}`"
+    ));
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -5020,25 +4285,16 @@ fn a_dry_run_over_a_matching_history_says_so_and_exits_zero() {
     let dir = wizard_project();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            dry_run: true,
-            ..flag_url()
-        },
+        &dry_run_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog()).with_history(&[]),
+        &FakeSource::new(wizard_catalog()).with_history(&[]),
         &UnreachableCli,
         REPORTED_NOW,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("migration history: matches (0 applied)"),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("migration history: matches (0 applied)");
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -5046,34 +4302,27 @@ fn a_dry_run_over_an_unreadable_history_stops_on_the_real_runs_exit() {
     let dir = wizard_project();
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            dry_run: true,
-            ..flag_url()
-        },
+        &dry_run_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Err(HISTORY_UNREAD)]),
         &UnreachableCli,
         REPORTED_NOW,
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(capture.stderr().contains(HISTORY_UNREAD));
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says(HISTORY_UNREAD);
+    assert_nothing_written(&dir);
 }
 
 #[test]
 fn a_refused_push_on_init_yes_names_the_repair_and_never_retries() {
     let dir = wizard_project();
-    let cli = RecordingCli::pushing(vec![push_failing(PUSH_REFUSED)]);
+    let cli = RecordingCli::pushing(vec![failed(PUSH_REFUSED)]);
     let (code, capture) = run_with_cli_at(
         dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
+        &yes_url(),
         None,
-        &FakeSchemaSource::ok(wizard_catalog())
-            .with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
+        &FakeSource::new(wizard_catalog()).with_history_reads(&[Ok(&[]), Ok(&[KIZUNASYNC_WROTE])]),
         &cli,
         REPORTED_NOW,
     );
@@ -5082,12 +4331,7 @@ fn a_refused_push_on_init_yes_names_the_repair_and_never_retries() {
     assert_eq!(cli.pushes.borrow().len(), 1);
     assert!(cli.repairs.borrow().is_empty());
     let stderr = capture.stderr();
-    assert!(
-        stderr.contains(&format!(
-            "run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."
-        )),
-        "{stderr}"
-    );
+    stderr.says(&format!("run `supabase migration repair --status reverted {REMOTE_ONLY} --db-url {WIZARD_URL}` or `supabase db pull`, then run `supabase db push --db-url {WIZARD_URL}`."));
 }
 
 // MARK: - back navigation through the wizard
@@ -5192,7 +4436,7 @@ fn run_backed_out_wizard() -> WizardRun {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
     );
 
@@ -5221,7 +4465,7 @@ fn backspace_after_the_applied_install_ends_the_run() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).without_pg_cron(),
+        &FakeSource::new(wizard_catalog()).without_pg_cron(),
         &cli,
     );
 
@@ -5321,21 +4565,11 @@ fn the_plan_after_backing_out_carries_the_answers_given_last() {
 
     assert_eq!(run.code, OK, "{}", run.capture.stderr());
     let config_sql = config_migration_sql(run.dir.path());
-    assert!(
-        config_sql.contains("  'notes', 'pull-only', null, null, 'arrival', false, true, null, 1"),
-        "{config_sql}"
-    );
-    assert!(
-        config_sql
-            .contains("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, null, 3"),
-        "{config_sql}"
-    );
-    assert!(config_sql.contains("  max_batch_size = 40"), "{config_sql}");
-    assert!(
-        config_sql.contains("reap_schedule = '0 5 * * *'"),
-        "{config_sql}"
-    );
-    assert!(!config_sql.contains("0 4 * * *"), "{config_sql}");
+    config_sql.says("  'notes', 'pull-only', null, null, 'arrival', false, true, null, 1");
+    config_sql.says("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, null, 3");
+    config_sql.says("  max_batch_size = 40");
+    config_sql.says("reap_schedule = '0 5 * * *'");
+    config_sql.never_says("0 4 * * *");
     assert!(
         config_sql.contains("pg_cron is not enabled"),
         "the second pg_cron answer stops the install without it: {config_sql}"
@@ -5370,7 +4604,7 @@ fn a_back_on_the_recommended_confirmation_reopens_the_mode_on_its_answer() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &RecordingCli::new(),
     );
 
@@ -5397,10 +4631,8 @@ fn a_back_on_the_recommended_confirmation_reopens_the_mode_on_its_answer() {
         1,
         "the table list is not asked again"
     );
-    assert!(
-        config_migration_sql(dir.path())
-            .contains("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, 9, 1")
-    );
+    config_migration_sql(dir.path())
+        .says("  'todos', 'read-write', 'user_id', null, 'hlc', false, false, 9, 1");
 }
 
 /// Backspace on the first table list reopens the connection question right
@@ -5425,12 +4657,12 @@ fn a_back_on_the_table_list_reopens_the_connection_string_on_the_one_entered() {
         dir.path(),
         &base_flags(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()),
+        &FakeSource::new(wizard_catalog()),
         &cli,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert_eq!(candidate_lists(&prompter), 1);
+    assert_eq!(prompter.candidate_lists().len(), 1);
     assert_eq!(table_lists(&prompter).len(), 2);
     assert_eq!(
         prompter
@@ -5475,24 +4707,19 @@ fn an_invalid_bucket_or_soft_delete_column_is_refused_before_anything_is_written
         let (code, capture) = run_with_cli_at(
             dir.path(),
             &InitFlags {
-                yes: true,
-                local_only: true,
                 options,
-                ..base_flags()
+                ..local_yes()
             },
             None,
-            &FakeSchemaSource::ok(wizard_catalog()),
+            &FakeSource::new(wizard_catalog()),
             &UnreachableCli,
             REPORTED_NOW,
         );
         let stderr = capture.stderr();
 
         assert_eq!(code, UNUSABLE, "{flag}: {stderr}");
-        assert!(stderr.contains(flag), "{stderr}");
-        assert!(
-            stderr.contains("is not a valid Postgres identifier."),
-            "{stderr}"
-        );
+        stderr.says(flag);
+        stderr.says("is not a valid Postgres identifier.");
         assert!(!dir.path().join("supabase/migrations").exists(), "{flag}");
     }
 }
@@ -5515,38 +4742,27 @@ fn newer_ledger() -> Vec<crate::provision::LedgerRow> {
     }]
 }
 
+#[track_caller]
 fn assert_refused_as_newer(code: i32, stderr: &str) {
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "recorded by kizunasync {NEWER_PACK}, newer than this build"
-        )),
-        "{stderr}"
-    );
-    assert!(stderr.contains("update kizunasync"), "{stderr}");
+    stderr.says(&format!(
+        "recorded by kizunasync {NEWER_PACK}, newer than this build"
+    ));
+    stderr.says("update kizunasync");
 }
 
 /// A flag run reads the ledger before it writes or previews anything, and a
 /// row a newer build wrote stops it with the refusal `upgrade` makes.
 #[test]
 fn a_flag_run_over_a_ledger_a_newer_build_wrote_refuses_before_writing() {
-    for flags in [
-        InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        InitFlags {
-            dry_run: true,
-            ..flag_url()
-        },
-    ] {
+    for flags in [yes_url(), dry_run_url()] {
         let dir = wizard_project();
         let cli = RecordingCli::new();
         let (code, capture) = run_with_cli_at(
             dir.path(),
             &flags,
             None,
-            &FakeSchemaSource::ok(wizard_catalog()).with_ledger(newer_ledger()),
+            &FakeSource::new(wizard_catalog()).with_ledger(newer_ledger()),
             &cli,
             REPORTED_NOW,
         );
@@ -5554,7 +4770,7 @@ fn a_flag_run_over_a_ledger_a_newer_build_wrote_refuses_before_writing() {
         assert_refused_as_newer(code, &capture.stderr());
         assert!(capture.stdout().is_empty(), "{}", capture.stdout());
         assert!(cli.pushes.borrow().is_empty());
-        assert!(!dir.path().join("supabase/migrations").exists());
+        assert_nothing_written(&dir);
     }
 }
 
@@ -5568,14 +4784,14 @@ fn the_wizard_over_a_ledger_a_newer_build_wrote_refuses_before_any_table_is_offe
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(wizard_catalog()).with_ledger(newer_ledger()),
+        &FakeSource::new(wizard_catalog()).with_ledger(newer_ledger()),
         &cli,
     );
 
     assert_refused_as_newer(code, &capture.stderr());
     assert_eq!(table_lists(&prompter), Vec::<Vec<(String, bool)>>::new());
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// Over the Management API the ledger is read before anything is exposed or
@@ -5624,12 +4840,10 @@ fn stale_remote() -> FakeManagementTransport {
 }
 
 /// A yes to the re-apply, then `answers` for the wizard that follows.
-fn reapplied_then(answers: Vec<Answer>) -> ScriptedPrompter {
-    ScriptedPrompter::new(
-        std::iter::once(Answer::Confirm(true))
-            .chain(answers)
-            .collect(),
-    )
+fn reapplied_then(answers: Vec<Answer>) -> Vec<Answer> {
+    std::iter::once(Answer::Confirm(true))
+        .chain(answers)
+        .collect()
 }
 
 #[test]
@@ -5660,11 +4874,10 @@ fn project_ref_a_stop_after_the_reapply_says_the_reapply_was_applied() {
             "  no tables selected: the pack re-apply was applied, nothing else was written.",
         ),
     ] {
-        let (result, capture, transport) = provision_remotely_with(
+        let (result, capture, transport) = provision_over(
             &remote_flags(false),
             stale_remote(),
-            Some(reapplied_then(answers)),
-            &init_pack_files(),
+            reapplied_then(answers),
         );
         let stderr = capture.stderr();
 
@@ -5686,46 +4899,38 @@ fn project_ref_a_stop_after_the_reapply_says_the_reapply_was_applied() {
 /// retention unscheduled: the run ends there on exit 1, as `upgrade` does.
 #[test]
 fn project_ref_a_schedule_that_fails_after_the_reapply_ends_the_run_on_exit_one() {
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         stale_remote().with_failing_schedules(),
-        Some(reapplied_then(wizard_plan_answers())),
-        &init_pack_files(),
+        reapplied_then(wizard_plan_answers()),
     );
     let stderr = capture.stderr();
 
     assert_eq!(result.unwrap(), FAILURE, "{stderr}");
-    assert!(
-        stderr.contains("the upgrade is applied, but retention is not scheduled"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("--allow-no-cron"), "{stderr}");
+    stderr.says("the upgrade is applied, but retention is not scheduled");
+    stderr.says("--allow-no-cron");
     assert!(!transport.calls().contains(&"introspect".to_owned()));
 }
 
 /// `--allow-no-cron` accepts the unscheduled retention and the wizard goes on.
 #[test]
 fn project_ref_allow_no_cron_carries_a_failed_schedule_after_the_reapply_on_to_the_tables() {
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &InitFlags {
             allow_no_cron: true,
             ..remote_flags(false)
         },
         stale_remote().with_failing_schedules(),
-        Some(reapplied_then(vec![
+        reapplied_then(vec![
             Answer::Tables(vec!["todos".to_owned()]),
             Answer::Mode(WizardMode::Recommended),
             Answer::Confirm(false),
-        ])),
-        &init_pack_files(),
+        ]),
     );
     let stderr = capture.stderr();
 
     assert_eq!(result.unwrap(), OK, "{stderr}");
-    assert!(
-        stderr.contains("--allow-no-cron: retention is not scheduled"),
-        "{stderr}"
-    );
+    stderr.says("--allow-no-cron: retention is not scheduled");
     assert!(transport.calls().contains(&"introspect".to_owned()));
 }
 
@@ -5772,6 +4977,7 @@ fn full_remote_walks() -> [(Vec<Answer>, bool); 3] {
 /// Cancel in place of the question after `answered`: the run exits with the
 /// documented code, says so once, and writes nothing the answers did not ask
 /// for.
+#[track_caller]
 fn assert_cancel_stops(answered: &[Answer], stale: bool, exit: i32) {
     let mut answers = answered.to_vec();
     answers.push(Answer::Cancel);
@@ -5941,6 +5147,7 @@ fn remote_script(run: RemoteRun) -> Option<ScriptedPrompter> {
 
 /// The exposure waits for the committed transaction, and nothing on the project
 /// changes before the confirmation.
+#[track_caller]
 fn assert_exposure_follows_a_confirmed_install(run: RemoteRun, pack_files: &[PackFile]) {
     let flags = InitFlags {
         dry_run: run.dry_run,
@@ -6037,30 +5244,20 @@ fn catalog_with_rls_disabled(disabled: &[&str]) -> SchemaCatalog {
 fn a_scripted_run_refuses_a_proposed_table_whose_row_level_security_is_disabled() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &FakeSchemaSource::ok(catalog_with_rls_disabled(&["todos"])),
+    let (code, capture) = push_flags(
+        &dir,
+        &yes_url(),
+        &FakeSource::new(catalog_with_rls_disabled(&["todos"])),
         &cli,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("refusing to sync todos: row level security is disabled on it"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("alter table public.<table> enable row level security;"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("--allow-no-rls"), "{stderr}");
+    stderr.says("refusing to sync todos: row level security is disabled on it");
+    stderr.says("alter table public.<table> enable row level security;");
+    stderr.says("--allow-no-rls");
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// [`wizard_catalog`], with `todos` keyed by `key`.
@@ -6087,26 +5284,19 @@ fn catalog_with_an_unkeyable_todos_key() -> SchemaCatalog {
 fn a_scripted_run_refuses_a_proposed_table_the_pack_cannot_key() {
     let dir = wizard_project();
     let cli = RecordingCli::new();
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &FakeSchemaSource::ok(catalog_with_an_unkeyable_todos_key()),
+    let (code, capture) = push_flags(
+        &dir,
+        &yes_url(),
+        &FakeSource::new(catalog_with_an_unkeyable_todos_key()),
         &cli,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("refusing to sync todos: its key column created_at is timestamp with time zone, and its text form is not identical on the device and on the server. A key column is uuid, text, character varying, smallint, integer, or bigint."),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("alter table"), "{stderr}");
+    stderr.says("refusing to sync todos: its key column created_at is timestamp with time zone, and its text form is not identical on the device and on the server. A key column is uuid, text, character varying, smallint, integer, or bigint.");
+    stderr.never_says("alter table");
     assert!(cli.pushes.borrow().is_empty());
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// Any key over the six key types provisions, and the config migration
@@ -6128,29 +5318,21 @@ fn a_scripted_run_records_a_composite_or_integer_key_in_the_config_migration() {
         ),
     ] {
         let dir = wizard_project();
-        let (code, capture) = run_with_cli(
-            dir.path(),
-            &InitFlags {
-                yes: true,
-                ..flag_url()
-            },
-            None,
-            &FakeSchemaSource::ok(catalog_with_todos_keyed(key)),
+        let (code, capture) = push_flags(
+            &dir,
+            &yes_url(),
+            &FakeSource::new(catalog_with_todos_keyed(key)),
             &RecordingCli::new(),
         );
         let stderr = capture.stderr();
         let config = config_migration_sql(dir.path());
 
         assert_eq!(code, OK, "{stderr}");
-        assert!(stderr.contains(named), "{stderr}");
-        assert!(
-            config.contains(&format!("'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1, {recorded}")),
-            "{config}"
-        );
-        assert!(
-            config.contains("  key_columns = excluded.key_columns;"),
-            "{config}"
-        );
+        stderr.says(named);
+        config.says(&format!(
+            "'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 1, {recorded}"
+        ));
+        config.says("  key_columns = excluded.key_columns;");
     }
 }
 
@@ -6167,63 +5349,52 @@ fn a_scripted_run_refuses_a_read_write_table_keyed_by_a_generated_always_identit
         ))
     };
     let refused_dir = wizard_project();
-    let (refused, refused_capture) = run_with_cli(
-        refused_dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &FakeSchemaSource::ok(catalog()),
+    let (refused, refused_capture) = push_flags(
+        &refused_dir,
+        &yes_url(),
+        &FakeSource::new(catalog()),
         &RecordingCli::new(),
     );
     let pull_only_dir = wizard_project();
-    let (pull_only, pull_only_capture) = run_with_cli(
-        pull_only_dir.path(),
+    let (pull_only, pull_only_capture) = push_flags(
+        &pull_only_dir,
         &InitFlags {
-            yes: true,
             options: crate::commands::sync::TableOptions {
                 sync: Some(SyncMode::PullOnly),
                 ..crate::commands::sync::TableOptions::default()
             },
-            ..flag_url()
+            ..yes_url()
         },
-        None,
-        &FakeSchemaSource::ok(catalog()),
+        &FakeSource::new(catalog()),
         &RecordingCli::new(),
     );
 
     assert_eq!(refused, UNUSABLE, "{}", refused_capture.stderr());
-    assert!(
-        refused_capture.stderr().contains("refusing to sync todos read-write: its key column id is generated always as identity, so devices cannot supply its value. Make it generated by default as identity, key the table by a uuid column, or sync it pull-only."),
-        "{}",
-        refused_capture.stderr()
-    );
-    assert!(!refused_dir.path().join("supabase/migrations").exists());
+    refused_capture.says("refusing to sync todos read-write: its key column id is generated always as identity, so devices cannot supply its value. Make it generated by default as identity, key the table by a uuid column, or sync it pull-only.");
+    assert_nothing_written(&refused_dir);
     assert_eq!(pull_only, OK, "{}", pull_only_capture.stderr());
-    assert!(config_migration_sql(pull_only_dir.path()).contains("'todos', 'pull-only'"));
+    config_migration_sql(pull_only_dir.path()).says("'todos', 'pull-only'");
 }
 
 /// A project whose pack this build installed and whose `_config` records
 /// `todos` keyed by `id` at schema version 1, while the catalog now keys it
 /// by `(user_id, slug)`.
-fn moved_key_project() -> FakeSchemaSource {
-    FakeSchemaSource {
-        recorded: FakeApplier::new().answer(
-            "from kizunasync._config",
-            vec![text_row(&[
-                ("table_name", "todos"),
-                ("sync_mode", "read-write"),
-                ("bucket_column", "user_id"),
-                ("min_schema_version", "1"),
-                ("key_columns", "{id}"),
-            ])],
-        ),
-        ..FakeSchemaSource::ok(catalog_with_todos_keyed(crate::proposals::PrimaryKey::of(
-            "todos_pkey",
-            &[("user_id", "uuid"), ("slug", "text")],
-        )))
-    }
+fn moved_key_project() -> FakeSource {
+    FakeSource::new(catalog_with_todos_keyed(crate::proposals::PrimaryKey::of(
+        "todos_pkey",
+        &[("user_id", "uuid"), ("slug", "text")],
+    )))
+    .with_config(FakeApplier::new().answer(
+        "from kizunasync._config",
+        vec![text_row(&[
+            ("table_name", "todos"),
+            ("sync_mode", "read-write"),
+            ("bucket_column", "user_id"),
+            ("min_schema_version", "1"),
+            ("key_columns", "{id}"),
+        ])],
+    ))
+    .with_applier(FakeApplier::new())
     .with_ledger(current_pack_ledger())
 }
 
@@ -6233,62 +5404,35 @@ fn moved_key_project() -> FakeSchemaSource {
 #[test]
 fn an_init_re_run_records_a_moved_key_only_with_a_schema_bump_and_re_keys_it() {
     let refused_dir = wizard_project();
-    let (refused, refused_capture) = run_with_cli(
-        refused_dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
+    let (refused, refused_capture) = push_flags(
+        &refused_dir,
+        &yes_url(),
         &moved_key_project(),
         &RecordingCli::new(),
     );
     let bumped_dir = wizard_project();
-    let (bumped, bumped_capture) = run_with_cli(
-        bumped_dir.path(),
+    let (bumped, bumped_capture) = push_flags(
+        &bumped_dir,
         &InitFlags {
-            yes: true,
             options: crate::commands::sync::TableOptions {
                 min_schema_version: Some(2),
                 ..crate::commands::sync::TableOptions::default()
             },
-            ..flag_url()
+            ..yes_url()
         },
-        None,
         &moved_key_project(),
         &RecordingCli::new(),
     );
 
     assert_eq!(refused, UNUSABLE, "{}", refused_capture.stderr());
-    assert!(
-        refused_capture.stderr().contains(
-            "refusing to record the key (user_id, slug) of todos without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap todos again. Run `kizunasync sync --add todos --min-schema-version 2`."
-        ),
-        "{}",
-        refused_capture.stderr()
-    );
-    assert!(!refused_dir.path().join("supabase/migrations").exists());
+    refused_capture.says("refusing to record the key (user_id, slug) of todos without raising --min-schema-version above 1: devices hold its rows under id, the key kizunasync._config records, so every device has to bootstrap todos again. Run `kizunasync sync --add todos --min-schema-version 2`.");
+    assert_nothing_written(&refused_dir);
     assert_eq!(bumped, OK, "{}", bumped_capture.stderr());
-    assert!(
-        bumped_capture.stderr().contains(
-            "  todos: its primary key is (user_id, slug), and kizunasync._config records id: recording the current key."
-        ),
-        "{}",
-        bumped_capture.stderr()
-    );
+    bumped_capture.says("  todos: its primary key is (user_id, slug), and kizunasync._config records id: recording the current key.");
     let config = config_migration_sql(bumped_dir.path());
-    assert!(
-        config.contains("'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 2, '{user_id,slug}'"),
-        "{config}"
-    );
-    assert!(
-        config.contains("select kizunasync._rekey_changelog('todos');"),
-        "{config}"
-    );
-    assert!(
-        !config.contains("select kizunasync._seed_changelog('todos');"),
-        "{config}"
-    );
+    config.says("'todos', 'read-write', 'user_id', null, 'arrival', false, false, null, 2, '{user_id,slug}'");
+    config.says("select kizunasync._rekey_changelog('todos');");
+    config.never_says("select kizunasync._seed_changelog('todos');");
 }
 
 /// The wizard asks no schema version for a table already synced, so it
@@ -6310,14 +5454,8 @@ fn the_init_wizard_refuses_a_moved_key_with_the_command_that_records_it() {
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("Run `kizunasync sync --add todos --min-schema-version 2`."),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("Run `kizunasync sync --add todos --min-schema-version 2`.");
+    assert_nothing_written(&dir);
 }
 
 /// A key the database fills in runs only on the server, so a read-write
@@ -6328,14 +5466,10 @@ fn a_read_write_table_whose_key_has_a_database_default_provisions_with_a_note() 
     use crate::proposals::{Identity, KeyColumn, PrimaryKey};
 
     let dir = wizard_project();
-    let (code, capture) = run_with_cli(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            ..flag_url()
-        },
-        None,
-        &FakeSchemaSource::ok(catalog_with_todos_keyed(PrimaryKey::over(
+    let (code, capture) = push_flags(
+        &dir,
+        &yes_url(),
+        &FakeSource::new(catalog_with_todos_keyed(PrimaryKey::over(
             "todos_pkey",
             vec![KeyColumn::plain("id", "bigint").generated(Identity::ByDefault)],
         ))),
@@ -6344,12 +5478,7 @@ fn a_read_write_table_whose_key_has_a_database_default_provisions_with_a_note() 
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains(
-            "  note: todos is read-write and its key has a database default: offline inserts must provide id.\n"
-        ),
-        "{stderr}"
-    );
+    stderr.says("  note: todos is read-write and its key has a database default: offline inserts must provide id.\n");
 }
 
 /// The table list offers the table as unavailable and unchecked, with the
@@ -6366,7 +5495,7 @@ fn the_wizard_lists_a_table_the_pack_cannot_key_as_unavailable() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(catalog_with_an_unkeyable_todos_key()),
+        &FakeSource::new(catalog_with_an_unkeyable_todos_key()),
         &NoopCli,
     );
 
@@ -6395,7 +5524,7 @@ fn the_wizard_lists_a_table_the_pack_cannot_key_as_unavailable() {
         .find(|(title, _)| title == "Unavailable tables")
         .unwrap();
     assert!(note.starts_with("refusing to sync todos: "), "{note}");
-    assert!(config_migration_sql(dir.path()).contains("'notes', 'pull-only'"));
+    config_migration_sql(dir.path()).says("'notes', 'pull-only'");
 }
 
 #[test]
@@ -6411,13 +5540,7 @@ fn project_ref_refuses_a_proposed_table_the_pack_cannot_key() {
     );
 
     assert_eq!(result.unwrap(), UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to sync todos: its key column id is numeric, and its text form is not identical on the device and on the server."),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to sync todos: its key column id is numeric, and its text form is not identical on the device and on the server.");
     nothing_applied(&transport);
 }
 
@@ -6427,12 +5550,9 @@ fn a_scripted_dry_run_ends_on_the_same_refusal() {
     let dir = wizard_project();
     let (code, capture) = run_with_schemas(
         dir.path(),
-        &InitFlags {
-            dry_run: true,
-            ..flag_url()
-        },
+        &dry_run_url(),
         None,
-        &FakeSchemaSource::ok(catalog_with_rls_disabled(&["todos"])),
+        &FakeSource::new(catalog_with_rls_disabled(&["todos"])),
     );
 
     assert_eq!(code, UNUSABLE, "{}", capture.stderr());
@@ -6445,44 +5565,26 @@ fn allow_no_rls_provisions_the_table_and_names_it_in_a_warning() {
     let (code, capture) = run_with_schemas(
         dir.path(),
         &InitFlags {
-            yes: true,
             allow_no_rls: true,
-            ..flag_url()
+            ..yes_url()
         },
         None,
-        &FakeSchemaSource::ok(catalog_with_rls_disabled(&["todos"])),
+        &FakeSource::new(catalog_with_rls_disabled(&["todos"])),
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains("--allow-no-rls: syncing todos with row level security disabled"),
-        "{stderr}"
-    );
-    assert!(config_migration_sql(dir.path()).contains("'todos', 'read-write', 'user_id'"));
+    stderr.says("--allow-no-rls: syncing todos with row level security disabled");
+    config_migration_sql(dir.path()).says("'todos', 'read-write', 'user_id'");
 }
 
 #[test]
 fn local_only_says_it_checks_no_row_level_security() {
     let dir = wizard_project();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            ..base_flags()
-        },
-        None,
-    );
+    let (code, capture) = run_flags(&dir, &local_yes());
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("--local-only: skipping DB checks (no pg_policies read, no RLS check)."),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("--local-only: skipping DB checks (no pg_policies read, no RLS check).");
 }
 
 #[test]
@@ -6497,16 +5599,13 @@ fn the_wizard_refuses_a_chosen_table_whose_row_level_security_is_disabled() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(catalog_with_rls_disabled(&["notes"])),
+        &FakeSource::new(catalog_with_rls_disabled(&["notes"])),
         &NoopCli,
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, UNUSABLE, "{stderr}");
-    assert!(
-        stderr.contains("refusing to sync notes: row level security is disabled on it"),
-        "{stderr}"
-    );
+    stderr.says("refusing to sync notes: row level security is disabled on it");
     assert!(
         !prompter
             .asked()
@@ -6514,7 +5613,7 @@ fn the_wizard_refuses_a_chosen_table_whose_row_level_security_is_disabled() {
             .any(|ask| matches!(ask, Ask::Mode { .. })),
         "nothing is asked after the refusal"
     );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    assert_nothing_written(&dir);
 }
 
 /// A table the list leaves unchecked is not the run's business.
@@ -6526,12 +5625,12 @@ fn the_wizard_provisions_the_other_tables_without_refusing() {
         dir.path(),
         &flag_url(),
         Some(&mut prompter),
-        &FakeSchemaSource::ok(catalog_with_rls_disabled(&["notes"])),
+        &FakeSource::new(catalog_with_rls_disabled(&["notes"])),
         &NoopCli,
     );
 
     assert_eq!(code, OK, "{}", capture.stderr());
-    assert!(!capture.stderr().contains("row level security"));
+    capture.never_says("row level security");
 }
 
 /// An unbucketed read-write table's tombstones reach every user who pulled
@@ -6551,53 +5650,38 @@ fn a_read_write_table_without_a_bucket_or_a_soft_delete_column_is_warned_about()
     let (code, capture) = run_with_schemas(
         dir.path(),
         &InitFlags {
-            yes: true,
             options: crate::commands::sync::TableOptions {
                 sync: Some(SyncMode::ReadWrite),
                 ..crate::commands::sync::TableOptions::default()
             },
-            ..flag_url()
+            ..yes_url()
         },
         None,
-        &FakeSchemaSource::ok(catalog),
+        &FakeSource::new(catalog),
     );
     let stderr = capture.stderr();
 
     assert_eq!(code, OK, "{stderr}");
-    assert!(
-        stderr.contains(
-            "audit is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it"
-        ),
-        "{stderr}"
-    );
+    stderr.says("audit is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it");
 }
 
 #[test]
 fn a_pull_scan_cap_below_one_is_refused_on_init() {
     let dir = wizard_project();
-    let (code, capture) = run_in(
-        dir.path(),
+    let (code, capture) = run_flags(
+        &dir,
         &InitFlags {
-            yes: true,
-            local_only: true,
             settings: crate::commands::sync::SettingsOptions {
                 max_pull_scan: Some(0),
                 ..crate::commands::sync::SettingsOptions::default()
             },
-            ..base_flags()
+            ..local_yes()
         },
-        None,
     );
 
     assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--max-pull-scan 0 is out of range: at least 1 candidate."),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
+    capture.says("--max-pull-scan 0 is out of range: at least 1 candidate.");
+    assert_nothing_written(&dir);
 }
 
 #[test]
@@ -6611,13 +5695,7 @@ fn project_ref_refuses_a_proposed_table_whose_row_level_security_is_disabled() {
     );
 
     assert_eq!(result.unwrap(), UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to sync todos: row level security is disabled on it"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to sync todos: row level security is disabled on it");
     nothing_applied(&transport);
 }
 
@@ -6637,36 +5715,22 @@ fn project_ref_with_allow_no_rls_applies_the_config() {
     assert_eq!(result.unwrap(), OK, "{}", capture.stderr());
     let applied = transport.applied();
     assert_eq!(applied.len(), 1, "{:?}", transport.calls());
-    assert!(applied[0].contains("  'todos', 'read-write', 'user_id'"));
-    assert!(
-        capture
-            .stderr()
-            .contains("--allow-no-rls: syncing todos with row level security disabled"),
-        "{}",
-        capture.stderr()
-    );
+    applied[0].says("  'todos', 'read-write', 'user_id'");
+    capture.says("--allow-no-rls: syncing todos with row level security disabled");
 }
 
 #[test]
 fn the_remote_wizard_refuses_a_chosen_table_whose_row_level_security_is_disabled() {
-    let pack_files = init_pack_files();
     let mut answers = remote_wizard_answers();
     answers.push(Answer::Confirm(true));
-    let (result, capture, transport) = provision_remotely_with(
+    let (result, capture, transport) = provision_over(
         &remote_flags(false),
         FakeManagementTransport::new().with_todos_rls_disabled(),
-        Some(ScriptedPrompter::new(answers)),
-        &pack_files,
+        answers,
     );
 
     assert_eq!(result.unwrap(), UNUSABLE, "{}", capture.stderr());
-    assert!(
-        capture
-            .stderr()
-            .contains("refusing to sync todos: row level security is disabled on it"),
-        "{}",
-        capture.stderr()
-    );
+    capture.says("refusing to sync todos: row level security is disabled on it");
     nothing_applied(&transport);
 }
 
@@ -6679,8 +5743,8 @@ enum LedgerCase {
     Newer,
 }
 
-fn schemas_for_ledger(case: LedgerCase, history: &[&str]) -> FakeSchemaSource {
-    let source = FakeSchemaSource::ok(wizard_catalog()).with_history(history);
+fn schemas_for_ledger(case: LedgerCase, history: &[&str]) -> FakeSource {
+    let source = FakeSource::new(wizard_catalog()).with_history(history);
     match case {
         LedgerCase::Empty => source,
         LedgerCase::Matching => source.with_ledger(current_pack_ledger()),
@@ -6746,8 +5810,7 @@ fn a_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
                 dry_dir.path(),
                 &InitFlags {
                     dry_run: true,
-                    yes: true,
-                    ..flag_url()
+                    ..yes_url()
                 },
                 None,
                 &schemas_for_ledger(ledger, history),
@@ -6755,10 +5818,7 @@ fn a_dry_run_exits_as_the_real_run_over_every_ledger_and_history() {
             );
             let (real, real_capture) = run_with_cli(
                 real_dir.path(),
-                &InitFlags {
-                    yes: true,
-                    ..flag_url()
-                },
+                &yes_url(),
                 None,
                 &schemas_for_ledger(ledger, history),
                 &NoopCli,
@@ -6833,8 +5893,9 @@ fn backspace_at_every_question_never_ends_a_run_with_the_step_back_code() {
 
 /// A script that drifts from the questions a run asks ends it on an allowed
 /// code, so the drift fails on its own.
+#[track_caller]
 fn assert_the_script_fits(stderr: &str) {
-    assert!(!stderr.contains("the script's next answer is"), "{stderr}");
+    stderr.never_says("the script's next answer is");
 }
 
 /// A whole Customize walk over `tables`, given in the order the per-table
@@ -6873,12 +5934,9 @@ fn init_backspace_cuts() {
             let dir = wizard_project();
             let (code, capture) = run_with_schemas(
                 dir.path(),
-                &InitFlags {
-                    db_url: Some(WIZARD_URL.to_owned()),
-                    ..base_flags()
-                },
+                &flag_url(),
                 Some(backs_after(&init_answers[..cut], 12)),
-                &FakeSchemaSource::ok(wizard_catalog()),
+                &FakeSource::new(wizard_catalog()),
             );
             assert!(
                 allowed_exit(code),
@@ -6932,7 +5990,7 @@ fn sync_backspace_cuts() {
         let (mut ui, capture) = Ui::capture();
         let mut ports = crate::commands::sync::SyncPorts {
             prompter: Some(&mut prompter),
-            schemas: &FakeSchemaSource::ok(wizard_catalog()),
+            schemas: &FakeSource::new(wizard_catalog()),
             supabase: &NoopCli,
             now_unix: fixed_now(),
             tokens: &crate::token::NoTokenStore,
@@ -7030,7 +6088,7 @@ fn smart_backspace(prompter: &mut ScriptedPrompter, env_url: bool) -> (i32, crat
         crate::commands::smart::SmartPorts {
             init: InitPorts {
                 prompter: Some(prompter as &mut dyn Prompter),
-                schemas: &FakeSchemaSource::ok(wizard_catalog()),
+                schemas: &FakeSource::new(wizard_catalog()),
                 supabase: &NoopCli,
                 now_unix: fixed_now(),
                 tokens: &crate::token::NoTokenStore,
@@ -7115,7 +6173,7 @@ fn project_ref_a_re_run_refuses_to_move_a_synced_table_to_another_bucket_column(
                 "kizunasync sync --add todos --bucket-column {} --min-schema-version 2",
                 proposed.unwrap_or_default()
             );
-            assert!(capture.stderr().contains(&command), "{}", capture.stderr());
+            capture.says(&command);
         }
     }
 }

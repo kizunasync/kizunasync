@@ -4,6 +4,7 @@ use super::read::parse_schedule_outcome;
 use super::*;
 use crate::applier::fake::{FakeApplier, row, text_row};
 use crate::ui::Capture;
+use crate::ui::says::Says;
 
 const PG_CRON_PROBE: &str = "extname = 'pg_cron'";
 const SETTINGS: &str = "select * from kizunasync._settings;";
@@ -195,8 +196,8 @@ fn list_exits_two_without_the_extension_and_says_what_still_works() {
     let (code, capture) = drive(JobsAction::List, &no_pg_cron(), false);
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("pg_cron is not installed"));
-    assert!(capture.stderr().contains("kizunasync jobs run all"));
+    capture.says("pg_cron is not installed");
+    capture.says("kizunasync jobs run all");
     assert_eq!(capture.stdout(), "");
 }
 
@@ -207,8 +208,8 @@ fn list_json_without_the_extension_says_what_still_works_on_stderr() {
 
     assert_eq!(code, UNUSABLE);
     assert_eq!(payload["pgCron"], false);
-    assert!(capture.stderr().contains("pg_cron is not installed"));
-    assert!(capture.stderr().contains("kizunasync jobs run all"));
+    capture.says("pg_cron is not installed");
+    capture.says("kizunasync jobs run all");
 }
 
 #[test]
@@ -218,7 +219,7 @@ fn list_json_with_the_extension_keeps_the_hint_off_stderr() {
 
     assert_eq!(code, OK);
     assert_eq!(payload["pgCron"], true);
-    assert!(!capture.stderr().contains("pg_cron is not installed"));
+    capture.never_says("pg_cron is not installed");
 }
 
 #[test]
@@ -240,13 +241,9 @@ fn the_list_table_carries_every_column_the_report_holds() {
     let text = capture.stderr();
 
     assert_eq!(code, OK);
-    assert!(text.contains("job                           schedule      active  settings      drift  last run                       status"));
-    assert!(text.contains(
-        "kizunasync-reap-tombstones    16 3 * * *    yes     16 3 * * *           2026-09-11 03:16:00.007+00     succeeded"
-    ));
-    assert!(text.contains(
-        "kizunasync-prune-clients      31 3 * * *    yes     31 3 * * *           never"
-    ));
+    text.says("job                           schedule      active  settings      drift  last run                       status");
+    text.says("kizunasync-reap-tombstones    16 3 * * *    yes     16 3 * * *           2026-09-11 03:16:00.007+00     succeeded");
+    text.says("kizunasync-prune-clients      31 3 * * *    yes     31 3 * * *           never");
 }
 
 #[test]
@@ -265,8 +262,8 @@ fn a_drifted_schedule_is_called_out_under_the_table() {
     let (code, capture) = drive(JobsAction::List, &applier, false);
 
     assert_eq!(code, OK);
-    assert!(capture.stderr().contains("1 job(s) run on a schedule"));
-    assert!(capture.stderr().contains("kizunasync jobs schedule"));
+    capture.says("1 job(s) run on a schedule");
+    capture.says("kizunasync jobs schedule");
 }
 
 #[test]
@@ -295,12 +292,8 @@ fn a_failed_run_prints_its_message_and_a_successful_one_does_not() {
         );
     let (_, capture) = drive(JobsAction::List, &applier, false);
 
-    assert!(
-        capture
-            .stderr()
-            .contains("    → permission denied for table _tombstones")
-    );
-    assert!(!capture.stderr().contains("1 row"));
+    capture.says("    → permission denied for table _tombstones");
+    capture.never_says("1 row");
 }
 
 #[test]
@@ -321,11 +314,9 @@ fn run_all_calls_the_three_functions_in_order_and_prints_their_counts() {
         ]
     );
     let text = capture.stderr();
-    assert!(text.contains("kizunasync.reap_tombstones()                 7  tombstone(s) reaped"));
-    assert!(
-        text.contains("kizunasync.compact_changelog()              12  changelog row(s) compacted")
-    );
-    assert!(text.contains("kizunasync.prune_clients()                   0  client(s) pruned"));
+    text.says("kizunasync.reap_tombstones()                 7  tombstone(s) reaped");
+    text.says("kizunasync.compact_changelog()              12  changelog row(s) compacted");
+    text.says("kizunasync.prune_clients()                   0  client(s) pruned");
 }
 
 #[test]
@@ -347,11 +338,7 @@ fn a_run_that_raises_is_exit_one_and_names_the_function() {
     let (code, capture) = drive(JobsAction::RunAll, &applier, false);
 
     assert_eq!(code, FAILURE);
-    assert!(
-        capture
-            .stderr()
-            .contains("kizunasync.reap_tombstones() failed: permission denied")
-    );
+    capture.says("kizunasync.reap_tombstones() failed: permission denied");
     // The batch stops at the first raise: the next function would raise the
     // same way on the same connection.
     assert_eq!(applier.executed.borrow().len(), 1);
@@ -369,16 +356,8 @@ fn a_schedule_run_prints_the_applied_settings_and_every_job_schedule() {
     let (code, capture) = drive(JobsAction::Schedule, &applier, false);
 
     assert_eq!(code, OK);
-    assert!(
-        capture
-            .stderr()
-            .contains("applied kizunasync._settings to pg_cron")
-    );
-    assert!(
-        capture
-            .stderr()
-            .contains("kizunasync-reap-tombstones    16 3 * * *")
-    );
+    capture.says("applied kizunasync._settings to pg_cron");
+    capture.says("kizunasync-reap-tombstones    16 3 * * *");
 }
 
 #[test]
@@ -393,8 +372,8 @@ fn schedule_without_the_extension_is_exit_two_and_still_reports_the_settings() {
     let (code, capture) = drive(JobsAction::Schedule, &applier, false);
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("kizunasync._settings declares"));
-    assert!(capture.stderr().contains("pg_cron is not installed"));
+    capture.says("kizunasync._settings declares");
+    capture.says("pg_cron is not installed");
 }
 
 #[test]
@@ -412,8 +391,8 @@ fn schedule_json_without_the_extension_says_so_on_stderr() {
     assert_eq!(code, UNUSABLE);
     assert_eq!(payload["pgCron"], false);
     assert_eq!(payload["jobs"]["kizunasync-reap-tombstones"], "16 3 * * *");
-    assert!(capture.stderr().contains("pg_cron is not installed"));
-    assert!(capture.stderr().contains("kizunasync jobs run all"));
+    capture.says("pg_cron is not installed");
+    capture.says("kizunasync jobs run all");
 }
 
 #[test]
@@ -436,7 +415,7 @@ fn an_unreadable_settings_row_is_exit_two_not_a_silent_empty_table() {
     let (code, capture) = drive(JobsAction::List, &applier, false);
 
     assert_eq!(code, UNUSABLE);
-    assert!(capture.stderr().contains("does not exist"));
+    capture.says("does not exist");
 }
 
 #[test]
@@ -576,11 +555,7 @@ fn only_a_privilege_refusal_over_the_management_api_carries_the_hint() {
         let (code, capture) = drive_with(JobsAction::List, &applier, flags);
 
         assert_eq!(code, UNUSABLE);
-        assert!(
-            !capture.stderr().contains("--db-url"),
-            "{}",
-            capture.stderr()
-        );
+        capture.never_says("--db-url");
     }
 }
 

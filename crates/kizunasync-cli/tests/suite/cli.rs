@@ -21,6 +21,8 @@ use kizunasync_cli::config::TableConfig;
 use kizunasync_cli::config_sql::table_provision_sql;
 use kizunasync_cli::provision::{render_pack_file_ledger_sql, render_pack_file_ledger_upsert_sql};
 
+use crate::support::Says;
+
 /// One `kizunasync` run in `cwd`, with a cleared environment plus `env`.
 pub(crate) fn kizunasync_in(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kizunasync"));
@@ -66,7 +68,7 @@ fn help_is_a_stdout_payload_and_exits_zero() {
 
     assert_eq!(code(&output), 0);
     assert_eq!(stderr(&output), "");
-    assert!(stdout(&output).contains("Usage: kizunasync"));
+    stdout(&output).says("Usage: kizunasync");
 }
 
 /// One committed help surface, byte for byte. A deliberate change to a command,
@@ -209,7 +211,7 @@ fn init_without_yes_refuses_in_a_non_tty() {
     );
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("refusing to write without confirmation"));
+    stderr(&output).says("refusing to write without confirmation");
 }
 
 /// The hosted path introspects and applies over the Management API, so a
@@ -227,7 +229,7 @@ fn init_refuses_a_connection_string_alongside_a_project_ref() {
 
     assert_eq!(code(&output), 2);
     assert_eq!(stdout(&output), "");
-    assert!(stderr(&output).contains("--db-url"));
+    stderr(&output).says("--db-url");
 }
 
 /// `sync` gained the same hosted path, with the same refusal.
@@ -242,7 +244,7 @@ fn sync_refuses_a_connection_string_alongside_a_project_ref() {
     ]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("--db-url"));
+    stderr(&output).says("--db-url");
 }
 
 /// Every `sync` run reads `kizunasync._config`, so one with no resolvable
@@ -252,7 +254,7 @@ fn sync_without_a_database_stops_at_resolution_with_exit_two() {
     let (_guard, output) = kizunasync(&["sync", "--add", "todos", "--yes"]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("could not resolve a database connection"));
+    stderr(&output).says("could not resolve a database connection");
 }
 
 /// Off a terminal and with nothing to script, the usage line is what a run
@@ -270,7 +272,7 @@ fn sync_without_flags_off_a_terminal_prints_the_usage() {
     );
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("--add"));
+    stderr(&output).says("--add");
 }
 
 #[test]
@@ -278,7 +280,7 @@ fn a_command_that_needs_a_database_stops_at_resolution_with_exit_two() {
     let (_guard, output) = kizunasync(&["status"]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("could not resolve a database connection"));
+    stderr(&output).says("could not resolve a database connection");
 }
 
 #[test]
@@ -306,7 +308,7 @@ fn lint_without_a_migrations_directory_is_exit_two_before_any_connection() {
     let (_guard, output) = kizunasync(&["lint"]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("no supabase/migrations directory"));
+    stderr(&output).says("no supabase/migrations directory");
     assert_eq!(stdout(&output), "");
 }
 
@@ -325,7 +327,7 @@ fn lint_without_a_database_stops_at_resolution_with_exit_two() {
     let output = kizunasync_in(root, &["lint"], &[]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("could not resolve a database connection"));
+    stderr(&output).says("could not resolve a database connection");
     assert_eq!(
         stdout(&output),
         "",
@@ -351,7 +353,7 @@ fn a_dry_run_seed_needs_no_database_and_is_reproducible() {
     let second = kizunasync_in(dir.path(), &args, &[]);
 
     assert_eq!(code(&first), 0);
-    assert!(stdout(&first).contains("insert into public.\"todos\""));
+    stdout(&first).says("insert into public.\"todos\"");
     assert_eq!(
         stdout(&first),
         stdout(&second),
@@ -394,7 +396,7 @@ fn a_clean_seed_on_its_own_still_prints_its_one_delete() {
         kizunasync(&["mock", "seed", "--table", "todos", "--clean", "--dry-run"]);
 
     assert_eq!(code(&output), 0);
-    assert!(stdout(&output).contains("delete from public.\"todos\""));
+    stdout(&output).says("delete from public.\"todos\"");
 }
 
 /// The guard is checked before a connection is opened, so an unconfirmed seed
@@ -416,7 +418,7 @@ fn a_seed_without_a_guard_refuses_before_touching_a_database() {
     );
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("Re-run with --yes"));
+    stderr(&output).says("Re-run with --yes");
 }
 
 #[test]
@@ -425,7 +427,7 @@ fn deprovision_without_a_guard_never_reaches_the_database() {
     let output = kizunasync_in(dir.path(), &["deprovision", "--local-only"], &[]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("--local-only"));
+    stderr(&output).says("--local-only");
 }
 
 /// `--purge` is refused before a connection is even resolved when the ledger
@@ -436,7 +438,7 @@ fn purge_without_a_database_stops_at_resolution_with_exit_two() {
     let (_guard, output) = kizunasync(&["deprovision", "--purge", "--yes"]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("could not resolve a database connection"));
+    stderr(&output).says("could not resolve a database connection");
     assert_eq!(stdout(&output), "");
 }
 
@@ -452,7 +454,7 @@ fn jobs_without_a_database_stops_at_resolution_with_exit_two() {
         let (_guard, output) = kizunasync(argv);
 
         assert_eq!(code(&output), 2, "kizunasync {}", argv.join(" "));
-        assert!(stderr(&output).contains("could not resolve a database connection"));
+        stderr(&output).says("could not resolve a database connection");
         assert_eq!(
             stdout(&output),
             "",
@@ -466,8 +468,8 @@ fn jobs_run_refuses_a_job_name_it_does_not_have() {
     let (_guard, output) = kizunasync(&["jobs", "run", "vacuum"]);
 
     assert_eq!(code(&output), 2);
-    assert!(stderr(&output).contains("vacuum"));
-    assert!(stderr(&output).contains("reap"));
+    stderr(&output).says("vacuum");
+    stderr(&output).says("reap");
 }
 
 /// The flag is global on the `jobs` group, so it is accepted on either side of
@@ -481,7 +483,7 @@ fn the_jobs_json_flag_is_accepted_before_and_after_the_subcommand() {
         let (_guard, output) = kizunasync(argv);
 
         assert_eq!(code(&output), 2, "kizunasync {}", argv.join(" "));
-        assert!(!stderr(&output).contains("unexpected argument"));
+        stderr(&output).never_says("unexpected argument");
     }
 }
 
@@ -514,7 +516,7 @@ fn the_database_url_environment_variable_is_read_by_the_process() {
 
     assert_eq!(code(&output), 2);
     let text = stderr(&output);
-    assert!(text.contains("env:KSYNC_DB_URL"));
+    text.says("env:KSYNC_DB_URL");
     assert!(
         text.contains("postgres:***@"),
         "the password must never be echoed"
