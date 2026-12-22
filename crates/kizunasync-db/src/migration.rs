@@ -154,25 +154,46 @@ fn prior_evidence(path: &Path) -> Result<bool> {
 }
 
 fn staged_snapshot(path: &Path) -> Result<bool> {
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return Ok(false);
-    };
-    let entries = match fs::read_dir(parent(path)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let file_name_owned = entry.file_name();
-        let Some(name) = file_name_owned.to_str() else {
-            continue;
-        };
-        if temporary_stage_name(name, file_name) && entry.file_type()?.is_dir() {
+    for stage in staged_entries(path)? {
+        if stage.file_type()?.is_dir() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/** The entries beside `path` that carry the name of one of its snapshot staging directories. */
+fn staged_entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(parent(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut staged = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| temporary_stage_name(name, file_name))
+        {
+            staged.push(entry);
+        }
+    }
+    Ok(staged)
+}
+
+/** A regular file under a copy's name is not a copy, so it stays. `remove_dir_all` removes a link itself and never follows it. */
+fn remove_copy(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Ok(fs::remove_dir_all(path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn temporary_stage_name(name: &str, file_name: &str) -> bool {
@@ -290,6 +311,18 @@ impl Migration {
             preserve(path)?;
         }
         Ok(migration)
+    }
+
+    /** Delete the snapshot and its leftover staging directories. The marker stays, and without a valid one nothing is deleted. */
+    pub(crate) fn discard_snapshot(&self) -> Result<()> {
+        if !initialized(&self.marker)? {
+            return Ok(());
+        }
+        remove_copy(&appended(&self.database, ".kizunasync-pre-turso"))?;
+        for stage in staged_entries(&self.database)? {
+            remove_copy(&stage.path())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
@@ -447,8 +480,55 @@ mod proofs {
 
 #[cfg(test)]
 mod properties {
-    use super::{HEADER_LEN, sqlite_header_truncated, temporary_stage_name};
+    // Test assertions: an unwrap here reports a broken test, not a runtime fault.
+    #![allow(clippy::unwrap_used)]
+
+    use super::{
+        HEADER_LEN, MARKER, Migration, appended, sqlite_header_truncated, temporary_stage_name,
+    };
     use proptest::prelude::*;
+    use std::fs;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn a_discard_removes_its_own_copies_and_nothing_beside_them(
+            stem in "[a-z0-9_-]{1,12}", pid in any::<u32>(), stamp in any::<u64>(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join(format!("{stem}.db"));
+            let marker = appended(&database, ".kizunasync-turso-v1");
+            fs::write(&marker, MARKER).unwrap();
+            let neighbour = dir.path().join(format!("{stem}x.db"));
+            let copies = |path: &std::path::Path| {
+                [
+                    appended(path, ".kizunasync-pre-turso"),
+                    appended(path, &format!(".kizunasync-pre-turso.{pid}.{stamp}.tmp")),
+                ]
+            };
+            let regular = appended(&database, &format!(".kizunasync-pre-turso.{stamp}.{pid}.tmp"));
+            fs::write(&regular, b"kept").unwrap();
+            for copy in copies(&database).iter().chain(&copies(&neighbour)) {
+                if copy != &regular {
+                    fs::create_dir(copy).unwrap();
+                }
+            }
+
+            Migration { database: database.clone(), marker: marker.clone(), lock: None }
+                .discard_snapshot()
+                .unwrap();
+
+            for copy in copies(&database) {
+                prop_assert_eq!(copy.exists(), copy == regular);
+            }
+            for copy in copies(&neighbour) {
+                prop_assert!(copy.is_dir());
+            }
+            prop_assert!(regular.is_file());
+            prop_assert!(marker.is_file());
+        }
+    }
 
     proptest! {
         #[test]

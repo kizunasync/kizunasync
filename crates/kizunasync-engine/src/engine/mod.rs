@@ -186,6 +186,9 @@ pub struct SyncEngine {
     pub(crate) attachment_root: Option<PathBuf>,
     dead_letter: Mutex<DeadLetterBudget>,
     upload_cursor: Mutex<Option<orchestration::UploadCursor>>,
+    /// Attachment paths a wipe dropped that no [`SyncEngine::reset`] has
+    /// returned yet.
+    unreturned_paths: Mutex<Vec<String>>,
     /// The `sub` claim of the token the remote sends, `None` once the token
     /// is cleared. See the `identity` module.
     token_subject: Mutex<Option<String>>,
@@ -275,6 +278,7 @@ impl SyncEngine {
             attachment_root: None,
             dead_letter: Mutex::new(DeadLetterBudget::default()),
             upload_cursor: Mutex::new(None),
+            unreturned_paths: Mutex::new(Vec::new()),
             token_subject: Mutex::new(None),
             network: tokio::sync::Mutex::new(()),
             buckets: Mutex::new(BucketRouting {
@@ -933,12 +937,21 @@ impl SyncEngine {
     /// Waits for the network call in flight, so no pull commits over the
     /// wiped store and no push reconciles a write the reset dropped.
     ///
+    /// The copy of the database that an upgrade from the `SQLite` store left on
+    /// the device is deleted once the wipe has committed.
+    ///
     /// # Errors
-    /// [`EngineError::Store`] when the local store cannot be written.
+    /// [`EngineError::Store`] when the local store cannot be written, or when
+    /// that copy cannot be deleted. In the second case the wipe has committed,
+    /// and the next reset deletes the copy and returns those paths.
     pub async fn reset(&self) -> Result<Vec<String>, EngineError> {
         let _turn = self.network.lock().await;
         let client_id = (self.deps.uuid)();
         let paths = self.store.reset(self.config.schema_version, &client_id)?;
+        self.unreturned_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(paths);
         *self
             .upload_cursor
             .lock()
@@ -947,7 +960,17 @@ impl SyncEngine {
 
         self.with_budget(|budget| *budget = DeadLetterBudget::default());
         self.emit(&EngineEvent::LocalChanged { tables: None });
-        Ok(paths)
+        // Last, so a copy that will not go leaves the engine as reset as its store.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.store.discard_pre_upgrade_copy()?;
+        #[cfg(target_arch = "wasm32")]
+        self.store.discard_pre_upgrade_copy().await?;
+        Ok(std::mem::take(
+            &mut *self
+                .unreturned_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 
     /// Journalled rejections, newest first. See [`LocalStore::list_rejections`].

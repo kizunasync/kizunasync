@@ -60,12 +60,12 @@ let stop = try await kizunasync.on { event in
 
 | Code | Condition |
 |---|---|
-| `STORE` | The local database could not be wiped or re-seeded. |
+| `STORE` | The local database could not be wiped or re-seeded, or the copy an upgrade keeps could not be deleted after the wipe, which the next `reset()` retries. |
 | `ENGINE_UNAVAILABLE` | The client has no engine because [Initializing](./initializing.md) has not run. |
 
 ## Notes
 
-The call removes the rows, the outbox, the tombstones, the dead letters, the rejection journal, the attachment queue, and the client metadata in one transaction, then writes the bootstrap cursor and the configured schema version back. Queued writes are part of what it removes, so anything that has not reached the server is lost. Read [Outbox depth](./outbox-depth.md) first when that matters.
+The call removes the rows, the outbox, the tombstones, the dead letters, the rejection journal, the attachment queue, and the client metadata in one transaction, then writes the bootstrap cursor and the configured schema version back. It also deletes [the copy of the database an upgrade keeps](../../operations/turso-migration.md#existing-native-databases) once that transaction has committed. Queued writes are part of what it removes, so anything that has not reached the server is lost. Read [Outbox depth](./outbox-depth.md) first when that matters.
 
 It also clears the soft block, whatever latched it, `RESET_REQUIRED` or an identity change, which is what lets the next [Sync](./sync.md) reach the wire again. It raises `LOCAL_CHANGED` so open screens reload, and no `QUEUE_DEPTH`, so the [Host scheduler](./scheduler.md) does not wake on its own: call its `wake()` after the reset, as the examples do, and the next run pulls again and refreshes `health().needsReset`. A `.byColumn` value set with [Set bucket](./set-bucket.md) lives in the open engine and survives. The owner of the local database is cleared, and every `.byOwner` bucket goes back to unset until a token names the next owner: the token set with [Set access token](./set-access-token.md) survives in memory, so the next pull or push records the user it names, and a fresh token from the next run does the same.
 

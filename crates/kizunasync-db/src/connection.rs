@@ -158,6 +158,26 @@ impl Connection {
         Ok(())
     }
 
+    /// Delete the copy of the database that the upgrade from the `SQLite` store made beside it.
+    ///
+    /// # Errors
+    /// Returns an error if the readiness marker is invalid or a copy cannot be deleted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_pre_upgrade_copy(&self) -> Result<()> {
+        self.migration
+            .as_ref()
+            .map_or(Ok(()), migration::Migration::discard_snapshot)
+    }
+
+    /// Delete the browser store this database was imported from, once the placement records name the replica.
+    ///
+    /// # Errors
+    /// Returns an error if the replica cannot be flushed or the older store cannot be deleted.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn discard_pre_upgrade_copy(&self) -> Result<()> {
+        self.lease.discard_imported().await
+    }
+
     fn check_integrity(&self) -> Result<()> {
         let mut statement = self.prepare("PRAGMA integrity_check")?;
         let mut rows = statement.query([])?;
