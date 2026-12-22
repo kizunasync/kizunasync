@@ -51,8 +51,14 @@ if [[ ! -f "$HEADER_SRC" ]]; then
   exit 1
 fi
 
+# The one slice a simulator on this machine runs.
+SIM_HOST="x86_64-apple-ios"
+if [[ "$(uname -m)" == "arm64" ]]; then
+  SIM_HOST="aarch64-apple-ios-sim"
+fi
+
 if [[ "$SIM_ONLY" -eq 1 ]]; then
-  TARGETS=(aarch64-apple-ios-sim)
+  TARGETS=("$SIM_HOST")
 else
   TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin)
 fi
@@ -69,13 +75,14 @@ export IPHONEOS_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET
 cargo build -p kizunasync-ffi --release --features http "${TARGETS[@]/#/--target=}"
 
 IOS_A="target/aarch64-apple-ios/release/libkizunasync_ffi.a"
+SIM_HOST_A="target/$SIM_HOST/release/libkizunasync_ffi.a"
 SIM_ARM_A="target/aarch64-apple-ios-sim/release/libkizunasync_ffi.a"
 SIM_X86_A="target/x86_64-apple-ios/release/libkizunasync_ffi.a"
 MAC_ARM_A="target/aarch64-apple-darwin/release/libkizunasync_ffi.a"
 MAC_X86_A="target/x86_64-apple-darwin/release/libkizunasync_ffi.a"
 
 if [[ "$SIM_ONLY" -eq 1 ]]; then
-  test -f "$SIM_ARM_A"
+  test -f "$SIM_HOST_A"
 else
   test -f "$IOS_A"
   test -f "$SIM_ARM_A"
@@ -106,7 +113,7 @@ if [[ "$SIM_ONLY" -eq 1 ]]; then
   # A one-slice framework must not pass check-xcframework-fresh.sh.
   rm -f "$XCFRAMEWORK_STAMP_FILE"
   xcodebuild -create-xcframework \
-    -library "$SIM_ARM_A" -headers "$INCLUDE" \
+    -library "$SIM_HOST_A" -headers "$INCLUDE" \
     -output "$OUT"
 else
   xcodebuild -create-xcframework \
