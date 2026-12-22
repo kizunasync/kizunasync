@@ -20,6 +20,9 @@ const CHECK_TIMEOUT_MS = 300_000
 /** Each test process writes below its own folder, so docs writers running the test side by side never share files. */
 const RUN_DIR = `run-${process.pid}`
 
+/** The codes tsc gives a file that does not parse. Broken JSX has five digits, a range a few type errors share. */
+const SYNTAX_ERROR = /^TS1\d{3,4}$/
+
 // MARK: - Types
 
 type TGroup = 'web' | 'vue' | 'expo'
@@ -68,6 +71,9 @@ interface ICompileResult {
 
   /** Generated paths of the blocks this run reported. */
   failedPaths: Set<string>
+
+  /** Whether some file did not parse, in which case tsc reported no type errors. */
+  hasSyntaxErrors: boolean
 }
 
 interface IImportRule {
@@ -400,7 +406,7 @@ async function compileProgram(target: TTarget, snippets: ISnippet[], flags: stri
   if (exitCode !== 0 && diagnostics.length === 0) {
     const text = `[${program}] tsc exited ${exitCode}: ${output.trim()}`
 
-    return { failures: [{ file: GROUP_APPS[group].app, line: 0, text }], failedPaths }
+    return { failures: [{ file: GROUP_APPS[group].app, line: 0, text }], failedPaths, hasSyntaxErrors: false }
   }
 
   const failures = diagnostics.map(({ path, line, code, message }): IFailure => {
@@ -417,15 +423,20 @@ async function compileProgram(target: TTarget, snippets: ISnippet[], flags: stri
     return { file: where, line, text: `${where}:${line} [${program}] ${code}: ${message}` }
   })
 
-  return { failures, failedPaths }
+  return { failures, failedPaths, hasSyntaxErrors: diagnostics.some(({ code }) => SYNTAX_ERROR.test(code)) }
 }
 
 /**
  * tsc reports no type errors at all while any file in the program has a syntax error, so one broken block would hide
- * every other block's missing import. A parse-only pass (`--noCheck`) reports the broken blocks, and the checked pass
- * leaves them out; a canonical fixture then fills a path whose only block did not parse.
+ * every other block's missing import. In that case a parse-only pass (`--noCheck`) reports the broken blocks, and a
+ * checked pass leaves them out; a canonical fixture then fills a path whose only block did not parse.
  */
 async function typeFailures(target: TTarget, snippets: ISnippet[]): Promise<IFailure[]> {
+  const whole = await compileProgram(target, snippets, [])
+
+  if (!whole.hasSyntaxErrors) {
+    return whole.failures
+  }
   const parsed = await compileProgram(target, snippets, ['--noCheck'])
   const parseable = snippets.filter((snippet) => !parsed.failedPaths.has(posix.join(snippet.page, snippet.path)))
   const checked = await compileProgram(target, parseable, [])
@@ -722,6 +733,17 @@ describe('doc snippet checks', () => {
       'docs/sample.md:146 [kotlin] missing import com.kizunasync.kizunasync.KizunaSyncClient',
     ])
     expect((Object.keys(GROUP_APPS) as TGroup[]).filter((group) => existsSync(runRoot(group)))).toEqual([])
+  }, CHECK_TIMEOUT_MS)
+
+  test.each([
+    ['src/broken.ts', 'export const broken = ('],
+    ['src/unclosed.tsx', 'export const unclosed = <p>works on a plane</b>'],
+  ])('%s does not parse, and hides no missing import of another block', async (path, line) => {
+    const page = ['```tsx', `// ${path}`, line, '```', '', '```ts', '// src/lib/sync.ts', 'export const pending = kizunasync', '```'].join('\n')
+    const failures = await checkBlocks(parseDocBlocks(SAMPLE_FILE, page))
+
+    expect(failures.some((failure) => failure.startsWith('docs/sample.md:3 [web] TS1'))).toBe(true)
+    expect(failures).toContain("docs/sample.md:8 [web] TS2304: Cannot find name 'kizunasync'.")
   }, CHECK_TIMEOUT_MS)
 })
 
