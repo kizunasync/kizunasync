@@ -101,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Stopped raising `LOCAL_CHANGED` after a pull that changes no row.
 - Fixed the offline test example for Swift and Kotlin, which left out the required remote.
 - Warned about deleted row keys on pull-only tables too.
+- Finished a purge when a `kizunasync` role belongs to another login.
 
 ### Security
 
