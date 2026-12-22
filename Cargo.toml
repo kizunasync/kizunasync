@@ -95,12 +95,34 @@ overflow-checks = true
 [profile.release.build-override]
 strip = "none"
 
-# Mobile/embedder artifacts: smallest cdylib/staticlib without a debug-build penalty.
+# The browser engine: the smallest download that keeps the engine's own code fast.
 [profile.release-size]
 inherits = "release"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# The engine's own crates keep level 3. The store engine takes "s", and what a sync or a read rarely reaches takes "z".
+[profile.release-size.package]
+turso_core = { opt-level = "s" }
+turso_parser = { opt-level = "z" }
+regex = { opt-level = "z" }
+regex-automata = { opt-level = "z" }
+regex-syntax = { opt-level = "z" }
+aho-corasick = { opt-level = "z" }
+icu_collator = { opt-level = "z" }
+icu_normalizer = { opt-level = "z" }
+icu_locale = { opt-level = "z" }
+icu_locale_core = { opt-level = "z" }
+icu_provider = { opt-level = "z" }
+aegis = { opt-level = "z" }
+aes = { opt-level = "z" }
+aes-gcm = { opt-level = "z" }
+ghash = { opt-level = "z" }
+chrono = { opt-level = "z" }
+num-bigint = { opt-level = "z" }
+bigdecimal = { opt-level = "z" }
+roaring = { opt-level = "z" }
 
 # Release optimizations plus debug assertions, for catching invariant violations that only reproduce under release-level codegen.
 [profile.release-assertions]
