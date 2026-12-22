@@ -13,7 +13,7 @@ use kizunasync_protocol::Op;
 use kizunasync_query::QueryPlan;
 use kizunasync_store::{LocalMutation, LocalStore};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 /// Error code for a mutation op outside the closed protocol set. Shared by the
@@ -25,14 +25,15 @@ pub(crate) fn unknown_op_message(op: &str) -> String {
     format!("unknown op \"{op}\" (known: insert, update, delete)")
 }
 
-/// Reads one mutation out of the JSON an embedder sent. Only `op` is closed:
-/// an absent `table` or `pk` reads as an empty string and the engine refuses it
-/// under its own rule.
+/// Reads one mutation out of the JSON an embedder sent, taking each member as
+/// sent. A null member reads as absent, and an absent `table` or `pk` reads as
+/// an empty string that the engine refuses under its own rule.
 ///
 /// # Errors
 ///
 /// [`EngineError::Protocol`] under [`UNKNOWN_OP`] when `op` is absent or names
-/// anything outside insert, update, and delete.
+/// anything outside insert, update, and delete, and [`EngineError::Json`] when
+/// a member has the wrong type.
 pub(crate) fn mutation_from_value(
     v: &Value,
 ) -> Result<LocalMutation, kizunasync_engine::EngineError> {
@@ -41,28 +42,21 @@ pub(crate) fn mutation_from_value(
         .parse::<Op>()
         .map_err(|_| EngineError::protocol(UNKNOWN_OP, unknown_op_message(raw)))?;
 
-    let columns: Map<String, Value> = v
-        .get("columns")
-        .and_then(|c| c.as_object())
-        .cloned()
-        .unwrap_or_default();
-    Ok(LocalMutation {
-        table: v.get("table").and_then(|t| t.as_str()).unwrap_or("").into(),
-        pk: v.get("pk").and_then(|t| t.as_str()).unwrap_or("").into(),
-        op,
-        columns,
-        transforms: v.get("transforms").and_then(|c| c.as_object()).cloned(),
-        precondition: v.get("precondition").and_then(|c| c.as_object()).cloned(),
-        batch_id: v
-            .get("batch_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        hlc: v.get("hlc").and_then(Value::as_str).map(str::to_string),
-        mutation_id: v
-            .get("mutation_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    })
+    let mut fields = Map::from_iter([
+        ("table".to_owned(), json!("")),
+        ("pk".to_owned(), json!("")),
+        ("columns".to_owned(), json!({})),
+    ]);
+    fields.extend(
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let mutation: LocalMutation = serde_json::from_value(Value::Object(fields))?;
+
+    Ok(LocalMutation { op, ..mutation })
 }
 
 /// Packaging-build refusal when create JSON omits `remote`. A plain
