@@ -2281,34 +2281,6 @@ fn an_init_batch_size_below_one_is_refused_before_anything_is_written() {
     assert!(!dir.path().join("supabase/migrations").exists());
 }
 
-/// The pack addresses `public.<table>` everywhere, so no other schema can be
-/// provisioned and the flag says so before anything is read or written.
-#[test]
-fn a_schema_the_pack_does_not_support_is_refused_before_any_read() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
-    let (code, capture) = run_in(
-        dir.path(),
-        &InitFlags {
-            yes: true,
-            local_only: true,
-            schema: "billing".to_owned(),
-            ..base_flags()
-        },
-        None,
-    );
-
-    assert_eq!(code, UNUSABLE);
-    assert!(
-        capture
-            .stderr()
-            .contains("--schema billing is not supported"),
-        "{}",
-        capture.stderr()
-    );
-    assert!(!dir.path().join("supabase/migrations").exists());
-}
-
 /// Unlimited is a value, so an install can declare it. Omitting both halves
 /// declares nothing at all.
 #[test]

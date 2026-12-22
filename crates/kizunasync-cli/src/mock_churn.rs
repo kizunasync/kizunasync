@@ -185,15 +185,4 @@ mod tests {
             assert!(offset < MAX_ROW_OFFSET);
         }
     }
-
-    #[test]
-    fn an_odd_table_name_is_quoted_not_interpolated_bare() {
-        let plan = build_churn_plan(&ChurnSpec {
-            iterations: 1,
-            seed: 1,
-            table: "we\"ird".to_owned(),
-        });
-
-        assert!(plan[0].sql.contains("public.\"we\"\"ird\""));
-    }
 }

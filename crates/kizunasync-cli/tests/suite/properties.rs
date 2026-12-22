@@ -1,11 +1,30 @@
 //! Migration classification and file-ledger planning against independent oracles.
 
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use kizunasync_cli::config::{
+    BucketSpec, KizunaSyncConfig, MaxBatchSize, ProjectSettings, TableConfig,
+};
+use kizunasync_cli::config_sql::{
+    CronGate, render_config_sql, settings_sql_for, table_provision_sql,
+};
+use kizunasync_cli::ledger::{ObjectKind, ProvisionRow, build_drop_plan};
 use kizunasync_cli::lint::{self, Severity};
+use kizunasync_cli::mock_churn::{ChurnSpec, build_churn_plan};
+use kizunasync_cli::mock_seed::{SeedSpec, build_cleanup_sql, build_dataset, build_seed_sql};
 use kizunasync_cli::pack::PackFile;
 use kizunasync_cli::provision::{
     Drift, DriftReason, LedgerRow, PACK_FILE_KIND, Plan, PlanFile, hash_pack_file, plan_provision,
 };
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
+
+use crate::cli::{kizunasync_in, pack_dir};
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
@@ -817,4 +836,607 @@ proptest! {
             }
         }
     }
+}
+
+// MARK: - The config migration
+
+/// A `_settings` value as the migration spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Written {
+    Bare(String),
+    Quoted(String),
+}
+
+/// The settings a run declares, and the same declaration by `_settings` column.
+fn declared_settings() -> impl Strategy<Value = (ProjectSettings, BTreeMap<String, Written>)> {
+    let batch = prop_oneof![
+        Just(MaxBatchSize::Unlimited),
+        (1i64..=10_000).prop_map(MaxBatchSize::Mutations),
+    ];
+    let schedule = || prop::option::of("[0-9*/ ']{1,12}");
+    let number = || prop::option::of(1i64..=100_000);
+    let random = (
+        (prop::option::of(batch), prop::option::of(any::<bool>())),
+        (schedule(), schedule(), schedule()),
+        (number(), number(), number(), number()),
+    )
+        .prop_map(
+            |((max_batch_size, require_atomic), schedules, numbers)| ProjectSettings {
+                max_batch_size,
+                require_atomic,
+                reap_schedule: schedules.0,
+                compact_schedule: schedules.1,
+                client_prune_schedule: schedules.2,
+                client_ttl_days: numbers.0,
+                hlc_max_skew_ms: numbers.1,
+                tombstone_ttl_days: numbers.2,
+                max_pull_scan: numbers.3,
+            },
+        );
+
+    // Random draws almost never declare nothing.
+    prop_oneof![1 => Just(ProjectSettings::default()), 9 => random].prop_map(|settings| {
+        let batch = settings.max_batch_size.map(|size| {
+            Written::Bare(match size {
+                MaxBatchSize::Unlimited => "null".to_owned(),
+                MaxBatchSize::Mutations(cap) => cap.to_string(),
+            })
+        });
+        let atomic = settings
+            .require_atomic
+            .map(|on| Written::Bare(on.to_string()));
+        let text = |value: &Option<String>| value.clone().map(Written::Quoted);
+        let number = |value: Option<i64>| value.map(|value| Written::Bare(value.to_string()));
+        let declared = [
+            ("max_batch_size", batch),
+            ("require_atomic", atomic),
+            ("reap_schedule", text(&settings.reap_schedule)),
+            ("compact_schedule", text(&settings.compact_schedule)),
+            (
+                "client_prune_schedule",
+                text(&settings.client_prune_schedule),
+            ),
+            ("client_ttl_days", number(settings.client_ttl_days)),
+            ("hlc_max_skew_ms", number(settings.hlc_max_skew_ms)),
+            ("tombstone_ttl_days", number(settings.tombstone_ttl_days)),
+            ("max_pull_scan", number(settings.max_pull_scan)),
+        ]
+        .into_iter()
+        .filter_map(|(column, value)| Some((column.to_owned(), value?)))
+        .collect();
+
+        (settings, declared)
+    })
+}
+
+/// Two contracts of one table. Half the pairs agree on sync mode and bucket and differ elsewhere.
+fn contract_pairs() -> impl Strategy<Value = (TableConfig, TableConfig)> {
+    let contract = || {
+        (
+            prop::sample::select(vec!["pull-only", "read-write"]),
+            prop::option::of("[a-z_]{1,12}"),
+            prop::sample::select(vec![None, Some("arrival"), Some("hlc")]),
+            any::<bool>(),
+            prop::option::of(1i64..=365),
+        )
+            .prop_map(|(sync, bucket, conflict, journal, retention)| TableConfig {
+                sync: sync.to_owned(),
+                bucket: bucket.map(|column| BucketSpec { column }),
+                conflict: conflict.map(str::to_owned),
+                conflict_journal: Some(journal),
+                soft_delete: None,
+                register_clients: None,
+                min_schema_version: 1,
+                tombstone_ttl_days: retention,
+                key_columns: vec!["id".to_owned()],
+            })
+    };
+
+    (contract(), contract(), any::<bool>()).prop_map(|(first, mut second, same_contract)| {
+        if same_contract {
+            second.sync.clone_from(&first.sync);
+            second.bucket.clone_from(&first.bucket);
+            second.conflict_journal = first.conflict_journal.map(|on| !on);
+        }
+
+        (first, second)
+    })
+}
+
+/// The `column = value` assignments of every `update kizunasync._settings` in `tokens`.
+fn settings_updates(tokens: &[(&'static str, String)]) -> Vec<BTreeMap<String, Written>> {
+    let mut updates = Vec::new();
+    for (at, pair) in tokens.windows(3).enumerate() {
+        let words: Vec<&str> = pair.iter().map(|(_, text)| text.as_str()).collect();
+        if words != ["update", "kizunasync._settings", "set"] {
+            continue;
+        }
+        let mut assignments = BTreeMap::new();
+        let mut rest = tokens
+            .iter()
+            .skip(at + 3)
+            .filter(|(kind, text)| *kind != "comment" && text != ",")
+            .take_while(|(_, text)| text != "where");
+        while let (Some((_, column)), Some((_, equals)), Some((kind, value))) =
+            (rest.next(), rest.next(), rest.next())
+        {
+            assert_eq!(equals, "=");
+            let value = match *kind {
+                "literal" => Written::Quoted(value.clone()),
+                _ => Written::Bare(value.trim_end_matches(',').to_owned()),
+            };
+            assert!(
+                assignments.insert(column.clone(), value).is_none(),
+                "{column} twice"
+            );
+        }
+        updates.push(assignments);
+    }
+
+    updates
+}
+
+/// The argument of the `md5` call in the `config` row of the ledger insert.
+fn config_hash_argument(sql: &str) -> Option<String> {
+    let tokens = tokenize_sql(sql);
+    let mut ledger = tokens
+        .iter()
+        .skip_while(|(_, text)| text != "kizunasync._provisions")
+        .skip_while(|(kind, text)| !(*kind == "literal" && text == "config"));
+    ledger.find(|(_, text)| text == "md5(")?;
+
+    ledger.next().map(|(_, argument)| argument.clone())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn the_config_migration_writes_what_was_declared_and_hashes_the_contract(
+        (settings, declared) in declared_settings(),
+        (first, second) in contract_pairs(),
+        table in "tbl[a-z_]{0,8}",
+    ) {
+        let same_contract = first.sync == second.sync
+            && first.bucket.as_ref().map(|bucket| &bucket.column)
+                == second.bucket.as_ref().map(|bucket| &bucket.column);
+        let config = KizunaSyncConfig {
+            tables: BTreeMap::from([(table.clone(), first)]),
+            settings: Some(settings.clone()),
+        };
+        let sql = render_config_sql(&config, CronGate::Optional);
+        let tokens = tokenize_sql(&sql);
+
+        prop_assert_eq!(settings_sql_for(&settings).is_none(), declared.is_empty());
+        let updates = settings_updates(&tokens);
+        if declared.is_empty() {
+            prop_assert!(updates.is_empty(), "{}", sql);
+        } else {
+            prop_assert_eq!(updates, vec![declared.clone()], "{}", sql);
+        }
+        let calls = tokens.iter().filter(|(_, text)| text == "kizunasync._schedule_jobs()").count();
+        let scheduled = declared.keys().any(|column| column.ends_with("_schedule"));
+        prop_assert_eq!(calls, usize::from(scheduled), "{}", sql);
+        if scheduled {
+            prop_assert!(sql.trim_end().ends_with("select kizunasync._schedule_jobs();"), "{}", sql);
+        }
+
+        let hashed = config_hash_argument(&sql);
+        prop_assert!(hashed.is_some(), "{}", sql);
+        prop_assert_eq!(hashed == config_hash_argument(&table_provision_sql(&table, &second)), same_contract);
+    }
+}
+
+// MARK: - Mock statements
+
+/// The name after every `insert into`, `update`, `delete from` and `from` outside literals and comments, each required to read `public."<name>"`.
+fn addressed_tables(sql: &str) -> Result<Vec<String>, TestCaseError> {
+    let tokens = tokenize_sql(sql);
+    let mut names = Vec::new();
+    let mut tokens = tokens.iter().filter(|(kind, _)| *kind != "comment");
+    let mut previous = String::new();
+    while let Some((kind, text)) = tokens.next() {
+        let word = if *kind == "word" {
+            text.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        if matches!(word.as_str(), "from" | "update") || (word == "into" && previous == "insert") {
+            let schema = tokens.next();
+            let name = tokens.next();
+            prop_assert_eq!(
+                schema.map(|(_, text)| text.as_str()),
+                Some("public."),
+                "{}",
+                sql
+            );
+            prop_assert_eq!(name.map(|(kind, _)| *kind), Some("ident"), "{}", sql);
+            names.extend(name.map(|(_, text)| text.clone()));
+        }
+        previous = word;
+    }
+
+    Ok(names)
+}
+
+fn mock_builders(table: &str, seed: SeedSpec, iterations: u64) -> [String; 3] {
+    let churn = build_churn_plan(&ChurnSpec {
+        iterations,
+        seed: seed.seed,
+        table: table.to_owned(),
+    });
+
+    [
+        build_seed_sql(&build_dataset(&seed), table),
+        build_cleanup_sql(table),
+        churn
+            .into_iter()
+            .map(|step| step.sql)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn mock_statements_address_only_the_given_table(
+        table in prop_oneof![
+            8 => "[A-Za-z0-9_ \"'éàüÉñ]{1,20}",
+            1 => prop::sample::select(vec!["todos", "order", "user", "we\"ird"]).prop_map(str::to_owned),
+        ],
+        rows in 1u64..=20,
+        users in 1u64..=4,
+        seed in any::<u64>(),
+        iterations in 1u64..=30,
+    ) {
+        let spec = SeedSpec { rows, users, images: rows / 2, seed };
+        let hostile = mock_builders(&table, spec, iterations);
+        let plain = mock_builders(PLAIN, spec, iterations);
+        for (sql, plain_sql) in hostile.iter().zip(&plain) {
+            let names = addressed_tables(sql)?;
+            prop_assert!(!names.is_empty(), "{}", sql);
+            prop_assert!(names.iter().all(|name| *name == table), "{:?} in {}", names, sql);
+            prop_assert_eq!(sql, &plain_sql.replace(&quote_ident(PLAIN), &quote_ident(&table)));
+        }
+    }
+}
+
+// MARK: - Provision and deprovision
+
+const TRIGGERS: [&str; 3] = [
+    "kizunasync_track_change",
+    "kizunasync_track_delete",
+    "kizunasync_track_truncate",
+];
+
+/// One `(kind, table, trigger)` object; a `_config` row has no trigger.
+type Object = (String, String, String);
+
+fn hostile_name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        6 => "[A-Za-z0-9 _'\"éàüÉñ]{1,20}",
+        1 => "[a-z]{0,6}['\"][a-z]{0,6}",
+        1 => prop::sample::select(vec!["order", "user"]).prop_map(str::to_owned),
+    ]
+}
+
+fn any_contract() -> impl Strategy<Value = TableConfig> {
+    let flag = || prop::option::of(any::<bool>());
+
+    (
+        prop::sample::select(vec!["pull-only", "read-write"]),
+        prop::option::of("[a-z_]{1,8}"),
+        prop::sample::select(vec![None, Some("arrival"), Some("hlc")]),
+        (flag(), flag()),
+        prop::option::of("[a-z_]{1,8}"),
+        prop::option::of(1i64..=365),
+        prop::collection::vec("[a-z_]{1,8}", 1..=3),
+    )
+        .prop_map(
+            |(sync, bucket, conflict, flags, soft_delete, retention, key_columns)| TableConfig {
+                sync: sync.to_owned(),
+                bucket: bucket.map(|column| BucketSpec { column }),
+                conflict: conflict.map(str::to_owned),
+                conflict_journal: flags.0,
+                register_clients: flags.1,
+                soft_delete,
+                min_schema_version: 1,
+                tombstone_ttl_days: retention,
+                key_columns,
+            },
+        )
+}
+
+/// What `sql` creates: each `create trigger N ... on public."T"`, and the row each `_config` insert names.
+fn created_objects(tokens: &[(&'static str, String)]) -> Vec<Object> {
+    let mut objects = Vec::new();
+    let mut rest = tokens
+        .iter()
+        .filter(|(kind, _)| *kind != "comment")
+        .peekable();
+    let mut previous = String::new();
+    while let Some((kind, text)) = rest.next() {
+        if previous == "create" && text == "trigger" {
+            let trigger = rest
+                .next()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default();
+            rest.find(|(_, word)| word == "public.");
+            let table = rest
+                .next()
+                .map(|(_, table)| table.clone())
+                .unwrap_or_default();
+            objects.push(("trigger".to_owned(), table, trigger));
+        } else if previous == "into" && text == "kizunasync._config" {
+            rest.find(|(_, word)| word == "values");
+            let table = rest
+                .find(|(kind, _)| *kind == "literal")
+                .map(|(_, table)| table.clone());
+            objects.push((
+                "config".to_owned(),
+                table.unwrap_or_default(),
+                String::new(),
+            ));
+        }
+        previous = if *kind == "word" {
+            text.clone()
+        } else {
+            String::new()
+        };
+    }
+    objects.sort();
+
+    objects
+}
+
+/// The `(object_kind, object_name)` of every row the `_provisions` inserts of `sql` name.
+fn recorded_rows(tokens: &[(&'static str, String)]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let mut rest = tokens
+        .iter()
+        .filter(|(kind, text)| *kind != "comment" && text != ",");
+    while rest.any(|(_, text)| text == "kizunasync._provisions") {
+        let mut opened = false;
+        while let Some((kind, text)) = rest.next() {
+            if *kind == "semi" {
+                break;
+            }
+            if opened && *kind == "literal" {
+                let name = rest
+                    .next()
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default();
+                rows.push((text.clone(), name));
+            }
+            opened = *kind == "word" && text == "(";
+        }
+    }
+    rows.sort();
+
+    rows
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn deprovision_drops_exactly_what_provisioning_creates(
+        tables in prop::collection::btree_map(hostile_name(), any_contract(), 1..=5),
+    ) {
+        let sql = tables
+            .iter()
+            .map(|(table, config)| table_provision_sql(table, config))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tokens = tokenize_sql(&sql);
+
+        let mut expected_objects = Vec::new();
+        let mut expected_rows = Vec::new();
+        let mut expected_drops = Vec::new();
+        for table in tables.keys() {
+            expected_objects.push(("config".to_owned(), table.clone(), String::new()));
+            expected_rows.push(("config".to_owned(), format!("public.{table}")));
+            expected_drops.push(format!("delete from kizunasync._config where table_name = {};", quote_literal(table)));
+            for trigger in TRIGGERS {
+                expected_objects.push(("trigger".to_owned(), table.clone(), trigger.to_owned()));
+                expected_rows.push(("trigger".to_owned(), format!("public.{table}.{trigger}")));
+                expected_drops.push(format!("drop trigger if exists \"{trigger}\" on \"public\".{};", quote_ident(table)));
+            }
+        }
+        expected_objects.sort();
+        expected_rows.sort();
+        expected_drops.sort();
+
+        prop_assert_eq!(created_objects(&tokens), expected_objects, "{}", sql);
+        let recorded = recorded_rows(&tokens);
+        prop_assert_eq!(&recorded, &expected_rows, "{}", sql);
+        let ledger: Vec<ProvisionRow> = recorded
+            .into_iter()
+            .map(|(kind, object_name)| ProvisionRow {
+                object_kind: if kind == "config" { ObjectKind::Config } else { ObjectKind::Trigger },
+                object_name,
+                object_args: None,
+            })
+            .collect();
+        let plan = build_drop_plan(&ledger);
+        prop_assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let mut drops: Vec<String> = plan.statements.into_iter().map(|statement| statement.sql).collect();
+        drops.sort();
+        prop_assert_eq!(drops, expected_drops);
+    }
+}
+
+// MARK: - Documented refusals
+
+/// The exit code `docs/cli/cli.md` gives in the sentence or line holding `marker`, read from the text after `before`.
+fn documented_code(section: &str, marker: &str, before: &str) -> i32 {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli/cli.md");
+    let docs = std::fs::read_to_string(docs).unwrap();
+    let line = docs
+        .lines()
+        .skip_while(|line| *line != section)
+        .find(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("cli.md: no line with {marker} after {section}"));
+    let from = line.find(marker).unwrap_or_default();
+    let after = if before.is_empty() {
+        line
+    } else {
+        line.get(from..).unwrap_or_default()
+    };
+
+    after
+        .split_once(if before.is_empty() { "- `" } else { before })
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .and_then(|(code, _)| code.parse().ok())
+        .unwrap_or_else(|| panic!("cli.md: no exit code in: {line}"))
+}
+
+/// The command names `help.txt` lists.
+fn listed_commands() -> Vec<String> {
+    include_str!("../golden/help.txt")
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every long flag any help golden lists.
+fn listed_flags() -> Vec<String> {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+
+    std::fs::read_dir(golden)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".txt"))
+        .flat_map(|path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .split(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
+                .filter(|word| word.starts_with("--"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn tree(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            entries.extend(tree(&path));
+        }
+        entries.push(path);
+    }
+    entries.sort();
+
+    entries
+}
+
+#[test]
+fn documented_refusals_match_the_binary() {
+    let exit_codes = "## Exit codes";
+    let bare = documented_code(
+        "## Interactive mode, colors, and output streams",
+        "Off a real terminal",
+        "exits `",
+    );
+    let unusable = documented_code(exit_codes, "invalid or contradictory flags", "");
+    let schema_refusals = ["init", "sync"].map(|command| {
+        let section = format!("## `kizunasync {command}`");
+
+        (
+            command,
+            documented_code(&section, "| `--schema` |", "exits `"),
+        )
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+    let pack = pack_dir();
+    let env = [("KSYNC_PACK_DIR", pack.to_str().unwrap())];
+    let run = |args: &[&str]| {
+        let output = kizunasync_in(dir.path(), args, &env);
+
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let assert_unusable = |args: &[&str], named: &str| {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(unusable), "{args:?}:\n{stderr}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(stderr.contains(named), "{args:?}:\n{stderr}");
+    };
+    let before = tree(dir.path());
+    let assert_schema_refused = |schema: &str, command: &str, documented: i32| {
+        let (code, _, stderr) = run(&[command, "--local-only", "--yes", "--schema", schema]);
+        assert_eq!(
+            code,
+            Some(documented),
+            "{command} --schema {schema}:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("--schema {schema} is not supported")),
+            "{command} --schema {schema}:\n{stderr}"
+        );
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "{command} --schema {schema} wrote"
+        );
+    };
+
+    let (code, stdout, stderr) = run(&[]);
+    assert_eq!(code, Some(bare), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("Usage: kizunasync"), "{stderr}");
+    assert_unusable(&["gremlin"], "gremlin");
+    for schema in [
+        "auth",
+        "storage",
+        "kizunasync",
+        "Public",
+        "PUBLIC",
+        "billing",
+    ] {
+        for (command, documented) in schema_refusals {
+            assert_schema_refused(schema, command, documented);
+        }
+    }
+
+    let commands = listed_commands();
+    let listed = listed_flags();
+    let word = "[a-z]{1,12}".prop_filter("a listed command", |word| !commands.contains(word));
+    let flag = "--[a-z]{3,12}".prop_filter("a listed flag", |flag| !listed.contains(flag));
+    let schema =
+        "[a-z_][a-z0-9_]{0,20}".prop_filter("the supported schema", |name| name != "public");
+    let case = std::cell::Cell::new(0usize);
+    TestRunner::new(ProptestConfig::with_cases(24))
+        .run(&(word, flag, schema), |(word, flag, schema)| {
+            let index = case.replace(case.get() + 1);
+            assert_unusable(&[word.as_str()], &word);
+            // Each case takes the next position, so 24 cases put a bad flag at the top level and after every command.
+            match index
+                .checked_sub(1)
+                .map(|at| &commands[at % commands.len()])
+            {
+                Some(command) => assert_unusable(&[command.as_str(), flag.as_str()], &flag),
+                None => assert_unusable(&[flag.as_str()], &flag),
+            }
+            let (command, documented) = schema_refusals[index % 2];
+            assert_schema_refused(&schema, command, documented);
+
+            Ok(())
+        })
+        .unwrap();
+    assert!(case.get() > commands.len(), "a command took no bad flag");
+    assert_eq!(tree(dir.path()), before);
 }

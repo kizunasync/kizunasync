@@ -38,6 +38,10 @@ use kizunasync_cli::commands::init::{InitPorts, WizardConnection};
 use kizunasync_cli::commands::panel::{PanelAction, PanelPorts};
 use kizunasync_cli::commands::smart::{self, SmartPorts};
 use kizunasync_cli::commands::upgrade::render_reapply;
+use kizunasync_cli::config::{
+    BucketSpec, KizunaSyncConfig, MaxBatchSize, ProjectSettings, TableConfig,
+};
+use kizunasync_cli::config_sql::{CronGate, render_config_sql};
 use kizunasync_cli::env::Env;
 use kizunasync_cli::error::Error;
 use kizunasync_cli::login_role::LinkedConnection;
@@ -48,7 +52,7 @@ use kizunasync_cli::pg::{PgApplier, probe_db};
 use kizunasync_cli::project_ref::ProjectRef;
 use kizunasync_cli::prompts::{Answer, Ask, Prompter, ScriptedPrompter};
 use kizunasync_cli::provision::{
-    Plan, hash_pack_file, plan_provision, read_ledger_rows, render_install,
+    Plan, apply_provision, hash_pack_file, plan_provision, read_ledger_rows, render_install,
 };
 use kizunasync_cli::row::require_string;
 use kizunasync_cli::server_facts::ServerFacts;
@@ -57,6 +61,9 @@ use kizunasync_cli::sync_delta::{DeltaInput, render_sync_delta_sql};
 use kizunasync_cli::token::NoTokenStore;
 use kizunasync_cli::workdir::ProjectPaths;
 use kizunasync_cli::{Ui, env_file};
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 
 /// The database `SUPABASE_DB_URL` names, or the local Supabase stack's own.
 fn db_url() -> String {
@@ -975,15 +982,24 @@ fn create_scratch_database(maintenance: &str) {
 /// A pack directory holding this checkout's `0001_kizuna_init.sql` byte for
 /// byte, so its hash matches what the ledger records, plus one more file.
 fn pack_with_extra(name: &str, sql: &str) -> tempfile::TempDir {
+    pack_with_extras(&[(name.to_owned(), sql.to_owned())])
+}
+
+/// [`pack_with_extra`], with any number of files after the pack's own, each a `(name, sql)` pair.
+fn pack_with_extras(extras: &[(String, String)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let base = std::fs::read_to_string(pack_migration()).unwrap();
     let migrations = dir.path().join("supabase/migrations");
     std::fs::create_dir_all(&migrations).unwrap();
     std::fs::write(migrations.join("0001_kizuna_init.sql"), &base).unwrap();
-    std::fs::write(migrations.join(name), sql).unwrap();
+    let mut names = vec!["\"0001_kizuna_init.sql\"".to_owned()];
+    for (name, sql) in extras {
+        std::fs::write(migrations.join(name), sql).unwrap();
+        names.push(format!("\"{name}\""));
+    }
     std::fs::write(
         dir.path().join("pack.manifest.json"),
-        format!("{{\n  \"pack\": [\"0001_kizuna_init.sql\", \"{name}\"]\n}}\n"),
+        format!("{{\n  \"pack\": [{}]\n}}\n", names.join(", ")),
     )
     .unwrap();
 
@@ -4783,4 +4799,286 @@ fn a_purge_removes_the_pack_roles_and_no_application_object() {
             assert_teardown_keeps_application_objects(&applier, &url, &env, case, purge);
         }
     }
+}
+
+/// `cargo test` runs this file's tests on parallel threads against one Postgres server, so a test that reaches it without `live_stack_guard` can race the pack and its scheduled jobs.
+#[test]
+fn every_live_stack_test_takes_the_guard() {
+    let mut reaching = 0;
+    for segment in include_str!("postgres.rs").split("\n#[test]\n").skip(1) {
+        let body = segment
+            .split_once("\n}\n")
+            .map_or(segment, |(body, _)| body);
+        let Some(first_use) = ["provisioned_url()", "scenario_url()", "scratch_url()"]
+            .iter()
+            .filter_map(|call| body.find(call))
+            .min()
+        else {
+            continue;
+        };
+        if body.contains("fn every_live_stack_test_takes_the_guard") {
+            continue;
+        }
+        reaching += 1;
+
+        assert!(
+            body.find("live_stack_guard()")
+                .is_some_and(|guard| guard < first_use),
+            "no live_stack_guard() before the database is reached:\n{}",
+            body.lines().take(3).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    assert!(reaching >= 10, "only {reaching} tests reach the database");
+}
+
+// MARK: - install, a failed upgrade, then a purge
+
+/// The application tables one case syncs, each with its sync mode and bucket column.
+type SyncedTables = Vec<(&'static str, Option<&'static str>)>;
+
+const PURGE_TABLES: [&str; 3] = [
+    "kizunasync_purge_app_0",
+    "kizunasync_purge_app_1",
+    "kizunasync_purge_app_2",
+];
+
+/// Every object and grant the database holds outside the system schemas, one line each.
+const CATALOG_SNAPSHOT: &str = "\
+with shown as (select oid, nspname, nspacl, nspowner from pg_namespace where nspname <> 'information_schema' and nspname !~ '^pg_') \
+select coalesce(string_agg(line, E'\\n' order by line), '') as snapshot from (\
+  select 'relation '||n.nspname||'.'||c.relname||' '||c.relkind::text as line from pg_class c join shown n on n.oid = c.relnamespace \
+  union all select 'function '||p.oid::regprocedure::text||' '||md5(coalesce(p.prosrc, '')) from pg_proc p join shown n on n.oid = p.pronamespace \
+  union all select 'trigger '||pg_get_triggerdef(t.oid) from pg_trigger t where not t.tgisinternal \
+  union all select 'policy '||row_to_json(p)::text from pg_policies p \
+  union all select 'schema '||n.nspname||' '||a.grantee::regrole::text||' '||a.privilege_type||a.is_grantable::text \
+    from shown n, aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a \
+  union all select 'grant '||c.oid::regclass::text||' '||a.grantee::regrole::text||' '||a.privilege_type||a.is_grantable::text \
+    from pg_class c join shown n on n.oid = c.relnamespace, \
+    aclexplode(coalesce(c.relacl, acldefault(case c.relkind when 'S' then 's'::\"char\" else 'r'::\"char\" end, c.relowner))) a \
+  union all select 'column grant '||c.oid::regclass::text||'.'||t.attname||' '||a.grantee::regrole::text||' '||a.privilege_type \
+    from pg_attribute t join pg_class c on c.oid = t.attrelid join shown n on n.oid = c.relnamespace, aclexplode(t.attacl) a \
+  union all select 'default '||d.defaclrole::regrole::text||' '||d.defaclnamespace::regnamespace::text||' '||d.defaclobjtype::text||' '||a.grantee::regrole::text||' '||a.privilege_type \
+    from pg_default_acl d, aclexplode(d.defaclacl) a \
+) lines;";
+
+/// The pack's roles and their memberships, read only while no other database of the server depends on `kizunasync_rls` (`docs/cli/cli.md`, deprovision).
+const ROLE_SNAPSHOT: &str = "\
+select case when exists (select 1 from pg_shdepend d join pg_roles r on r.oid = d.refobjid \
+    where d.refclassid = 'pg_authid'::regclass and r.rolname = 'kizunasync_rls' \
+    and d.dbid <> (select oid from pg_database where datname = current_database())) then 'shared' \
+  else coalesce((select string_agg(r.rolname||' in '||coalesce(m.roleid::regrole::text, '-'), ',' order by 1) \
+    from pg_roles r left join pg_auth_members m on m.member = r.oid where r.rolname like 'kizunasync%'), '') end as snapshot;";
+
+fn catalog_and_roles(applier: &PgApplier) -> Vec<String> {
+    [CATALOG_SNAPSHOT, ROLE_SNAPSHOT]
+        .iter()
+        .flat_map(|query| {
+            scalar(applier, query, "snapshot")
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn application_rows(applier: &PgApplier, tables: &[&str]) -> Vec<String> {
+    tables
+        .iter()
+        .map(|table| {
+            scalar(
+                applier,
+                &format!("select coalesce(string_agg(t::text, ',' order by t::text), '') as dump from public.{table} t;"),
+                "dump",
+            )
+        })
+        .collect()
+}
+
+fn declared_by(mask: u16) -> ProjectSettings {
+    let named = |bit: u16| mask & (1 << bit) != 0;
+
+    ProjectSettings {
+        max_batch_size: named(0).then_some(MaxBatchSize::Mutations(10)),
+        require_atomic: named(1).then_some(true),
+        reap_schedule: named(2).then(|| "1 4 * * *".to_owned()),
+        compact_schedule: named(3).then(|| "2 4 * * *".to_owned()),
+        client_prune_schedule: named(4).then(|| "3 4 * * *".to_owned()),
+        client_ttl_days: named(5).then_some(7),
+        hlc_max_skew_ms: named(6).then_some(100),
+        tombstone_ttl_days: named(7).then_some(3),
+        max_pull_scan: named(8).then_some(50),
+    }
+}
+
+/// A scratch database holding the application tables alone: the pack's policy on `realtime.messages` outlives its schema, so it goes by name.
+fn application_only(applier: &PgApplier, url: &str, tables: usize) -> Vec<&'static str> {
+    reset_scratch(applier, url);
+    let mut sql = "do $$ begin if exists (select 1 from pg_roles where rolname = 'kizunasync_rls') then drop owned by kizunasync_rls; begin drop role kizunasync_rls; exception when dependent_objects_still_exist then null; end; end if; end $$;\n\
+                   drop policy if exists \"kizunasync wakeup receive\" on realtime.messages;\n".to_owned();
+    for table in PURGE_TABLES {
+        let _ = writeln!(sql, "drop table if exists public.{table} cascade;");
+    }
+    for table in &PURGE_TABLES[..tables] {
+        let _ = writeln!(
+            sql,
+            "create table public.{table} (id uuid primary key default gen_random_uuid(), user_id uuid, team_id text);\n\
+             insert into public.{table} (team_id) values ('team');"
+        );
+    }
+    applier.run_script(&sql).unwrap();
+
+    PURGE_TABLES[..tables].to_vec()
+}
+
+/// The fresh install `init` sends, over `tables` as this case drew them.
+fn install_drawn(applier: &PgApplier, names: &[&str], tables: &SyncedTables, mask: u16) {
+    let config = KizunaSyncConfig {
+        tables: names
+            .iter()
+            .zip(tables)
+            .map(|(name, (sync, bucket))| {
+                let contract = TableConfig {
+                    sync: (*sync).to_owned(),
+                    bucket: bucket.map(|column| BucketSpec {
+                        column: column.to_owned(),
+                    }),
+                    conflict: None,
+                    conflict_journal: None,
+                    soft_delete: None,
+                    register_clients: None,
+                    min_schema_version: 1,
+                    tombstone_ttl_days: None,
+                    key_columns: vec!["id".to_owned()],
+                };
+
+                ((*name).to_owned(), contract)
+            })
+            .collect(),
+        settings: Some(declared_by(mask)),
+    };
+    let files = read_pack_files(&pack_dir()).unwrap();
+    apply_provision(
+        &plan_provision(&files, &[]),
+        &render_config_sql(&config, CronGate::Optional),
+        applier,
+    )
+    .unwrap();
+}
+
+/// `files` extra pack files, one table each, the one at `failing` raising after its table.
+fn pack_failing_at(files: usize, failing: usize) -> tempfile::TempDir {
+    let extras: Vec<(String, String)> = (0..files)
+        .map(|index| {
+            let raise = if index == failing {
+                "select 1/0;\n"
+            } else {
+                ""
+            };
+
+            (
+                format!("{:04}_kizunasync_step.sql", index + 2),
+                format!("create table kizunasync._step_{index} (id integer primary key);\n{raise}"),
+            )
+        })
+        .collect();
+
+    pack_with_extras(&extras)
+}
+
+#[test]
+fn purge_restores_the_catalog_and_a_failed_upgrade_changes_nothing() {
+    let _live = live_stack_guard();
+    let Some(url) = scratch_url() else { return };
+    let applier = PgApplier::new(&url);
+    let table = (
+        proptest::sample::select(vec!["pull-only", "read-write"]),
+        proptest::option::of(proptest::sample::select(vec!["user_id", "team_id"])),
+    );
+    let shape = (
+        proptest::collection::vec(table, 1..=3),
+        0u16..512,
+        2usize..=4,
+    );
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(6));
+
+    for case in 0..6 {
+        let (tables, mask, files) = shape.new_tree(&mut runner).unwrap().current();
+        // Six draws cannot be left to cover the failing file's position and the cron rows, so the case number sets both.
+        let (files, failing) = match case % 3 {
+            0 => (files, 0),
+            1 => (files.max(3), 1),
+            _ => (files, files - 1),
+        };
+        let ghosts = [1, 2, 0, 2, 0, 1][case];
+        let drawn = format!(
+            "case {case}: {tables:?} settings {mask:#b}, {ghosts} cron row(s), file {failing} of {files}"
+        );
+
+        let names = application_only(&applier, &url, tables.len());
+        let before = catalog_and_roles(&applier);
+        let rows = application_rows(&applier, &names);
+        install_drawn(&applier, &names, &tables, mask);
+        // A ledgered cron job on a database without pg_cron, which has no `cron.job` to read.
+        assert!(!has_pg_cron(&url), "{url} has pg_cron");
+        for ghost in 0..ghosts {
+            applier
+                .run_script(&format!(
+                    "insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version) values ('cron', 'kizunasync-ghost-{ghost}', 'x', '1');"
+                ))
+                .unwrap();
+        }
+
+        let project = empty_project();
+        let pack = pack_failing_at(files, failing);
+        let pack_path = pack.path().to_string_lossy().into_owned();
+        let env = property_env(&pack_path);
+        let ledger = "select coalesce(string_agg(p::text, E'\\n' order by p.id), '') as snapshot from kizunasync._provisions p;";
+        let installed = (
+            catalog_and_roles(&applier),
+            scalar(&applier, ledger, "snapshot"),
+        );
+        let upgraded = kizunasync(
+            project.path(),
+            &["upgrade", "--yes", "--db-url", &url],
+            &env,
+        );
+        assert_eq!(code(&upgraded), 1, "{drawn}:\n{}", stderr(&upgraded));
+        assert_eq!(
+            (
+                catalog_and_roles(&applier),
+                scalar(&applier, ledger, "snapshot")
+            ),
+            installed,
+            "{drawn}: the failed upgrade changed the database"
+        );
+        // Read after the snapshot, so a partial apply is reported as the change it made.
+        assert!(
+            stderr(&upgraded).contains("division by zero"),
+            "{drawn}:\n{}",
+            stderr(&upgraded)
+        );
+
+        let purged = kizunasync(
+            project.path(),
+            &[
+                "deprovision",
+                "--purge",
+                "--yes",
+                "--confirm",
+                "local",
+                "--db-url",
+                &url,
+            ],
+            &[],
+        );
+        assert_eq!(code(&purged), 0, "{drawn}:\n{}", stderr(&purged));
+        assert_eq!(
+            catalog_and_roles(&applier),
+            before,
+            "{drawn}: the purge left a difference"
+        );
+        assert_eq!(application_rows(&applier, &names), rows, "{drawn}");
+    }
+    application_only(&applier, &url, 0);
 }

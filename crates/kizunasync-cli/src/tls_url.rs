@@ -282,6 +282,8 @@ pub(crate) fn is_loopback_host(name: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -556,6 +558,218 @@ mod tests {
                 matches!(error, Error::Db(ref message) if *message == format!("invalid percent-encoding in sslrootcert={raw}")),
                 "{raw}: {error}"
             );
+        }
+    }
+
+    /// Where a generated host or address points, as the generator wrote it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reach {
+        Loopback,
+        Remote,
+        Socket,
+    }
+
+    /// A host as a URL authority spells it and as a key-value string does.
+    type Target = (&'static str, &'static str, Reach);
+
+    const TARGETS: [Target; 12] = [
+        ("LocalHost", "LocalHost", Reach::Loopback),
+        ("127.0.0.1", "127.0.0.1", Reach::Loopback),
+        ("127.9.9.9", "127.9.9.9", Reach::Loopback),
+        ("[::1]", "::1", Reach::Loopback),
+        (
+            "db.example.supabase.co",
+            "db.example.supabase.co",
+            Reach::Remote,
+        ),
+        ("10.0.0.5", "10.0.0.5", Reach::Remote),
+        ("192.0.2.1", "192.0.2.1", Reach::Remote),
+        ("[2001:db8::1]", "2001:db8::1", Reach::Remote),
+        (
+            "localhost.example.com",
+            "localhost.example.com",
+            Reach::Remote,
+        ),
+        (
+            "127.0.0.1.example.com",
+            "127.0.0.1.example.com",
+            Reach::Remote,
+        ),
+        ("0.0.0.0", "0.0.0.0", Reach::Remote),
+        (
+            "%2Fvar%2Frun%2Fpostgresql",
+            "/var/run/postgresql",
+            Reach::Socket,
+        ),
+    ];
+
+    const ADDRESSES: [(&str, Reach); 5] = [
+        ("127.0.0.1", Reach::Loopback),
+        ("::1", Reach::Loopback),
+        ("10.0.0.5", Reach::Remote),
+        ("2001:db8::1", Reach::Remote),
+        ("0.0.0.0", Reach::Remote),
+    ];
+
+    #[derive(Debug, Clone)]
+    struct Connection {
+        url: bool,
+        targets: Vec<Target>,
+        hostaddr: Option<(&'static str, Reach)>,
+        modes: Vec<(&'static str, String)>,
+    }
+
+    impl Connection {
+        fn render(&self) -> String {
+            let mut params: Vec<String> = Vec::new();
+            if let Some((address, _)) = self.hostaddr {
+                params.push(format!("hostaddr={address}"));
+            }
+            params.extend(
+                self.modes
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}")),
+            );
+            if self.url {
+                let hosts: Vec<&str> = self.targets.iter().map(|target| target.0).collect();
+                let query = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", params.join("&"))
+                };
+
+                return format!("postgresql://u:p@{}/db{query}", hosts.join(","));
+            }
+            let hosts: Vec<&str> = self.targets.iter().map(|target| target.1).collect();
+
+            format!("host={} user=u {}", hosts.join(","), params.join(" "))
+        }
+
+        fn any(&self, reach: Reach) -> bool {
+            self.targets.iter().any(|target| target.2 == reach)
+                || self.hostaddr.is_some_and(|(_, found)| found == reach)
+        }
+    }
+
+    fn mode() -> impl Strategy<Value = (&'static str, String)> {
+        let documented = proptest::sample::select(vec![
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+            "bogus",
+        ]);
+        let key = prop_oneof![4 => Just("sslmode"), 1 => Just("SSLMODE")];
+
+        (key, documented, any::<u16>()).prop_map(|(key, value, mask)| {
+            let value = value
+                .chars()
+                .enumerate()
+                .map(|(index, letter)| {
+                    if mask & (1 << (index % 16)) == 0 {
+                        letter
+                    } else {
+                        letter.to_ascii_uppercase()
+                    }
+                })
+                .collect();
+
+            (key, value)
+        })
+    }
+
+    fn connection() -> impl Strategy<Value = Connection> {
+        let target = proptest::sample::select(TARGETS.to_vec());
+        let loopback = proptest::sample::select(TARGETS[..4].to_vec());
+        let targets = prop_oneof![
+            3 => proptest::collection::vec(target, 1..=3),
+            1 => proptest::collection::vec(loopback, 1..=3),
+        ];
+        let modes = proptest::collection::vec(mode(), 0..=2);
+        let hostaddr =
+            proptest::option::weighted(0.3, proptest::sample::select(ADDRESSES.to_vec()));
+        let random = (any::<bool>(), targets, hostaddr, modes).prop_map(
+            |(url, targets, hostaddr, modes)| Connection {
+                url,
+                targets,
+                hostaddr,
+                modes,
+            },
+        );
+        let hosted_without_a_mode = any::<bool>().prop_map(|url| Connection {
+            url,
+            targets: vec![TARGETS[4]],
+            hostaddr: None,
+            modes: Vec::new(),
+        });
+        let address_behind_localhost = (any::<bool>(), proptest::collection::vec(mode(), 0..=1))
+            .prop_map(|(url, modes)| Connection {
+                url,
+                targets: vec![TARGETS[0]],
+                hostaddr: Some(ADDRESSES[2]),
+                modes,
+            });
+
+        // The fixed arms are the shapes random draws seldom take.
+        prop_oneof![
+            18 => random,
+            1 => hosted_without_a_mode,
+            1 => address_behind_localhost,
+        ]
+    }
+
+    /// The table of `docs/cli/cli.md`, "Database connection".
+    fn assert_the_documented_choice(
+        connection: &Connection,
+        prepared: &Result<PreparedConnect>,
+    ) -> std::result::Result<(), TestCaseError> {
+        let url = connection.render();
+        let choice = prepared
+            .as_ref()
+            .ok()
+            .map(|prepared| (prepared.tls, prepared.config.get_ssl_mode()));
+        let tls = Some((TlsChoice::Rustls, SslMode::Require));
+        let cleartext = Some((TlsChoice::NoTls, SslMode::Disable));
+        let remote = connection.any(Reach::Remote);
+        if remote {
+            prop_assert!(choice.is_none() || choice == tls, "{url}: {choice:?}");
+        }
+        let mode = connection
+            .modes
+            .first()
+            .map(|(_, value)| value.to_ascii_lowercase());
+        let mode = mode.as_deref();
+        // Postgres spells its keywords in lowercase, so `SSLMODE` is an unknown one.
+        let unknown = connection.modes.iter().any(|(key, _)| *key != "sslmode");
+        if unknown || connection.modes.len() > 1 || mode == Some("bogus") {
+            prop_assert!(choice.is_none(), "{url}: {choice:?}");
+
+            return Ok(());
+        }
+        let wants_cleartext = matches!(mode, Some("disable" | "allow"));
+        let wants_tls = matches!(mode, Some("require" | "verify-ca" | "verify-full"));
+        let socket = connection.any(Reach::Socket);
+        let loopback = connection.any(Reach::Loopback);
+        match (remote, socket) {
+            (true, false) if wants_cleartext => prop_assert!(choice.is_none(), "{url}: {choice:?}"),
+            (true, false) => prop_assert_eq!(choice, tls, "{}", url),
+            (false, false) if wants_tls => prop_assert_eq!(choice, tls, "{}", url),
+            (false, false) => prop_assert_eq!(choice, cleartext, "{}", url),
+            (false, true) if !loopback => prop_assert_eq!(choice, cleartext, "{}", url),
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn only_loopback_and_sockets_may_connect_without_tls(connection in connection()) {
+            assert_the_documented_choice(&connection, &prepare_connect(&connection.render()))?;
         }
     }
 }
