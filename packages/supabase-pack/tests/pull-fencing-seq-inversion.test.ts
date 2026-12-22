@@ -17,8 +17,9 @@
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { DB_URL, connectOrSkip } from './support/pg'
-import { asUser, beginAs, createSessionPool, sequenceTop } from './support/session'
+import { asUser, beginAs, createSessionPool, provisionOwnedTable, purgeBookkeeping, sequenceTop } from './support/session'
 import { closeAfterAll, type TConn } from './support/transaction'
 
 /** Bounds every drain, so a regression fails instead of spinning. */
@@ -577,4 +578,205 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     expect(await changelogSeqOf(kept)).not.toBeNull()
     expect(await tombstoneSeqOf(removed)).not.toBeNull()
   }, 30_000)
+})
+
+// MARK: - A carried cursor under any interleaving
+
+const CARRIED_TABLE = '_pull_carried_cursor'
+const CARRIED_SEED = 22101
+const ROW_POOL = 6
+
+type TCarriedStep =
+  | { kind: 'write' | 'remove'; writer: number; row: number }
+  | { kind: 'commit' | 'rollback'; writer: number }
+  | { kind: 'pull' }
+
+type TCarriedRun = { writers: number; steps: TCarriedStep[] }
+
+/** A writer's session and the changes of its open transaction: the title a row has after it, null for a delete. */
+type TCarriedWriter = { conn: TConn; open: boolean; changes: Map<string, string | null> }
+
+/** What the test committed, what it committed since the last pull, and the cursor the puller carries. */
+type TCarriedState = { puller: string; reader: TConn; writers: TCarriedWriter[]; ids: string[]; committed: Map<string, string>; fresh: Set<string>; cursor: string; writes: number }
+
+const carriedStep = (writers: number): fc.Arbitrary<TCarriedStep> => {
+  const writer = fc.nat({ max: writers - 1 })
+
+  return fc.oneof(
+    { weight: 5, arbitrary: fc.record({ kind: fc.constant('write' as const), writer, row: fc.nat({ max: ROW_POOL - 1 }) }) },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant('remove' as const), writer, row: fc.nat({ max: ROW_POOL - 1 }) }) },
+    { weight: 4, arbitrary: fc.record({ kind: fc.constant('commit' as const), writer }) },
+    { weight: 1, arbitrary: fc.record({ kind: fc.constant('rollback' as const), writer }) },
+    { weight: 3, arbitrary: fc.constant({ kind: 'pull' as const }) },
+  )
+}
+
+const carriedRun: fc.Arbitrary<TCarriedRun> = fc
+  .integer({ min: 2, max: 4 })
+  .chain((writers) => fc.record({ writers: fc.constant(writers), steps: fc.array(carriedStep(writers), { minLength: 6, maxLength: 20 }) }))
+
+/** A writes, B writes, B commits, a pull, A commits, a pull. */
+const commitAfterPull: [TCarriedRun] = [
+  {
+    writers: 2,
+    steps: [
+      { kind: 'write', writer: 0, row: 0 },
+      { kind: 'write', writer: 1, row: 1 },
+      { kind: 'commit', writer: 1 },
+      { kind: 'pull' },
+      { kind: 'commit', writer: 0 },
+      { kind: 'pull' },
+    ],
+  },
+]
+
+/** One drain from the carried cursor: exactly the changes committed since the previous one, each at its committed value. */
+async function pullFresh(state: TCarriedState): Promise<void> {
+  const rows: Array<[string, unknown]> = []
+  const tombstones: string[] = []
+
+  for (let hasMore = true; hasMore; ) {
+    await beginAs(state.reader, state.puller)
+    const [answer] = await state.reader`select kizunasync.pull(${[{ table: CARRIED_TABLE }]}::jsonb, ${state.cursor}, 1, 500) as resp`
+
+    await state.reader`commit`
+    const page = answer.resp as IPullPage
+
+    rows.push(...page.rows.map((row): [string, unknown] => [row.pk, row.row.title]))
+    tombstones.push(...page.tombstones.map((tombstone) => tombstone.pk))
+    state.cursor = page.cursor
+    hasMore = page.has_more
+  }
+  const fresh = [...state.fresh]
+
+  expect(Object.fromEntries(rows), 'rows delivered').toEqual(Object.fromEntries(fresh.flatMap((id) => (state.committed.has(id) ? [[id, state.committed.get(id)]] : []))))
+  expect([...tombstones].sort(), 'tombstones delivered').toEqual(fresh.filter((id) => !state.committed.has(id)).sort())
+  state.fresh.clear()
+}
+
+/** A write or delete in the writer's transaction. A row has one open writer, so no statement waits on a row lock. */
+async function change(state: TCarriedState, next: { kind: 'write' | 'remove'; writer: number; row: number }): Promise<void> {
+  const writer = state.writers[next.writer]!
+  const id = state.ids[next.row]!
+
+  if (state.writers.some((other) => other !== writer && other.changes.has(id))) {
+    return
+  }
+  const exists = writer.changes.has(id) ? writer.changes.get(id) !== null : state.committed.has(id)
+
+  if (next.kind === 'remove' && !exists) {
+    return
+  }
+  if (!writer.open) {
+    writer.open = true
+    await writer.conn`begin`
+  }
+  if (next.kind === 'remove') {
+    await writer.conn`delete from public.${writer.conn(CARRIED_TABLE)} where id = ${id}::uuid`
+    writer.changes.set(id, null)
+
+    return
+  }
+  state.writes += 1
+  const title = `write ${state.writes}`
+
+  await writer.conn`
+    insert into public.${writer.conn(CARRIED_TABLE)} (id, user_id, title) values (${id}::uuid, ${id}::uuid, ${title})
+    on conflict (id) do update set title = excluded.title`
+  writer.changes.set(id, title)
+}
+
+async function finish(state: TCarriedState, writer: TCarriedWriter, verb: 'commit' | 'rollback'): Promise<void> {
+  if (!writer.open) {
+    return
+  }
+  await writer.conn.unsafe(verb)
+
+  if (verb === 'commit') {
+    for (const [id, title] of writer.changes) {
+      state.fresh.add(id)
+
+      if (title === null) {
+        state.committed.delete(id)
+      } else {
+        state.committed.set(id, title)
+      }
+    }
+  }
+  writer.changes.clear()
+  writer.open = false
+}
+
+async function runCarriedStep(state: TCarriedState, next: TCarriedStep): Promise<void> {
+  if (next.kind === 'pull') {
+    await pullFresh(state)
+  } else if (next.kind === 'write' || next.kind === 'remove') {
+    await change(state, next)
+  } else {
+    await finish(state, state.writers[next.writer]!, next.kind)
+  }
+}
+
+/** A puller that holds one committed row, and with it the grant a tombstone needs, then the case's steps. */
+async function runCarried(sessions: { reader: TConn; writers: TCarriedWriter[] }, run: TCarriedRun): Promise<void> {
+  const state: TCarriedState = { ...sessions, writers: sessions.writers.slice(0, run.writers), puller: crypto.randomUUID(), ids: Array.from({ length: ROW_POOL }, () => crypto.randomUUID()), committed: new Map(), fresh: new Set(), cursor: '0', writes: 0 }
+  const seedRow = async (): Promise<string> => {
+    const id = crypto.randomUUID()
+
+    await db!`insert into public.${db!(CARRIED_TABLE)} (id, user_id, title) values (${id}::uuid, ${id}::uuid, 'seed')`
+
+    return id
+  }
+
+  // A row written first lifts the newest seq above any reaped one, so the cursor taken next never starts expired.
+  await seedRow()
+  state.cursor = await sequenceTop(db!)
+  const seed = await seedRow()
+
+  state.committed.set(seed, 'seed')
+  state.fresh.add(seed)
+  await pullFresh(state)
+
+  try {
+    for (const next of run.steps) {
+      await runCarriedStep(state, next)
+    }
+    for (const writer of state.writers) {
+      await finish(state, writer, 'commit')
+    }
+    await pullFresh(state)
+  } finally {
+    for (const writer of state.writers) {
+      await finish(state, writer, 'rollback')
+    }
+  }
+}
+
+describe.skipIf(!reachable)('a carried cursor under any interleaving of writers', () => {
+  test('a carried cursor misses no commit under any interleaving of writers', async () => {
+    try {
+      await provisionOwnedTable(db!, { table: CARRIED_TABLE, policy: 'pcc_all' })
+      await db!`
+        insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
+        values (${CARRIED_TABLE}, 'read-write', null, 1, false)
+        on conflict (table_name) do nothing`
+      const reader = await connect()
+      const writers: TCarriedWriter[] = []
+
+      for (let index = 0; index < 4; index += 1) {
+        const conn = await connect()
+
+        await conn`set lock_timeout to '5s'`
+        writers.push({ conn, open: false, changes: new Map() })
+      }
+      await fc.assert(
+        fc.asyncProperty(carriedRun, async (run) => runCarried({ reader, writers }, run)),
+        { seed: CARRIED_SEED, numRuns: 30, examples: [commitAfterPull] },
+      )
+    } finally {
+      await closeAll()
+      await db!.unsafe(`drop table if exists public.${CARRIED_TABLE} cascade`)
+      await purgeBookkeeping(db!, [CARRIED_TABLE])
+    }
+  })
 })
