@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Runs the Kotlin client's tests inside the Android device on adb and, with the
-# argument `with-example`, starts examples/todo-android and requires its process
-# to stay alive. The android-device job of ci.yml calls it on a booted emulator,
-# with the native libraries and the example's debug APK already built.
+# argument `with-example`, starts the shrunk release build of
+# examples/todo-android and requires it to open its database and stay alive. The
+# android-device job of ci.yml calls it on a booted emulator whose image allows
+# `adb root`, with the native libraries and that APK already built.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APK="$ROOT/examples/todo-android/app/build/outputs/apk/debug/app-debug.apk"
+APK="$ROOT/examples/todo-android/app/build/outputs/apk/release/app-release.apk"
 PACKAGE="com.kizunasync.todo"
 EXAMPLES="${1:-}"
 
@@ -31,6 +32,8 @@ if [[ "$EXAMPLES" != "with-example" ]]; then
   exit 0
 fi
 
+adb root
+adb wait-for-device
 adb install -r "$APK"
 adb logcat -c
 adb shell am start -W -n "$PACKAGE/.MainActivity" || fail "$PACKAGE did not start"
@@ -50,4 +53,9 @@ log="$(adb logcat -d)"
 if [[ "$log" == *"FATAL EXCEPTION"* ]]; then
   fail "the log holds a FATAL EXCEPTION"
 fi
-echo "$PACKAGE stayed alive"
+# The database TodoViewModel.boot names in examples/todo-android.
+files="$(adb shell ls "/data/data/$PACKAGE/files" || true)"
+if [[ "$files" != *"kizunasync-todos.sqlite"* ]]; then
+  fail "$PACKAGE did not open its database (files: '$files')"
+fi
+echo "$PACKAGE opened its database and stayed alive"

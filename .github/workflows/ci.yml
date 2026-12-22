@@ -477,7 +477,7 @@ jobs:
           cd crates/kizunasync-ffi/bindings/kotlin
           ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
           cd "$GITHUB_WORKSPACE/examples/todo-android"
-          ./gradlew :app:assembleDebug --no-daemon
+          ./gradlew :app:assembleRelease --no-daemon
       - name: Let the emulator use hardware acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
