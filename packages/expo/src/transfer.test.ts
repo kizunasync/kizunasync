@@ -62,6 +62,28 @@ describe('createExpoSupabaseDownload', () => {
     fetchImpl = async () => ({ ok: true, status: 200, arrayBuffer: async () => BYTES })
   })
 
+  test('the native download asks for the exact version, then verifies the bytes', async () => {
+    const { fileStore, written } = recordingFileStore()
+    const requests: unknown[] = []
+    const client = {
+      storage: {
+        getBucketLifecycle: () => { throw new Error('must not read administrative settings') },
+        from: () => ({
+          createSignedUrl: async (_path: string, _ttl: number, opts: unknown) => {
+            requests.push(opts)
+
+            return { data: { signedUrl: 'https://storage.example/signed' }, error: null }
+          },
+        }),
+      },
+    } as unknown as SupabaseClient
+    const download = createExpoSupabaseDownload({ client, fileStore })
+
+    await download({ bucket: 'media', path: 'drawing' }, 'local', { sha256: sha256Hex(BYTES), versionId: 'old' })
+    expect(requests).toEqual([{ versionId: 'old' }])
+    expect(written).toEqual([{ path: 'local', bytes: BYTES }])
+  })
+
   test('downloads bytes over a signed URL via expo/fetch and writes them atomically', async () => {
     const { fileStore, written } = recordingFileStore()
     const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })

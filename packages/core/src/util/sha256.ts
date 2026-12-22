@@ -13,6 +13,10 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 
+/** Every host uses the same lowercase digest as its cache key. */
+export const isSha256 = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+
 // MARK: - Hasher
 
 export interface ISha256 {

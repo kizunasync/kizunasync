@@ -60,6 +60,29 @@ export const kizunasync = createSupabaseKizunaSync({
 })
 ```
 
+### Read a saved version
+
+Use `listVersions` with a confirmed object path and `@supabase/supabase-js` 2.116.0 or later. Keep the expected SHA-256 digest with your app's revision record. The hash for the current path may belong to a different upload.
+
+```ts
+// src/read-attachment-version.ts
+import type { ISupabaseTransfer } from 'kizunasync/supabase'
+
+export async function readAttachmentVersion(
+  transfer: ISupabaseTransfer,
+  target: { bucket: string; path: string },
+  revision: { versionId: string; sha256: string },
+) {
+  const destination = `downloads/${revision.sha256}`
+  await transfer.download(target, destination, revision)
+  return destination
+}
+```
+
+Call `transfer.listVersions(target, { limit: 20 })` for the first page. To read the next one, pass `{ limit: 20, cursor: page.nextCursor }` while `nextCursor` is a string. The default limit is 50 and the range is 1 to 100. Each request checks the attachment's visibility and asks Storage for that exact path under the current session.
+
+Each entry in `page.versions` includes `versionId`, `createdAt`, `archivedAt`, `size`, `isVersioned` and `isDeleteMarker`. Skip delete markers when offering a download. They carry no bytes. `isVersioned` describes the write that created the entry. A [lifecycle policy](https://supabase.com/docs/guides/storage/buckets/object-versioning) can still expire it. See [Recover an earlier file](../../attachments/media-and-attachments.md#recover-an-earlier-file) for the recovery steps.
+
 ## Parameters
 
 | Name | Type | Required | Description |
@@ -75,12 +98,13 @@ export const kizunasync = createSupabaseKizunaSync({
 
 ## Returns
 
-`ITransfer`, the value [Initializing](./initializing.md#parameters) takes as its `transfer` argument.
+`ISupabaseTransfer` implements the `ITransfer` interface that [Initializing](./initializing.md#parameters) takes as its `transfer` argument.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `createUpload` | `(localPath, target, options) => Promise<IUploadHandle>` | — | Sends a file at or under the threshold as one [standard upload](https://supabase.com/docs/guides/storage/uploads/standard-uploads#uploading) with overwrite enabled, and anything larger as a [resumable upload](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) in 6 MiB chunks. The session URL is announced before the first chunk moves, so the queue persists it in case the transfer is interrupted. |
-| `download` | `(target, toLocalPath, options?) => Promise<void>` | — | Signs the object for 60 seconds, fetches it, verifies the bytes against the expected hash, and writes them to the sandbox only then. The signed URL is used rather than the SDK download because [React Native](https://reactnative.dev) cannot build a blob the SDK way. |
+| `listVersions` | `(target, options?) => Promise<IAttachmentVersionPage>` | — | Reads one page of Storage history for a confirmed attachment. Returns `versions` and `nextCursor`. The last page has a null cursor. |
+| `download` | `(target, toLocalPath, options?) => Promise<void>` | — | Signs the object for 60 seconds and checks the supplied hash before writing the bytes. Pass `{ versionId, sha256 }` to request a particular version. |
 | `confirm` | `(target, meta) => Promise<void>` | — | Records the object's hash, size, and content type through the `attachment_confirm` function, which is what lets a peer verify its download. |
 | `metadata` | `(target) => Promise<{ sha256: string } \| null>` | — | Reads the recorded hash for one object through the definer RPC `kizunasync.attachment_metadata`, or `null` when the server has none. The RPC checks that the caller can read the owning row's table through [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security) before it answers, which is what lets a peer verify a download it did not upload; the table itself grants no `SELECT` to a client role. |
 | `remove` | `(target) => Promise<void>` | — | Deletes the Storage object and then clears its metadata through the `attachment_vacuum` function. |
@@ -91,9 +115,10 @@ This adapter throws every failure to the queue, which records it on the attachme
 
 | Code | Condition |
 |---|---|
+| `ATTACHMENT_UNVERIFIED` | The client cannot request a version, the page is ambiguous, the confirmation is unavailable, or the requested version lacks a valid digest or returns 404. The adapter never retries a versioned request against the current path. |
 | `ATTACHMENT_TRANSFER_TIMEOUT` | A request outlived `controlTimeoutMs` or `bytesTimeoutMs`. |
 | `AUTH_SESSION_TIMEOUT` | The session lookup before a resumable upload outlived `controlTimeoutMs`. |
-| `ATTACHMENT_NOT_YET_AVAILABLE` | The object answered `404`, which Supabase documents under [error codes](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound). The download entry stays queued rather than failing, because the writing device has probably not uploaded it, and the attempt still counts against the budget. |
+| `ATTACHMENT_NOT_YET_AVAILABLE` | A download without a version ID returned [404](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound). The writing device may still be uploading. The queue keeps the download and counts the attempt against the retry budget. |
 | `ATTACHMENT_UPLOAD_EXPIRED` | The resumable session answered `404` or `410`, so it cannot be resumed. The port documents the session as valid for up to 24 hours; the client detects the end of it from the status rather than from a clock. The stored session URL is dropped and the next attempt starts from zero. |
 | `ATTACHMENT_HASH_MISMATCH` | The upload buffer differs from `options.sha256`, or the downloaded bytes differ from the expected hash. The adapter checks uploads before contacting Storage and checks downloads before writing the file. |
 | (untagged) | A refused upload, a signed URL that failed for any other status, a rejected confirm or vacuum call, or a resumable upload started with no session and no publishable key configured either. |

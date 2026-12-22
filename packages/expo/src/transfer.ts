@@ -54,5 +54,9 @@ export function createExpoSupabaseDownload(options: {
 
   clearTimer?: (handle: unknown) => void
 }): ITransfer['download'] {
-  return createSignedUrlDownload({ ...options, fetchBytes: (url, signal) => expoFetch(url, { signal }) })
+  return createSignedUrlDownload({
+    ...options,
+    supportsVersionId: typeof options.client.storage?.getBucketLifecycle === 'function',
+    fetchBytes: (url, signal) => expoFetch(url, { signal }),
+  })
 }
