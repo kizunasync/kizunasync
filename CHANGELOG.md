@@ -87,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Kept `supabase/config.toml` valid when `init` met an unusual spelling of its `[api]` table.
 - Kept the Node and Bun process alive when a `pull` or `push` callback threw synchronously or returned no promise, and left the queued write in the queue.
 - Read the token `supabase login` stores on Windows.
+- Fixed the types of the npm package in TypeScript projects on `nodenext` module resolution, where its exports came out as `any`.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

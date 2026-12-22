@@ -27,8 +27,11 @@ class ModelChannel {
 
   private readonly listeners: Array<(event: { data: unknown }) => void> = []
   private closed = false
+  readonly name: string
 
-  constructor(readonly name: string) {
+  constructor(name: string) {
+    this.name = name
+
     const bus = ModelChannel.buses.get(name) ?? new Set<ModelChannel>()
 
     bus.add(this)

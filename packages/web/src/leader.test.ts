@@ -198,7 +198,11 @@ class FakeBroadcastChannel {
     }
   }
 
-  constructor(readonly name: string) {
+  readonly name: string
+
+  constructor(name: string) {
+    this.name = name
+
     const bus = FakeBroadcastChannel.buses.get(name) ?? new Set<FakeBroadcastChannel>()
 
     bus.add(this)
