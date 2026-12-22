@@ -573,11 +573,11 @@ jobs:
           arch: x86_64
           ram-size: 4096M
           script: bash scripts/test-expo-android-device.sh examples/todo-expo/android/app/build/outputs/apk/release/app-release.apk
-  apple-host:
+  apple-host: # Intel, as apple-expo and apple-xcframework: Apple silicon runners can stay unavailable for hours.
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -603,8 +603,8 @@ jobs:
   apple-expo:
     needs: [changes, js-engine]
     if: needs.changes.outputs.expo == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 50
+    runs-on: macos-26-intel
+    timeout-minutes: 80
     env:
       # The smoke checks only which engine the app selects, so placeholder Supabase values are enough and failing sync calls are expected.
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
@@ -614,7 +614,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: kizunasync-ios-sim
-          targets: aarch64-apple-ios-sim
+          targets: x86_64-apple-ios
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: js-engine
@@ -667,7 +667,7 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            ARCHS=arm64 \
+            ARCHS="$(uname -m)" \
             ONLY_ACTIVE_ARCH=YES \
             build
       - name: Boot simulator, install, launch, confirm it stays alive
@@ -705,7 +705,7 @@ jobs:
   apple-xcframework:
     if: inputs.full == true
     runs-on: macos-26-intel # A release waits for this build, and Apple silicon runners are often all taken.
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -771,7 +771,7 @@ jobs:
   binaries:
     if: inputs.full == true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
