@@ -8,7 +8,6 @@ import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
 import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
-import { captureTriggersSql } from './support/triggers'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('rpc-verdict')
@@ -16,76 +15,6 @@ const { db, reachable } = await connectOrSkip('rpc-verdict')
 closeAfterAll(db)
 
 type TOwnerKind = 'self' | 'anon' | 'registered'
-
-/**
- * A strict owner-only table, shaped like rpc-authz-rls's `_authz_strict`:
- * owner-equality on every command, so a non-owner's target row is invisible as
- * well as unwritable. The demo's `todos` is a shared board and cannot carry that
- * case. Created inside the caller's rolled-back txn (DDL is transactional) so
- * this file keeps leaving the DB untouched.
- */
-const STRICT_TABLE = '_verdict_strict'
-
-async function provisionStrictTable(tx: SQL): Promise<void> {
-  await tx.unsafe(`
-    create table public.${STRICT_TABLE} (id uuid primary key, user_id uuid not null, title text);
-    alter table public.${STRICT_TABLE} enable row level security;
-    grant select, insert, update, delete on public.${STRICT_TABLE} to authenticated;
-    create policy vs_all on public.${STRICT_TABLE} for all to authenticated
-      using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-    ${captureTriggersSql(STRICT_TABLE)}
-  `)
-  await tx`
-    insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
-    values (${STRICT_TABLE}, 'read-write', 'user_id', 1, false)`
-}
-
-/**
- * Push an UPDATE to a row the actor may neither read nor write, on the strict
- * table, as a fresh anonymous actor under a real JWT, in a rolled-back txn.
- */
-async function pushUpdateToHiddenRow(
-  conn: SQL,
-): Promise<{ verdict: IVerdict; rowSurvived: boolean }> {
-  return inRolledBackTxn(conn, async (tx) => {
-    await provisionStrictTable(tx)
-    const [actor] = await tx`
-      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-    const [owner] = await tx`
-      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-    const pk = crypto.randomUUID()
-
-    await tx.unsafe(
-      `insert into public.${STRICT_TABLE} (id, user_id, title) values ($1, $2, $3)`,
-      [pk, owner.id as string, 'hidden row'],
-    )
-
-    await actAs(tx, actor.id as string)
-
-    const batch = {
-      atomic: false,
-      mutations: [
-        {
-          mutation_id: crypto.randomUUID(),
-          table: STRICT_TABLE,
-          pk,
-          op: 'update',
-          columns: { title: 'hijacked' },
-        },
-      ],
-    }
-    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-    const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
-
-    await tx`reset role`
-    const [survival] = await tx.unsafe(
-      `select count(*)::int as n from public.${STRICT_TABLE} where id = $1 and title = 'hidden row'`,
-      [pk],
-    )
-
-    return { verdict, rowSurvived: (survival.n as number) > 0 }
-  })
-}
 
 /**
  * Push an UPDATE to a todo owned per `ownerKind`, as a fresh anonymous actor
@@ -311,17 +240,7 @@ describe.skipIf(!reachable)('kizunasync.push verdict gate honors the table RLS',
     expect(rowSurvived).toBe(true)
   })
 
-  // The strict-owner guarantee, which the shared-board `todos` cannot demonstrate: when the SELECT policy hides the target row, the rejection carries NO server_row, because there is nothing the caller is permitted to read.
-  test('a row hidden by a strict owner-only policy is RLS_DENIED, with no server_row to leak', async () => {
-    const { verdict, rowSurvived } = await pushUpdateToHiddenRow(db!)
-
-    expect(verdict.verdict).toBe('rejected')
-    expect(verdict.reason).toBe('RLS_DENIED')
-    expect(rowSurvived).toBe(true)
-    expect(verdict.server_row ?? null).toBeNull()
-  })
-
-  // A registered user's todo: the WRITE is still denied (the demo's UPDATE policy is owner-only), but the demo's SELECT policy exposes registered users' rows (the mary-row story). Authorization is the caller's RLS; there is no owner-only render gate. The rejection carries the current row the caller is PERMITTED to read as server_row, which the app's SELECT policy grants. The strict-owner "nothing to read, so server_row is null" case is the hidden-row case above and rpc-authz-rls's strict table.
+  // A registered user's todo: the WRITE is still denied (the demo's UPDATE policy is owner-only), but the demo's SELECT policy exposes registered users' rows (the mary-row story). Authorization is the caller's RLS; there is no owner-only render gate. The rejection carries the current row the caller is PERMITTED to read as server_row, which the app's SELECT policy grants. The strict-owner "nothing to read, so server_row is null" case is in push-verdicts.property.test.ts and on rpc-authz-rls's strict table.
   test("a registered user's todo edited by another user is RLS_DENIED; server_row is the row the caller's SELECT policy exposes", async () => {
     const { verdict, rowSurvived } = await pushUpdate(db!, 'registered')
 

@@ -15,22 +15,12 @@ import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import * as fc from 'fast-check'
 import { DB_URL, connectOrSkip } from './support/pg'
-import { closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
-import { attachCaptureTriggers } from './support/triggers'
+import { actAs, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
+import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('retention')
 
 closeAfterAll(db)
-
-/** A tombstone for a table nothing declares, aged by `days`. */
-async function seedTombstone(tx: SQL, table: string, days: number): Promise<string> {
-  const [row] = await tx`
-    insert into kizunasync._tombstones (seq, table_name, pk, deleted_at)
-    values (nextval('kizunasync._change_seq'), ${table}, gen_random_uuid(), now() - make_interval(days => ${days}))
-    returning pk::text as pk`
-
-  return row.pk as string
-}
 
 /** Two changelog rows for one new todos pk, so the older one is superseded; returns the pk. */
 async function seedSuperseded(tx: SQL): Promise<string> {
@@ -47,73 +37,129 @@ async function seedSuperseded(tx: SQL): Promise<string> {
   return pk
 }
 
+// MARK: - Generated retention ages
+
+/** An age against the table's effective retention, or a number of hours. */
+type TAge = 'inside' | 'limit' | 'outside' | 'now' | 'ancient' | number
+
+interface IReapTable {
+  configured: boolean
+  ttl: number | null
+  tombstones: TAge[]
+  changes: TAge[]
+  stamps: number
+}
+
+interface IReapCase {
+  defaultTtl: number
+  previousAbove: boolean
+  tables: IReapTable[]
+}
+
+interface ILedgerRow {
+  table: string
+  pk: string
+  hours: number
+  configured: boolean
+  retention: number
+}
+
+/** A watermark no sequence value of the run reaches. */
+const WATERMARK_ABOVE = 1_000_000_000_000
+
+const days = fc.integer({ min: 1, max: 30 })
+
+const ages = fc.array(fc.constantFrom<TAge>('inside', 'limit', 'outside', 'now', 'ancient'), { maxLength: 8, size: 'max' })
+
+const reapCase: fc.Arbitrary<IReapCase> = fc.record({
+  defaultTtl: days,
+  previousAbove: fc.boolean(),
+  tables: fc.array(fc.record({ configured: fc.boolean(), ttl: fc.option(days), tombstones: ages, changes: ages, stamps: fc.nat(3) }), { minLength: 1, maxLength: 5, size: 'max' }),
+})
+
+const oneTable = (defaultTtl: number, table: Partial<IReapTable>): [IReapCase] => [
+  { defaultTtl, previousAbove: false, tables: [{ configured: false, ttl: null, tombstones: [], changes: [], stamps: 0, ...table }] },
+]
+
+/** A table's own TTL, the inherited default, a removed table with all three ledgers, and a tombstone exactly at the limit. */
+const PINNED_REAPS: [IReapCase][] = [
+  oneTable(30, { configured: true, ttl: 7, tombstones: [216, 48] }),
+  oneTable(3, { configured: true, tombstones: [120, 24] }),
+  oneTable(30, { tombstones: [2160], changes: [2160], stamps: 1 }),
+  oneTable(1, { tombstones: [240] }),
+  oneTable(5, { tombstones: ['limit', 'outside', 'inside'], changes: ['limit', 'outside'], stamps: 2 }),
+]
+
+function ageInHours(age: TAge, retention: number): number {
+  if (typeof age === 'number') {
+    return age
+  }
+  return { inside: retention * 24 - 1, limit: retention * 24, outside: retention * 24 + 1, now: 0, ancient: 10_000 * 24 }[age]
+}
+
+function layOut({ defaultTtl, tables }: IReapCase, column: 'tombstones' | 'changes' | 'stamps'): ILedgerRow[] {
+  return tables.flatMap((table, index) => {
+    const retention = table.configured ? (table.ttl ?? defaultTtl) : defaultTtl
+    const entries: TAge[] = column === 'stamps' ? Array.from({ length: table.stamps }, () => 'now' as const) : table[column]
+
+    return entries.map((age) => ({ table: `_reaped_${index}`, pk: crypto.randomUUID(), hours: ageInHours(age, retention), configured: table.configured, retention }))
+  })
+}
+
+async function checkReap(generated: IReapCase): Promise<void> {
+  const tombstones = layOut(generated, 'tombstones')
+  const changes = layOut(generated, 'changes')
+  const stamps = layOut(generated, 'stamps')
+  const previous = generated.previousAbove ? WATERMARK_ABOVE : 0
+  const configured = generated.tables.flatMap((table, index) => (table.configured ? [{ name: `_reaped_${index}`, ttl: table.ttl }] : []))
+  const result = await inRolledBackTxn(db!, async (tx) => {
+    await tx.unsafe(`
+      set local timezone = 'UTC';
+      delete from kizunasync._tombstones;
+      delete from kizunasync._changelog;
+      delete from kizunasync._row_hlc;
+      update kizunasync._settings set tombstone_ttl_days = ${generated.defaultTtl} where id;
+      update kizunasync._reap_state set reaped_seq = ${previous} where id;
+    `)
+    await tx`
+      insert into kizunasync._config (table_name, sync_mode, tombstone_ttl_days)
+      select name, 'read-write', ttl from jsonb_to_recordset(${configured}::jsonb) as c(name text, ttl int)`
+    const seeded = await tx`
+      insert into kizunasync._tombstones (seq, table_name, pk, deleted_at)
+      select nextval('kizunasync._change_seq'), "table", pk, now() - make_interval(hours => hours)
+      from jsonb_to_recordset(${tombstones}::jsonb) as r("table" text, pk text, hours int)
+      returning seq::text as seq, pk`
+
+    await tx`
+      insert into kizunasync._changelog (seq, table_name, pk, op, arrived_at)
+      select nextval('kizunasync._change_seq'), "table", pk, 'upsert', now() - make_interval(hours => hours)
+      from jsonb_to_recordset(${changes}::jsonb) as r("table" text, pk text, hours int)`
+    await tx`
+      insert into kizunasync._row_hlc (table_name, pk, column_hlc)
+      select "table", pk, '{}'::jsonb from jsonb_to_recordset(${stamps}::jsonb) as r("table" text, pk text)`
+    await tx`select kizunasync.reap_tombstones()`
+    const [left] = await tx`
+      select (select coalesce(jsonb_agg(pk order by pk), '[]') from kizunasync._tombstones) as tombstones,
+        (select coalesce(jsonb_agg(pk order by pk), '[]') from kizunasync._changelog) as changes,
+        (select coalesce(jsonb_agg(pk order by pk), '[]') from kizunasync._row_hlc) as stamps,
+        (select reaped_seq::text from kizunasync._reap_state where id) as watermark`
+
+    return { seeded: [...seeded] as { seq: string; pk: string }[], left }
+  })
+  const older = new Set(tombstones.filter((row) => row.hours > row.retention * 24).map((row) => row.pk))
+  const pksOf = (rows: ILedgerRow[]): string[] => rows.map((row) => row.pk).sort()
+
+  expect(result.left).toEqual({
+    tombstones: pksOf(tombstones.filter((row) => !older.has(row.pk))),
+    changes: pksOf(changes.filter((row) => row.configured || row.hours <= row.retention * 24)),
+    stamps: pksOf(stamps.filter((row) => row.configured)),
+    watermark: String(Math.max(previous, ...result.seeded.filter((row) => older.has(row.pk)).map((row) => Number(row.seq)))),
+  })
+}
+
 describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
-  test('reaps a configured table on its own TTL and leaves a fresh tombstone', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`update kizunasync._config set tombstone_ttl_days = 7 where table_name = 'todos'`
-      const expired = await seedTombstone(tx, 'todos', 9)
-      const fresh = await seedTombstone(tx, 'todos', 2)
-
-      await tx`select kizunasync.reap_tombstones()`
-      const [rows] = await tx`
-        select
-          count(*) filter (where pk::text = ${expired}) as expired_left,
-          count(*) filter (where pk::text = ${fresh}) as fresh_left
-        from kizunasync._tombstones`
-
-      return rows as { expired_left: string; fresh_left: string }
-    })
-
-    expect(Number(result.expired_left)).toBe(0)
-    expect(Number(result.fresh_left)).toBe(1)
-  })
-
-  test('a null per-table TTL inherits the project default from _settings', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`update kizunasync._config set tombstone_ttl_days = null where table_name = 'todos'`
-      await tx`update kizunasync._settings set tombstone_ttl_days = 3 where id`
-      const expired = await seedTombstone(tx, 'todos', 5)
-      const fresh = await seedTombstone(tx, 'todos', 1)
-
-      await tx`select kizunasync.reap_tombstones()`
-      const [rows] = await tx`
-        select
-          count(*) filter (where pk::text = ${expired}) as expired_left,
-          count(*) filter (where pk::text = ${fresh}) as fresh_left
-        from kizunasync._tombstones`
-
-      return rows as { expired_left: string; fresh_left: string }
-    })
-
-    expect(Number(result.expired_left)).toBe(0)
-    expect(Number(result.fresh_left)).toBe(1)
-  })
-
-  test('reaps a table removed from _config, with its changelog and row HLC', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`update kizunasync._settings set tombstone_ttl_days = 30 where id`
-      const removed = 'retired_table'
-      const pk = await seedTombstone(tx, removed, 90)
-
-      await tx`
-        insert into kizunasync._changelog (seq, table_name, pk, op, arrived_at)
-        values (nextval('kizunasync._change_seq'), ${removed}, ${pk}::uuid, 'upsert', now() - make_interval(days => 90))`
-      await tx`
-        insert into kizunasync._row_hlc (table_name, pk, column_hlc)
-        values (${removed}, ${pk}::uuid, '{}'::jsonb)`
-      await tx`select kizunasync.reap_tombstones()`
-      const [rows] = await tx`
-        select
-          (select count(*) from kizunasync._tombstones where table_name = ${removed}) as tombstones,
-          (select count(*) from kizunasync._changelog where table_name = ${removed}) as changelog,
-          (select count(*) from kizunasync._row_hlc where table_name = ${removed}) as row_hlc`
-
-      return rows as { tombstones: string; changelog: string; row_hlc: string }
-    })
-
-    expect(Number(result.tombstones)).toBe(0)
-    expect(Number(result.changelog)).toBe(0)
-    expect(Number(result.row_hlc)).toBe(0)
+  test('the reaper keeps exactly the tombstones within their retention, configured table or not', async () => {
+    await fc.assert(fc.asyncProperty(reapCase, checkReap), { examples: PINNED_REAPS, numRuns: 30, seed: 7107 })
   })
 
   test('writes reaped_at on a run that expires nothing', async () => {
@@ -128,47 +174,170 @@ describe.skipIf(!reachable)('kizunasync.reap_tombstones', () => {
     expect(result.reaped_at).not.toBeNull()
     expect(Number(result.reaped_seq)).toBe(0)
   })
-
-  test('raises the watermark to the highest reaped tombstone seq', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`update kizunasync._settings set tombstone_ttl_days = 1 where id`
-      await tx`update kizunasync._reap_state set reaped_seq = 0, reaped_at = null where id`
-      await seedTombstone(tx, 'retired_table', 10)
-      const [last] = await tx`
-        select max(seq)::text as seq from kizunasync._tombstones where table_name = 'retired_table'`
-
-      await tx`select kizunasync.reap_tombstones()`
-      const [state] = await tx`select reaped_seq::text as reaped_seq from kizunasync._reap_state where id`
-
-      return { reaped: (state as { reaped_seq: string }).reaped_seq, seeded: (last as { seq: string }).seq }
-    })
-
-    expect(result.reaped).toBe(result.seeded)
-  })
 })
 
+// MARK: - Generated ledgers
+
+const COMPACT_PROBE = '_compact_probe'
+
+interface ICompactCase {
+  pks: number
+  changes: { pk: number; remove: boolean }[]
+
+  /** `position` picks a seq of the run; null is a registration still at cursor "0". */
+  clients: { position: number | null; live: boolean }[]
+
+  /** Picks the seq the reap horizon sits at; null leaves it at zero. */
+  horizon: number | null
+}
+
+interface ICompactPage {
+  cursor: string
+  has_more: boolean
+  signal: { type: string } | null
+  rows: { pk: string; row: { title: string } | null; seq: string }[]
+  tombstones: { pk: string; seq: string; row?: undefined }[]
+}
+
+interface IEntry {
+  seq: string
+  pk: string
+  kind: 'change' | 'tombstone'
+}
+
+const compactCase: fc.Arbitrary<ICompactCase> = fc.record({
+  pks: fc.integer({ min: 1, max: 10 }),
+  changes: fc.array(fc.record({ pk: fc.nat(9), remove: fc.boolean() }), { maxLength: 60, size: 'max' }),
+  clients: fc.array(fc.record({ position: fc.option(fc.nat(59), { freq: 3 }), live: fc.boolean() }), { maxLength: 8, size: 'max' }),
+  horizon: fc.oneof(fc.constant(null), fc.nat(59)),
+})
+
+const written = (pk: number): ICompactCase['changes'][number] => ({ pk, remove: false })
+
+const pinnedLedger = (clients: ICompactCase['clients']): [ICompactCase] => [
+  { pks: 3, changes: [written(0), written(1), written(0), { pk: 1, remove: true }, written(1), written(2), { pk: 2, remove: true }, written(0)], clients, horizon: null },
+]
+
+/** No client, only dead ones, only ones at "0", and one live client at the lowest seq. */
+const PINNED_LEDGERS: [ICompactCase][] = [
+  pinnedLedger([]),
+  pinnedLedger([{ position: 0, live: false }, { position: 2, live: false }]),
+  pinnedLedger([{ position: null, live: true }]),
+  pinnedLedger([{ position: 0, live: true }]),
+]
+
+/** The fixture table, then the generated writes and deletes, a delete of a row that is not there left out. */
+function ledgerScript({ pks, changes }: ICompactCase): string {
+  const ids = Array.from({ length: pks }, () => crypto.randomUUID())
+  const live = new Set<string>()
+  const statements = changes.flatMap(({ pk, remove }, index) => {
+    const id = ids[pk % pks] as string
+
+    if (remove) {
+      return live.delete(id) ? [`delete from public.${COMPACT_PROBE} where id = '${id}'`] : []
+    }
+    const statement = live.has(id)
+      ? `update public.${COMPACT_PROBE} set title = 'change ${index}' where id = '${id}'`
+      : `insert into public.${COMPACT_PROBE} (id, title) values ('${id}', 'change ${index}')`
+
+    live.add(id)
+
+    return [statement]
+  })
+
+  return [
+    `create table public.${COMPACT_PROBE} (id uuid primary key, title text not null)`,
+    `alter table public.${COMPACT_PROBE} enable row level security`,
+    `grant select on public.${COMPACT_PROBE} to authenticated`,
+    `create policy compact_read on public.${COMPACT_PROBE} for select to authenticated using (true)`,
+    captureTriggersSql(COMPACT_PROBE),
+    `insert into kizunasync._config (table_name, sync_mode) values ('${COMPACT_PROBE}', 'read-write')`,
+    ...statements,
+    'set constraints kizunasync.kizunasync_stamp_transaction immediate',
+    // A pull does not see its own transaction, so the stamped rows take a transaction id every snapshot sees.
+    `update kizunasync._changelog set xid = '3'::xid8 where table_name = '${COMPACT_PROBE}'`,
+    `update kizunasync._tombstones set xid = '3'::xid8 where table_name = '${COMPACT_PROBE}'`,
+  ].join(';\n')
+}
+
+/** The replica a pull from each cursor builds, or the signal that refuses the cursor. */
+async function drainFrom(tx: SQL, user: string, cursors: string[]): Promise<unknown[]> {
+  const buckets = [{ table: COMPACT_PROBE, params: {} }]
+  const replicas: unknown[] = []
+
+  await actAs(tx, user)
+
+  for (const from of cursors) {
+    const replica = new Map<string, string | null>()
+    let cursor = from
+    let page: ICompactPage
+
+    do {
+      const [pulled] = await tx`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
+
+      page = pulled.resp as ICompactPage
+      cursor = page.cursor
+
+      for (const change of [...(page.rows ?? []), ...(page.tombstones ?? [])].sort((a, b) => Number(a.seq) - Number(b.seq))) {
+        replica.set(change.pk, change.row?.title ?? null)
+      }
+    } while (page.has_more)
+
+    replicas.push({ from, signal: page.signal?.type ?? null, rows: [...replica].sort(([a], [b]) => a.localeCompare(b)) })
+  }
+  await tx`reset role`
+  await tx`select set_config('request.jwt.claims', '', true)`
+
+  return replicas
+}
+
+async function readLedger(tx: SQL): Promise<IEntry[]> {
+  return ([...(await tx`
+    select seq::text as seq, pk, 'change' as kind from kizunasync._changelog where table_name = ${COMPACT_PROBE}
+    union all
+    select seq::text, pk, 'tombstone' from kizunasync._tombstones where table_name = ${COMPACT_PROBE}`)] as IEntry[]).sort((a, b) => Number(BigInt(a.seq) - BigInt(b.seq)))
+}
+
+async function checkCompaction(generated: ICompactCase): Promise<void> {
+  const result = await inRolledBackTxn(db!, async (tx) => {
+    await tx.unsafe(`delete from kizunasync._clients; update kizunasync._settings set client_ttl_days = 30 where id`)
+    await tx.unsafe(ledgerScript(generated))
+    const before = await readLedger(tx)
+    const seqAt = (position: number | null): string => (position === null || before.length === 0 ? '0' : (before[position % before.length] as IEntry).seq)
+    const user = await insertUser(tx)
+    const clients = generated.clients.map(({ position, live }) => ({ client_id: crypto.randomUUID(), cursor: seqAt(position), days: live ? 29 : 31 }))
+
+    await tx`
+      insert into kizunasync._clients (client_id, user_id, cursor, last_seen)
+      select client_id, ${user}::uuid, cursor, now() - make_interval(days => days)
+      from jsonb_to_recordset(${clients}::jsonb) as c(client_id uuid, cursor text, days int)`
+    await tx`insert into kizunasync._bucket_grants (user_id, table_name, bucket_value) values (${user}::uuid, ${COMPACT_PROBE}, '')`
+    await tx`update kizunasync._reap_state set reaped_seq = ${seqAt(generated.horizon)}::bigint where id`
+    const live = clients.filter((client) => client.days < 30)
+    const cursors = [...new Set(['0', ...live.map((client) => client.cursor)])]
+    const pulledBefore = await drainFrom(tx, user, cursors)
+
+    await tx`select kizunasync.compact_changelog()`
+    const pulledAfter = await drainFrom(tx, user, cursors)
+    const after = await readLedger(tx)
+
+    await tx`select kizunasync.prune_clients()`
+    const kept = await tx`select client_id::text as client_id from kizunasync._clients order by 1`
+
+    return { before, after, live, pulledBefore, pulledAfter, kept: kept.map((row: { client_id: string }) => row.client_id) }
+  })
+  const held = result.live.filter((client) => client.cursor !== '0').map((client) => BigInt(client.cursor))
+  const lowest = held.length === 0 ? null : held.reduce((a, b) => (a < b ? a : b))
+  const superseded = result.after.filter((row) => row.kind === 'change' && result.before.some((newer) => newer.pk === row.pk && BigInt(newer.seq) > BigInt(row.seq)))
+
+  expect(result.pulledAfter).toEqual(result.pulledBefore)
+  expect(superseded.filter((row) => lowest === null || BigInt(row.seq) <= lowest)).toEqual([])
+  expect(result.kept).toEqual(result.live.map((client) => client.client_id).sort())
+}
+
 describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
-  test('an empty registry compacts up to the sequence high-water', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`delete from kizunasync._clients`
-      const [first] = await tx`
-        insert into kizunasync._changelog (seq, table_name, pk, op)
-        values (nextval('kizunasync._change_seq'), 'todos', gen_random_uuid(), 'upsert')
-        returning pk::text as pk, seq::text as seq`
-      const pk = (first as { pk: string }).pk
-
-      await tx`
-        insert into kizunasync._changelog (seq, table_name, pk, op)
-        values (nextval('kizunasync._change_seq'), 'todos', ${pk}::uuid, 'upsert')`
-      await tx`select kizunasync.compact_changelog()`
-      const [rows] = await tx`
-        select count(*) as kept, min(seq)::text as lowest
-        from kizunasync._changelog where pk = ${pk}`
-
-      return rows as { kept: string; lowest: string }
-    })
-
-    expect(Number(result.kept)).toBe(1)
+  test('compaction frees every superseded row below the live clients and changes no replica', async () => {
+    await fc.assert(fc.asyncProperty(compactCase, checkCompaction), { examples: PINNED_LEDGERS, numRuns: 25, seed: 7106 })
   })
 
   test('a live client holds its cursor: the superseded row stays', async () => {
@@ -198,57 +367,6 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
     })
 
     expect(Number(result.kept)).toBe(2)
-  })
-
-  test('a client silent past client_ttl_days stops holding the floor', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`delete from kizunasync._clients`
-      await tx`update kizunasync._settings set client_ttl_days = 30 where id`
-      const [first] = await tx`
-        insert into kizunasync._changelog (seq, table_name, pk, op)
-        values (nextval('kizunasync._change_seq'), 'todos', gen_random_uuid(), 'upsert')
-        returning pk::text as pk, seq::text as seq`
-      const pk = (first as { pk: string }).pk
-      const older = (first as { seq: string }).seq
-
-      await tx`
-        insert into kizunasync._changelog (seq, table_name, pk, op)
-        values (nextval('kizunasync._change_seq'), 'todos', ${pk}::uuid, 'upsert')`
-      const [user] =
-        await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-
-      await tx`
-        insert into kizunasync._clients (client_id, user_id, cursor, last_seen)
-        values (
-          gen_random_uuid(), ${(user as { id: string }).id}::uuid, ${String(Number(older) - 1)},
-          now() - make_interval(days => 60)
-        )`
-      await tx`select kizunasync.compact_changelog()`
-      const [rows] = await tx`select count(*) as kept from kizunasync._changelog where pk = ${pk}`
-
-      return rows as { kept: string }
-    })
-
-    expect(Number(result.kept)).toBe(1)
-  })
-
-  test('a registration still at cursor 0 does not hold the floor', async () => {
-    const result = await inRolledBackTxn(db!, async (tx) => {
-      await tx`delete from kizunasync._clients`
-      await tx`update kizunasync._reap_state set reaped_seq = 0 where id`
-      const pk = await seedSuperseded(tx)
-      const owner = await insertUser(tx)
-
-      await tx`
-        insert into kizunasync._clients (client_id, user_id, cursor, last_seen)
-        values (gen_random_uuid(), ${owner}::uuid, '0', now())`
-      await tx`select kizunasync.compact_changelog()`
-      const [rows] = await tx`select count(*) as kept from kizunasync._changelog where pk = ${pk}`
-
-      return rows as { kept: string }
-    })
-
-    expect(Number(result.kept)).toBe(1)
   })
 
   test('the floor never sits below the reap horizon', async () => {
