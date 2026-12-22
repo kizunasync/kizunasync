@@ -54,7 +54,7 @@ Keep the exact database name you originally passed to the driver, including any 
 
 Without Web Locks the default driver uses a private memory store, even if a persistent replica exists. Check `driver.durability` before accepting offline writes. Web Locks prevent concurrent writers. If another tab still holds the lock after retries, the worker reports `STORE_BUSY`. Close the other tab and reopen the same database. An existing IndexedDB fallback remains authoritative when a browser later gains OPFS.
 
-The browser uses a custom worker-local Turso I/O adapter with synchronous OPFS handles or an IndexedDB persistence boundary. It does not use the Turso JavaScript SDK's shared-memory worker. No COOP/COEP headers are required. Turso's internal temporary-database clock requires the narrowly documented [vendored WASM clock patch](../../vendor/README.md).
+The browser uses a custom worker-local Turso I/O adapter with synchronous OPFS handles or an IndexedDB persistence boundary. It does not use the Turso JavaScript SDK's shared-memory worker. No COOP/COEP headers are required.
 
 The worker records the backend in two IndexedDB databases, `kizunasync-turso-placement-v1` and `kizunasync-turso-history-v1`. If the placement key disappears, the worker can recover the choice from the second record or a single unambiguous image. A damaged marker, conflicting records, two populated backends or lost access to the recorded store cause the open to fail with `STORE_UNAVAILABLE`. Restore access in the same browser profile and origin before retrying. If two copies contain data, preserve and reconcile both.
 
