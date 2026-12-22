@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Added a test that kills two syncing clients repeatedly and compares every acknowledged write with Postgres.
+
+### Fixed
+
+- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
+- Made the Swift stall test wait for the stalled state instead of a fixed delay.
+
+## [0.3.0-alpha.1] - 2026-12-16
+
+### Added
+
 - Added `openReactNativeDriver` in `kizunasync/react-native` for bare apps that link the UniFFI Turbo Module.
 - Required confirmation of the original database name and origin for Turso pilot IndexedDB stores that retained only a short hash.
 - Added an option to reopen a browser replica only on its recorded origin and storage backend.
@@ -34,7 +45,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
 - Ordered file picks across tabs even when a slow read delayed the import.
 - Preserved the order of imports, resets and later writes and released downloads that lost their queue entry.
 - Gave each in-memory browser client its own worker and outbox.

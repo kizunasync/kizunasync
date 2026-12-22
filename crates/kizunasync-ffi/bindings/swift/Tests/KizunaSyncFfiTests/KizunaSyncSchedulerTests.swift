@@ -289,13 +289,13 @@ final class KizunaSyncSchedulerTests: XCTestCase {
       jitterSource: { 0.999_999 }
     )
     scheduler.start()
-    // The start attempt takes the slot; the ticks at ~0.3 and ~0.6 find it busy, and the second calls it wedged.
-    spin(0.8)
-    XCTAssertEqual(scheduler.health().phase, .stalled)
+    // The start attempt takes the slot; two ticks find it busy, and the second calls it wedged.
+    XCTAssertTrue(spin(upTo: 10) { scheduler.health().phase == .stalled }, "the second tick on a busy slot calls the attempt wedged")
     XCTAssertEqual(scheduler.health().consecutiveFailures, 1)
     scheduler.stop()
     gate.open()
-    spin(0.5)
+    XCTAssertTrue(spin(upTo: 10) { runs.snapshot() == 2 })
+    spin(0.3)
     XCTAssertEqual(runs.snapshot(), 2, "a stall books exactly one catch-up run")
   }
 
@@ -619,6 +619,18 @@ final class KizunaSyncSchedulerTests: XCTestCase {
   /// Runs the main run loop so the scheduler's timer fires inside the test.
   private func spin(_ seconds: TimeInterval) {
     RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+  }
+
+  /// Runs the main run loop in 0.01 s slices until the condition holds or the deadline passes.
+  private func spin(upTo seconds: TimeInterval, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !condition() {
+      if Date() >= deadline {
+        return false
+      }
+      spin(0.01)
+    }
+    return true
   }
 
   /// Asserts the delay the scheduler armed after the wake at `wokeAt`. The
