@@ -667,6 +667,8 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use proptest::prelude::{any, prop_oneof};
+    use proptest::sample::Index;
 
     #[tokio::test]
     async fn confirm_and_download_are_recorded() {
@@ -798,6 +800,99 @@ mod tests {
         assert_eq!(answered.map(|error| error.status()), [Some(403), Some(400)]);
         for error in unanswered {
             assert_eq!(error.status(), None, "{error}");
+        }
+    }
+
+    // MARK: - Whole files under concurrency
+
+    fn payload(length: usize, seed: u64) -> Vec<u8> {
+        (0..length as u64)
+            .map(|index| {
+                let mixed = seed.wrapping_add(index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                mixed.to_le_bytes()[7]
+            })
+            .collect()
+    }
+
+    fn write_together(dest: &Path, payloads: &[Vec<u8>]) -> Vec<Result<(), TransferError>> {
+        let barrier = std::sync::Barrier::new(payloads.len());
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|bytes| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        atomic_write(dest, bytes)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect()
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn atomic_write_publishes_whole_files_under_concurrency(
+            name in "[a-z]{1,8}(\\.(png|bin|tar|gz)){0,3}",
+            old in proptest::option::weighted(0.7, (1_usize..=65_536, any::<u64>())),
+            pool in proptest::collection::vec((0_usize..=65_536, any::<u64>()), 1..=3),
+            picks in prop_oneof![
+                2 => proptest::collection::vec(any::<Index>(), 1),
+                3 => proptest::collection::vec(any::<Index>(), 2..=6),
+            ],
+        ) {
+            let directory = tempfile::tempdir()?;
+            let dest = directory.path().join(&name);
+            let sentinels = [
+                directory.path().join(format!("{name}.tmp")),
+                dest.with_extension("tmp"),
+            ];
+            for sentinel in &sentinels {
+                fs::write(sentinel, b"sentinel")?;
+            }
+            let old = old.map(|(length, seed)| payload(length, seed));
+            if let Some(old) = &old {
+                fs::write(&dest, old)?;
+            }
+            #[cfg(unix)]
+            let opened = old.as_ref().map(|_| fs::File::open(&dest)).transpose()?;
+            let payloads: Vec<Vec<u8>> = picks
+                .iter()
+                .map(|pick| {
+                    let (length, seed) = *pick.get(&pool);
+                    payload(length, seed)
+                })
+                .collect();
+
+            let written = write_together(&dest, &payloads);
+
+            #[cfg(unix)]
+            if let (Some(mut opened), Some(old)) = (opened, &old) {
+                let mut held = Vec::new();
+                opened.read_to_end(&mut held)?;
+                proptest::prop_assert!(&held == old, "the open handle reads {} other bytes", held.len());
+            }
+            for result in written {
+                proptest::prop_assert_eq!(result, Ok(()));
+            }
+            let published = fs::read(&dest)?;
+            proptest::prop_assert!(payloads.contains(&published), "{} bytes of no payload", published.len());
+            for sentinel in &sentinels {
+                proptest::prop_assert_eq!(fs::read(sentinel).ok(), Some(b"sentinel".to_vec()));
+            }
+            let mut held: Vec<_> = fs::read_dir(directory.path())?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<_, _>>()?;
+            held.sort();
+            let mut expected: Vec<_> = sentinels.iter().chain([&dest]).cloned().collect();
+            expected.sort();
+            expected.dedup();
+            proptest::prop_assert_eq!(held, expected);
         }
     }
 }
