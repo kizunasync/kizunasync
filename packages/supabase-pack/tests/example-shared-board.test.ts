@@ -15,6 +15,10 @@
  *       executes only the two policy helpers, and no API role runs the reaper,
  *       even where the platform grants EXECUTE on new functions. The reaper
  *       runs with an empty search_path.
+ *   Labels and image path size: labels hold at most 2048 bytes as text and an
+ *       image path at most 200. An insert, an update and an arrayUnion over a
+ *       limit are refused with a CONSTRAINT rejection, and the fixture's size
+ *       section adds both checks to a todos table that lacks them.
  *   Title length: a title holds at most 50 code points. The 51st raises
  *       SQLSTATE 23514, push answers it with a CONSTRAINT rejection, and the
  *       fixture's title-length section adds the check to a todos table that
@@ -51,6 +55,12 @@ const WRITE_CAP = 300
 /** The fixture's title cap, in code points, and the check constraint that enforces it. */
 const TITLE_MAX_LENGTH = 50
 const TITLE_CHECK = 'todos_title_length'
+
+/** The fixture's size caps, in bytes, and the check constraints that enforce them. A one-label array is its label plus two braces. */
+const LABELS_MAX_BYTES = 2048
+const IMAGE_PATH_MAX_BYTES = 200
+const LABEL_MAX_LENGTH = LABELS_MAX_BYTES - 2
+const SIZE_CHECKS = ['todos_image_path_length', 'todos_labels_size']
 
 /** The fixture's trigger that keeps a todo's user_id fixed after insert. */
 const OWNER_TRIGGER = 'todos_keep_user_id'
@@ -579,6 +589,98 @@ describe.skipIf(!reachable)('demo fixture: shared board and abuse caps', () => {
     const definition = `CHECK ((char_length(title) <= ${TITLE_MAX_LENGTH}))`
 
     expect(checks).toEqual({ dropped: [], added: [definition], rerun: [definition] })
+  })
+
+  // MARK: - Labels and image path size
+
+  test('labels and an image path at their byte limits are accepted and one byte more is refused with SQLSTATE 23514', async () => {
+    const outcome = await inTxn(db!, async (ctx) => {
+      const visitor = await ctx.mintVisitor()
+
+      await ctx.become(visitor)
+      const insert = (labelLength: number, path: string): Promise<TRejection> =>
+        rejectionOf(() => inSavepoint(ctx.tx, () => ctx.tx`
+          insert into public.todos (id, user_id, title, labels, image_path)
+          values (gen_random_uuid(), ${visitor}, 'sized', array[repeat('a', ${labelLength}::int)], ${path})`))
+
+      return {
+        atLimit: await insert(LABEL_MAX_LENGTH, 'p'.repeat(IMAGE_PATH_MAX_BYTES)),
+        labelsOver: await insert(LABEL_MAX_LENGTH + 1, 'p'),
+        pathOver: await insert(1, 'p'.repeat(IMAGE_PATH_MAX_BYTES + 1)),
+        // Two bytes a character: half the limit in characters is already over it in bytes.
+        wideOver: await insert(1, 'é'.repeat(IMAGE_PATH_MAX_BYTES / 2 + 1)),
+      }
+    })
+
+    expect(outcome.atLimit).toBeNull()
+    expect(outcome.labelsOver?.message).toContain('todos_labels_size')
+    expect(outcome.pathOver?.message).toContain('todos_image_path_length')
+    expect(outcome.wideOver?.message).toContain('todos_image_path_length')
+    expect([outcome.labelsOver?.sqlstate, outcome.pathOver?.sqlstate, outcome.wideOver?.sqlstate]).toEqual(['23514', '23514', '23514'])
+  })
+
+  test('push answers an oversized insert, update and arrayUnion with CONSTRAINT and keeps the row as it was', async () => {
+    const outcome = await inTxn(db!, async (ctx) => {
+      const visitor = await ctx.mintVisitor()
+      const kept = crypto.randomUUID()
+      const overLabels = ['a'.repeat(LABEL_MAX_LENGTH + 1)]
+      const overPath = 'p'.repeat(IMAGE_PATH_MAX_BYTES + 1)
+      const insert = (pk: string, columns: Record<string, unknown>) => ({
+        mutation_id: crypto.randomUUID(), table: 'todos', pk, op: 'insert', columns: { user_id: visitor, title: 'sized', ...columns },
+      })
+      const update = (columns: Record<string, unknown>, transforms?: Record<string, unknown>) => ({
+        mutation_id: crypto.randomUUID(), table: 'todos', pk: kept, op: 'update', columns, transforms,
+      })
+
+      await ctx.become(visitor)
+      const verdicts = await pushBatch(ctx.tx, [
+        insert(kept, { labels: ['a'.repeat(1500)] }),
+        insert(crypto.randomUUID(), { labels: overLabels }),
+        insert(crypto.randomUUID(), { image_path: overPath }),
+        update({ labels: overLabels }),
+        update({ image_path: overPath }),
+        update({}, { labels: { op: 'arrayUnion', values: ['b'.repeat(1000)] } }),
+      ])
+
+      await ctx.becomeSuperuser()
+      const rows = await ctx.tx`
+        select octet_length(labels::text) as labels_bytes, image_path from public.todos where user_id = ${visitor}::uuid`
+
+      return {
+        verdicts: verdicts.map((verdict) => verdict.reason ?? verdict.verdict),
+        rows: rows.map((row: { labels_bytes: number; image_path: string | null }) => ({ ...row })),
+      }
+    })
+
+    expect(outcome.verdicts).toEqual(['applied', 'CONSTRAINT', 'CONSTRAINT', 'CONSTRAINT', 'CONSTRAINT', 'CONSTRAINT'])
+    expect(outcome.rows).toEqual([{ labels_bytes: 1502, image_path: null }])
+  })
+
+  test('the size section adds both checks to a todos table that lacks them, and a second run changes nothing', async () => {
+    const checks = await inTxn(db!, async (ctx) => {
+      const sizeChecks = async (): Promise<string[]> => {
+        const rows = await ctx.tx`
+          select conname::text as name from pg_constraint
+          where conrelid = 'public.todos'::regclass and conname in ('todos_labels_size', 'todos_image_path_length')
+          order by conname`
+
+        return rows.map((row: { name: string }) => row.name)
+      }
+
+      for (const name of SIZE_CHECKS) {
+        await ctx.tx.unsafe(`alter table public.todos drop constraint ${name}`)
+      }
+      const dropped = await sizeChecks()
+
+      await ctx.tx.unsafe(exampleSection('Labels and image path size', 'Grants'))
+      const added = await sizeChecks()
+
+      await ctx.tx.unsafe(exampleSection('Labels and image path size', 'Grants'))
+
+      return { dropped, added, rerun: await sizeChecks() }
+    })
+
+    expect(checks).toEqual({ dropped: [], added: SIZE_CHECKS, rerun: SIZE_CHECKS })
   })
 
   // MARK: - Fixed owner

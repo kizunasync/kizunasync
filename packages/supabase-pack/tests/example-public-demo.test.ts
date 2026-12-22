@@ -14,15 +14,24 @@
  *       demo database carries is dropped too, so the pack's owner-only
  *       policies are the only ones on the table.
  *   Accounts: samuel/david are gone; mary has no usable password.
+ *   Sizes: a running project's over-limit labels and image_path are emptied,
+ *       then both size checks are added, once however often the file runs.
+ *   Verdict cap: one visitor records at most 1000 verdicts in a minute. A full
+ *       batch of 500 passes, and the push that would go over fails whole with a
+ *       SQLSTATE the client retries, so a flood of refused mutations leaves no
+ *       further rows. A caller with no auth.uid() is not counted.
  *   Reaper: it drops an anonymous visitor idle for 1 hour with no todos, and
  *       any anonymous visitor idle for 6 hours. Activity is the latest of the
  *       account's creation, sign-in, token refresh, and sync, so an open tab
  *       keeps its visitor. A write as a visitor still trips the write-cap
  *       trigger with its EXECUTE revoked (Helper reach), since Postgres checks
  *       EXECUTE at trigger creation, not trigger time. The example fixture's
- *       reaper is held to its 24-hour limit by the same cases.
- *   Helper reach: EXECUTE on both cap trigger functions and on the reaper is
- *       revoked from anon and authenticated. The anonymity probe stays
+ *       reaper is held to its 24-hour limit by the same cases. It also drops
+ *       verdicts older than six hours and verdicts of a user that no longer
+ *       exists, and day-old cap counters.
+ *   Helper reach: EXECUTE on the three cap trigger functions and on the reaper
+ *       is revoked from anon and authenticated, and no API role reaches the
+ *       verdict counter table. The anonymity probe stays
  *       executable by `authenticated` alone: the shared-board UPDATE and DELETE
  *       policies call it as the querying user.
  *
@@ -165,6 +174,24 @@ async function inTxn<T>(conn: SQL, fn: (ctx: IPublicDemoTxn) => Promise<T>): Pro
       },
     })
   })
+}
+
+// MARK: - Verdict cap cases
+
+/** The engine's largest push, which is also the server's max_batch_size. */
+const FULL_BATCH = 500
+const VERDICT_CAP = 1000
+
+/** One push of `size` fresh updates of mary's row, every one of them refused; returns the verdict reasons. */
+async function pushRefused(tx: SQL, size: number): Promise<string[]> {
+  const mutations = Array.from({ length: size }, () => ({
+    mutation_id: crypto.randomUUID(), table: 'todos', pk: FOREIGN_ROW_ID, op: 'update', columns: { title: 'hijacked' },
+  }))
+  const batch = { atomic: false, mutations }
+  const [row] = await tx<{ resp: { verdicts: { reason?: string }[] } }[]>`
+    select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+
+  return row.resp.verdicts.map((verdict) => verdict.reason ?? 'applied')
 }
 
 // MARK: - Reaper cases
@@ -410,7 +437,149 @@ describe.skipIf(!reachable)('demo fixture: public-demo hardening', () => {
     expect(rows.afterSecond).toEqual(expected)
   })
 
+  // MARK: - Sizes
+
+  test('the hardening empties over-limit labels and image paths, adds both size checks, and a second run changes nothing', async () => {
+    const state = await inTxn(db!, async (ctx) => {
+      await ctx.becomeSuperuser()
+      const visitor = await ctx.mintVisitor()
+
+      await ctx.tx`alter table public.todos drop constraint if exists todos_labels_size`
+      await ctx.tx`alter table public.todos drop constraint if exists todos_image_path_length`
+      await ctx.tx`
+        insert into public.todos (id, user_id, title, labels, image_path)
+        values
+          (gen_random_uuid(), ${visitor}, 'big labels', array[repeat('a', 4096)], 'kept/path'),
+          (gen_random_uuid(), ${visitor}, 'big path', array['kept'], repeat('p', 4096))`
+      const read = async () => {
+        const rows = await ctx.tx`
+          select title, labels::text as labels, image_path from public.todos where user_id = ${visitor}::uuid order by title`
+        const checks = await ctx.tx`
+          select conname::text as name from pg_constraint
+          where conrelid = 'public.todos'::regclass and conname in ('todos_labels_size', 'todos_image_path_length')
+          order by conname`
+
+        return {
+          rows: rows.map((row: { title: string; labels: string; image_path: string | null }) => ({ ...row })),
+          checks: checks.map((row: { name: string }) => row.name),
+        }
+      }
+
+      await ctx.tx.unsafe(FIXTURE_SQL)
+      const afterFirst = await read()
+
+      await ctx.tx.unsafe(FIXTURE_SQL)
+
+      return { afterFirst, afterSecond: await read() }
+    })
+    const expected = {
+      rows: [
+        { title: 'big labels', labels: '{}', image_path: 'kept/path' },
+        { title: 'big path', labels: '{kept}', image_path: null },
+      ],
+      checks: ['todos_image_path_length', 'todos_labels_size'],
+    }
+
+    expect(state.afterFirst).toEqual(expected)
+    expect(state.afterSecond).toEqual(expected)
+  })
+
+  // MARK: - Verdict cap
+
+  test('two full batches of refused mutations pass and the next mutation fails the push with a retryable SQLSTATE', async () => {
+    const state = await inTxn(db!, async (ctx) => {
+      await ctx.ensureMary()
+      const flooder = await ctx.mintVisitor()
+      const peer = await ctx.mintVisitor()
+
+      // now() is the transaction timestamp, so every push below lands in the same minute.
+      await ctx.become(flooder)
+      const first = await pushRefused(ctx.tx, FULL_BATCH)
+      const second = await pushRefused(ctx.tx, FULL_BATCH)
+      const over = await ctx.attempt((sp) => pushRefused(sp, 1))
+      const flood = await ctx.attempt((sp) => pushRefused(sp, FULL_BATCH))
+
+      await ctx.become(peer)
+      const peerPush = await pushRefused(ctx.tx, 1)
+
+      await ctx.becomeSuperuser()
+      const [ledger] = await ctx.tx`select count(*)::int as n from kizunasync._verdicts where user_id = ${flooder}::uuid`
+
+      return { batches: [...first, ...second], over, flood, peerPush, recorded: ledger.n as number }
+    })
+    const refusal = { sqlstate: '53400', message: expect.stringContaining('demo cap: 1000 pushed mutations per minute') }
+
+    expect(state.batches).toEqual(Array.from({ length: VERDICT_CAP }, () => 'RLS_DENIED'))
+    expect(state.over).toEqual(refusal)
+    expect(state.flood).toEqual(refusal)
+    expect(state.peerPush).toEqual(['RLS_DENIED'])
+    expect(state.recorded).toBe(VERDICT_CAP)
+  })
+
+  test('a verdict recorded with no signed-in user is not counted', async () => {
+    const recorded = await inTxn(db!, async (ctx) => {
+      await ctx.becomeSuperuser()
+      const [before] = await ctx.tx`select count(*)::int as n from kizunasync._verdicts`
+
+      await ctx.tx`
+        insert into kizunasync._verdicts (mutation_id, verdict)
+        select gen_random_uuid(), '{}'::jsonb from generate_series(1, ${VERDICT_CAP + 1}::int)`
+      const [after] = await ctx.tx`select count(*)::int as n from kizunasync._verdicts`
+
+      return (after.n as number) - (before.n as number)
+    })
+
+    expect(recorded).toBe(VERDICT_CAP + 1)
+  })
+
   // MARK: - Reaper
+
+  test('reap_demo_visitors drops old verdicts and the verdicts of a removed visitor, keeps recent ones, and drops day-old counters', async () => {
+    const state = await inTxn(db!, async (ctx) => {
+      await ctx.becomeSuperuser()
+      const gone = await ctx.mintVisitor('2 hours')
+      const visitor = await ctx.mintVisitor()
+      const registered = await ctx.mintRegistered()
+      const verdicts = [
+        { label: 'removed visitor, recent', user_id: gone, hours: 0 },
+        { label: 'live visitor, recent', user_id: visitor, hours: 5 },
+        { label: 'live visitor, old', user_id: visitor, hours: 7 },
+        { label: 'registered user, recent', user_id: registered, hours: 0 },
+        { label: 'absent user, recent', user_id: crypto.randomUUID(), hours: 0 },
+        { label: 'no user, recent', user_id: null, hours: 0 },
+        { label: 'no user, old', user_id: null, hours: 7 },
+      ]
+
+      await ctx.tx`
+        insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, recorded_at)
+        select gen_random_uuid(), '{}'::jsonb, v.user_id, v.label, now() - make_interval(hours => v.hours)
+        from jsonb_to_recordset(${verdicts}::jsonb) as v (label text, user_id uuid, hours int)`
+      await ctx.tx`
+        insert into public.demo_verdict_counters (user_id, minute, count)
+        values (${visitor}, now() - interval '2 days', 1), (${visitor}, date_trunc('minute', now()), 1)`
+      await ctx.tx`select public.reap_demo_visitors()`
+      const left = await ctx.tx`
+        select table_name as label from kizunasync._verdicts
+        where table_name in (select v.label from jsonb_to_recordset(${verdicts}::jsonb) as v (label text))
+        order by table_name`
+      const [counters] = await ctx.tx`
+        select count(*)::int as n from public.demo_verdict_counters where user_id = ${visitor}::uuid`
+      const [users] = await ctx.tx`
+        select count(*)::int as n from auth.users where id in (${gone}::uuid, ${visitor}::uuid, ${registered}::uuid)`
+
+      return {
+        left: left.map((row: { label: string }) => row.label),
+        counters: counters.n as number,
+        users: users.n as number,
+      }
+    })
+
+    expect(state).toEqual({
+      left: ['live visitor, recent', 'no user, recent', 'registered user, recent'],
+      counters: 1,
+      users: 2,
+    })
+  })
 
   test('reap_demo_visitors drops a todo-less visitor idle for 1h and every visitor idle for 6h, and the write-cap trigger still fires for authenticated', async () => {
     const state = await inTxn(db!, async (ctx) => {
@@ -479,6 +648,37 @@ describe.skipIf(!reachable)('demo fixture: public-demo hardening', () => {
       probeAuthenticated: true,
       rowCapAuthenticated: false,
       writeCapAuthenticated: false,
+    })
+  })
+
+  test('the verdict cap runs as its definer and no API role reaches its function or its counter table', async () => {
+    const state = await inTxn(db!, async (ctx) => {
+      await ctx.becomeSuperuser()
+      await ctx.tx`grant all on public.demo_verdict_counters to anon, authenticated, service_role`
+      await ctx.tx.unsafe(FIXTURE_SQL)
+      const [fn] = await ctx.tx`
+        select
+          p.prosecdef as definer,
+          p.proconfig as config,
+          has_function_privilege('public', p.oid, 'execute') as public,
+          has_function_privilege('anon', p.oid, 'execute') as anon,
+          has_function_privilege('authenticated', p.oid, 'execute') as authenticated
+        from pg_proc p
+        where p.oid = 'public.verdicts_enforce_cap()'::regprocedure`
+      const grants = await ctx.tx`
+        select grantee from information_schema.role_table_grants
+        where table_schema = 'public' and table_name = 'demo_verdict_counters'
+          and grantee in ('PUBLIC', 'anon', 'authenticated', 'service_role')`
+      const [table] = await ctx.tx`
+        select relrowsecurity as rls from pg_class where oid = 'public.demo_verdict_counters'::regclass`
+
+      return { fn: { ...fn }, grants: grants.length, rls: table.rls as boolean }
+    })
+
+    expect(state).toEqual({
+      fn: { definer: true, config: ['search_path=""'], public: false, anon: false, authenticated: false },
+      grants: 0,
+      rls: true,
     })
   })
 

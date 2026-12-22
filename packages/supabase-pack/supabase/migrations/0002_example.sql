@@ -29,7 +29,9 @@ create table public.todos (
   deleted_at timestamptz,
   created_at timestamptz not null default now(),
   archived_at timestamptz,
-  constraint todos_title_length check (char_length(title) <= 50)
+  constraint todos_title_length check (char_length(title) <= 50),
+  constraint todos_labels_size check (octet_length(labels::text) <= 2048),
+  constraint todos_image_path_length check (octet_length(image_path) <= 200)
 );
 
 comment on column public.todos.archived_at is
@@ -102,6 +104,37 @@ begin
   ) then
     alter table public.todos
       add constraint todos_title_length check (char_length(title) <= 50);
+  end if;
+end $$;
+
+-- MARK: - Labels and image path size
+--
+-- Every visitor downloads every row, so one row's size is everyone's cost. The
+-- limits are in bytes, of the array as text and of the path: pg_column_size
+-- reads a stored value compressed, and would admit a large compressible array
+-- when the constraint is validated. A path of two uuids, an upload id and an
+-- extension fits in 200. The create table above declares both checks; this
+-- block adds them to a todos table that lacks them.
+
+do $$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_labels_size'
+  ) then
+    alter table public.todos
+      add constraint todos_labels_size check (octet_length(labels::text) <= 2048);
+  end if;
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_image_path_length'
+  ) then
+    alter table public.todos
+      add constraint todos_image_path_length check (octet_length(image_path) <= 200);
   end if;
 end $$;
 
