@@ -190,7 +190,7 @@ Both `bun run test:swift` and `bun run test:todo-ios` execute `scripts/check-xcf
 
 ## Release workflows
 
-A pushed `v*` tag runs `release.yml`. `guard` checks out the tag and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, and `prerelease`. `ci` then runs `ci.yml` with `full: true`. `stage` downloads that run's artifacts, names the GitHub Release files, creates the release when it is missing, and compares the published files with the staged ones. `swift` and `kotlin` publish next. `npm` publishes after both succeed. It publishes the tarballs of that run's `npm-packages` artifact, the files `installed` tested, in the order of `publish-order.txt`, and skips a version npm already has. `demo` and `website` deploy after `npm` succeeds.
+A pushed `v*` tag runs `release.yml`. `guard` checks out `refs/tags/<tag>` and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, `prerelease`, and `commit`. `stage`, `swift`, and `kotlin` check out that `commit`, so a branch or a moved tag of the same name cannot replace what `guard` checked. `ci` then runs `ci.yml` with `full: true`. `stage` downloads that run's artifacts, names the GitHub Release files, creates the release when it is missing, and compares the published files with the staged ones. `swift` and `kotlin` publish next. `npm` publishes after both succeed. It publishes the tarballs of that run's `npm-packages` artifact, the files `installed` tested, in the order of `publish-order.txt`, and skips a version npm already has. `demo` and `website` deploy after `npm` succeeds.
 
 A maintainer finishes a stopped release from the same workflow:
 
@@ -200,7 +200,7 @@ A maintainer finishes a stopped release from the same workflow:
 | `ci` found a real defect | Nothing is public. Fix on `develop` and release `1.0.1` |
 | `stage` failed, or any publisher failed for an outside reason | Use **Re-run failed jobs**. Each publisher asks its registry first and skips what exists |
 | Only one Maven module appeared | Wait until Central shows it, then re-run. The job publishes only the missing one |
-| The original run cannot be re-run | Dispatch `release.yml` from `main` with `tag: v1.0.0` and the `run_id` whose `ci` passed. `stage` then checks that the run's `head_sha` is the tag commit and that `ci / ok` concluded `success` |
+| The original run cannot be re-run | Dispatch `release.yml` from the tag `v1.0.0` with `tag: v1.0.0` and the `run_id` whose `ci` passed. `stage` then checks that the run is the `release.yml` run of that tag push at the commit `guard` approved, and that `ci / ok` concluded `success` |
 | A published file is wrong | Release `1.0.1`, then `npm deprecate` `1.0.0`. Never move a tag or replace a release file |
 | Someone used **Re-run all jobs** after the GitHub release existed | The files are rebuilt, so `stage` compares them with the published ones and stops if they differ. If no earlier run still holds the original files, release `1.0.1` |
 
@@ -210,6 +210,12 @@ A maintainer finishes a stopped release from the same workflow:
 | `swift` | The checksum already attached to the GitHub Release | A version tag on `kizunasync/kizunasync-swift`, which is the coordinate [Swift: Installing](../reference/swift/installing.md) gives readers; that package exports the `KizunaSync` and `KizunaSyncEngine` products | `KSYNC_SWIFT_DEPLOY_KEY` |
 | `kotlin` | The client and engine AARs through `scripts/build-android-aar.sh --prebuilt` | Maven Central as `com.kizunasync:kizunasync`, which is the coordinate [Kotlin: Installing](../reference/kotlin/installing.md) gives readers, and `com.kizunasync:kizunasync-engine`, which it depends on | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_SIGNING_KEY`, `MAVEN_SIGNING_KEY_ID`, `MAVEN_SIGNING_PASSWORD` |
 | `npm` | Nothing. It takes the tarballs `package` packed | npm for the five `@kizunasync/<platform>` packages and then `kizunasync`, the coordinate [JavaScript: Installing](../reference/javascript/installing.md) and [Install](../cli/install.md) give readers | none |
+
+`swift`, `kotlin`, and `npm` run in the GitHub Environment `release`, and the secrets in the table above are secrets of that environment. `bun run release:secrets` writes them there from a local env file and creates the environment when it is missing. A maintainer keeps these settings:
+
+- the environment `release` accepts deployments from `v*` tags only;
+- a tag ruleset limits who can create `v*` tags;
+- the npm trusted publisher of each of the six packages is bound to the workflow `release.yml` and the environment `release`.
 
 `guard` refuses a version that does not match `X.Y.Z` with an optional prerelease identifier, and one that disagrees with root `Cargo.toml`'s `[workspace.package].version` or root `package.json`'s `version`. A mistagged release therefore fails before any artifact publishes. `npm` publishes with the `npm_tag` that `guard` wrote. The publish job installs npm 11.20.0 and authenticates with GitHub OIDC. `binaries` asserts that each collected directory holds two files larger than 100 KiB.
 
@@ -237,11 +243,11 @@ The website Turbo build inputs include both `../../docs/**` and `../../GOVERNANC
 
 ## Deployment state
 
-Two workflows deploy, and `release.yml` calls both once `npm` has published. Each also accepts a manual dispatch. Both workflows read `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, and `VERCEL_TOKEN` from the secrets of their GitHub Environment.
+Two workflows deploy, and `release.yml` calls both once `npm` has published. Each also accepts a manual dispatch. Both workflows read `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, and `VERCEL_TOKEN` from the secrets of their GitHub Environment. Both run the `vercel` CLI that the root `package.json` pins and `bun.lock` locks, at `node_modules/.bin/vercel`, and the CLI reads the token from the environment.
 
-`deploy-demo.yml` runs against the GitHub Environment `demo`. It builds `apps/demo` with the four `VITE_DEMO_*` values it reads from GitHub Actions variables, copies `apps/demo/dist` to `$RUNNER_TEMP/demo-deploy`, and runs `bunx vercel deploy --prod --yes` from there as a static deployment. The workflow carries no database credential.
+`deploy-demo.yml` runs against the GitHub Environment `demo`. It builds `apps/demo` with the four `VITE_DEMO_*` values it reads from GitHub Actions variables, copies `apps/demo/dist` to `$RUNNER_TEMP/demo-deploy`, and runs `vercel deploy --prod --yes` from there as a static deployment. The workflow carries no database credential.
 
-`deploy-website.yml` runs against the GitHub Environment `website`. It checks out the full history, because the site reads its modified date from `git log`. From the repository root it runs `bunx vercel pull --yes --environment=production` and `bunx vercel build --prod` with `NODE_ENV=production`. It then moves `.git` aside for the one command that deploys, `bunx vercel deploy --prebuilt --prod --yes`, run from the repository root, because the prebuilt functions name files of the checkout by path and those files have to be inside the uploaded folder. The website build consumes no generated workspace artifact, so the job installs no Rust or wasm toolchain.
+`deploy-website.yml` runs against the GitHub Environment `website`. It checks out the full history, because the site reads its modified date from `git log`. From the repository root it runs `vercel pull --yes --environment=production` and `vercel build --prod` with `NODE_ENV=production`. It then moves `.git` aside for the one command that deploys, `vercel deploy --prebuilt --prod --yes`, run from the repository root, because the prebuilt functions name files of the checkout by path and those files have to be inside the uploaded folder. The website build consumes no generated workspace artifact, so the job installs no Rust or wasm toolchain.
 
 ## Service-role key rule
 

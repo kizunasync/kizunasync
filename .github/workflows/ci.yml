@@ -8,7 +8,7 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !inputs.full }}
 permissions: { contents: read, pull-requests: read }
-env: { CARGO_TERM_COLOR: always, KSYNC_REQUIRE_RUST: '1', KSYNC_SKIP_RUST: '1', TURBO_UI: 'false', TURBO_TOKEN: '${{ secrets.TURBO_TOKEN }}', TURBO_TEAM: '${{ vars.TURBO_TEAM }}' }
+env: { CARGO_TERM_COLOR: always, KSYNC_REQUIRE_RUST: '1', KSYNC_SKIP_RUST: '1', TURBO_UI: 'false' }
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -58,6 +58,7 @@ jobs:
         with:
           name: js-engine
       - run: bun run turbo run type-check test build --ui stream --filter='!kizunasync-cargo'
+        env: { TURBO_TOKEN: '${{ secrets.TURBO_TOKEN }}', TURBO_TEAM: '${{ vars.TURBO_TEAM }}' }
       - run: bun test ./scripts/
       - run: bunx tsc -p tsconfig.scripts.json
       - run: bun run lint:js
@@ -312,6 +313,9 @@ jobs:
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Maven Central answers 429 to busy runners, and Gradle gives up after three attempts by default.
+      GRADLE_OPTS: &gradle-opts -Dorg.gradle.internal.network.retry.max.attempts=8 -Dorg.gradle.internal.network.retry.initial.backOff=2000
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -400,6 +404,7 @@ jobs:
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env: { GRADLE_OPTS: *gradle-opts }
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -443,6 +448,7 @@ jobs:
     if: inputs.full == true
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env: { GRADLE_OPTS: *gradle-opts }
     strategy:
       fail-fast: false
       matrix: { api: [26, 35] }
@@ -497,6 +503,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
+      GRADLE_OPTS: *gradle-opts
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
     steps:
@@ -804,6 +811,8 @@ jobs:
     if: inputs.full == true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Turbo builds the packages here: no dist in a tarball is restored from a Turbo cache.
+    env: { TURBO_TOKEN: '', TURBO_TEAM: '' }
     steps:
       - *checkout
       - uses: ./.github/actions/setup
@@ -816,7 +825,7 @@ jobs:
           path: dist/binaries
           merge-multiple: true
       - run: |
-          bun run turbo run build --filter=kizunasync...
+          bun run turbo run build --filter=kizunasync... --force
           bun scripts/prepare-npm-release.ts "$(bun -p "require('./package.json').version")" --binaries dist/binaries --smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

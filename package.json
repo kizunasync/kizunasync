@@ -16,6 +16,7 @@
     "npm-check-updates": "^23.1.1",
     "turbo": "2.11.17",
     "typescript": "~7.1.2",
+    "vercel": "69.6.1",
     "vue-eslint-parser": "^10.5.1"
   },
   "description": "Kizuna (\u7d46): offline-first sync for Supabase apps, provisioned into your own Supabase. Monorepo: website, packages, protocol oracle, examples, and read-only sync inspector.",

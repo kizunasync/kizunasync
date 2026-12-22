@@ -18,10 +18,11 @@ jobs:
       version: ${{ steps.guard.outputs.version }}
       npm_tag: ${{ steps.guard.outputs.npm_tag }}
       prerelease: ${{ steps.guard.outputs.prerelease }}
+      commit: ${{ steps.guard.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0
       - id: guard
         run: bash scripts/release-guard.sh "$TAG"
@@ -41,12 +42,14 @@ jobs:
     permissions: { contents: write, actions: read }
     env: { VERSION: '${{ needs.guard.outputs.version }}', GH_TOKEN: '${{ github.token }}' }
     steps:
-      - &tag { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ env.TAG }}' } } # v7
+      - &tag { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ needs.guard.outputs.commit }}' } } # v7
       - if: inputs.run_id != ''
-        env: { RUN_ID: '${{ inputs.run_id }}' }
+        env: { RUN_ID: '${{ inputs.run_id }}', COMMIT: '${{ needs.guard.outputs.commit }}' }
+        # Another workflow, or a pull request run of the same commit, can carry a job named `ci / ok` and artifacts of the same names.
         run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .head_sha)" != "$(git rev-parse HEAD)" ]; then
-            echo "::error::run $RUN_ID is not the tag commit"
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")"
+          if ! jq -e --arg tag "$TAG" --arg commit "$COMMIT" '.event == "push" and (.path | split("@")[0]) == ".github/workflows/release.yml" and .head_branch == $tag and .head_sha == $commit' <<< "$run" >/dev/null; then
+            echo "::error::run $RUN_ID is not the release.yml run of the $TAG push at $COMMIT"
             exit 1
           fi
           ok_conclusion="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "ci / ok") | .conclusion')"
@@ -71,6 +74,7 @@ jobs:
     needs: [guard, stage]
     if: ${{ !cancelled() && needs.stage.result == 'success' }}
     runs-on: ubuntu-24.04
+    environment: release
     timeout-minutes: 10
     env: { VERSION: '${{ needs.guard.outputs.version }}', GH_TOKEN: '${{ github.token }}' }
     steps:
@@ -93,9 +97,10 @@ jobs:
     needs: [guard, stage]
     if: ${{ !cancelled() && needs.stage.result == 'success' }}
     runs-on: ubuntu-24.04
+    environment: release
     timeout-minutes: 40
     permissions: { contents: read, actions: read }
-    env: { VERSION: '${{ needs.guard.outputs.version }}' }
+    env: { VERSION: '${{ needs.guard.outputs.version }}', GRADLE_OPTS: -Dorg.gradle.internal.network.retry.max.attempts=8 -Dorg.gradle.internal.network.retry.initial.backOff=2000 }
     steps:
       - id: central
         run: |
@@ -106,7 +111,7 @@ jobs:
             case "$code" in 200) echo "$name $VERSION is published" ;; 404) tasks+=" :${module%%:*}:publishAndReleaseToMavenCentral" ;; *) echo "::error::Maven Central answered $code" && exit 1 ;; esac
           done
           echo "tasks=$tasks" >> "$GITHUB_OUTPUT"
-      - { if: steps.central.outputs.tasks != '', uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ env.TAG }}' } } # v7
+      - { if: steps.central.outputs.tasks != '', uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ needs.guard.outputs.commit }}' } } # v7
       - if: steps.central.outputs.tasks != ''
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
@@ -129,6 +134,7 @@ jobs:
     needs: [guard, swift, kotlin]
     if: ${{ !cancelled() && needs.swift.result == 'success' && needs.kotlin.result == 'success' }}
     runs-on: ubuntu-24.04
+    environment: release
     timeout-minutes: 20
     permissions: { contents: read, actions: read, id-token: write }
     env: { VERSION: '${{ needs.guard.outputs.version }}', NPM_TAG: '${{ needs.guard.outputs.npm_tag }}' }

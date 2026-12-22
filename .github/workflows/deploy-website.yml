@@ -43,14 +43,15 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: bunx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+        run: '"$GITHUB_WORKSPACE"/node_modules/.bin/vercel pull --yes --environment=production'
 
       - name: Build the website
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: NODE_ENV=production bunx vercel build --prod --token="$VERCEL_TOKEN"
+          NODE_ENV: production
+        run: '"$GITHUB_WORKSPACE"/node_modules/.bin/vercel build --prod'
 
       - name: Deploy to Vercel
         env:
@@ -62,4 +63,4 @@ jobs:
           set -euo pipefail
           mv .git "$RUNNER_TEMP/website-git"
           trap 'mv "$RUNNER_TEMP/website-git" .git' EXIT
-          bunx vercel deploy --prebuilt --prod --yes --token="$VERCEL_TOKEN"
+          "$GITHUB_WORKSPACE"/node_modules/.bin/vercel deploy --prebuilt --prod --yes

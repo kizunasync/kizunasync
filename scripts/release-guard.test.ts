@@ -100,7 +100,7 @@ describe('release guard', () => {
     const run = runGuard(repo, 'v1.0.0')
 
     expect(run.status).toBe(0)
-    expect(run.output).toBe('version=1.0.0\nnpm_tag=latest\nprerelease=false\n')
+    expect(run.output).toBe(`version=1.0.0\nnpm_tag=latest\nprerelease=false\ncommit=${git(repo, ['rev-parse', 'HEAD'])}\n`)
   })
 
   test('v1.0.0-rc.1 writes npm_tag rc and prerelease true', () => {
@@ -108,7 +108,7 @@ describe('release guard', () => {
     const run = runGuard(repo, 'v1.0.0-rc.1')
 
     expect(run.status).toBe(0)
-    expect(run.output).toBe('version=1.0.0-rc.1\nnpm_tag=rc\nprerelease=true\n')
+    expect(run.output).toBe(`version=1.0.0-rc.1\nnpm_tag=rc\nprerelease=true\ncommit=${git(repo, ['rev-parse', 'HEAD'])}\n`)
   })
 
   test('an alpha prerelease writes npm_tag alpha', () => {
@@ -116,7 +116,7 @@ describe('release guard', () => {
     const run = runGuard(repo, 'v1.0.0-alpha.1')
 
     expect(run.status).toBe(0)
-    expect(run.output).toBe('version=1.0.0-alpha.1\nnpm_tag=alpha\nprerelease=true\n')
+    expect(run.output).toBe(`version=1.0.0-alpha.1\nnpm_tag=alpha\nprerelease=true\ncommit=${git(repo, ['rev-parse', 'HEAD'])}\n`)
   })
 
   test('a tag off origin/main is refused and writes no output', () => {
