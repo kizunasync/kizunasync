@@ -85,8 +85,8 @@ const compose = (
 
 /**
  * Drain the fire-and-forget `getSession` → `setRemoteAccessToken` hop, then
- * close. Closing while a `call()` is in flight rejects it as `kizunasync engine
- * stopped before replying`, which bun attributes to the next test.
+ * close. Closing while a `call()` is in flight can fail it with
+ * `ENGINE_UNAVAILABLE`, which bun attributes to the next test.
  */
 const dispose = async (kizunasync: Pick<IKizunaSync, 'dispose' | 'getCheckpoint'>): Promise<void> => {
   await Promise.resolve()
