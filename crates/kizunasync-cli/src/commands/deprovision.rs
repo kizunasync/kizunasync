@@ -514,10 +514,12 @@ fn purge_tail(counts: &SchemaCounts, form: Form) -> Vec<String> {
 /// Every role named like the pack's that owns nothing of this database
 /// outside the `kizunasync` schema, whatever the ledger says: what it owns in
 /// this database goes, then the role, kept when another database of the
-/// server still depends on it (the same rule as a ledgered role).
+/// server still depends on it (the same rule as a ledgered role). Postgres
+/// refuses `drop owned by` for a role this login is not a member of, which
+/// would end the whole purge, so such a role is left alone.
 fn role_cleanup() -> String {
     format!(
-        "do $$ declare role_name text; begin for role_name in select r.rolname from pg_roles r where r.rolname like 'kizunasync%' and not {} loop execute format('drop owned by %I', role_name); begin execute format('drop role %I', role_name); exception when dependent_objects_still_exist then null; end; end loop; end $$;",
+        "do $$ declare role_name text; begin for role_name in select r.rolname from pg_roles r where r.rolname like 'kizunasync%' and pg_has_role(r.oid, 'usage') and not {} loop execute format('drop owned by %I', role_name); begin execute format('drop role %I', role_name); exception when dependent_objects_still_exist then null; end; end loop; end $$;",
         owns_outside_schema("r")
     )
 }
@@ -1444,13 +1446,14 @@ fn print_apply_summary(plan: &DropPlan, flags: &DeprovisionFlags, ui: &mut Ui) {
 /// the `kizunasync` schema was left on purpose. One whose drop met 2BP01
 /// inside its savepoint is kept because another database of this server still
 /// owns objects through it, so the role stays and the teardown committed
-/// anyway.
+/// anyway. [`role_cleanup`] leaves one this login is not a member of.
 fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, purge: bool, ui: &mut Ui) {
-    let owns = owns_outside_schema("r");
+    let columns = format!(
+        "r.rolname, {} as owns_here, pg_has_role(r.oid, 'usage') as member",
+        owns_outside_schema("r")
+    );
     let query = if purge {
-        format!(
-            "select r.rolname, {owns} as owns_here from pg_roles r where r.rolname like 'kizunasync%' order by 1;"
-        )
+        format!("select {columns} from pg_roles r where r.rolname like 'kizunasync%' order by 1;")
     } else {
         let dropped: Vec<String> = plan
             .statements
@@ -1463,7 +1466,7 @@ fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, purge: bool, ui: &mut 
         }
 
         format!(
-            "select r.rolname, {owns} as owns_here from pg_roles r where r.rolname in ({}) order by 1;",
+            "select {columns} from pg_roles r where r.rolname in ({}) order by 1;",
             dropped.join(", ")
         )
     };
@@ -1478,14 +1481,21 @@ fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, purge: bool, ui: &mut 
         }
     };
     for row in &kept {
-        match (require_string(row, "rolname"), require_bool(row, "owns_here")) {
-            (Ok(role), Ok(true)) => ui.log(&format!(
+        match (
+            require_string(row, "rolname"),
+            require_bool(row, "owns_here"),
+            require_bool(row, "member"),
+        ) {
+            (Ok(role), Ok(true), Ok(_)) => ui.log(&format!(
                 "  kept the role {role}: it owns an object of this database outside the kizunasync schema. To drop it, run `reassign owned by {role} to <another role>;`, then `drop owned by {role};` and `drop role {role};`."
             )),
-            (Ok(role), Ok(false)) => ui.log(&format!(
+            (Ok(role), Ok(false), Ok(false)) => ui.log(&format!(
+                "  kept the role {role}: this login is not a member of it. To drop it, sign in as a member and run `drop owned by {role};`, then `drop role {role};`."
+            )),
+            (Ok(role), Ok(false), Ok(true)) => ui.log(&format!(
                 "  kept the role {role}: other databases of this server still use it. To drop it later, run `drop owned by {role};` in each database that still uses it, then `drop role {role};`."
             )),
-            (Err(cause), _) | (_, Err(cause)) => ui.warn(&format!(
+            (Err(cause), ..) | (_, Err(cause), _) | (_, _, Err(cause)) => ui.warn(&format!(
                 "  could not check whether the pack's role was dropped:\n    {cause}"
             )),
         }
@@ -2287,6 +2297,7 @@ mod tests {
             vec![text_row(&[
                 ("rolname", "kizunasync_rls"),
                 ("owns_here", "f"),
+                ("member", "t"),
             ])],
         );
         let (code, capture) =
@@ -2301,6 +2312,32 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains("drop role kizunasync_rls;"), "{stderr}");
+    }
+
+    #[test]
+    fn a_role_the_login_is_no_member_of_is_named_with_how_to_drop_it() {
+        let recorder = Recorder::new(false);
+        let flags = DeprovisionFlags {
+            yes: true,
+            ..DeprovisionFlags::default()
+        };
+        let read = read_port().answer(
+            "from pg_roles",
+            vec![text_row(&[
+                ("rolname", "kizunasync_rls"),
+                ("owns_here", "f"),
+                ("member", "f"),
+            ])],
+        );
+        let (code, capture) =
+            drive_over(&read, &ledgered_role(), &flags, &Env::default(), &recorder);
+        let stderr = capture.stderr();
+
+        assert_eq!(code, OK, "{stderr}");
+        assert!(
+            stderr.contains("kept the role kizunasync_rls: this login is not a member of it."),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -2529,7 +2566,9 @@ mod tests {
         ), "{sql}");
         assert!(!lines.contains(&"begin;"), "{sql}");
         let cleanup = role_cleanup();
-        assert!(cleanup.contains("where r.rolname like 'kizunasync%'"));
+        assert!(
+            cleanup.contains("where r.rolname like 'kizunasync%' and pg_has_role(r.oid, 'usage')")
+        );
         assert!(cleanup.contains("exception when dependent_objects_still_exist then null;"));
     }
 

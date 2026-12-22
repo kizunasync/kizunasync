@@ -4693,6 +4693,7 @@ fn drop_property_roles(applier: &PgApplier) {
          drop role if exists kizunasync_owner;\n\
          drop role if exists kizunasync_idle;\n\
          drop role if exists kizunasync_grant;\n\
+         drop role if exists kizunasync_stranger;\n\
          drop role if exists app_owner;",
     );
 }
@@ -4891,6 +4892,55 @@ fn assert_teardown_keeps_application_objects(
         );
     }
     drop_property_roles(applier);
+}
+
+/// A superuser belongs to every role, so only a login like the `postgres` of a
+/// Supabase project meets one it is no member of: the purge must finish there too.
+#[test]
+fn a_purge_finishes_past_a_role_its_login_is_no_member_of() {
+    let _live = live_stack_guard();
+    let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
+        return;
+    };
+    let env = property_env(&pack_path);
+    drop_property_roles(&applier);
+    let project = install_scratch(&applier, &url, &env);
+    applier
+        .run_script("create role kizunasync_stranger;")
+        .unwrap();
+    let member = scalar(
+        &applier,
+        "select pg_has_role('kizunasync_stranger', 'usage') as member;",
+        "member",
+    ) == "t";
+
+    let output = kizunasync(
+        project.path(),
+        &[
+            "deprovision",
+            "--purge",
+            "--yes",
+            "--confirm",
+            "local",
+            "--db-url",
+            &url,
+        ],
+        &env,
+    );
+    let said = stderr(&output).contains(
+        "kept the role kizunasync_stranger: this login is not a member of it. To drop it, sign in as a member and run `drop owned by kizunasync_stranger;`, then `drop role kizunasync_stranger;`.",
+    );
+    let gone = scalar(
+        &applier,
+        "select to_regnamespace('kizunasync') is null as gone;",
+        "gone",
+    );
+    let stays = role_exists(&applier, "kizunasync_stranger");
+    drop_property_roles(&applier);
+
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(gone, "t");
+    assert_eq!((stays, said), (!member, !member), "{}", stderr(&output));
 }
 
 /// A purge drops the pack roles that own nothing else, a plain teardown leaves
