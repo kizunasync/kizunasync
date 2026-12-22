@@ -96,6 +96,8 @@ Steps 11 and 12 are the demo browser lane, and this job runs it. `apps/demo` sig
 
 The `db` job uses `ubuntu-22.04` because the Cargo cache key ignores the Ubuntu version, and programs built on 24.04 do not run on 22.04.
 
+On a `full` run, both jobs also run `bun scripts/test-compatibility.ts`, which tests the releases in use against this build. It takes the five newest releases of `kizunasync` on npm, plus the first stable release of every major version. In `db`, devices on each release and on this build sync with a project that release installed, with the same project after this build's `kizunasync upgrade`, and with a project this build installed. An upgraded project must hold the same database objects as a fresh one. In each `browser` job, this build and then the release open a database that the release wrote in that browser. To run the database part yourself, first build the addon and the CLI with `cargo build -p kizunasync-napi -p kizunasync-cli`. Then name your database container in `KSYNC_DB_CONTAINER`, or put a `pg_dump` at least as new as the server on `PATH`.
+
 ## Live SQL conformance gate
 
 `packages/supabase-pack/tests/conformance/corpus-vs-live-sql.test.ts` replays the corpus families its synchronous Postgres harness can model. A family is one recorded transcript that the test replays end to end. The test compares live [`kizunasync.pull`](../reference/sql-pack.md#kizunasyncpull) and [`kizunasync.push`](../reference/sql-pack.md#kizunasyncpush) results with the TypeScript oracle, the in-memory reference server the corpus was recorded against. Before it compares, it normalizes the values that cannot match byte for byte across runs. Those are the owner and table identifiers, and the non-reproducible sequence, [cursor](../resources/glossary.md#cursor), and deletion-time values. The pack defines both functions. The harness reaches them through the [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) call Supabase documents, not through [PostgREST](https://postgrest.org/) table access.
@@ -257,6 +259,7 @@ bun test packages/core
 bun test packages/supabase
 cargo test -p kizunasync-cli
 bun run cargo:conformance
+bun scripts/test-compatibility.ts --database postgresql://postgres:postgres@127.0.0.1:55322
 ```
 
 Live SQL tests need [`bun run db:start`](../cli/local-supabase.md#1-start-the-stack). Stop the stack with [`bun run db:stop`](../cli/local-supabase.md#4-stop-without-losing-data). [`db:reset`](../cli/local-supabase.md#5-reset-only-when-you-mean-it) destroys and recreates local data, so it is no substitute for startup.
