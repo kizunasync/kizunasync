@@ -35,11 +35,11 @@ fn check_filter(rows: &[Row], filter: Filter, truth: &[Option<bool>]) -> Result<
             filters: vec![filter],
             ..QueryPlan::default()
         };
-        let predicate = Predicate::new(&plan.filters);
+        let predicate = Predicate::new(&plan.filters)?;
         let mut selected = Vec::new();
         for (row, answer) in rows.iter().zip(truth) {
             let expected = *answer == Some(target);
-            prop_assert_eq!(predicate.matches(row)?, expected);
+            prop_assert_eq!(predicate.matches(row), expected);
             if expected {
                 selected.push(row.clone());
             }

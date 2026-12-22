@@ -153,74 +153,6 @@ fn a_negative_limit_is_refused() {
     assert!(matches!(err, QueryError::Unsupported(_)), "{err}");
 }
 
-#[test]
-fn an_unknown_text_search_type_is_refused() {
-    let filters = vec![Filter::TextSearch {
-        column: "title".into(),
-        query: "alpha".into(),
-        r#type: "phrsae".into(),
-    }];
-    let err = validate_filters(&filters).unwrap_err();
-    assert!(matches!(err, QueryError::Unsupported(_)), "{err}");
-    for known in ["plain", "phrase", "websearch"] {
-        validate_filters(&[Filter::TextSearch {
-            column: "title".into(),
-            query: "alpha".into(),
-            r#type: known.into(),
-        }])
-        .unwrap();
-    }
-}
-
-#[test]
-fn a_string_is_operand_is_refused() {
-    let err = validate_filters(&[Filter::Is {
-        column: "title".into(),
-        value: json!("x"),
-    }])
-    .unwrap_err();
-    assert!(matches!(err, QueryError::Unsupported(_)), "{err}");
-    validate_filters(&[Filter::Is {
-        column: "title".into(),
-        value: Value::Null,
-    }])
-    .unwrap();
-    validate_filters(&[Filter::Is {
-        column: "done".into(),
-        value: json!(true),
-    }])
-    .unwrap();
-}
-
-/// A child of `or`/`and`/`not` is refused exactly like a root filter.
-#[test]
-fn validation_walks_into_clause_children() {
-    let nested = Filter::Not {
-        filter: Box::new(Filter::Or {
-            filters: vec![Filter::Is {
-                column: "title".into(),
-                value: json!("x"),
-            }],
-        }),
-    };
-    assert!(matches!(
-        validate_filters(&[nested]).unwrap_err(),
-        QueryError::Unsupported(_)
-    ));
-}
-
-#[test]
-fn a_projection_embed_or_rename_is_refused() {
-    for entry in ["author(name)", "title:name"] {
-        let plan = QueryPlan {
-            projection: Some(vec![entry.to_string()]),
-            ..Default::default()
-        };
-        let err = apply_query(vec![row(&json!({"id":"p1"}))], &plan).unwrap_err();
-        assert!(matches!(err, QueryError::Unsupported(_)), "{entry}: {err}");
-    }
-}
-
 /// An embed names a foreign-key join, and the refusal says why there is none
 /// to follow and what to do instead.
 #[test]
@@ -948,7 +880,7 @@ fn a_query_builds_each_pattern_and_search_once_however_many_rows_it_reads() {
         "one regex per pattern and one parse per search"
     );
 
-    // A node no row reaches builds nothing.
+    // A pattern behind a conjunct false on every row is built once.
     let unreached = QueryPlan {
         filters: vec![eq("done", json!(true)), like("title", "alpha%")],
         ..QueryPlan::default()
@@ -961,7 +893,7 @@ fn a_query_builds_each_pattern_and_search_once_however_many_rows_it_reads() {
         none,
         Vec::<serde_json::Map<String, serde_json::Value>>::new()
     );
-    assert_eq!(builds(), 0);
+    assert_eq!(builds(), 1);
 }
 
 #[test]
@@ -987,8 +919,8 @@ fn one_predicate_builds_once_across_rows_and_answers_as_matches_filters() {
     ])];
 
     reset_builds();
-    let predicate = Predicate::new(&filters);
-    let answers: Vec<bool> = rows.iter().map(|r| predicate.matches(r).unwrap()).collect();
+    let predicate = Predicate::new(&filters).unwrap();
+    let answers: Vec<bool> = rows.iter().map(|r| predicate.matches(r)).collect();
     assert_eq!(builds(), 2);
     assert_eq!(answers, [true, false, false, true]);
     for (r, answer) in rows.iter().zip(answers) {

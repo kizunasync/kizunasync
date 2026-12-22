@@ -11,4 +11,5 @@ mod logic;
 mod parity_vectors;
 mod predicate;
 mod properties;
+mod validation;
 mod window;

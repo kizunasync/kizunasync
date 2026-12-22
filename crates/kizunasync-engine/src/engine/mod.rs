@@ -456,6 +456,7 @@ impl SyncEngine {
         hidden_by: Option<&str>,
         give_up_after: Option<usize>,
     ) -> Result<Option<Vec<Row>>, EngineError> {
+        let predicate = Predicate::new(filters)?;
         let mut matches = Vec::new();
         if decisive == 0 {
             return Ok(Some(matches));
@@ -463,7 +464,6 @@ impl SyncEngine {
         let mut read = 0;
         let mut gave_up = false;
 
-        let predicate = Predicate::new(filters);
         let lone_key = self.lone_key_column(table);
         self.store.for_each_row(table, |stored| {
             if give_up_after == Some(read) {
@@ -473,7 +473,7 @@ impl SyncEngine {
             read += 1;
             let (_, row) = into_target(stored, lone_key);
             if hidden_by.is_some_and(|column| Self::is_soft_deleted(&row, column))
-                || !predicate.matches(&row)?
+                || !predicate.matches(&row)
             {
                 return Ok(ControlFlow::Continue(()));
             }

@@ -11,7 +11,7 @@
 
 use super::ast::{Filter, QueryError, QueryPlan, Row};
 use super::cells::{AnswerRow, Cells};
-use super::eval::{Predicate, QueryResult, evaluate, like_to_regex, regex_for};
+use super::eval::{Predicate, QueryResult, evaluate};
 use super::order::integer;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
@@ -260,12 +260,7 @@ impl TableImage {
         pks: Option<&[String]>,
     ) -> Result<QueryResult<AnswerRow<'a, ImageRow<'a>>>, QueryError> {
         plan.validate()?;
-        let decided_by = if pks.is_none() {
-            plan.decisive_matches()
-                .filter(|_| !pattern_does_not_compile(&plan.filters))
-        } else {
-            None
-        };
+        let decided_by = plan.decisive_matches().filter(|_| pks.is_none());
         let visible = self
             .candidates(&plan.filters, pks)
             .map(|(_, row)| row)
@@ -278,17 +273,17 @@ impl TableImage {
     ///
     /// # Errors
     ///
-    /// The refusals of [`Predicate::matches`].
+    /// The refusals of [`Predicate::new`].
     pub fn select(
         &self,
         filters: &[Filter],
         hidden_by: Option<&str>,
         pks: Option<&[String]>,
     ) -> Result<Vec<(String, Row)>, QueryError> {
-        let predicate = Predicate::new(filters);
+        let predicate = Predicate::new(filters)?;
         let mut selected = Vec::new();
         for (pk, row) in self.candidates(filters, pks) {
-            if !is_hidden(&row, hidden_by) && predicate.matches(&row)? {
+            if !is_hidden(&row, hidden_by) && predicate.matches(&row) {
                 selected.push((pk.to_owned(), row.into_row()));
             }
         }
@@ -316,9 +311,7 @@ impl TableImage {
                     .map(|(pk, _)| Arc::clone(pk))
                     .collect(),
             ),
-            None => self
-                .indexed_keys(filters)
-                .filter(|_| !pattern_does_not_compile(filters)),
+            None => self.indexed_keys(filters),
         };
         match named {
             Some(keys) => Box::new(
@@ -406,38 +399,6 @@ fn decode(columns: &mut Columns, json: &str) -> Result<Vec<Option<Value>>, serde
     let cells = CellsSeed { columns }.deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(cells)
-}
-
-/// Whether `filters` hold, at any depth, a pattern `like_to_regex` or
-/// `regex_for` cannot compile. An index or a decisive count would skip the row
-/// that reaches that pattern, so the walk has to be the oracle's.
-fn pattern_does_not_compile(filters: &[Filter]) -> bool {
-    filters.iter().any(filter_pattern_does_not_compile)
-}
-
-fn filter_pattern_does_not_compile(filter: &Filter) -> bool {
-    match filter {
-        Filter::Like { pattern, .. } => like_to_regex(pattern, false).is_err(),
-        Filter::Ilike { pattern, .. } => like_to_regex(pattern, true).is_err(),
-        Filter::RegexMatch { column, pattern } => regex_for(column, pattern, false).is_err(),
-        Filter::RegexIMatch { column, pattern } => regex_for(column, pattern, true).is_err(),
-        Filter::And { filters } | Filter::Or { filters } => pattern_does_not_compile(filters),
-        Filter::Not { filter } => filter_pattern_does_not_compile(filter),
-        Filter::Eq { .. }
-        | Filter::Neq { .. }
-        | Filter::Gt { .. }
-        | Filter::Gte { .. }
-        | Filter::Lt { .. }
-        | Filter::Lte { .. }
-        | Filter::Is { .. }
-        | Filter::IsDistinct { .. }
-        | Filter::In { .. }
-        | Filter::Contains { .. }
-        | Filter::ContainedBy { .. }
-        | Filter::Overlaps { .. }
-        | Filter::Search { .. }
-        | Filter::TextSearch { .. } => false,
-    }
 }
 
 /// The `eq` and `in` filters every matching row satisfies: the ones in the list

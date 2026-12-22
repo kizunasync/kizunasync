@@ -1534,6 +1534,14 @@
       "expectCode": "LOCAL_UNSUPPORTED"
     },
     {
+      "name": "regexMatch: an unusable pattern is refused over no rows",
+      "rows": [],
+      "plan": { "filters": [{ "kind": "regexMatch", "column": "title", "pattern": "(a)\\1" }] },
+      "expected": [],
+      "expectError": true,
+      "expectCode": "LOCAL_UNSUPPORTED"
+    },
+    {
       "name": "isDistinct: a null or absent cell differs from a value",
       "rows": [
         { "id": "dx1", "note": "x" },

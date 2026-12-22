@@ -6,7 +6,8 @@
 
 use crate::support::cell;
 use kizunasync_query::{
-    Cells, Filter, OrderBy, QueryError, QueryPlan, Row, TableImage, apply_query, matches_filters,
+    Cells, Filter, OrderBy, Predicate, QueryError, QueryPlan, Row, TableImage, apply_query,
+    matches_filters,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -194,6 +195,7 @@ fn oracle_select(
     hidden_by: Option<&str>,
     pks: Option<&[String]>,
 ) -> Result<Vec<(String, Row)>, QueryError> {
+    let predicate = Predicate::new(filters)?;
     let mut expected = Vec::new();
     for (pk, held) in model {
         if pks.is_some_and(|keys| !keys.iter().any(|key| key == pk)) {
@@ -202,7 +204,7 @@ fn oracle_select(
         if hidden(&held.row, hidden_by) {
             continue;
         }
-        if matches_filters(&held.row, filters)? {
+        if predicate.matches(&held.row) {
             expected.push((pk.clone(), held.row.clone()));
         }
     }

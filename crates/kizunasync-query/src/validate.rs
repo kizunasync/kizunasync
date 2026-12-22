@@ -10,7 +10,8 @@ use super::eval::overlap_operand;
 /// request they were handed, so a write refuses every construct a read refuses,
 /// with the same code. A write refuses more: the engine also turns down a node
 /// that names no rows (an empty `and` or `or`, a blank search pattern), which a
-/// read evaluates as [`Filter`] documents.
+/// read evaluates as [`Filter`] documents. A pattern is not compiled here;
+/// [`Predicate::new`](crate::Predicate::new) refuses one that cannot be.
 ///
 /// # Errors
 /// [`QueryError::Unsupported`] naming the construct: a `textSearch` type outside

@@ -8,35 +8,23 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
-const fn is_nullish(v: Option<&Value>) -> bool {
-    matches!(v, None | Some(Value::Null))
-}
-
-const fn ordering_to_i8(ordering: std::cmp::Ordering) -> i8 {
-    match ordering {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
-}
-
-fn compare_for_range(cell: Option<&Value>, expected: &Value) -> Option<i8> {
-    if is_nullish(cell) || expected.is_null() {
+fn compare_for_range(cell: Option<&Value>, expected: &Value) -> Option<Ordering> {
+    let cell = known(cell)?;
+    if expected.is_null() {
         return None;
     }
 
-    let cell = cell?;
     if let (Value::Number(a), Value::Number(b)) = (cell, expected) {
-        return Some(ordering_to_i8(compare_numbers(a, b)));
+        return Some(compare_numbers(a, b));
     }
 
     let left = value_as_search_text(Some(cell)).unwrap_or_default();
     let right = value_as_search_text(Some(expected)).unwrap_or_default();
-    Some(ordering_to_i8(left.cmp(&right)))
+    Some(left.cmp(&right))
 }
 
 #[cfg(test)]
@@ -54,7 +42,7 @@ fn count_build() {
 /// A `LIKE` pattern as an anchored regex. `*` spans any run exactly as `%`
 /// does: `PostgREST` reads it as `%` in a `like` value, so a pattern means here
 /// what supabase-js would send.
-pub(crate) fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
+fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
     #[cfg(test)]
     count_build();
     let mut source = String::from("^");
@@ -94,11 +82,7 @@ pub(crate) fn like_to_regex(pattern: &str, case_insensitive: bool) -> Result<Reg
 /// Postgres `~` and `~*` are. The `regex` crate has no backreferences and no
 /// lookaround, so a pattern that needs them, like one that does not parse, is
 /// refused by name rather than approximated.
-pub(crate) fn regex_for(
-    column: &str,
-    pattern: &str,
-    case_insensitive: bool,
-) -> Result<Regex, QueryError> {
+fn regex_for(column: &str, pattern: &str, case_insensitive: bool) -> Result<Regex, QueryError> {
     #[cfg(test)]
     count_build();
     regex::RegexBuilder::new(pattern)
@@ -160,17 +144,19 @@ fn json_scalar_equal(left: &Value, right: &Value) -> bool {
 }
 
 /// A JSON-looking text cell decoded for containment; any other cell as stored.
-fn decode_json_cell(cell: &Value) -> Value {
+fn decode_json_cell(cell: &Value) -> Cow<'_, Value> {
     if let Value::String(s) = cell {
         let t = s.trim();
-        if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
-            // A brace/bracket-shaped cell that still fails to parse is not malformed
-            // JSON to report: it is genuinely the literal string the row stores, so
-            // containment compares it as text instead of erroring.
-            return serde_json::from_str(t).unwrap_or_else(|_| cell.clone());
+        // A brace/bracket-shaped cell that still fails to parse is not malformed
+        // JSON to report: it is genuinely the literal string the row stores, so
+        // containment compares it as text instead of erroring.
+        if ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+            && let Ok(decoded) = serde_json::from_str(t)
+        {
+            return Cow::Owned(decoded);
         }
     }
-    cell.clone()
+    Cow::Borrowed(cell)
 }
 
 fn json_deep_equal(left: &Value, right: &Value) -> bool {
@@ -264,20 +250,16 @@ fn not_an_array(column: &str, value: &Value) -> QueryError {
 /// Postgres `&&` over one cell: unknown for a null or absent cell or a null
 /// operand, false for a cell that decodes to no array, and otherwise whether one
 /// of its elements equals one the operand names.
-fn overlap_truth(cell: Option<&Value>, column: &str, value: &Value) -> Result<Truth, QueryError> {
-    let Some(operand) = overlap_operand(column, value)? else {
-        return Ok(None);
-    };
-    let Some(cell) = known(cell) else {
-        return Ok(None);
-    };
+fn overlap_truth(cell: Option<&Value>, operand: Option<&[Value]>) -> Truth {
+    let operand = operand?;
+    let cell = known(cell)?;
 
-    Ok(Some(match decode_json_cell(cell) {
+    Some(match decode_json_cell(cell).as_ref() {
         Value::Array(items) => items
             .iter()
             .any(|item| operand.iter().any(|named| json_deep_equal(item, named))),
         _ => false,
-    }))
+    })
 }
 
 /// `IS DISTINCT FROM`, with an absent column read as null: never unknown.
@@ -299,18 +281,18 @@ fn known(cell: Option<&Value>) -> Option<&Value> {
     cell.filter(|value| !value.is_null())
 }
 
-/// `test` over the cell, or unknown when the cell or the operand is null or
+/// `test` over the cell and the operand, or unknown when either is null or
 /// absent: SQL compares nothing with NULL.
 fn compare_known(
     cell: Option<&Value>,
     operand: &Value,
-    test: impl FnOnce(&Value) -> bool,
+    test: impl FnOnce(&Value, &Value) -> bool,
 ) -> Truth {
     let cell = known(cell)?;
     if operand.is_null() {
         return None;
     }
-    Some(test(cell))
+    Some(test(cell, operand))
 }
 
 /// SQL `IN`: true on a member, false on an empty list whatever the cell holds
@@ -358,34 +340,23 @@ impl<'a> StringMembers<'a> {
     }
 }
 
-/// A `LIKE` pattern over the cell's text; unknown for a null or absent cell,
-/// false for a cell that has no text form (an array or an object). The regex
-/// is asked for only when there is text to match.
-fn like_truth<'r>(
-    cell: Option<&Value>,
-    regex: impl FnOnce() -> Result<&'r Regex, QueryError>,
-) -> Result<Truth, QueryError> {
-    let Some(cell) = known(cell) else {
-        return Ok(None);
-    };
-
-    Ok(Some(match value_as_search_text(Some(cell)) {
-        None => false,
-        Some(text) => regex()?.is_match(&text),
-    }))
+/// A `LIKE` or regex pattern over the cell's text; unknown for a null or
+/// absent cell, false for a cell that has no text form (an array or an object).
+fn like_truth(cell: Option<&Value>, regex: &Regex) -> Truth {
+    let cell = known(cell)?;
+    Some(value_as_search_text(Some(cell)).is_some_and(|text| regex.is_match(&text)))
 }
 
 /// Case-insensitive substring over the named columns, or over every string and
 /// number cell. Each named column is one comparison, OR-ed together: a null or
 /// absent cell among them is unknown unless another column matches.
-fn search_truth(row: &impl Cells, query: &str, columns: Option<&[String]>) -> Truth {
-    let needle = query.trim().to_lowercase();
+fn search_truth(row: &impl Cells, needle: &str, columns: Option<&[String]>) -> Truth {
     if needle.is_empty() {
         return Some(true);
     }
 
     let has_needle = |cell: &Value| {
-        value_as_search_text(Some(cell)).is_some_and(|text| text.to_lowercase().contains(&needle))
+        value_as_search_text(Some(cell)).is_some_and(|text| text.to_lowercase().contains(needle))
     };
     let Some(columns) = columns else {
         return Some(
@@ -447,74 +418,55 @@ fn tokens(text: &str) -> Vec<String> {
 
 /// Token, phrase or web search over one text cell: unknown for a null or
 /// absent cell, false for a cell with no text form, and otherwise whether the
-/// cell holds every term of the query ([`search_terms`]). The terms are asked
-/// for only when there is text to search.
-fn text_search_truth<'t>(
-    cell: Option<&Value>,
-    terms: impl FnOnce() -> Result<&'t [String], QueryError>,
-) -> Result<Truth, QueryError> {
-    let Some(cell) = known(cell) else {
-        return Ok(None);
-    };
-    let Some(text) = value_as_search_text(Some(cell)) else {
-        return Ok(Some(false));
-    };
+/// cell holds every term of the query ([`search_terms`]).
+fn text_search_truth(cell: Option<&Value>, terms: &[String]) -> Truth {
+    let cell = known(cell)?;
 
-    let haystack = text.to_lowercase();
-    Ok(Some(
-        terms()?.iter().all(|term| haystack.contains(term.as_str())),
-    ))
+    Some(value_as_search_text(Some(cell)).is_some_and(|text| {
+        let haystack = text.to_lowercase();
+        terms.iter().all(|term| haystack.contains(term.as_str()))
+    }))
 }
 
-/// The value `cell` holds, built by `build` on the first call and handed back
-/// as is on every later one.
-fn built<T>(
-    cell: &OnceCell<T>,
-    build: impl FnOnce() -> Result<T, QueryError>,
-) -> Result<&T, QueryError> {
-    if let Some(value) = cell.get() {
-        return Ok(value);
-    }
-
-    let value = build()?;
-    Ok(cell.get_or_init(|| value))
-}
-
-/// One filter node as a [`Predicate`] evaluates it: a `like`, `ilike`,
-/// `regexMatch`, `regexIMatch` or `textSearch` node keeps what it builds, and
-/// `and`, `or` and `not` hold their children as nodes.
+/// One filter, ready to evaluate: it owns whatever its kind has to build, so
+/// answering for a row cannot fail.
 #[derive(Debug)]
 enum Node<'a> {
-    /// A node evaluated from its filter alone.
-    Leaf(&'a Filter),
-    In {
+    /// One cell against the filter's operand.
+    Compare {
+        column: &'a str,
+        operand: &'a Value,
+        truth: fn(Option<&Value>, &Value) -> Truth,
+    },
+    /// An `in` list short enough to scan, or holding something other than text.
+    Listed {
         column: &'a str,
         values: &'a [Value],
-        seen: Cell<bool>,
-        members: OnceCell<Option<StringMembers<'a>>>,
     },
-    /// A `like` or `ilike` pattern and its regex, built when a row first
-    /// reaches it.
-    Like {
+    /// A long `in` list of texts.
+    Indexed {
         column: &'a str,
-        pattern: &'a str,
-        case_insensitive: bool,
-        regex: OnceCell<Regex>,
+        members: StringMembers<'a>,
     },
-    /// A `regexMatch` or `regexIMatch` pattern and its regex, built when a row
-    /// first reaches it.
-    Regex {
+    /// `like`, `ilike`, `regexMatch` and `regexIMatch`.
+    Matches {
         column: &'a str,
-        pattern: &'a str,
-        case_insensitive: bool,
-        regex: OnceCell<Regex>,
+        regex: Regex,
     },
-    /// A `textSearch` query and its terms, built when a row first reaches it.
-    TextSearch {
+    /// `overlaps`; no operand when the filter's is null.
+    Overlaps {
         column: &'a str,
-        query: &'a str,
-        mode: &'a str,
-        terms: OnceCell<Vec<String>>,
+        operand: Option<Cow<'a, [Value]>>,
+    },
+    /// `search`, its needle trimmed and lowercased.
+    Search {
+        needle: String,
+        columns: Option<&'a [String]>,
+    },
+    /// `textSearch`, split into its terms.
+    Terms {
+        column: &'a str,
+        terms: Vec<String>,
     },
     And(Vec<Self>),
     Or(Vec<Self>),
@@ -522,224 +474,201 @@ enum Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn new(filter: &'a Filter) -> Self {
-        match filter {
-            // Short lists cost less to scan than to index.
-            Filter::In { column, values } if values.len() >= 32 => Self::In {
+    fn new(filter: &'a Filter) -> Result<Self, QueryError> {
+        Ok(match filter {
+            Filter::Eq { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_known(cell, operand, json_scalar_equal)
+            }),
+            Filter::Neq { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_known(cell, operand, |cell, operand| {
+                    !json_scalar_equal(cell, operand)
+                })
+            }),
+            Filter::Gt { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_for_range(cell, operand).map(Ordering::is_gt)
+            }),
+            Filter::Gte { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_for_range(cell, operand).map(Ordering::is_ge)
+            }),
+            Filter::Lt { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_for_range(cell, operand).map(Ordering::is_lt)
+            }),
+            Filter::Lte { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_for_range(cell, operand).map(Ordering::is_le)
+            }),
+            // Never unknown: it folds an absent column into null and answers true
+            // or false on every row.
+            Filter::Is { column, value } => Self::compare(column, value, |cell, operand| {
+                let cell = cell.unwrap_or(&Value::Null);
+                Some(if operand.is_null() {
+                    cell.is_null()
+                } else {
+                    cell == operand
+                })
+            }),
+            Filter::IsDistinct { column, value } => {
+                Self::compare(column, value, |cell, operand| {
+                    Some(distinct_truth(cell, operand))
+                })
+            }
+            Filter::Contains { column, value } => Self::compare(column, value, |cell, operand| {
+                compare_known(cell, operand, |cell, operand| {
+                    json_contains(&decode_json_cell(cell), operand)
+                })
+            }),
+            Filter::ContainedBy { column, value } => {
+                Self::compare(column, value, |cell, operand| {
+                    compare_known(cell, operand, |cell, operand| {
+                        json_contains(operand, &decode_json_cell(cell))
+                    })
+                })
+            }
+            Filter::In { column, values } => Self::listed(column, values),
+            Filter::Like { column, pattern } => Self::Matches {
                 column,
-                values,
-                seen: Cell::new(false),
-                members: OnceCell::new(),
+                regex: like_to_regex(pattern, false)?,
             },
-            Filter::Like { column, pattern } => Self::like(column, pattern, false),
-            Filter::Ilike { column, pattern } => Self::like(column, pattern, true),
-            Filter::RegexMatch { column, pattern } => Self::regex(column, pattern, false),
-            Filter::RegexIMatch { column, pattern } => Self::regex(column, pattern, true),
+            Filter::Ilike { column, pattern } => Self::Matches {
+                column,
+                regex: like_to_regex(pattern, true)?,
+            },
+            Filter::RegexMatch { column, pattern } => Self::Matches {
+                column,
+                regex: regex_for(column, pattern, false)?,
+            },
+            Filter::RegexIMatch { column, pattern } => Self::Matches {
+                column,
+                regex: regex_for(column, pattern, true)?,
+            },
+            Filter::Overlaps { column, value } => Self::Overlaps {
+                column,
+                operand: overlap_operand(column, value)?,
+            },
+            Filter::Search { query, columns } => Self::Search {
+                needle: query.trim().to_lowercase(),
+                columns: columns.as_deref(),
+            },
             Filter::TextSearch {
                 column,
                 query,
                 r#type,
-            } => Self::TextSearch {
-                column: column.as_str(),
-                query: query.as_str(),
-                mode: r#type.as_str(),
-                terms: OnceCell::new(),
+            } => Self::Terms {
+                column,
+                terms: search_terms(query, r#type)?,
             },
-            Filter::And { filters } => Self::And(filters.iter().map(Self::new).collect()),
-            Filter::Or { filters } => Self::Or(filters.iter().map(Self::new).collect()),
-            Filter::Not { filter } => Self::Not(Box::new(Self::new(filter))),
-            Filter::Eq { .. }
-            | Filter::Neq { .. }
-            | Filter::Gt { .. }
-            | Filter::Gte { .. }
-            | Filter::Lt { .. }
-            | Filter::Lte { .. }
-            | Filter::Is { .. }
-            | Filter::IsDistinct { .. }
-            | Filter::In { .. }
-            | Filter::Contains { .. }
-            | Filter::ContainedBy { .. }
-            | Filter::Overlaps { .. }
-            | Filter::Search { .. } => Self::Leaf(filter),
+            Filter::And { filters } => Self::And(Self::each(filters)?),
+            Filter::Or { filters } => Self::Or(Self::each(filters)?),
+            Filter::Not { filter } => Self::Not(Box::new(Self::new(filter)?)),
+        })
+    }
+
+    fn each(filters: &'a [Filter]) -> Result<Vec<Self>, QueryError> {
+        filters.iter().map(Self::new).collect()
+    }
+
+    const fn compare(
+        column: &'a str,
+        operand: &'a Value,
+        truth: fn(Option<&Value>, &Value) -> Truth,
+    ) -> Self {
+        Self::Compare {
+            column,
+            operand,
+            truth,
         }
     }
 
-    const fn like(column: &'a str, pattern: &'a str, case_insensitive: bool) -> Self {
-        Self::Like {
-            column,
-            pattern,
-            case_insensitive,
-            regex: OnceCell::new(),
-        }
-    }
-
-    const fn regex(column: &'a str, pattern: &'a str, case_insensitive: bool) -> Self {
-        Self::Regex {
-            column,
-            pattern,
-            case_insensitive,
-            regex: OnceCell::new(),
+    fn listed(column: &'a str, values: &'a [Value]) -> Self {
+        // Short lists cost less to scan than to index.
+        let members = (values.len() >= 32)
+            .then(|| StringMembers::build(values))
+            .flatten();
+        match members {
+            Some(members) => Self::Indexed { column, members },
+            None => Self::Listed { column, values },
         }
     }
 }
 
 /// SQL `AND` over `nodes`: false as soon as one child is false, otherwise
 /// unknown when a child is unknown, and true for an empty list.
-fn all_of(row: &impl Cells, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
+fn all_of(row: &impl Cells, nodes: &[Node<'_>]) -> Truth {
     let mut answer = Some(true);
     for node in nodes {
-        match truth_of(row, node)? {
-            Some(false) => return Ok(Some(false)),
+        match truth_of(row, node) {
+            Some(false) => return Some(false),
             None => answer = None,
             Some(true) => {}
         }
     }
-    Ok(answer)
+    answer
 }
 
 /// SQL `OR` over `nodes`: true as soon as one child is true, otherwise
 /// unknown when a child is unknown, and false for an empty list.
-fn any_of(row: &impl Cells, nodes: &[Node<'_>]) -> Result<Truth, QueryError> {
+fn any_of(row: &impl Cells, nodes: &[Node<'_>]) -> Truth {
     let mut answer = Some(false);
     for node in nodes {
-        match truth_of(row, node)? {
-            Some(true) => return Ok(Some(true)),
+        match truth_of(row, node) {
+            Some(true) => return Some(true),
             None => answer = None,
             Some(false) => {}
         }
     }
-    Ok(answer)
+    answer
 }
 
 /// The SQL truth value of one node on one row.
-fn truth_of(row: &impl Cells, node: &Node<'_>) -> Result<Truth, QueryError> {
+fn truth_of(row: &impl Cells, node: &Node<'_>) -> Truth {
     match node {
-        Node::Leaf(filter) => leaf_truth(row, filter),
-        Node::In {
+        Node::Compare {
             column,
-            values,
-            seen,
-            members,
-        } => {
-            let cell = row.cell(column);
-            // One-shot matches and absent cells never need a hash table.
-            if is_nullish(cell) || !seen.replace(true) {
-                return Ok(membership(cell, values));
-            }
-            Ok(match members.get_or_init(|| StringMembers::build(values)) {
-                Some(index) => index.contains(cell),
-                None => membership(cell, values),
-            })
-        }
-        Node::Like {
-            column,
-            pattern,
-            case_insensitive,
-            regex,
-        } => like_truth(row.cell(column), || {
-            built(regex, || like_to_regex(pattern, *case_insensitive))
-        }),
-        Node::Regex {
-            column,
-            pattern,
-            case_insensitive,
-            regex,
-        } => like_truth(row.cell(column), || {
-            built(regex, || regex_for(column, pattern, *case_insensitive))
-        }),
-        Node::TextSearch {
-            column,
-            query,
-            mode,
-            terms,
-        } => text_search_truth(row.cell(column), || {
-            built(terms, || search_terms(query, mode)).map(Vec::as_slice)
-        }),
+            operand,
+            truth,
+        } => truth(row.cell(column), operand),
+        Node::Listed { column, values } => membership(row.cell(column), values),
+        Node::Indexed { column, members } => members.contains(row.cell(column)),
+        Node::Matches { column, regex } => like_truth(row.cell(column), regex),
+        Node::Overlaps { column, operand } => overlap_truth(row.cell(column), operand.as_deref()),
+        Node::Search { needle, columns } => search_truth(row, needle, *columns),
+        Node::Terms { column, terms } => text_search_truth(row.cell(column), terms),
         Node::And(nodes) => all_of(row, nodes),
         Node::Or(nodes) => any_of(row, nodes),
-        Node::Not(node) => Ok(truth_of(row, node)?.map(|holds| !holds)),
+        Node::Not(node) => truth_of(row, node).map(|holds| !holds),
     }
-}
-
-/// The SQL truth value of a filter that builds nothing to evaluate.
-fn leaf_truth(row: &impl Cells, filter: &Filter) -> Result<Truth, QueryError> {
-    Ok(match filter {
-        Filter::Eq { column, value } => compare_known(row.cell(column), value, |cell| {
-            json_scalar_equal(cell, value)
-        }),
-        Filter::Neq { column, value } => compare_known(row.cell(column), value, |cell| {
-            !json_scalar_equal(cell, value)
-        }),
-        Filter::Gt { column, value } => compare_for_range(row.cell(column), value).map(|o| o == 1),
-        Filter::Gte { column, value } => compare_for_range(row.cell(column), value).map(|o| o >= 0),
-        Filter::Lt { column, value } => compare_for_range(row.cell(column), value).map(|o| o == -1),
-        Filter::Lte { column, value } => compare_for_range(row.cell(column), value).map(|o| o <= 0),
-        // Never unknown: it folds an absent column into null and answers true
-        // or false on every row.
-        Filter::Is { column, value } => {
-            let cell = row.cell(column).unwrap_or(&Value::Null);
-            Some(if value.is_null() {
-                cell.is_null()
-            } else {
-                cell == value
-            })
-        }
-        Filter::IsDistinct { column, value } => Some(distinct_truth(row.cell(column), value)),
-        Filter::In { column, values } => membership(row.cell(column), values),
-        Filter::Contains { column, value } => compare_known(row.cell(column), value, |cell| {
-            json_contains(&decode_json_cell(cell), value)
-        }),
-        Filter::ContainedBy { column, value } => compare_known(row.cell(column), value, |cell| {
-            json_contains(value, &decode_json_cell(cell))
-        }),
-        Filter::Overlaps { column, value } => overlap_truth(row.cell(column), column, value)?,
-        Filter::Search { query, columns } => search_truth(row, query, columns.as_deref()),
-        // `Node::new` never makes a leaf of these kinds; a fresh node still
-        // answers one correctly.
-        Filter::Like { .. }
-        | Filter::Ilike { .. }
-        | Filter::RegexMatch { .. }
-        | Filter::RegexIMatch { .. }
-        | Filter::TextSearch { .. }
-        | Filter::And { .. }
-        | Filter::Or { .. }
-        | Filter::Not { .. } => truth_of(row, &Node::new(filter))?,
-    })
 }
 
 /// A filter list ready to evaluate over many rows, combined with AND under
 /// the same three-valued logic as [`matches_filter`].
 ///
-/// A `like`, `ilike`, `regexMatch` or `regexIMatch` pattern compiles to its
-/// regex, and a `textSearch` query splits into its terms, the first time a row
-/// reaches that node; every later row reuses them. A node no row reaches builds nothing, so a pattern that
-/// cannot compile fails only an evaluation that needs it. Hold one per query.
-///
-/// `Send` but not `Sync`: it fills in what it builds in place.
+/// Making one compiles every `like`, `ilike`, `regexMatch` and `regexIMatch`
+/// pattern and splits every `textSearch` query, so answering for a row cannot
+/// fail and a pattern that cannot compile is refused whatever rows follow.
+/// Hold one per query.
 #[derive(Debug)]
 pub struct Predicate<'a> {
     nodes: Vec<Node<'a>>,
 }
 
 impl<'a> Predicate<'a> {
-    /// Prepare `filters` for evaluation; nothing is built until a row needs it.
-    #[must_use]
-    pub fn new(filters: &'a [Filter]) -> Self {
-        Self {
-            nodes: filters.iter().map(Node::new).collect(),
-        }
+    /// Prepare `filters` for evaluation, building everything a row will need.
+    ///
+    /// # Errors
+    /// [`QueryError::InvalidFilter`] when a `like`/`ilike` pattern does not
+    /// compile, and [`QueryError::Unsupported`] when a `regexMatch`/`regexIMatch`
+    /// pattern does not or an `overlaps` operand is not an array.
+    pub fn new(filters: &'a [Filter]) -> Result<Self, QueryError> {
+        Ok(Self {
+            nodes: Node::each(filters)?,
+        })
     }
 
     /// Whether `row` satisfies every filter, the answer [`matches_filters`]
     /// gives. The caller validates the filters first
     /// ([`crate::validate::validate_filters`]).
-    ///
-    /// # Errors
-    /// [`QueryError::InvalidFilter`] when a `like`/`ilike` pattern does not
-    /// compile, and [`QueryError::Unsupported`] when a `regexMatch`/`regexIMatch`
-    /// pattern does not.
-    pub fn matches(&self, row: &impl Cells) -> Result<bool, QueryError> {
-        Ok(all_of(row, &self.nodes)? == Some(true))
+    #[must_use]
+    pub fn matches(&self, row: &impl Cells) -> bool {
+        all_of(row, &self.nodes) == Some(true)
     }
 }
 
@@ -757,11 +686,9 @@ impl<'a> Predicate<'a> {
 /// evaluates many rows holds one [`Predicate`] instead.
 ///
 /// # Errors
-/// [`QueryError::InvalidFilter`] when a `like`/`ilike` pattern does not
-/// compile, and [`QueryError::Unsupported`] when a `regexMatch`/`regexIMatch`
-/// pattern does not.
+/// What [`Predicate::new`] refuses, whatever `row` holds.
 pub fn matches_filter(row: &Row, filter: &Filter) -> Result<bool, QueryError> {
-    Predicate::new(std::slice::from_ref(filter)).matches(row)
+    Ok(Predicate::new(std::slice::from_ref(filter))?.matches(row))
 }
 
 /// Whether one row satisfies every predicate of `filters`, combined with AND
@@ -770,11 +697,9 @@ pub fn matches_filter(row: &Row, filter: &Filter) -> Result<bool, QueryError> {
 /// evaluates many rows holds one [`Predicate`] instead.
 ///
 /// # Errors
-/// [`QueryError::InvalidFilter`] when a `like`/`ilike` pattern does not
-/// compile, and [`QueryError::Unsupported`] when a `regexMatch`/`regexIMatch`
-/// pattern does not.
+/// What [`Predicate::new`] refuses, whatever `row` holds.
 pub fn matches_filters(row: &Row, filters: &[Filter]) -> Result<bool, QueryError> {
-    Predicate::new(filters).matches(row)
+    Ok(Predicate::new(filters)?.matches(row))
 }
 
 /// Evaluate one plan over `rows`: validate, filter, count when asked, sort,
@@ -788,7 +713,7 @@ pub fn matches_filters(row: &Row, filters: &[Filter]) -> Result<bool, QueryError
 ///
 /// # Errors
 /// [`QueryError::Unsupported`] for a construct outside the local subset or a
-/// regex the local engine cannot compile,
+/// regex the local engine cannot compile, whatever `rows` holds,
 /// [`QueryError::InvalidFilter`] for a `like` pattern that does not compile,
 /// [`QueryError::InvalidCardinality`] for a cardinality outside the three known
 /// ones, and [`QueryError::SingleCardinality`] / [`QueryError::MaybeSingleCardinality`]
@@ -819,11 +744,11 @@ pub(crate) fn evaluate<R: Cells>(
     plan: &QueryPlan,
     decided_by: Option<usize>,
 ) -> Result<QueryResult<AnswerRow<'_, R>>, QueryError> {
-    let predicate = Predicate::new(&plan.filters);
+    let predicate = Predicate::new(&plan.filters)?;
     let mut matches = Vec::new();
     if decided_by != Some(0) {
         for row in rows {
-            if predicate.matches(&row)? {
+            if predicate.matches(&row) {
                 matches.push(row);
                 if decided_by == Some(matches.len()) {
                     break;
