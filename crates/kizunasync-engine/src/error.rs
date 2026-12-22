@@ -272,6 +272,7 @@ impl EngineError {
 pub(crate) mod tests {
     use super::EngineError;
     use crate::error_catalog::{self, PROTOCOL_CODES};
+    use kizunasync_transfer::{TransferError, every_transfer_error};
 
     /// Exhaustive by construction: a new `EngineError` variant fails to compile
     /// here until [`every_variant`] is extended to build one.
@@ -356,6 +357,22 @@ pub(crate) mod tests {
                 .map(|code| EngineError::protocol(code, "dummy")),
         );
         variants
+    }
+
+    #[test]
+    fn only_the_transfer_faults_a_replay_leaves_unchanged_are_permanent() {
+        for fault in every_transfer_error() {
+            let unchanged_by_a_replay = matches!(
+                fault,
+                TransferError::FilesystemUnavailable
+                    | TransferError::LocalBytesMissing { .. }
+                    | TransferError::TooLarge { .. }
+                    | TransferError::OriginMismatch
+            );
+            let label = fault.to_string();
+            let exempt = EngineError::Transfer(fault).is_budget_exempt();
+            assert_eq!(exempt, !unchanged_by_a_replay, "{label}");
+        }
     }
 
     #[test]

@@ -333,6 +333,24 @@ impl LocalStore {
         Ok(out)
     }
 
+    /// The sandbox path of every row besides `reference` that keeps its bytes,
+    /// which is every row not evicted: the files a vacuum of that row must not
+    /// delete. An orphaned row counts until its own vacuum, because a pulled
+    /// row can bring its reference back.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when the query fails.
+    pub fn kept_attachment_paths(&self, reference: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_path FROM _kizunasync_attachments
+             WHERE local_path IS NOT NULL AND ref != ?1 AND state != 'evicted'",
+        )?;
+        let paths = stmt.query_map([reference], |row| row.get(0))?;
+
+        Ok(paths.collect::<Result<_, _>>()?)
+    }
+
     /// Delete the queue row for `reference`.
     ///
     /// # Errors

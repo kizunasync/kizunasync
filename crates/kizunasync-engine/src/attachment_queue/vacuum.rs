@@ -126,7 +126,7 @@ impl SyncEngine {
     }
 
     /// Delete the sandbox file a row the vacuum owns cached, when it lies
-    /// under the attachment root and no live row shares it. A managed path
+    /// under the attachment root and no other row keeps it. A managed path
     /// recorded under an older root deletes the verified file at the current
     /// root instead, and never the old location. Best-effort: the row is the
     /// durable record, and a file the OS already reclaimed must not stop the
@@ -142,7 +142,7 @@ impl SyncEngine {
         else {
             return Ok(());
         };
-        if self.sandbox_file_is_shared(local_path, &target, entry)? {
+        if self.sandbox_file_is_shared(&target, entry)? {
             return Ok(());
         }
         super::remove_sandbox_file(root, &target);

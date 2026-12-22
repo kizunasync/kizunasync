@@ -9,6 +9,7 @@ mod attachment_budget;
 mod attachment_failures;
 mod attachment_gc;
 mod attachment_missing_bytes;
+mod attachment_model;
 mod attachment_paths;
 mod bridge;
 mod bucket_keys;

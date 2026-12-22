@@ -10,17 +10,20 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use async_trait::async_trait;
 use kizunasync_engine::{
-    AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
-    EngineError, EnqueueUpload, MapAttachmentBytes, ScriptedRemote, SyncEngine, SyncMode,
-    TableConfig,
+    AttachmentBytes, AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig,
+    EngineDeps, EngineError, EnqueueUpload, FsAttachmentBytes, MapAttachmentBytes, ScriptedRemote,
+    SyncEngine, SyncMode, TableConfig,
 };
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore};
-use kizunasync_transfer::{FakeTransfer, TransferError};
+use kizunasync_transfer::{
+    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
+};
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 const REFERENCE: &str = "u1/p1/gone.png";
 const LOCAL_PATH: &str = "/sandbox/gone.png";
@@ -33,7 +36,7 @@ const EXPECTED_ERROR: &str = "transfer: local attachment bytes missing at /sandb
 /// claims anything. The signature is never checked.
 const SESSION: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2ln";
 
-fn engine(transfer: Arc<FakeTransfer>) -> SyncEngine {
+fn engine(transfer: Arc<dyn Transfer>) -> SyncEngine {
     let mut attachments = BTreeMap::new();
     attachments.insert(
         "photo".to_string(),
@@ -199,4 +202,175 @@ fn missing_local_bytes_counts_against_the_dead_letter_budget() {
     });
     assert!(!error.is_budget_exempt());
     assert_eq!(error.to_string(), EXPECTED_ERROR);
+}
+
+// MARK: - Which files are there
+
+/// Keeps the bytes each reference was uploaded with, and the references of
+/// every upload and confirm call.
+#[derive(Default)]
+struct Objects {
+    held: Mutex<BTreeMap<String, Vec<u8>>>,
+    called: Mutex<BTreeSet<String>>,
+}
+
+#[async_trait]
+impl Transfer for Objects {
+    fn supports_resumable(&self) -> bool {
+        false
+    }
+
+    async fn upload_single_shot(
+        &self,
+        target: &UploadTarget,
+        bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        self.called
+            .lock()
+            .expect("lock")
+            .insert(target.path.clone());
+        self.held
+            .lock()
+            .expect("lock")
+            .insert(target.path.clone(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn confirm(
+        &self,
+        target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        self.called
+            .lock()
+            .expect("lock")
+            .insert(target.path.clone());
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        _to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::NotYetAvailable)
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Provider {
+    Map,
+    Files,
+}
+
+const UPLOADS: usize = 4;
+
+/// Drive [`UPLOADS`] queued uploads of which the bits of `present` name the
+/// ones whose file is there.
+async fn drive_with_files(present: usize, provider: Provider) {
+    let case = format!("files {present:04b}, {provider:?}");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transfer = Arc::new(Objects::default());
+    let engine = engine(transfer.clone());
+    let map = MapAttachmentBytes::new();
+    let jobs: Vec<(String, String, Vec<u8>, bool)> = (0..UPLOADS)
+        .map(|index| {
+            let reference = format!("u1/p{index}/f{index}.png");
+            let path = dir.path().join(format!("f{index}.png"));
+            let path = path.to_str().expect("utf-8 path").to_string();
+            let bytes = vec![b'a'; index + 1];
+            (reference, path, bytes, present & (1 << index) != 0)
+        })
+        .collect();
+    for (index, (reference, path, bytes, there)) in jobs.iter().enumerate() {
+        if *there {
+            std::fs::write(path, bytes).expect("write the file");
+            map.insert(path, bytes.clone());
+        }
+        let mut columns = Map::new();
+        columns.insert("owner_id".into(), json!("u1"));
+        columns.insert("photo".into(), json!(reference));
+        engine
+            .apply(LocalMutation {
+                table: "todos".into(),
+                pk: format!("p{index}"),
+                op: Op::Insert,
+                columns,
+                transforms: None,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: Some(format!("m{index}")),
+            })
+            .expect("write the row");
+        engine
+            .enqueue_upload(EnqueueUpload {
+                reference: reference.clone(),
+                upload_id: format!("f{index}"),
+                pk: format!("p{index}"),
+                local_path: path.clone(),
+                size: i64::try_from(bytes.len()).expect("size"),
+                ..queued_upload()
+            })
+            .expect("enqueue");
+    }
+
+    let bytes: Arc<dyn AttachmentBytes> = match provider {
+        Provider::Map => Arc::new(map),
+        Provider::Files => Arc::new(FsAttachmentBytes),
+    };
+    let completed = engine
+        .drive_attachment_queue(bytes, 10)
+        .await
+        .expect("drive");
+
+    assert_eq!(completed, jobs.iter().filter(|job| job.3).count(), "{case}");
+    let sent: BTreeMap<String, Vec<u8>> = jobs
+        .iter()
+        .filter(|job| job.3)
+        .map(|job| (job.0.clone(), job.2.clone()))
+        .collect();
+    assert_eq!(
+        transfer
+            .called
+            .lock()
+            .expect("lock")
+            .iter()
+            .collect::<Vec<_>>(),
+        sent.keys().collect::<Vec<_>>(),
+        "{case}"
+    );
+    assert_eq!(*transfer.held.lock().expect("lock"), sent, "{case}");
+    for (reference, path, _, there) in &jobs {
+        let row = engine
+            .get_attachment(reference)
+            .expect("read row")
+            .expect("row present");
+        if *there {
+            assert_eq!(row.state, AttachmentState::Synced, "{case}");
+        } else {
+            assert_eq!(row.state, AttachmentState::Failed, "{case}");
+            assert_eq!(row.error_code.as_deref(), Some("STORE"), "{case}");
+            assert!(
+                row.error.is_some_and(|error| error.contains(path)),
+                "{case}"
+            );
+            assert_eq!((row.attempts, row.in_flight), (1, false), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_missing_file_fails_alone_as_a_store_fault() {
+    for provider in [Provider::Map, Provider::Files] {
+        for present in 0..1 << UPLOADS {
+            drive_with_files(present, provider).await;
+        }
+    }
 }
