@@ -82,17 +82,18 @@ The job:
 5. Runs `bun install --frozen-lockfile`;
 6. Runs `bun run db:start`;
 7. Polls Postgres at `127.0.0.1:55322` for at most 60 seconds;
-8. Runs `bun run turbo run test --filter=@kizunasync/supabase-pack` with an explicit `SUPABASE_DB_URL`;
-9. Runs `bun run --filter @kizunasync/supabase-pack test:scale` with the same `SUPABASE_DB_URL`. It seeds a 2,000,000-row synced table and writes 1,000,000 synced rows in one transaction. Before that write it commits a small synced write and runs `analyze` on `_change_pending`, so the write starts from the statistics a busy project has, with the queue recorded as empty. It checks that each run numbers every row exactly once with contiguous sequence numbers. It also samples the database backend's private memory during the seed and fails when the peak reaches 200 MiB, once it has read at least ten samples from the stack's database container. The default `test` script never runs these two tests;
-10. Runs `cargo test -p kizunasync-cli --test postgres` with the same `SUPABASE_DB_URL`. This is the one lane where the CLI's DB-first commands execute the SQL they emit against a real pack instead of a `FakeApplier`, covering `init`, `sync`, `status`, `doctor`, `lint`, `jobs`, `upgrade`, and `deprovision`. It fails the job when any of those tests reports a skip;
-11. Installs the wasm toolchain, runs `bun run cargo:wasm`, and installs Chromium;
-12. Writes the repo-root `.env.local` from `supabase status` (`VITE_DEMO_SUPABASE_URL` / `VITE_DEMO_SUPABASE_PUBLISHABLE_KEY`), and fails when that reports no API URL or publishable key;
-13. Runs `bun run --filter @kizunasync/web test:browser:demo`, uploading the [Playwright](https://playwright.dev) report when it fails;
-14. Runs `bun run db:stop` even after a failure.
+8. Fails unless `bun install` built `target/debug/libkizunasync_napi.so`, which the client kill test needs;
+9. Runs `bun run turbo run test --filter=@kizunasync/supabase-pack` with an explicit `SUPABASE_DB_URL`;
+10. Runs `bun run --filter @kizunasync/supabase-pack test:scale` with the same `SUPABASE_DB_URL`. It seeds a 2,000,000-row synced table and writes 1,000,000 synced rows in one transaction. Before that write it commits a small synced write and runs `analyze` on `_change_pending`, so the write starts from the statistics a busy project has, with the queue recorded as empty. It checks that each run numbers every row exactly once with contiguous sequence numbers. It also samples the database backend's private memory during the seed and fails when the peak reaches 200 MiB, once it has read at least ten samples from the stack's database container. The default `test` script never runs these two tests;
+11. Runs `cargo test -p kizunasync-cli --test postgres` with the same `SUPABASE_DB_URL`. This is the one lane where the CLI's DB-first commands execute the SQL they emit against a real pack instead of a `FakeApplier`, covering `init`, `sync`, `status`, `doctor`, `lint`, `jobs`, `upgrade`, and `deprovision`. It fails the job when any of those tests reports a skip;
+12. Installs the wasm toolchain, runs `bun run cargo:wasm`, and installs Chromium;
+13. Writes the repo-root `.env.local` from `supabase status` (`VITE_DEMO_SUPABASE_URL` / `VITE_DEMO_SUPABASE_PUBLISHABLE_KEY`), and fails when that reports no API URL or publishable key;
+14. Runs `bun run --filter @kizunasync/web test:browser:demo`, uploading the [Playwright](https://playwright.dev) report when it fails;
+15. Runs `bun run db:stop` even after a failure.
 
-The database suites use `describe.skipIf` for developer machines with no reachable database. The workflow's reachability step fails the job instead, and it names the reason. A local convenience skip therefore cannot pass as a green database job. The CLI's Postgres suite keeps one skip for those same machines. Step 10 reads its own output back, so that skip fails the job here rather than passing.
+The database suites use `describe.skipIf` for developer machines with no reachable database. The workflow's reachability step fails the job instead, and it names the reason. A local convenience skip therefore cannot pass as a green database job. The CLI's Postgres suite keeps one skip for those same machines. Step 11 reads its own output back, so that skip fails the job here rather than passing.
 
-Steps 11 to 13 are the demo browser lane, and this job runs it. `apps/demo` signs in anonymously, stages a row owned by a user the example migration seeds, and syncs both panes before it renders. Only a runner with the stack up can serve it. The two values the job writes to the repo-root `.env.local` are the URL and the publishable key this run's own stack issued, so the lane needs no secret. The hermetic `conformance` project runs in `rust-ci.yml` instead. `KSYNC_DEMO_LANE` keeps each job to the one dev server it needs.
+Steps 12 to 14 are the demo browser lane, and this job runs it. `apps/demo` signs in anonymously, stages a row owned by a user the example migration seeds, and syncs both panes before it renders. Only a runner with the stack up can serve it. The two values the job writes to the repo-root `.env.local` are the URL and the publishable key this run's own stack issued, so the lane needs no secret. The hermetic `conformance` project runs in `rust-ci.yml` instead. `KSYNC_DEMO_LANE` keeps each job to the one dev server it needs.
 
 ## Live SQL conformance gate
 

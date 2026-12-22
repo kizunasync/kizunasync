@@ -17,6 +17,7 @@
     "test:scale": "bun test --timeout 900000 --preload ./tests/suite-teardown.ts ./tests/stamp-scale.test.ts"
   },
   "devDependencies": {
+    "@kizunasync/core": "workspace:*",
     "@types/bun": "^1.4.5",
     "@types/node": "^24.19.5",
     "supabase": "3.6.0"

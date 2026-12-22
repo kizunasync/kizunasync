@@ -160,7 +160,7 @@ Cover at least the paths your application depends on:
 
 Use a fresh `createTempDatabase()` per test for isolation. To test close-and-reopen behavior, capture the first client's `path` and open a second client directly with `{ databasePath: path }`, rather than calling `createTempDatabase()` again. You should now see one test per case above, each of them failing when you break the behavior it covers.
 
-Each `createTempDatabase()` call mints its own temp file, so two clients never share a store, and a second call mints a fresh path every time. The repository ships no process-kill test, so a normal test-runner restart is not proof of crash safety. The alternative is a restart test on the target runtime, which you write yourself.
+Each `createTempDatabase()` call mints its own temp file, so two clients never share a store, and a second call mints a fresh path every time. The repository's process-kill test covers only the native addon under Bun. A normal test-runner restart is not proof of crash safety on any other runtime, so write a restart test yourself for a browser, Expo, Swift, or Kotlin.
 
 ## 6. Match the test to the claim
 
@@ -172,7 +172,7 @@ Each `createTempDatabase()` call mints its own temp file, so two clients never s
 | Expo adapters and [OP-SQLite bridge](../reference/expo/open-op-sqlite-driver.md) | Unit tests use fakes; `verifyOpSqliteDriver` is available for a native host | Run on the physical iOS and Android versions you support |
 | Supabase [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters), [RLS](https://supabase.com/docs/guides/database/postgres/row-level-security#write-a-policy-for-each-operation), and Storage | Adapter and SQL tests plus opt-in integration paths | Run against the installed [SQL pack](../reference/sql-pack.md) and your live or local Supabase project |
 | Large-file [TUS upload](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) | Mocked TUS tests; the live suite is skipped unless explicitly enabled | Run the opt-in live Storage test with its documented environment variables |
-| Forced process termination and recovery | No shipped process-kill test | Add a platform-level restart test before making durability claims |
+| Forced process termination and recovery | [`client-kill-recovery.test.ts`](../../packages/supabase-pack/tests/client-kill-recovery.test.ts) kills two syncing Bun processes with `SIGKILL` and compares their stores with Postgres | Add a platform-level restart test for browsers, Expo, Swift, and Kotlin before making durability claims there |
 
 The Supabase and TUS rows need a running project. Start the repository stack with `bun run db:start` and read [Local Supabase](../cli/local-supabase.md#1-start-the-stack). You should now be able to name, for every claim your app makes, the row that covers it and the verification it owes.
 
