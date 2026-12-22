@@ -19,11 +19,12 @@
  * Postgres is unreachable.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { commitWithin } from './commit-watchdog'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { createSessionPool, purgeBookkeeping, sequenceTop, withSession } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 import { attachCaptureTriggers } from './support/triggers'
 
 const PROBE = '_stamp_probe'
@@ -32,13 +33,9 @@ const COMMIT_BUDGET_MS = 20_000
 
 const { db, reachable } = await connectOrSkip('stamp-transaction')
 
-// MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
-
 // MARK: - Fixture
 
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 let nextId = 1
 
 async function provision(): Promise<void> {
@@ -55,9 +52,8 @@ async function provision(): Promise<void> {
 async function cleanup(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${PROBE} cascade`)
 
-  for (const ledger of ['_changelog', '_tombstones', '_change_pending', '_config']) {
-    await db!.unsafe(`delete from kizunasync.${ledger} where table_name = $1`, [PROBE])
-  }
+  await db!`delete from kizunasync._change_pending where table_name = ${PROBE}`
+  await purgeBookkeeping(db!, [PROBE])
 }
 
 beforeAll(async () => {
@@ -67,33 +63,11 @@ beforeAll(async () => {
   }
 })
 
-afterEach(async () => {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
-  }
-})
+afterEach(closeAll)
 
-afterAll(async () => {
-  if (db !== null) {
-    if (reachable) {
-      await cleanup()
-    }
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
-
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
 
 /** Fresh ids, so no case reads another case's rows. */
 const ids = (count: number): number[] => Array.from({ length: count }, () => nextId++)
@@ -489,28 +463,27 @@ async function checkStampHistory(history: TStampOp[]): Promise<void> {
   await db!`delete from kizunasync._changelog where table_name = ${PROBE}`
   await db!`delete from kizunasync._tombstones where table_name = ${PROBE}`
   const live = new Map<string, TLiveRow>()
-  const setup = await connect()
 
-  await setup`begin`
+  await withSession(async (conn) => {
+    await conn`begin`
 
-  for (const id of STAMP_KEYS) {
-    await setup.unsafe(`insert into public.${PROBE} (id, owner_id, title) values ($1, 'A', 'seed')`, [id])
-    live.set(id, { bucket: 'A', title: 'seed' })
-  }
-  await setup`commit`
+    for (const id of STAMP_KEYS) {
+      await conn.unsafe(`insert into public.${PROBE} (id, owner_id, title) values ($1, 'A', 'seed')`, [id])
+      live.set(id, { bucket: 'A', title: 'seed' })
+    }
+    await conn`commit`
+  })
 
-  const [baseRow] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-      from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-  const base = BigInt(baseRow.seq as string)
-  const conn = await connect()
+  const base = BigInt(await sequenceTop(db!))
 
-  await conn`begin`
+  await withSession(async (conn) => {
+    await conn`begin`
 
-  for (const op of history) {
-    await runStampOp(conn, op)
-  }
-  await conn`commit`
+    for (const op of history) {
+      await runStampOp(conn, op)
+    }
+    await conn`commit`
+  })
 
   const expected = expandStampOps(history, live)
   const added = await db!`

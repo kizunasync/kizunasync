@@ -16,9 +16,10 @@
  * every bookkeeping row they left. Skips loudly when no DB is reachable.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { connectOrSkip } from './support/pg'
+import { beginAs, createSessionPool, purgeBookkeeping } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const ARRIVAL_TABLE = '_concurrency_arrival'
@@ -41,8 +42,6 @@ const DEADLOCK_SQLSTATE = '40P01'
 const { db, reachable } = await connectOrSkip('rpc-concurrency')
 
 // MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 type TFixtureTable = (typeof FIXTURE_TABLES)[number]
 
@@ -117,7 +116,7 @@ const PROVISION_GATE = `
 `
 
 const created = { users: new Set<string>(), mutationIds: new Set<string>() }
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 
 /** Bun binds a JS array as a JSON scalar; the Postgres text form `{a,b}` casts cleanly to uuid[]. */
 const uuidArray = (ids: Iterable<string>): string => `{${[...ids].join(',')}}`
@@ -127,25 +126,12 @@ async function dropFixtures(): Promise<void> {
 
   await db!.unsafe(`drop table if exists public.${ARRIVAL_TABLE}, public.${HLC_TABLE} cascade`)
   await db!.unsafe('drop function if exists public._concurrency_gate()')
-  await db!`delete from kizunasync._changelog where table_name = any(${tables}::text[])`
-  await db!`delete from kizunasync._tombstones where table_name = any(${tables}::text[])`
   await db!`delete from kizunasync._conflict_journal where table_name = any(${tables}::text[])`
-  await db!`delete from kizunasync._row_hlc where table_name = any(${tables}::text[])`
-  await db!`delete from kizunasync._bucket_grants where table_name = any(${tables}::text[])`
-  await db!`delete from kizunasync._config where table_name = any(${tables}::text[])`
+  await purgeBookkeeping(db!, FIXTURE_TABLES)
   await db!`delete from kizunasync._verdicts where mutation_id = any(${uuidArray(created.mutationIds)}::uuid[])`
   await db!`delete from auth.users where id = any(${uuidArray(created.users)}::uuid[])`
   created.mutationIds.clear()
   created.users.clear()
-}
-
-/** Rolls back and closes every session: an open writer would otherwise block the next case and the cleanup. */
-async function closeSessions(): Promise<void> {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
-  }
 }
 
 beforeAll(async () => {
@@ -156,27 +142,11 @@ beforeAll(async () => {
   await db.unsafe(provisionTable(ARRIVAL_TABLE, 'arrival') + provisionTable(HLC_TABLE, 'hlc') + PROVISION_GATE)
 })
 
-afterEach(async () => {
-  await closeSessions()
-})
+afterEach(closeAll)
 
-afterAll(async () => {
-  if (db !== null) {
-    await dropFixtures()
-    await db.end()
-  }
-})
+closeAfterAll(db, dropFixtures)
 
 // MARK: - Helpers
-
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
 
 async function newUser(): Promise<string> {
   const [row] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
@@ -194,12 +164,6 @@ async function seedRow(table: TFixtureTable, owner: string, balance = 10): Promi
   await db!.unsafe(`insert into public.${table} (id, user_id, title, balance) values ($1, $2, 'seeded', $3)`, [pk, owner, balance])
 
   return pk
-}
-
-async function beginAs(conn: TConn, user: string): Promise<void> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
-  await conn`set local role authenticated`
 }
 
 /** Read before the connection runs a statement that may block: a reserved connection answers nothing else while it waits. */

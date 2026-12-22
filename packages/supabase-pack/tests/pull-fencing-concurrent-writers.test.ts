@@ -21,9 +21,11 @@
  * this SQL.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser } from './support/session'
+import { closeAfterAll } from './support/transaction'
 
 /**
  * A connection reserved out of a pool (bun's SQL.reserve()). Held open across a
@@ -45,11 +47,7 @@ const MAX_DRAIN_PAGES = 8
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('pull-fencing-concurrent')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 interface IRow {
   pk: string
@@ -63,33 +61,14 @@ interface IPullResponse {
   rows: IRow[]
 }
 
-/**
- * Run the public kizunasync.pull RPC as the owner (RLS-visible) on a reserved
- * connection, for the owner's todos bucket. Ends its own single-conn pool. The
- * claims + role are set `local` inside an explicit txn: a transaction-local GUC
- * set in autocommit is reverted at the end of its own statement, so the RPC would
- * run with auth.uid() NULL and see nothing under the owner-scoped fixture RLS.
- */
+/** Run the public kizunasync.pull RPC as the owner (RLS-visible), for the owner's todos bucket. */
 async function pullImpl(owner: string, cursor: string): Promise<IPullResponse> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    const claims = JSON.stringify({ sub: owner, role: 'authenticated' })
-
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims}, true)`
-    await w`set local role authenticated`
+  return asUser(owner, async (w) => {
     const buckets = [{ table: 'todos', params: { user_id: owner } }]
     const [r] = await w`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
 
-    await w`commit`
-
     return r.resp as IPullResponse
-  } finally {
-    await w.release()
-    await pool.end()
-  }
+  })
 }
 
 describe.skipIf(!reachable)('pull fencing strands no write under many concurrent in-flight writers', () => {

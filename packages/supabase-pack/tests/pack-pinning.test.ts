@@ -3,12 +3,14 @@
  * fails here. Most read only the files. The secondary-index and trigger counts
  * read the rebuilt database as well, and skip loudly when none is reachable.
  */
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL as Sql } from 'bun'
 import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CURSOR_TOKEN } from '../../protocol/spec/cursor-token'
+import { DB_URL } from './support/pg'
+import { closeAfterAll } from './support/transaction'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..')
 const PACK = join(ROOT, 'packages/supabase-pack')
@@ -18,7 +20,6 @@ const MANIFEST = JSON.parse(readFileSync(join(PACK, 'pack.manifest.json'), 'utf8
   demo: string[]
 }
 const PACKAGE_VERSION = JSON.parse(readFileSync(join(PACK, 'package.json'), 'utf8')) as { version: string }
-const DB_URL = process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
 
 let db: Sql | null = null
 let reachable = false
@@ -36,11 +37,7 @@ try {
   )
 }
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 describe('pack pinning', () => {
   test('every quoted pack version equals the package manifest version', () => {

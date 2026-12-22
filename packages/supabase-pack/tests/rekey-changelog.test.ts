@@ -13,9 +13,10 @@
  * unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { beforeAll, describe, expect, test } from 'bun:test'
+import { connectOrSkip } from './support/pg'
+import { asUser, purgeBookkeeping } from './support/session'
+import { closeAfterAll } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const TABLE = '_rekey_rows'
@@ -104,13 +105,9 @@ async function cleanup(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${TABLE} cascade`)
 
   for (const table of [TABLE, OTHER_TABLE]) {
-    await db!`delete from kizunasync._changelog where table_name = ${table}`
-    await db!`delete from kizunasync._tombstones where table_name = ${table}`
-    await db!`delete from kizunasync._row_hlc where table_name = ${table}`
     await db!`delete from kizunasync._conflict_journal where table_name = ${table}`
-    await db!`delete from kizunasync._bucket_grants where table_name = ${table}`
   }
-  await db!`delete from kizunasync._config where table_name = ${TABLE}`
+  await purgeBookkeeping(db!, [TABLE, OTHER_TABLE])
 }
 
 beforeAll(async () => {
@@ -121,12 +118,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
 
@@ -140,22 +132,11 @@ async function counts(relation: string): Promise<TCount[]> {
 
 /** A bootstrap pull at the bumped schema version under a fresh caller's JWT, rolled back so it leaves no grant behind. */
 async function bootstrap(buckets: TBucket[]): Promise<TPullResp> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims(uid())}, true)`
-    await w`set local role authenticated`
+  return asUser(uid(), async (w) => {
     const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, '0', 2, 500) as resp`
 
-    await w`rollback`
-
     return r.resp
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  }, { end: 'rollback' })
 }
 
 /** The SQLSTATE and message of a statement the pack refuses; null when it is answered. */

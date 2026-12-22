@@ -20,10 +20,11 @@
  * loudly when no DB is reachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
-import { captureTriggersSql } from './support/triggers'
+import { connectOrSkip } from './support/pg'
+import { asUser, provisionOwnedTable, purgeBookkeeping, sequenceTop, withSession } from './support/session'
+import { closeAfterAll } from './support/transaction'
 
 const FIXTURE_TABLE = '_pull_paging'
 const DRAIN_LIMITS = [1, 2, 3, 5, 500]
@@ -62,19 +63,7 @@ const entriesOf = (page: IPullPage): TEntry[] => [
  * table a crashed run left behind is dropped first.
  */
 async function provisionFixture(conn: SQL): Promise<void> {
-  await conn.unsafe(`
-    drop table if exists public.${FIXTURE_TABLE} cascade;
-    create table public.${FIXTURE_TABLE} (
-      id uuid primary key,
-      user_id uuid not null,
-      title text not null
-    );
-    alter table public.${FIXTURE_TABLE} enable row level security;
-    grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
-    create policy pp_all on public.${FIXTURE_TABLE} for all to authenticated
-      using (true) with check (true);
-    ${captureTriggersSql(FIXTURE_TABLE)}
-  `)
+  await provisionOwnedTable(conn, { table: FIXTURE_TABLE, policy: 'pp_all' })
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
     values (${FIXTURE_TABLE}, 'read-write', 'user_id', 1, false)
@@ -83,10 +72,7 @@ async function provisionFixture(conn: SQL): Promise<void> {
 
 async function dropFixture(conn: SQL): Promise<void> {
   await conn.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
-  await conn`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(conn, [FIXTURE_TABLE])
 }
 
 beforeAll(async () => {
@@ -95,21 +81,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await dropFixture(db)
-    await db.end()
-  }
-})
-
-/** The highest seq on either ledger: a cursor at or above every reap horizon, below every change a test writes next. */
-async function sequenceTop(): Promise<string> {
-  const [top] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return top.seq as string
-}
+closeAfterAll(db, () => dropFixture(db!))
 
 /** Inserts one row per title, each in its own transaction, so the seqs ascend in title order. */
 async function insertRows(owner: string, titles: string[]): Promise<string[]> {
@@ -154,26 +126,18 @@ async function holdGrant(owner: string): Promise<void> {
 
 /** One pull under `owner`'s session. A `maxPullScan` is set for this pull alone: the transaction that carries it rolls back. */
 async function pullAs(owner: string, input: { buckets: TBucket[]; cursor: string; limit: number | null; maxPullScan?: number }): Promise<IPullPage> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
-    await conn`begin`
-
-    if (input.maxPullScan !== undefined) {
-      await conn`update kizunasync._settings set max_pull_scan = ${input.maxPullScan}`
+  const { maxPullScan } = input
+  const setup = maxPullScan === undefined
+    ? undefined
+    : async (conn: SQL): Promise<void> => {
+      await conn`update kizunasync._settings set max_pull_scan = ${maxPullScan}`
     }
-    await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: owner, role: 'authenticated' })}, true)`
-    await conn`set local role authenticated`
+
+  return asUser(owner, async (conn) => {
     const [row] = await conn`select kizunasync.pull(${input.buckets}::jsonb, ${input.cursor}, 1, ${input.limit}) as resp`
 
-    await conn`rollback`
-
     return row.resp as IPullPage
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  }, { end: 'rollback', setup })
 }
 
 /** The SQLSTATE and message of a pull the pack refuses, or null when it answers. Bun's SQL client carries the SQLSTATE on `errno`. */
@@ -211,7 +175,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
     const owner = crypto.randomUUID()
 
     await holdGrant(owner)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const [doomed] = await insertRows(owner, ['doomed'])
 
     await deleteRow(doomed as string)
@@ -236,7 +200,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
     const owner = crypto.randomUUID()
 
     await holdGrant(owner)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const [gone, kept, last] = await insertRows(owner, ['gone', 'kept', 'last'])
 
     await deleteRow(gone as string)
@@ -256,7 +220,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
     const owner = crypto.randomUUID()
 
     await holdGrant(owner)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const ids = await insertRows(owner, Array.from({ length: 9 }, (_, index) => `row ${index}`))
 
     for (const id of ids.filter((_, index) => index % 3 === 0)) {
@@ -278,7 +242,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
     const owner = crypto.randomUUID()
 
     await holdGrant(owner)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const ids = await insertRows(owner, Array.from({ length: 8 }, (_, index) => `row ${index}`))
 
     await deleteRow(ids[1] as string)
@@ -326,7 +290,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
 
   test('a limit below 1 is refused with 22023, and a null limit pages at the default of 500', async () => {
     const owner = crypto.randomUUID()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(
       `insert into public.${FIXTURE_TABLE} (id, user_id, title) select gen_random_uuid(), $1::uuid, 'bulk ' || g from generate_series(1, 501) g`,
@@ -347,10 +311,7 @@ describe.skipIf(!reachable)('pull pages are prefixes of one stream of rows and t
 
 /** The SQLSTATE an update of `_settings.max_pull_scan` to `value` raises, in a transaction that always rolls back; null when it is accepted. */
 async function settingsUpdateRefusal(value: number): Promise<unknown> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
+  return withSession(async (conn) => {
     await conn`begin`
 
     try {
@@ -362,10 +323,7 @@ async function settingsUpdateRefusal(value: number): Promise<unknown> {
     } finally {
       await conn`rollback`
     }
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 /** A bucket that also names the title, so a row with any other title is a candidate the page withholds. */
@@ -374,7 +332,7 @@ const keptBucket = (owner: string): TBucket[] => [{ table: FIXTURE_TABLE, params
 describe.skipIf(!reachable)('a page stops once it has examined max_pull_scan candidates', () => {
   test('a capped page continues from the last candidate it examined, withheld ones included', async () => {
     const owner = crypto.randomUUID()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const [, skipTwo, keptOne, skipThree, keptTwo] = await insertRows(owner, ['skip', 'skip', 'kept', 'skip', 'kept'])
     const first = await pullAs(owner, { buckets: keptBucket(owner), cursor: base, limit: 10, maxPullScan: 2 })
 
@@ -401,7 +359,7 @@ describe.skipIf(!reachable)('a page stops once it has examined max_pull_scan can
 
   test('a stream that ends exactly at the cap closes the checkpoint', async () => {
     const owner = crypto.randomUUID()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const ids = await insertRows(owner, ['kept', 'skip'])
     const page = await pullAs(owner, { buckets: keptBucket(owner), cursor: base, limit: 10, maxPullScan: 2 })
 
@@ -411,7 +369,7 @@ describe.skipIf(!reachable)('a page stops once it has examined max_pull_scan can
 
   test('the limit still ends a page first when fewer candidates than the cap fill it', async () => {
     const owner = crypto.randomUUID()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const ids = await insertRows(owner, ['one', 'two', 'three', 'four'])
     const page = await pullAs(owner, { buckets: bucketsFor(owner), cursor: base, limit: 2, maxPullScan: 5 })
 
@@ -424,7 +382,7 @@ describe.skipIf(!reachable)('a page stops once it has examined max_pull_scan can
 
   test('a drain of withheld and kept rows under any cap delivers every kept row once', async () => {
     const owner = crypto.randomUUID()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const titles = Array.from({ length: 9 }, (_, index) => (index % 3 === 1 ? 'kept' : 'skip'))
     const ids = await insertRows(owner, titles)
     const kept = ids.filter((_, index) => titles[index] === 'kept').sort()

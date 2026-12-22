@@ -20,9 +20,11 @@
  * bookkeeping row they produced. Skips loudly when Postgres is unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser, mintMember as mintMemberIn, purgeBookkeeping, sequenceTop } from './support/session'
+import { closeAfterAll } from './support/transaction'
 import { attachCaptureTriggers } from './support/triggers'
 
 const TEAMS = '_label_teams'
@@ -64,7 +66,6 @@ type TStoredTombstone = { seq: string; bucket_value: string; bucket_snapshot: Re
 // MARK: - Fixture
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 const mintedUsers: string[] = []
 
 async function provision(): Promise<void> {
@@ -142,13 +143,8 @@ async function cleanup(): Promise<void> {
   await conn.unsafe(`drop table if exists public.${MEMBERS} cascade`)
   await conn.unsafe(`drop function if exists public._label_is_member(uuid)`)
 
-  for (const table of TABLES) {
-    await conn`delete from kizunasync._changelog where table_name = ${table}`
-    await conn`delete from kizunasync._tombstones where table_name = ${table}`
-    await conn`delete from kizunasync._bucket_grants where table_name = ${table}`
-    await conn`delete from kizunasync._row_hlc where table_name = ${table}`
-    await conn`delete from kizunasync._config where table_name = ${table}`
-  }
+  await purgeBookkeeping(conn, TABLES)
+
   if (mintedUsers.length > 0) {
     await conn`delete from kizunasync._verdicts where user_id::text in ${conn(mintedUsers)}`
     await conn`delete from auth.users where id::text in ${conn(mintedUsers)}`
@@ -161,24 +157,14 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
 
 async function mintMember(...teams: string[]): Promise<string> {
-  const [user] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id::text as id`
-  const id = user.id as string
+  const id = await mintMemberIn(db!, MEMBERS, ...teams)
 
   mintedUsers.push(id)
-
-  for (const team of teams) {
-    await db!.unsafe(`insert into public.${MEMBERS} (user_id, team_id) values ($1, $2)`, [id, team])
-  }
 
   return id
 }
@@ -199,15 +185,6 @@ async function deleteRow(table: string, pk: string): Promise<void> {
   await db!.unsafe(`delete from public.${table} where id = $1`, [pk])
 }
 
-/** The highest seq on either ledger: a cursor below every change a test writes next. */
-async function sequenceTop(): Promise<string> {
-  const [top] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return top.seq as string
-}
-
 async function labelsOf(table: string, pk: string): Promise<TLabel[]> {
   return db!<TLabel[]>`
     select cl.seq::text as seq, cl.bucket_value from kizunasync._changelog cl
@@ -226,36 +203,6 @@ async function changelogXid(table: string, seq: string): Promise<string> {
   return row.xid as string
 }
 
-/** Runs `fn` under the caller's JWT and role in a transaction of its own, which it rolls back; `setup` runs first, as the connecting role. */
-async function asUser<T>(sub: string, fn: (w: SQL) => Promise<T>, setup?: (w: SQL) => Promise<void>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-
-    try {
-      if (setup !== undefined) {
-        await setup(w as unknown as SQL)
-      }
-      await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-      await w`set local role authenticated`
-      const out = await fn(w as unknown as SQL)
-
-      await w`rollback`
-
-      return out
-    } catch (error) {
-      await w`rollback`.catch(() => {})
-
-      throw error
-    }
-  } finally {
-    w.release()
-    await pool.end()
-  }
-}
-
 const teamBucket = (team: string): TBucket => ({ table: TEAMS, params: { team_id: team } })
 
 async function pullAs(sub: string, buckets: TBucket[], cursor: string, maxPullScan?: number): Promise<TPullResp> {
@@ -269,24 +216,12 @@ async function pullAs(sub: string, buckets: TBucket[], cursor: string, maxPullSc
     const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
 
     return r.resp
-  }, setup)
+  }, { end: 'rollback', setup })
 }
 
 /** A committed pull from '0', so the caller keeps the grant for every bucket value it received a live row from. */
 async function receiveRows(sub: string, buckets: TBucket[]): Promise<void> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-    await w`set local role authenticated`
-    await w`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500)`
-    await w`commit`
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  await asUser(sub, (w) => w`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500)`)
 }
 
 /** The SQLSTATE and message of a pull the pack refuses; fails loud when the pull is answered instead. Bun's SQL client carries the SQLSTATE on `errno`. */
@@ -305,26 +240,15 @@ async function pushAs(sub: string, mutations: TMutation[], zone?: string): Promi
     atomic: false,
     mutations: mutations.map((mutation) => ({ mutation_id: uid(), table: TEAMS, columns: {}, ...mutation })),
   }
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
 
-  try {
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-    await w`set local role authenticated`
-
+  return asUser(sub, async (w) => {
     if (zone !== undefined) {
       await w`select set_config('timezone', ${zone}, true)`
     }
     const [r] = await w<{ resp: TPushResp }[]>`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
-    await w`commit`
-
     return r.resp.verdicts
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  })
 }
 
 /** Runs `statement` as the connecting role in a transaction of its own whose session TimeZone is `zone`. */
@@ -337,23 +261,15 @@ async function writeInZone(zone: string, statement: string, params: unknown[]): 
 
 /** A pull under the caller's JWT in a session whose TimeZone is `zone`; a committed one keeps the grants it records. */
 async function pullInZone(zone: string, sub: string, buckets: TBucket[], cursor: string, commit: boolean): Promise<TPullResp> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
+  const setup = async (w: SQL): Promise<void> => {
     await w`select set_config('timezone', ${zone}, true)`
-    await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-    await w`set local role authenticated`
+  }
+
+  return asUser(sub, async (w) => {
     const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
 
-    await (commit ? w`commit` : w`rollback`)
-
     return r.resp
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  }, { end: commit ? 'commit' : 'rollback', setup })
 }
 
 const rowPks = (page: TPullResp): string[] => page.rows.map((row) => row.pk)
@@ -436,9 +352,9 @@ describe.skipIf(!reachable)('a write that moves a row to another bucket value', 
     const alice = await mintMember(teamA)
     const bob = await mintMember(teamB)
     const carol = await mintMember(teamA, teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(teamA, 'moving')
-    const afterInsert = await sequenceTop()
+    const afterInsert = await sequenceTop(db!)
 
     await receiveRows(alice, [teamBucket(teamA)])
     await receiveRows(carol, [teamBucket(teamA), teamBucket(teamB)])
@@ -459,7 +375,7 @@ describe.skipIf(!reachable)('a write that moves a row to another bucket value', 
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
     const bob = await mintMember(teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(teamA, 'round trip')
 
     await moveRow(pk, teamB)
@@ -538,7 +454,7 @@ describe.skipIf(!reachable)('a timestamptz bucket value reads the same in every 
   test(`a row written in ${WRITER_ZONE} reaches a puller in ${PULLER_ZONE}, and so does its tombstone`, async () => {
     const puller = await mintMember()
     const bucket: TBucket = { table: STAMPED, params: { due: DUE } }
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = uid()
 
     await writeInZone(WRITER_ZONE, `insert into public.${STAMPED} (id, due, title) values ($1, $2, 'stamped')`, [pk, DUE])
@@ -560,7 +476,7 @@ describe.skipIf(!reachable)('a pull reads only the changelog entries and tombsto
   test('rows of another bucket value never count against the scan cap', async () => {
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     for (const title of ['b one', 'b two', 'b three']) {
       await insertRow(teamB, title)
@@ -574,7 +490,7 @@ describe.skipIf(!reachable)('a pull reads only the changelog entries and tombsto
   test('a requested value is normalized through the column type, and a value the type refuses fails the pull', async () => {
     const team = uid()
     const alice = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'case blind')
     const page = await pullAs(alice, [teamBucket(team.toUpperCase())], base)
 
@@ -585,7 +501,7 @@ describe.skipIf(!reachable)('a pull reads only the changelog entries and tombsto
   test('the labeled read goes through the (table_name, bucket_value, seq) index', async () => {
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(
       `insert into public.${TEAMS} (id, team_id, title) select gen_random_uuid(), $1::uuid, 'other ' || g from generate_series(1, ${OTHER_TEAM_ROWS}) g`,
@@ -608,7 +524,7 @@ describe.skipIf(!reachable)('a pull reads only the changelog entries and tombsto
     const mine = await insertRow(teamA, 'needle')
 
     await receiveRows(alice, [teamBucket(teamA)])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(
       `insert into public.${TEAMS} (id, team_id, title) select gen_random_uuid(), $1::uuid, 'other ' || g from generate_series(1, ${OTHER_TEAM_ROWS}) g`,

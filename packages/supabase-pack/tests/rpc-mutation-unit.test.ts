@@ -19,11 +19,11 @@
  * reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
-import { DB_URL, connectOrSkip } from './support/pg'
-import { inRolledBackTxn } from './support/transaction'
+import { connectOrSkip } from './support/pg'
+import { beginAs, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, inRolledBackTxn, type TConn } from './support/transaction'
 import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_mutation_unit_strict'
@@ -35,15 +35,9 @@ const NON_NUMERIC_INCREMENT = { title: { op: 'increment', by: 1 } }
 
 const { db, reachable } = await connectOrSkip('rpc-mutation-unit')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 type TConflictMode = 'arrival' | 'hlc'
 
@@ -172,12 +166,8 @@ const dropFixture = async (session: TConn, actorId: string | null): Promise<void
   await session`rollback`.catch(() => undefined)
   await session.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
   await session.unsafe('drop function if exists public._mutation_unit_boom()')
-  await session`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._row_hlc where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(session, [FIXTURE_TABLE])
   await session`delete from kizunasync._verdicts where mutation_id = any(${`{${[...pushedMutationIds].join(',')}}`}::uuid[])`
   pushedMutationIds.clear()
 
@@ -188,23 +178,21 @@ const dropFixture = async (session: TConn, actorId: string | null): Promise<void
 
 /** One session: the committed fixture table, a fresh actor, then `body`, then the cleanup. */
 async function inCommittedFixture<T>(fixture: IFixture, body: (session: TConn, actorId: string) => Promise<T>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const session = await pool.reserve()
-  let actorId: string | null = null
+  return withSession(async (session) => {
+    let actorId: string | null = null
 
-  try {
-    await provisionFixture(session, fixture)
-    const [actor] = await session`
-      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    try {
+      await provisionFixture(session, fixture)
+      const [actor] = await session`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-    actorId = actor.id as string
+      actorId = actor.id as string
 
-    return await body(session, actorId)
-  } finally {
-    await dropFixture(session, actorId)
-    session.release()
-    await pool.end()
-  }
+      return await body(session, actorId)
+    } finally {
+      await dropFixture(session, actorId)
+    }
+  })
 }
 
 /** Inserts the SEED row owned by `ownerId` as the table owner, so the write bypasses RLS like a peer's committed change. */
@@ -268,15 +256,12 @@ const recordedVerdict = async (session: TConn, mutationId: string): Promise<IVer
 
 /** Pushes the batch as the actor under a real JWT in its own transaction, which commits; the session is the table owner again afterwards. */
 const pushAs = async (session: TConn, { actorId, atomic, mutations }: IPushRequest): Promise<TPushResponse> => {
-  const claims = JSON.stringify({ sub: actorId, role: 'authenticated' })
   const batch = { atomic, mutations }
 
   for (const mutation of mutations) {
     pushedMutationIds.add(mutation.mutation_id)
   }
-  await session`begin`
-  await session`select set_config('request.jwt.claims', ${claims}, true)`
-  await session`set local role authenticated`
+  await beginAs(session, actorId)
   const [row] = await session`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
   await session`commit`

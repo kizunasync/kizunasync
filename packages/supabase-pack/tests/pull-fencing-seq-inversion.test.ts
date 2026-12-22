@@ -15,9 +15,11 @@
  * so a failing case leaves nothing behind. Skips loudly when no DB is reachable.
  */
 
-import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser, beginAs, createSessionPool, sequenceTop } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 
 /** Bounds every drain, so a regression fails instead of spinning. */
 const MAX_DRAIN_PAGES = 8
@@ -29,8 +31,6 @@ const BLOCK_POLL_MS = 10
 const { db, reachable } = await connectOrSkip('pull-fencing-seq-inversion')
 
 // MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 interface IVerdict {
   mutation_id: string
@@ -75,30 +75,11 @@ interface IDrained {
 
 // MARK: - Sessions and cleanup
 
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 const created = { pks: new Set<string>(), users: new Set<string>(), mutationIds: new Set<string>() }
 
 /** Bun binds a JS array as a JSON scalar; the Postgres text form `{a,b}` casts cleanly to uuid[]. */
 const uuidArray = (ids: Iterable<string>): string => `{${[...ids].join(',')}}`
-
-/** One reserved connection on its own pool, closed by `afterEach` whatever the case left open. */
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
-
-/** Rolls back and closes every session first: an open writer would otherwise block the cleanup's own writes. */
-async function closeSessions(): Promise<void> {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
-  }
-}
 
 async function removeCreated(): Promise<void> {
   const conn = db!
@@ -120,18 +101,14 @@ async function removeCreated(): Promise<void> {
 }
 
 afterEach(async () => {
-  await closeSessions()
+  await closeAll()
 
   if (db !== null) {
     await removeCreated()
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Helpers
 
@@ -152,12 +129,6 @@ const newPk = (): string => {
   return pk
 }
 
-async function beginAs(conn: TConn, user: string): Promise<void> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
-  await conn`set local role authenticated`
-}
-
 /** Bookkeeping is unreadable to `authenticated`: read it as the owner on the same connection, where that transaction's own rows are visible. */
 async function asOwner<T>(conn: TConn, read: () => Promise<T>): Promise<T> {
   await conn`reset role`
@@ -173,14 +144,6 @@ async function xidOf(conn: TConn): Promise<string | null> {
   const [row] = await conn`select pg_current_xact_id_if_assigned()::text as xid`
 
   return (row.xid as string | null) ?? null
-}
-
-async function committedTop(): Promise<string> {
-  const [row] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return row.seq as string
 }
 
 async function changelogSeqOf(pk: string): Promise<string | null> {
@@ -248,20 +211,11 @@ async function push(conn: TConn, mutations: Array<Record<string, unknown>>, clie
 
 /** One pull on a fresh session, in its own transaction, the way a client's request arrives. */
 async function pull(user: string, cursor: string): Promise<IPullPage> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
-    await beginAs(conn, user)
+  return asUser(user, async (conn) => {
     const [row] = await conn`select kizunasync.pull(${[{ table: 'todos' }]}::jsonb, ${cursor}, 1, 500) as resp`
 
-    await conn`commit`
-
     return row.resp as IPullPage
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 async function drain(user: string, cursor: string): Promise<IDrained> {
@@ -331,7 +285,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [a1, a2, b1, b2] = [newPk(), newPk(), newPk(), newPk()]
     const a = await connect()
     const b = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(a, userA)
     await push(a, [insertTodo(a1, userA, 'A first push')])
@@ -357,7 +311,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [config] = await db!`select register_clients from kizunasync._config where table_name = 'todos'`
 
     expect(config?.register_clients, 'setup: todos registers clients, so the rejected push also writes _clients').toBe(true)
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(a, userA)
     const [rejected] = await push(a, [updateTodo(missing, { title: 'no such row' })], clientA)
@@ -382,7 +336,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const lock = await connect()
     const w0 = await connect()
     const w1 = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await lock`begin`
     await lock`select id from auth.users where id = ${user0}::uuid for update`
@@ -414,7 +368,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [rolledBack, committed] = [newPk(), newPk()]
     const r = await connect()
     const c = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(r, userR)
     await push(r, [insertTodo(rolledBack, userR, 'rolled back')])
@@ -437,7 +391,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [rolledBack, committed] = [newPk(), newPk()]
     const r = await connect()
     const c = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(r, userR)
     await r`set constraints all immediate`
@@ -470,7 +424,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [userH, userX, puller] = await Promise.all([newUser(), newUser(), newUser()])
     const [heldPk, otherPk] = [newPk(), newPk()]
     const held = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(held, userH)
     await push(held, [insertTodo(heldPk, userH, 'held open')])
@@ -492,7 +446,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [userW, puller] = await Promise.all([newUser(), newUser()])
     const heldPk = newPk()
     const w = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(w, userW)
     await w`set constraints all immediate`
@@ -525,7 +479,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
 
     try {
       await db!`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
-      const base = await committedTop()
+      const base = await sequenceTop(db!)
 
       await beginAs(w, owner)
       await push(w, [insertTodo(before, owner, 'first statement')])
@@ -557,10 +511,10 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
   test('tombstone re-delete: deleting a re-created row stamps a new, higher seq that the next pull delivers', async () => {
     const [owner, puller] = await Promise.all([newUser(), newUser()])
     const pk = newPk()
-    const beforeSeed = await committedTop()
+    const beforeSeed = await sequenceTop(db!)
 
     await seedTodo(pk, owner, 'first life')
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     // The puller receives the row first: a pull carries only the tombstones of a table it received a live row of.
     expect((await drain(puller, beforeSeed)).rows.has(pk)).toBe(true)

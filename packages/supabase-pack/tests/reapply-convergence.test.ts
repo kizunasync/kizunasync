@@ -24,10 +24,8 @@ import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDbContainer } from './db-container'
+import { DB_URL } from './support/pg'
 import { captureTriggersSql } from './support/triggers'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
 
 const THROWAWAY = 'kizunasync_scratch_converge'
 const CONTAINER = resolveDbContainer()
