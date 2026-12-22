@@ -80,7 +80,7 @@ pub struct UpgradeFlags {
     /// Confirm the apply. Without it a non-interactive session refuses.
     pub yes: bool,
     /// Re-apply every pack file of an up-to-date plan, or of a plan whose
-    /// ledger records another hash, recording this build's. [`run`] sets it
+    /// ledger records another hash, recording this build's. `run` sets it
     /// over a pack an older release installed. No other plan state reads it.
     pub reapply: bool,
     /// Finish on exit 0 when the job schedules cannot be applied after the
