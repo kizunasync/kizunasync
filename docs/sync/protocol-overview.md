@@ -12,7 +12,7 @@ The row-sync protocol is the request and response contract between a Kizuna clie
 
 Pull answers what changed after this position. Push answers what became of the writes the device made. The rest of the protocol is the vocabulary those answers use: an opaque cursor, a closed set of [verdict](../resources/glossary.md#verdict) reasons, and a short list of lifecycle signals.
 
-The SQL pack also exposes three attachment metadata functions. Attachment bytes and their lifecycle are not part of the pull and push wire corpus.
+The SQL pack also exposes four attachment functions. Attachment bytes and their lifecycle are not part of the pull and push wire corpus.
 
 ## Pull
 
@@ -87,7 +87,7 @@ A Realtime [wake-up](../resources/glossary.md#wake-up) is a scheduling hint rath
 
 ## Attachments
 
-[`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm), [`attachment_metadata`](../reference/sql-pack.md#kizunasyncattachment_metadata), and [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum) bring the authenticated public SQL surface to five functions. They manage caller-owned attachment metadata. Object bytes travel through Storage, using [standard uploads](https://supabase.com/docs/guides/storage/uploads/standard-uploads) at or below 6 MiB and [resumable uploads](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) above it, and never appear in a pull or push transcript. [Media attachments](../attachments/media-and-attachments.md) wires that path in an app.
+[`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm), [`attachment_metadata`](../reference/sql-pack.md#kizunasyncattachment_metadata), [`attachment_removable`](../reference/sql-pack.md#kizunasyncattachment_removable), and [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum) bring the authenticated public SQL surface to six functions. They manage caller-owned attachment metadata and say when an object may be deleted. Object bytes travel through Storage, using [standard uploads](https://supabase.com/docs/guides/storage/uploads/standard-uploads) at or below 6 MiB and [resumable uploads](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) above it, and never appear in a pull or push transcript. [Media attachments](../attachments/media-and-attachments.md) wires that path in an app.
 
 ## Conformance boundary
 

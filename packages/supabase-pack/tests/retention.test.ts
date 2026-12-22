@@ -369,6 +369,42 @@ describe.skipIf(!reachable)('kizunasync.compact_changelog', () => {
     expect(Number(result.kept)).toBe(2)
   })
 
+  test('a live client parked at a continuation cursor holds no superseded row past the tombstone TTL, and still receives the newest version of every row', async () => {
+    const changes = [written(0), written(1), written(0), written(1), written(2), written(0), written(2)]
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      await tx.unsafe(`delete from kizunasync._clients; update kizunasync._settings set tombstone_ttl_days = 30 where id; update kizunasync._reap_state set reaped_seq = 0 where id`)
+      await tx.unsafe(ledgerScript({ pks: 3, changes, clients: [], horizon: null }))
+      await tx`update kizunasync._config set register_clients = true where table_name = ${COMPACT_PROBE}`
+      const user = await insertUser(tx)
+      const buckets = [{ table: COMPACT_PROBE, params: {} }]
+
+      await actAs(tx, user)
+      const [first] = await tx`select kizunasync.pull(${buckets}::jsonb, '0', 1, 1, ${crypto.randomUUID()}::uuid) as resp`
+
+      await tx`reset role`
+      await tx`select set_config('request.jwt.claims', '', true)`
+      const parked = (first.resp as ICompactPage).cursor
+      const [client] = await tx`select cursor from kizunasync._clients where user_id = ${user}::uuid`
+      const pulledBefore = await drainFrom(tx, user, [parked])
+
+      await tx`update kizunasync._changelog set arrived_at = now() - make_interval(days => 31) where table_name = ${COMPACT_PROBE}`
+      await tx`select kizunasync.compact_changelog()`
+      const left = await readLedger(tx)
+      const pulledAfter = await drainFrom(tx, user, [parked])
+
+      return { parked, delivered: (first.resp as ICompactPage).rows, stored: (client as { cursor: string }).cursor, left, pulledBefore, pulledAfter }
+    })
+    const [replica] = result.pulledAfter as { signal: string | null; rows: [string, string][] }[]
+
+    expect(result.parked).toContain(':')
+    expect(result.stored).toBe(result.parked)
+    expect(result.left.map((entry) => entry.pk).sort()).toEqual([...new Set(result.left.map((entry) => entry.pk))].sort())
+    expect(result.left).toHaveLength(3)
+    expect(result.pulledAfter).toEqual(result.pulledBefore)
+    expect(replica!.signal).toBeNull()
+    expect([...result.delivered.map((row) => row.row!.title), ...replica!.rows.map(([, title]) => title)].sort()).toEqual(['change 3', 'change 5', 'change 6'])
+  })
+
   test('the floor never sits below the reap horizon', async () => {
     const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`

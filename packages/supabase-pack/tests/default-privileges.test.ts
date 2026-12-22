@@ -19,7 +19,7 @@ const { db, reachable } = await connectOrSkip('default-privileges')
 
 closeAfterAll(db)
 
-const CLIENT_RPCS = ['attachment_confirm', 'attachment_metadata', 'attachment_vacuum', 'pull', 'push']
+const CLIENT_RPCS = ['attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum', 'pull', 'push']
 const SERVICE_TABLES = ['_bucket_grants', '_changelog', '_clients', '_config', '_conflict_journal', '_provisions', '_reap_state', '_row_hlc', '_settings', '_tombstones', '_verdicts', 'attachments']
 const SERVICE_FUNCTIONS = ['_schedule_jobs', 'compact_changelog', 'jobs_status', 'prune_clients', 'reap_tombstones']
 
@@ -94,7 +94,7 @@ describe.skipIf(!reachable)('kizunasync default privileges (no auto EXECUTE for 
              coalesce(p.proconfig @> array['search_path=""'], false) as empty_search_path
       from pg_proc p
       join pg_namespace n on n.oid = p.pronamespace
-      where n.nspname = 'kizunasync' and p.proname in ('attachment_confirm', 'attachment_metadata', 'attachment_vacuum', 'pull', 'push')
+      where n.nspname = 'kizunasync' and p.proname in ('attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum', 'pull', 'push')
       order by p.proname`
 
     expect(held.map((row: { triple: string }) => row.triple).sort()).toEqual(DOCUMENTED)

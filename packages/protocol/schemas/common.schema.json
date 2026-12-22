@@ -126,6 +126,7 @@
           "kizunaCites": [
             "P:mutations-and-column-masked-conflict-resolution"
           ],
+          "kizunaNote": "The key of the row the write targets, at most 2600 bytes of UTF-8 (D-row-key). A longer pk refuses the whole batch.",
           "kizunaStatus": "normative"
         },
         "precondition": {

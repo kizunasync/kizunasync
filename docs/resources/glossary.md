@@ -84,7 +84,7 @@ The product CLI is the Rust binary built from `crates/kizunasync-cli`, and it pr
 
 ## Public RPC surface
 
-The public RPC surface is the five authenticated SQL functions the current pack installs: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, and `attachment_vacuum`. Only the first two carry row-sync traffic. [The public RPCs](../cli/whats-installed.md#the-public-rpcs) lists their signatures and grants.
+The public RPC surface is the six authenticated SQL functions the current pack installs: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, `attachment_removable`, and `attachment_vacuum`. Only the first two carry row-sync traffic. [The public RPCs](../cli/whats-installed.md#the-public-rpcs) lists their signatures and grants.
 
 ## Pull
 

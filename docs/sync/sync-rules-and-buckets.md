@@ -270,7 +270,7 @@ Both modes sit under the [delete-wins](./conflict-resolution.md#deletes) invaria
 
 Pass `kizunasync sync --conflict-journal`, or answer the wizard's journal question, to record overwritten column values in [`kizunasync._conflict_journal`](../reference/sql-pack.md#kizunasync_conflict_journal). The switch is the `conflict_journal` column of [`kizunasync._config`](../cli/configuration.md#kizunasync_config), and it defaults to `false`.
 
-The journal keeps the replaced values the caller's policies let that caller see. Pull attaches the matching journal rows as an optional `conflicts` array, omitted when empty. The engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN`. Authenticated clients have no `SELECT` on the journal, and `service_role` can read the audit rows. Increment and array transforms are never journaled. [Restore an overwritten assign](./collaborative-fields.md#4-restore-an-overwritten-assign-from-the-journal) shows the client side of the journal.
+The journal keeps the replaced values the caller's policies let that caller see. Pull attaches the matching journal rows as an optional `conflicts` array, omitted when empty, for a user whose own write to the row was accepted. The engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN`. Authenticated clients have no `SELECT` on the journal, and `service_role` can read the audit rows. Increment and array transforms are never journaled. [Restore an overwritten assign](./collaborative-fields.md#4-restore-an-overwritten-assign-from-the-journal) shows the client side of the journal.
 
 ### Soft delete
 

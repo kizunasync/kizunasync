@@ -10,7 +10,7 @@ use crate::row_key::{
     spell_uuid_key_operands,
 };
 use crate::time::format_rfc3339_millis;
-use kizunasync_protocol::{ColumnValues, ConflictMode, Op, RowChange};
+use kizunasync_protocol::{ColumnValues, ConflictMode, MAX_ROW_KEY_BYTES, Op, RowChange};
 use kizunasync_query::{Filter, Predicate, QueryError, Row, validate_filters};
 use kizunasync_store::{AttachmentState, LocalMutation, ORIGIN_HLC_KEY};
 use serde_json::Value;
@@ -27,8 +27,8 @@ impl SyncEngine {
     /// [`EngineError::Query`] for any write to a `pull-only` table,
     /// [`EngineError::SoftDeleteViolation`] for a hard delete on a soft-delete
     /// table, [`EngineError::LocalConstraint`] when an insert's key columns
-    /// spell no pk or another pk than the one passed, or an update names a key
-    /// column, and [`EngineError::Store`] when the local store refuses it (a
+    /// spell no pk or another pk than the one passed, an update names a key
+    /// column, or the pk is over [`MAX_ROW_KEY_BYTES`], and [`EngineError::Store`] when the local store refuses it (a
     /// mutation id that is already queued answers `LOCAL_CONSTRAINT`).
     pub fn apply(&self, mutation: LocalMutation) -> Result<(), EngineError> {
         self.apply_at(mutation, None)
@@ -92,6 +92,13 @@ impl SyncEngine {
         Self::settle_key(&mut mutation, &table_config.key)?;
         if let Some(pk) = written_pk {
             mutation.pk = pk;
+        }
+        // Refused here so the outbox never holds a write the server's push guard always refuses.
+        if mutation.pk.len() > MAX_ROW_KEY_BYTES {
+            return Err(EngineError::LocalConstraint(format!(
+                "write to \"{}\": the primary key is longer than {MAX_ROW_KEY_BYTES} bytes",
+                mutation.table
+            )));
         }
 
         let mutation_id = mutation

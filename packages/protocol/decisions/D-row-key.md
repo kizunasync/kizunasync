@@ -31,7 +31,8 @@ The Rust engine derives `pk` on the device, and hosts never compute it. [`vector
 - A row is readable only when every key column is.
 - The pk decides an insert's key. Key columns that `columns` leaves out are filled from the decoded pk, and a key column that `columns` names must render, through its column type, to the same component text; otherwise the mutation is rejected `CONSTRAINT`.
 - Key columns are immutable. A key column in an update's `columns` or `transforms` answers `COLUMN_DENIED`.
-- The push guard refuses the whole batch with SQLSTATE `22023` when a `pk` is not the canonical key text of its table: not a non-empty string, not a JSON array of exactly as many strings as the key has columns, a component the key column's type refuses, or a text that decoding, casting to the key types, and rendering back does not reproduce byte for byte, such as an uppercase uuid, a leading zero, or a composite spelled with other spacing.
+- A `pk` is at most 2600 bytes of UTF-8. The verdict ledger keeps the pk of a refused write too, and the change log's primary key holds no entry much longer than that.
+- The push guard refuses the whole batch with SQLSTATE `22023` when a `pk` is longer than that limit, or is not the canonical key text of its table: not a non-empty string, not a JSON array of exactly as many strings as the key has columns, a component the key column's type refuses, or a text that decoding, casting to the key types, and rendering back does not reproduce byte for byte, such as an uppercase uuid, a leading zero, or a composite spelled with other spacing.
 - A key column generated always as identity takes no value from a push, so an insert that names it is rejected `CONSTRAINT` for that mutation alone. The CLI refuses such a table as read-write.
 - A table with the capture triggers and no `_config` row is not synced: its writes queue nothing, and a direct write never fails because of Kizuna.
 
@@ -41,6 +42,7 @@ The Rust engine derives `pk` on the device, and hosts never compute it. [`vector
 - The engine refuses with `CONFIG_INVALID` a key that is empty, holds something other than a string, or repeats a column, and a key other than `["id"]` on a table with attachment columns.
 - On insert, a key of `["id"]` with no `id` in the row mints a uuid. Otherwise every key column must be present, non-null, and a string or an integer JSON number, and the engine refuses the write with `LOCAL_CONSTRAINT` naming the columns that are missing or invalid; `pk` then follows the rule above.
 - An update or a transform that touches a key column fails with `LOCAL_CONSTRAINT`, because the key is immutable.
+- A local write whose `pk` is over 2600 bytes of UTF-8 fails with `LOCAL_CONSTRAINT`, so the outbox never holds a write the server always refuses.
 - The local query fast path keyed on `id` serves the single key column of any one-column key, for `eq` and `in`. A composite key takes the full path.
 - A read-write table keyed by an identity column has no value a device can generate offline, so a device must pass the key on every insert. Tables devices create rows in suit uuid keys.
 

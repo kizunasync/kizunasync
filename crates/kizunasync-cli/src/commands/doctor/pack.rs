@@ -245,7 +245,7 @@ fn check_job_runs(report: &JobsReport) -> Check {
 /// The RPCs a client calls, with the identity arguments the pack creates them
 /// with. A signature that moved is a client that cannot resolve the function:
 /// PostgREST matches on the named arguments, not on the name alone.
-pub const PUBLIC_RPCS: [(&str, &str); 5] = [
+pub const PUBLIC_RPCS: [(&str, &str); 6] = [
     (
         "attachment_confirm",
         "p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text",
@@ -254,6 +254,7 @@ pub const PUBLIC_RPCS: [(&str, &str); 5] = [
         "attachment_metadata",
         "p_bucket_id text, p_object_path text",
     ),
+    ("attachment_removable", "p_bucket text, p_path text"),
     ("attachment_vacuum", "p_bucket text, p_path text"),
     (
         "pull",

@@ -546,9 +546,9 @@ describe.skipIf(!reachable)('authenticated can use public RPCs', () => {
     expect(ok).toBe(true)
   })
 
-  // No default-ACL mechanism protects a freshly created function: PostgreSQL's per-schema default privileges can only ADD to the built-in PUBLIC-execute default, never subtract it (see 0001_kizuna_init.sql's Grants section). One blanket revoke at migration time locks every function, with EXECUTE granted back to the five public RPCs alone, so a migration that adds one without its own explicit `revoke execute ... from public` fails this audit.
-  test('every kizunasync function is locked down for authenticated except the five public RPCs', async () => {
-    const PUBLIC_RPCS = new Set(['pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum'])
+  // No default-ACL mechanism protects a freshly created function: PostgreSQL's per-schema default privileges can only ADD to the built-in PUBLIC-execute default, never subtract it (see 0001_kizuna_init.sql's Grants section). One blanket revoke at migration time locks every function, with EXECUTE granted back to the six public RPCs alone, so a migration that adds one without its own explicit `revoke execute ... from public` fails this audit.
+  test('every kizunasync function is locked down for authenticated except the six public RPCs', async () => {
+    const PUBLIC_RPCS = new Set(['pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum'])
     const rows = await db!`
       select p.proname as name, has_function_privilege('authenticated', p.oid, 'EXECUTE') as auth_exec
       from pg_proc p

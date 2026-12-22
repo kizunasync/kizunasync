@@ -1231,3 +1231,50 @@ proptest! {
         check_key_case(&case)?;
     }
 }
+
+// MARK: - Key length
+
+/// A key of 2600 bytes is stored and queued, whether its bytes are one or two
+/// to a character.
+#[test]
+fn a_key_of_2600_bytes_is_accepted() {
+    for slug in ["a".repeat(2600), "é".repeat(1300)] {
+        let engine = engine();
+
+        engine
+            .apply(insert(SLUGS, &json!({ "slug": slug })))
+            .unwrap();
+
+        assert!(engine.read_row(SLUGS, &slug).unwrap().is_some());
+        assert_eq!(engine.list_outbox(10).unwrap()[0].pk, slug);
+    }
+}
+
+/// The limit counts the bytes of the key text, the JSON array of a composite
+/// key included, and a refused write stores and queues nothing.
+#[test]
+fn a_key_over_2600_bytes_is_refused() {
+    let long = "a".repeat(2601);
+    let multibyte = format!("{}a", "é".repeat(1300));
+    let writes = [
+        insert(SLUGS, &json!({ "slug": long })),
+        insert(SLUGS, &json!({ "slug": multibyte })),
+        insert(GRANTS, &json!({"tenant": "a".repeat(2593), "slug": "b"})),
+        mutation(SLUGS, &long, Op::Update, &json!({"title": "x"})),
+        mutation(SLUGS, &long, Op::Delete, &json!({})),
+    ];
+
+    for write in writes {
+        let engine = engine();
+        let table = write.table.clone();
+
+        let refused = engine.apply(write).unwrap_err();
+
+        let message = refusal_message(&refused);
+        assert!(
+            message.contains(&table) && message.contains("2600 bytes"),
+            "{message}"
+        );
+        assert!(engine.list_outbox(10).unwrap().is_empty());
+    }
+}

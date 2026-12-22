@@ -13,6 +13,7 @@ import type { SQL } from 'bun'
 import * as fc from 'fast-check'
 import { connectOrSkip } from './support/pg'
 import { actAs, closeAfterAll, inRolledBackTxn, sqlstateOf, type IVerdict } from './support/transaction'
+import { captureTriggersSql } from './support/triggers'
 
 const INVALID_PARAMETER_VALUE = '22023'
 const PUSH_HLC = '2026-01-01T00:00:00.000Z|0|00000000-0000-4000-8000-c10000000001'
@@ -282,4 +283,76 @@ describe.skipIf(!reachable)('the apply primitives count rows right after each st
 
     expect(verdicts.map((verdict) => verdict.reason)).toEqual(['RLS_DENIED', 'RLS_DENIED'])
   })
+})
+
+// MARK: - Row key length
+
+const KEY_TABLE = '_guard_long_key'
+
+/** A key of `bytes` bytes of UTF-8 that no index compression shortens. */
+function buildKey(bytes: number): string {
+  let key = ''
+
+  while (key.length < bytes) {
+    key += crypto.randomUUID()
+  }
+  return key.slice(0, bytes)
+}
+
+/** Pushes one insert keyed `pk` into a table keyed by one text column, inside a rolled-back transaction. */
+async function insertKeyed(pk: string): Promise<TOutcome> {
+  return inRolledBackTxn(db!, async (tx) => {
+    await tx.unsafe(`
+      create table public.${KEY_TABLE} (id text primary key, title text);
+      alter table public.${KEY_TABLE} enable row level security;
+      grant select, insert, update, delete on public.${KEY_TABLE} to authenticated;
+      create policy guard_key_all on public.${KEY_TABLE} for all to authenticated using (true) with check (true);
+      ${captureTriggersSql(KEY_TABLE)}
+    `)
+    await tx`
+      insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
+      values (${KEY_TABLE}, 'read-write', null, 1, false)`
+    const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const batch = { atomic: false, mutations: [{ mutation_id: crypto.randomUUID(), table: KEY_TABLE, pk, op: 'insert', columns: { title: 'keyed' } }] }
+
+    await actAs(tx, actor.id as string)
+
+    try {
+      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+
+      return { raised: false, verdicts: (row.resp as { verdicts: IVerdict[] }).verdicts }
+    } catch (error) {
+      return { raised: true, sqlstate: sqlstateOf(error), message: error instanceof Error ? error.message : String(error) }
+    }
+  })
+}
+
+describe.skipIf(!reachable)('the push guard limits a row key to 2600 bytes', () => {
+  const accepted: [string, string][] = [
+    ['2600 ASCII bytes', buildKey(2600)],
+    ['2600 bytes in 1300 two-byte characters', 'é'.repeat(1300)],
+  ]
+  const refused: [string, string][] = [
+    ['2601 ASCII bytes', buildKey(2601)],
+    ['2601 bytes in 1301 characters', `${'é'.repeat(1300)}a`],
+  ]
+
+  for (const [name, pk] of accepted) {
+    test(`a key of ${name} is applied`, async () => {
+      const outcome = await insertKeyed(pk)
+
+      expect(outcome).toEqual({ raised: false, verdicts: [expect.objectContaining({ verdict: 'applied' })] })
+    })
+  }
+  for (const [name, pk] of refused) {
+    test(`a key of ${name} refuses the batch`, async () => {
+      const outcome = await insertKeyed(pk)
+
+      expect(outcome).toEqual({
+        raised: true,
+        sqlstate: INVALID_PARAMETER_VALUE,
+        message: expect.stringContaining('mutation 1 of the batch is malformed: pk is longer than 2600 bytes'),
+      })
+    })
+  }
 })

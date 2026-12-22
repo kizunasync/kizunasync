@@ -31,7 +31,7 @@ The product CLI is \`kizunasync\`. Invoke it with \`npx kizunasync\`, \`pnpm dlx
 
 Install: npm \`kizunasync\` (CLI, JavaScript entry points, React Native module), Swift package \`https://github.com/kizunasync/kizunasync-swift\` (product \`KizunaSync\`), Maven \`com.kizunasync:kizunasync\`.
 
-The SQL pack provisions triggers, private bookkeeping, five authenticated RPCs, guarded
+The SQL pack provisions triggers, private bookkeeping, six authenticated RPCs, guarded
 retention jobs, and a Realtime wake-up into the customer's Supabase project. No
 Kizuna-operated service sits in the sync data path. Availability still depends on the
 customer's Supabase project, network, client, local driver, and configured retention.

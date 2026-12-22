@@ -212,7 +212,11 @@ const pushMutation = async (tx: SQL, mutation: Record<string, unknown>): Promise
   return verdict
 }
 
+/** A journal entry on the delivered row, with the applied write of the owner's that entitles the owner to receive it. */
 const seedJournalEntry = async (tx: SQL, fx: IFixture, column: string): Promise<void> => {
+  await tx`
+    insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk)
+    values (gen_random_uuid(), '{"verdict":"applied"}'::jsonb, ${fx.ownerId}::uuid, 'todos', ${fx.todoId}::uuid)`
   await tx`
     insert into kizunasync._conflict_journal (
       table_name, pk, column_name, loser_value, winner_mutation_id, conflict_mode, winner_seq

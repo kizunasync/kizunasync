@@ -107,6 +107,9 @@ pub type Uuid = String;
 /// A server sequence number, carried as text so it survives any integer width.
 pub type Seq = String;
 
+/// The longest key text, in bytes of UTF-8, a push accepts for a row (D-row-key).
+pub const MAX_ROW_KEY_BYTES: usize = 2600;
+
 /// One row's columns as the wire spells them.
 pub type ColumnValues = serde_json::Map<String, serde_json::Value>;
 

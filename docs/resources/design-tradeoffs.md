@@ -62,7 +62,7 @@ The trade-off is a second lifecycle. Upload, integrity confirmation, peer downlo
 
 ## Privileged wrappers with RLS-constrained row helpers
 
-The five public SQL functions are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), so authenticated callers never get direct access to Kizuna's private ledgers. Those functions delegate every application-row operation to helpers owned by `kizunasync_rls`, a role that cannot [bypass RLS](https://supabase.com/docs/guides/database/postgres/row-level-security#bypassing-row-level-security).
+The six public SQL functions are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), so authenticated callers never get direct access to Kizuna's private ledgers. Those functions delegate every application-row operation to helpers owned by `kizunasync_rls`, a role that cannot [bypass RLS](https://supabase.com/docs/guides/database/postgres/row-level-security#bypassing-row-level-security).
 
 The cost is a second ownership level to keep correct: the wrappers own the private ledgers and `kizunasync_rls` owns every application-row operation, and a change to either has to preserve the split. [Architecture](./architecture.md#the-server-data-path) draws the whole path.
 
