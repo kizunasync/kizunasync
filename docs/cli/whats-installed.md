@@ -1,7 +1,7 @@
 ---
 title: What Kizuna installs
 description: The kizunasync schema, internal tables, public RPCs, per-table triggers, provision ledger, and grants created by the current pack.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---

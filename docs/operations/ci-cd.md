@@ -1,7 +1,7 @@
 ---
 title: CI and CD
 description: The GitHub Actions quality, live Supabase, Rust, native binding, conformance, release, and deployment lanes.
-status: alpha
+status: stable
 docType: reference
 audience: contributor
 ---

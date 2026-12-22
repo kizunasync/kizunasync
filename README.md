@@ -13,7 +13,7 @@
   <a href="skills/kizunasync/SKILL.md"><img src="https://img.shields.io/badge/skills.sh-kizunasync-CF3F80" alt="Agent skill" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-c2410c?style=flat-square" alt="Apache-2.0" /></a>
   <a href="https://socket.dev/npm/package/kizunasync"><img src="https://socket.dev/api/badge/npm/package/kizunasync" alt="Socket" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Status-Alpha-8b8b9e?style=flat-square" alt="Alpha" /></a>
+  <a href="docs/resources/compatibility.md"><img src="https://img.shields.io/badge/Status-Stable-2ea44f?style=flat-square" alt="Stable" /></a>
   <a href="packages/protocol/README.md"><img src="https://img.shields.io/badge/Protocol-spec--first-c2410c?style=flat-square" alt="Protocol spec-first" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-2ea44f?style=flat-square" alt="PRs welcome" /></a>
 </p>
@@ -57,7 +57,7 @@ npx kizunasync init
 
 The [Quick start](./docs/getting-started/quickstart.md) walks through the dry run, the apply, `doctor`, and `status`. Against a local stack `kizunasync` writes migrations for the [Supabase CLI](https://supabase.com/docs/guides/local-development#cli) to apply. Against a hosted project it uses the Management API. [Install](./docs/cli/install.md) documents every transport and credential.
 
-If you already have local data, read [Turso migration and recovery](./docs/operations/turso-migration.md) before upgrading. Keep the original database files and any pending attachments together.
+If you already have local data, read [Upgrade and recover local data](./docs/operations/turso-migration.md) before upgrading. Keep the original database files and any pending attachments together.
 
 After provisioning, install the `kizunasync` npm package, the [KizunaSync Swift package](https://github.com/kizunasync/kizunasync-swift), or the Kotlin client `com.kizunasync:kizunasync` from Maven Central.
 
@@ -98,7 +98,7 @@ The docs render at [kizunasync.com/docs](https://kizunasync.com/docs) from the M
 | [CLI & provisioning](./docs/cli/cli.md) | The `kizunasync` commands, install, configuration, what is installed in Supabase, managing synced tables, the local stack, upgrading, and removal |
 | [Testing & operations](./docs/operations/test-offline-behavior.md) | Testing offline behavior, troubleshooting by symptom, and the CI and CD gates |
 | [Reference](./docs/reference/javascript/introduction.md) | The client library comparison and the JavaScript, React, Vue, Expo, Swift, and Kotlin client references, plus the SQL pack, the protocol, drivers and the TCK, and the status taxonomy |
-| [Resources](./docs/resources/architecture.md) | FAQ, comparison with alternatives, architecture, design trade-offs, protocol decisions, repository layout, native packaging, glossary, roadmap, contributing, and governance |
+| [Resources](./docs/resources/architecture.md) | FAQ, comparison with alternatives, architecture, design trade-offs, protocol decisions, repository layout, native packaging, glossary, [versions and compatibility](./docs/resources/compatibility.md), roadmap, contributing, and governance |
 
 ## Develop Kizuna Sync
 

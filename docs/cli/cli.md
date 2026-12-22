@@ -1,7 +1,7 @@
 ---
 title: CLI
 description: Complete reference for the kizunasync command-line tool: init, sync, status, doctor, lint, upgrade, deprovision, and mock.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
@@ -166,7 +166,7 @@ After an item, the menu reopens with that item selected, unless the pack still d
 
 Use `--workdir <path>` to select a project root, or set `SUPABASE_WORKDIR`. The flag takes precedence. Kizuna resolves relative paths from the current directory and uses the specified root directly. Without an override, Kizuna searches the current directory and then each parent for a Supabase config. It uses the nearest match, or the current directory if it finds none. Kizuna prints the resolved root when it differs from your working directory. It reads migrations and `.env` files from that project.
 
-Starting in `0.3.0-alpha.1`, Kizuna follows [Supabase CLI’s config selection rules](https://supabase.com/docs/guides/local-development/cli/config-formats). Within the same project, `supabase/config.jsonc` or `supabase/config.json` takes precedence over `supabase/config.toml`. If both JSON files exist, Kizuna stops before writing. Check which file the project uses before you move either one. An invalid JSON file also stops the command, even when the directory has a valid TOML file. Only JSONC allows comments and trailing commas in JSON syntax.
+Kizuna follows [Supabase CLI’s config selection rules](https://supabase.com/docs/guides/local-development/cli/config-formats). Within the same project, `supabase/config.jsonc` or `supabase/config.json` takes precedence over `supabase/config.toml`. If both JSON files exist, Kizuna stops before writing. Check which file the project uses before you move either one. An invalid JSON file also stops the command, even when the directory has a valid TOML file. Only JSONC allows comments and trailing commas in JSON syntax.
 
 ## Database connection
 

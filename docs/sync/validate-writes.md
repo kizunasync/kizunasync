@@ -1,7 +1,7 @@
 ---
 title: Validate writes
 description: Build RLS, a constraint, and a trigger for one table, and read the rejections they produce from your app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

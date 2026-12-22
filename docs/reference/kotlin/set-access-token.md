@@ -1,7 +1,7 @@
 ---
 title: Set access token
 description: Hand the client the signed-in user's JWT, and replace it after a refresh.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

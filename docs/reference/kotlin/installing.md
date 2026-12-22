@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Add the Maven artifacts to an Android app.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: installing

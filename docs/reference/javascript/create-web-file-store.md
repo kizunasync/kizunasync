@@ -1,7 +1,7 @@
 ---
 title: Browser file store
 description: Open the browser sandbox that holds attachment bytes, backed by OPFS.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Create the Storage transfer
 description: Move attachment bytes through Supabase Storage and record their integrity metadata.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -61,6 +61,8 @@ export const kizunasync = createSupabaseKizunaSync({
 ```
 
 ### Read a saved version
+
+`listVersions` and the `versionId` option are [`experimental`](../status-taxonomy.md#maturity-labels), because Supabase offers object versioning as a public alpha.
 
 Use `listVersions` with a confirmed object path and `@supabase/supabase-js` 2.116.0 or later. Keep the expected SHA-256 digest with your app's revision record. The hash for the current path may belong to a different upload.
 

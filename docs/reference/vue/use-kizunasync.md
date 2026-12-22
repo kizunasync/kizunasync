@@ -1,7 +1,7 @@
 ---
 title: useKizunaSync
 description: Resolve the IKizunaSync client from the provide scope, or from an explicit override.
-status: alpha
+status: stable
 docType: reference
 library: vue
 pageKind: method

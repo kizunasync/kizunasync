@@ -1,7 +1,7 @@
 ---
 title: Resolve a download
 description: Fetch a peer's attachment bytes on first use and return a renderable URI.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

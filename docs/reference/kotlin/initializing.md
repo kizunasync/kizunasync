@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Open the Kotlin client against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: initializing

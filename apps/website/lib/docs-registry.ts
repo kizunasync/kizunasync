@@ -105,7 +105,7 @@ export const DOCS: IDocEntry[] = [
     title: 'Swift and Kotlin',
     group: 'Getting started',
     subgroup: 'Frameworks',
-    description: 'Build the in-repository UniFFI bindings and understand their current Alpha distribution limits',
+    description: 'Add the Swift package or the Maven artifact to a native app and sync with KizunaSyncClient',
   },
   {
     slug: 'vite',
@@ -269,9 +269,9 @@ export const DOCS: IDocEntry[] = [
   {
     slug: 'turso-migration',
     file: 'docs/operations/turso-migration.md',
-    title: 'Turso migration and recovery',
+    title: 'Upgrade and recover local data',
     group: 'Testing & operations',
-    description: 'Preserve offline data when upgrading local stores to Turso, verify native builds, and recover failed migrations',
+    description: 'What an app update does with the database on a device, what to check before a rollout, and how to recover data',
   },
   {
     slug: 'test-offline-behavior',
@@ -397,11 +397,18 @@ export const DOCS: IDocEntry[] = [
     description: 'Definitions for terms used throughout the Kizuna documentation',
   },
   {
+    slug: 'compatibility',
+    file: 'docs/resources/compatibility.md',
+    title: 'Versions and compatibility',
+    group: 'Resources',
+    description: 'Which client and SQL pack versions sync with each other, what a major version keeps stable, and the supported runtimes',
+  },
+  {
     slug: 'roadmap',
     file: 'docs/resources/roadmap.md',
     title: 'Roadmap',
     group: 'Resources',
-    description: 'Implemented Alpha surfaces, remaining release gaps, and later work without presenting plans as shipped features',
+    description: 'What Kizuna Sync does today, the work that comes next, and what it does not promise',
   },
   {
     slug: 'contribute',

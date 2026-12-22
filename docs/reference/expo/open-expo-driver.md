@@ -1,7 +1,7 @@
 ---
 title: Open the Expo driver
 description: Name the local store and carry the device ports: Turso on device, the kizunasync/web worker driver on Expo web.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: method

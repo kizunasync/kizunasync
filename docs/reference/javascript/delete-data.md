@@ -1,7 +1,7 @@
 ---
 title: Delete data
 description: Delete the matching local rows and queue a tombstone for each one.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

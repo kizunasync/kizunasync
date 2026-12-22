@@ -1,7 +1,7 @@
 ---
 title: useSyncStatus
 description: Read the outbox depth, the checkpoint, connectivity, and the automatic loop's health as React state.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method

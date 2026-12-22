@@ -1,7 +1,7 @@
 ---
 title: Checkpoint
 description: Read the durable pull cursor and the soft-block flag.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

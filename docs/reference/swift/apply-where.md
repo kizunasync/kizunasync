@@ -1,7 +1,7 @@
 ---
 title: Write with filters
 description: Apply one write to every local row a filter matches.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

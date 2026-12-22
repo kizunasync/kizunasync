@@ -1,7 +1,7 @@
 ---
 title: Fetch data
 description: Read rows out of the local database with a query plan.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

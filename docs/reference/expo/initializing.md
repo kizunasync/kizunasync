@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Build the app client over the Expo driver, which carries the device network and foreground signals.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: initializing

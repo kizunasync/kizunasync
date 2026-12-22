@@ -1,7 +1,7 @@
 ---
 title: Local Supabase
 description: Start, inspect, migrate, stop, and deliberately reset the Bun-managed Supabase development stack.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

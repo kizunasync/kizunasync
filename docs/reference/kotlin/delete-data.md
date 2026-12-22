@@ -1,7 +1,7 @@
 ---
 title: Delete data
 description: Delete rows with the write builder or the low-level apply call.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

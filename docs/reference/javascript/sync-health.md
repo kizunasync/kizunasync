@@ -1,7 +1,7 @@
 ---
 title: Sync health
 description: Read what the automatic sync loop is doing, and subscribe to every transition.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

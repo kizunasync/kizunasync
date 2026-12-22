@@ -1,7 +1,7 @@
 ---
 title: Manage synced tables
 description: Use kizunasync sync to change the synchronized table set, generate one delta migration, and optionally apply it.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Create the JavaScript app client once, at module scope, against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: initializing

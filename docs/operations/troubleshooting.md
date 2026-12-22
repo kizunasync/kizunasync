@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting
 description: Diagnose implemented engine, attachment, browser-storage, authorization, and local-device failures without relying on unverified guarantees.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Sync
 description: Push the outbox, move attachment bytes, then pull to a closed checkpoint.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Remove
 description: Preview and remove only the Kizuna objects recorded in the provision ledger while preserving application tables and data.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

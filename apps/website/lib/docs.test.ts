@@ -654,7 +654,6 @@ describe('client reference registry', () => {
         if (page.kind === 'introduction') {
           const version = body.split('## Version')[1]?.split('## What this reference covers')[0] ?? ''
 
-          assert.match(version, /\(Alpha\)/, `${file} version line names Alpha`)
           assert.ok(version.includes('[Installing](./installing.md)'), `${file} version line links Installing`)
         }
       }

@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Tested the browser client in Chromium, Firefox and WebKit, and through a killed browser.
 - Ran the Kotlin and Swift client tests inside Android emulators and an iOS simulator.
 - Tested the published npm packages with npm, pnpm, Yarn, Bun and Deno on Linux, macOS and Windows before a release.
+- Documented which versions work together, what a major version keeps stable, and the supported runtimes.
 
 ### Changed
 

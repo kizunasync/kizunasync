@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Add the Swift packages to an iOS or macOS app.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: installing

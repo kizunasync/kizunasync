@@ -1,7 +1,7 @@
 ---
 title: Playground
 description: Run the hosted demo, then the five in-repository reference apps against the local Supabase stack.
-status: alpha
+status: stable
 docType: tutorial
 audience: app-developer
 ---

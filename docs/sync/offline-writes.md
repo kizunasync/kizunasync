@@ -1,7 +1,7 @@
 ---
 title: Offline writes
 description: Queue writes while the device is offline, show what sync is doing, and handle a write the server refuses.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

@@ -1,7 +1,7 @@
 ---
 title: Configuration
 description: Column-by-column reference for kizunasync._config and kizunasync._settings, what kizunasync init and kizunasync sync write into them, and how the other commands read them.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---

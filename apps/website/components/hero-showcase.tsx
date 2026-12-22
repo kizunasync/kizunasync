@@ -17,9 +17,8 @@ export function HeroShowcase() {
       </h1>
       <p
         className="mt-4 flex min-h-[1.4em] flex-wrap items-baseline justify-center gap-x-3 gap-y-1 text-center text-2xl font-medium sm:text-4xl"
-        aria-label={`Supabase sync Alpha for ${FRAMEWORKS.map((entry) => entry.label).join(', ')}`}
+        aria-label={`Supabase sync for ${FRAMEWORKS.map((entry) => entry.label).join(', ')}`}
       >
-        <span className="text-site-muted">Alpha</span>
         <a
           href="https://supabase.com/"
           target="_blank"
@@ -32,7 +31,7 @@ export function HeroShowcase() {
           </span>
           <span>Supabase</span>
         </a>
-        <span className="text-site-muted"> sync Alpha for</span>
+        <span className="text-site-muted"> sync for</span>
         <a
           href={framework.href}
           target="_blank"

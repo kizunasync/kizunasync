@@ -1,7 +1,7 @@
 ---
 title: Get attachment status
 description: Read the queue state, progress, local URI, and last error for one attachment.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

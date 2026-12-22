@@ -1,7 +1,7 @@
 ---
 title: Inspect
 description: Read the raw devtools snapshot of the local command queue.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

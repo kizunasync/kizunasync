@@ -1,7 +1,7 @@
 ---
 title: Comparison with alternatives
 description: How Kizuna compares with PowerSync, Electric, Zero, Firestore, and other sync libraries, and when to choose each.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -28,7 +28,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 ### Choose PowerSync when
 
-- You need a generally available product now. PowerSync lists its Postgres connector, Sync Streams, and main client SDKs as GA, and Kizuna is in Alpha ([Project status](../getting-started/status.md)).
+- You want a product with a longer record of stable releases. PowerSync lists its Postgres connector, Sync Streams, and main client SDKs as GA, and Kizuna's first stable release is from December 2026 ([Project status](../getting-started/status.md)).
 - Your data lives outside Supabase, in another Postgres host, MongoDB, MySQL, or SQL Server, or you want the choice between a managed sync service and a self-hosted one.
 - The rows a user receives depend on more than one equality column. Sync Streams select rows with SQL queries, while a Kizuna bucket is one equality column per table ([Sync rules & buckets](../sync/sync-rules-and-buckets.md#1-understand-the-two-layers)).
 - You want server changes streamed to connected clients over HTTP or a WebSocket. Kizuna pulls when an optional Realtime wake-up arrives and polls every 15 seconds by default ([How Kizuna works](../getting-started/how-kizuna-works.md#5-wakeups-and-polling)).
@@ -48,7 +48,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 - You want read-path sync of Postgres into web or Expo apps, and you already have a write API or plan to design one.
 - Your Postgres runs outside Supabase. Electric works with any standard Postgres 14 or newer that has logical replication enabled.
-- You want live updates over Server-Sent Events or long polling from a generally available release. Electric 1.0 shipped in March 2025 with stable APIs, and Kizuna is in Alpha.
+- You want live updates over Server-Sent Events or long polling. Electric 1.0 shipped in March 2025 with stable APIs.
 
 ## Zero
 
@@ -65,7 +65,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 - Your app is mostly online, and you want query-driven partial sync with live updates over a WebSocket.
 - You want each write to be a mutator: several changes in one function that commits or rolls back as a unit on the client and the server, with raw SQL available on the server side.
-- You need a generally available product. Zero has been GA since March 2026, and Kizuna is in Alpha.
+- You want a product with a longer record of stable releases. Zero has been GA since March 2026, and Kizuna's first stable release is from December 2026.
 - Your Postgres runs outside Supabase, on RDS, Aurora, Neon, Cloud SQL, or in Docker.
 
 ## Legend-State
@@ -101,7 +101,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 - You want a document model, a choice of storage engines and plugins, and replication to backends other than Supabase.
 - Your app runs in Electron, Capacitor, or Node.js as well as in the browser and React Native.
-- You want a library that carries no alpha or beta label and syncs to Supabase with no server in between. RxDB has been developed since 2016 and reports production use, and Kizuna is in Alpha.
+- You want a library with a long record that syncs to Supabase with no server in between. RxDB has been developed since 2016 and reports production use, and Kizuna's first stable release is from December 2026.
 
 ## WatermelonDB
 
@@ -116,7 +116,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 ### Choose WatermelonDB when
 
-You want a local database for React Native with observable queries, and you already own a sync backend or want a documented, backend-neutral protocol to implement on any server. Its maintainers describe it as feature-complete, and it has powered Nozbe Teams since 2017, while Kizuna is in Alpha.
+You want a local database for React Native with observable queries, and you already own a sync backend or want a documented, backend-neutral protocol to implement on any server. Its maintainers describe it as feature-complete, and it has powered Nozbe Teams since 2017.
 
 ## TinyBase
 

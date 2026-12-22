@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Install the Expo ports, the subpaths that build the client, and the native peers they wrap.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: installing
@@ -96,7 +96,7 @@ Run `npx expo prebuild --platform android` and check that `android/gradle.proper
 
 ## Native engine
 
-The Expo Modules API 2.0 host inside `kizunasync` links a prebuilt engine library on iOS and Android. Both platforms fetch the library at the exact version of `kizunasync` from the registries the Swift and Kotlin clients use. The Turso engine needs native artifacts built from the same source version; [Turso migration and recovery](../../operations/turso-migration.md) describes the local build overrides and release checks.
+The Expo Modules API 2.0 host inside `kizunasync` links a prebuilt engine library on iOS and Android. Both platforms fetch the library at the exact version of `kizunasync` from the registries the Swift and Kotlin clients use. The Turso engine needs native artifacts built from the same source version; [Upgrade and recover local data](../../operations/turso-migration.md#expo-sdk-58-and-59-with-modules-api-20) describes the local build overrides and release checks.
 
 On iOS, `pod install` adds the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift` to the Pods project through React Native's `spm_dependency` helper, and Xcode fetches that package when it builds the app. The library requires iOS 16 or later. Expo SDK 58 and 59 set their own floor at iOS 16.4, above that minimum, so an Expo app needs no change for it.
 
@@ -114,7 +114,7 @@ Expo SDK 58 includes UIKit scene support. Apps upgrading from SDK 57 can remove 
 
 Rebuild the native app after upgrading to SDK 58 or later. JavaScript updates cannot add the new module or replace the Rust engine. SDK 58 includes UIKit scene support; remove the old SDK 57 `enableSceneSupport` workaround.
 
-Keep the existing database name and Supabase auth storage. Changing where authentication tokens are stored requires a separate token migration; do not remove `expo-sqlite` from an app that still uses its localStorage auth adapter until that session has been transferred. See [Turso migration and recovery](../../operations/turso-migration.md).
+Keep the existing database name and Supabase auth storage. Changing where authentication tokens are stored requires a separate token migration; do not remove `expo-sqlite` from an app that still uses its localStorage auth adapter until that session has been transferred. See [Upgrade and recover local data](../../operations/turso-migration.md).
 
 ## Related reference
 

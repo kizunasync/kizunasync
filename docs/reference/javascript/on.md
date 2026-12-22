@@ -1,7 +1,7 @@
 ---
 title: Subscribe to events
 description: Receive every engine event, from a local write to a refused one.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

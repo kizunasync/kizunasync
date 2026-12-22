@@ -1,7 +1,7 @@
 ---
 title: Glossary
 description: Canonical definitions for Kizuna sync, protocol, storage, and maturity terms.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---

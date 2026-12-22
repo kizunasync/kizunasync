@@ -1,7 +1,7 @@
 ---
 title: Update data
 description: Update the matching local rows and queue one mutation per row.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

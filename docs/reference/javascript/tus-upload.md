@@ -1,7 +1,7 @@
 ---
 title: Upload with TUS
 description: Send bytes to Supabase Storage over the resumable protocol, chunk by chunk.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

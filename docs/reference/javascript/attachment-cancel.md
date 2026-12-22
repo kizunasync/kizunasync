@@ -1,7 +1,7 @@
 ---
 title: Cancel an attachment
 description: Stop an in-flight transfer now, without spending it against the attempt budget.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

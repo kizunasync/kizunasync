@@ -15,5 +15,5 @@ export const AT_A_GLANCE = [
   ['Conflict handling', 'Column LWW by server arrival by default; optional clamped-HLC mode'],
   ['Query API', 'The local Turso database supports a subset of supabase-js queries. Unsupported operations throw.'],
   ['Deletes', 'Retained tombstones plus CHECKPOINT_EXPIRED rehydration beyond the horizon'],
-  ['Status', 'Alpha; published on npm, Swift Package Manager, and Maven Central'],
+  ['Status', 'Stable API under Semantic Versioning; published on npm, Swift Package Manager, and Maven Central'],
 ] as const

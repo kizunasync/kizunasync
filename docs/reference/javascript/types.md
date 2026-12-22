@@ -1,7 +1,7 @@
 ---
 title: Types
 description: The exported types an application annotates against.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: type

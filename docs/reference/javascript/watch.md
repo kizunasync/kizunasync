@@ -1,7 +1,7 @@
 ---
 title: Watch an attachment
 description: Receive a status snapshot on every transition of one attachment.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

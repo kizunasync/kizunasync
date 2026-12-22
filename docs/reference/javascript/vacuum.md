@@ -1,7 +1,7 @@
 ---
 title: Vacuum attachments
 description: Remove the Storage objects and local bytes no row references any more.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

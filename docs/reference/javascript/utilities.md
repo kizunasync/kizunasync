@@ -1,7 +1,7 @@
 ---
 title: Utilities
 description: Standalone functions, types, and constants kizunasync exports beside its composed client surface.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: type

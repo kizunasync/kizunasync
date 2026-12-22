@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: What Kizuna is, how it fits a Supabase app, and when to use something else.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---

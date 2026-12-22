@@ -1,7 +1,7 @@
 ---
 title: Media attachments
 description: Add photos, documents, and other files to synced rows with offline-first upload and lazy peer downloads.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

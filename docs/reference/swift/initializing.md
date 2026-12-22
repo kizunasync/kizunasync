@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Open the Swift client against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: initializing

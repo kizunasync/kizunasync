@@ -1,7 +1,7 @@
 ---
 title: Pull once
 description: Make exactly one pull request and apply it only when the page closes the checkpoint.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: useAttachment
 description: Track one attachment ref's state, progress, and local URI, and drive its download.
-status: alpha
+status: stable
 docType: reference
 library: vue
 pageKind: method

@@ -1,18 +1,20 @@
 ---
 title: Project status
-description: What is implemented in the repository, which checks exist, and which gaps remain in the Kizuna Alpha.
-status: alpha
+description: What Kizuna Sync implements, which tests cover it, and which limits remain.
+status: stable
 docType: reference
 audience: app-developer
 ---
 
 # Project status
 
-Kizuna is Alpha: the repository contains a working client engine, drivers, a SQL pack, a native [CLI](../cli/cli.md), native bindings, tests, and the five examples in [Playground](./playground.md). Apps install one npm package, `kizunasync`, which holds the CLI, the SQL pack, every JavaScript entry point as a subpath, and the React Native module. npm also installs the one `@kizunasync/<platform>` package that matches the machine, which carries the CLI binary and the N-API engine. The release workflows publish the five platform packages and then `kizunasync` on a `v*` tag matching the workspace version. The workspaces behind the subpaths and `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private, and Rust crates carry `publish = false`.
+Kizuna Sync is stable. Its public API follows Semantic Versioning, and [Versions and compatibility](../resources/compatibility.md) states what a major version keeps, which releases sync with each other, and which runtimes are supported. Four smaller surfaces are `experimental`, and [Status taxonomy](../reference/status-taxonomy.md#maturity-labels) names them.
+
+The repository contains the client engine, drivers, a SQL pack, a native [CLI](../cli/cli.md), native bindings, tests, and the five examples in [Playground](./playground.md). Apps install one npm package, `kizunasync`, which holds the CLI, the SQL pack, every JavaScript entry point as a subpath, and the React Native module. npm also installs the one `@kizunasync/<platform>` package that matches the machine, which carries the CLI binary and the N-API engine. The release workflows publish the five platform packages and then `kizunasync` on a `v*` tag matching the workspace version. The workspaces behind the subpaths and `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private, and Rust crates carry `publish = false`.
 
 The native CLI's user-facing `VERSION` constant and the SQL pack's `_provisions.pack_version` both read `0.3.0-alpha.1` from Cargo, matching the client packages; [`kizunasync --version`](../cli/cli.md#global-options) prints that value.
 
-Kizuna Sync now uses [Turso for local storage](../operations/turso-migration.md) on native clients and in browsers. Pin the same version across platforms and rebuild native clients. The SQL pack has a new version label. Existing projects can keep their migrations.
+The local store is [Turso](https://github.com/tursodatabase/turso) on native clients and in browsers. An app that already has data on its users' devices keeps it: [Upgrade and recover local data](../operations/turso-migration.md) describes what the first open after an update does.
 
 This page separates two states: "Implemented in the repository" describes a source-backed surface, and "Verified" applies only when the named automated or manual evidence exists. Code that exists and a check that proves the code behaves are different things, and no line below lets one stand in for another.
 
@@ -24,7 +26,7 @@ This page separates two states: "Implemented in the repository" describes a sour
 | Rust engine | Implemented across the store, query, protocol, engine, transfer, remote HTTP, N-API, UniFFI, and wasm crates, and it is the only engine any client runs | Crates are workspace-internal; workflows build native artifacts for the bindings above |
 | Browser driver | Implemented as the Rust engine compiled to WebAssembly in a dedicated worker, over the [OPFS](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) synchronous access handles or the [IndexedDB](https://en.wikipedia.org/wiki/Indexed_Database_API) fallback, with one leading tab per database and the others proxied to it | npm `kizunasync`, subpath `kizunasync/web` |
 | Expo driver | Implemented with the Expo SDK 58 and 59 native Turso module on device, the `kizunasync/web` driver on Expo web, plus file storage and connectivity | npm `kizunasync`, subpath `kizunasync/expo`. The Expo web target is wired to the `kizunasync/web` driver, and a Metro web export bundles the `kizunasync/web` worker as its own bundle. |
-| React Native op-sqlite driver | Implemented behind the common driver API with a verification helper | Opt-in; no documented physical-device release evidence |
+| React Native op-sqlite driver | Implemented behind the common driver API with a verification helper | Opt-in and `experimental`; not tested on a physical device |
 | React and [Vue](https://vuejs.org) bindings | Implemented providers, hooks/composables, query invalidation, sync state, rejections, and attachments | npm `kizunasync`, subpaths `kizunasync/react` and `kizunasync/vue` |
 | Supabase adapters | Implemented RPC remote, Realtime doorbell, standard Storage transfer, and resumable TUS transfer | npm `kizunasync`, subpath `kizunasync/supabase` |
 | SQL pack | Implemented as one installable migration plus generated per-project table configuration, including the opt-in server-side conflict journal | Source-available under PolyForm Shield; installs through `kizunasync init` |
@@ -91,12 +93,12 @@ Turning on a table's [`conflict_journal`](../cli/configuration.md#kizunasync_con
 
 ## Current limitations
 
-1. Distribution covers npm, the Swift package URL, Maven Central, and GitHub Releases; the Rust crates do not go to crates.io. [Release contract](../resources/roadmap.md#release-contract) names what each channel still needs.
+1. Apps install from npm, the Swift package URL, or Maven Central, and each GitHub Release carries the same files. The Rust crates are not on crates.io.
 2. The local query API is a subset. Unsupported [PostgREST](https://postgrest.org/) operations throw `LOCAL_UNSUPPORTED`; there is no transparent network fallback. [Supported query operators](../reference/query-operators.md) lists what the subset answers.
 3. Offline acceptance is optimistic. [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies), constraints, preconditions, and push policies can reject a queued mutation after reconnect, and [Offline writes](../sync/offline-writes.md) shows how to surface that verdict.
 4. Swift/Kotlin [`KizunaSyncClient`](../reference/swift/introduction.md) matches `IKizunaSync`, and the Swift package and Maven artifacts publish from a `v*` tag. Android configuration uses wrapper 9.9.4 with AGP 9.5.3. The file picker is the app's (`fromFile` takes a path). There are no native [React](https://react.dev)-style hooks; [Swift and Kotlin](./native-clients.md) shows the pattern that replaces them.
-5. Physical-device release evidence is incomplete: no physical device is in the CI matrix. CI defines host, iOS simulator, [Expo](https://expo.dev) simulator, and Android assembly lanes. A full run also runs the Kotlin client tests on API 26 and API 35 Android emulators, runs the Swift client tests in an iOS simulator, and starts both Android example apps on an emulator. AAR and APK jobs produce CI artifacts.
-6. The wakeup byte format is not final, because the wakeup payload decision remains blocked. Polling and explicit pull preserve correctness meanwhile.
+5. No physical device is in the CI matrix. CI defines host, iOS simulator, [Expo](https://expo.dev) simulator, and Android assembly lanes. A full run also runs the Kotlin client tests on API 26 and API 35 Android emulators, runs the Swift client tests in an iOS simulator, and starts both Android example apps on an emulator. AAR and APK jobs produce CI artifacts.
+6. The channel name and payload of a Realtime wake-up are `experimental`, because their protocol decision is open. Sync does not depend on them: a client that misses a wake-up gets the same changes on its next pull.
 7. Kizuna does not package third-party driver tooling. The corpus and headless harness exist, and no standalone TCK command ships.
 8. The Android connectivity path monitor and foreground source run under Robolectric on the `:android` lane, which exercises `KizunaSyncConnectivityPathMonitor` and `KizunaSyncProcessForegroundSource` against Android's real APIs on the JVM. A full run starts todo-android, which creates both, on an emulator and checks only that the app stays alive. No physical device is in the matrix, so their behavior on real radios and under a real process lifecycle is unverified.
 9. The CLI refuses `--require-atomic`. Ordinary writes are non-atomic, so enabling the flag would dead-letter them. `kizunasync doctor` fails when `_settings.require_atomic` is already on. `kizunasync sync --no-require-atomic` turns it off.
@@ -111,4 +113,4 @@ Sequenced future work lives on the [Roadmap](../resources/roadmap.md), not on th
 - [Roadmap](../resources/roadmap.md): sequenced future work, with each item's status.
 - [Swift and Kotlin](./native-clients.md): the native client setup this page scopes.
 - [CI and CD](../operations/ci-cd.md): the workflows behind the evidence claims above.
-- [Status taxonomy](../reference/status-taxonomy.md): what implemented, verified, and published each mean.
+- [Status taxonomy](../reference/status-taxonomy.md): what `stable` and `experimental` mean.

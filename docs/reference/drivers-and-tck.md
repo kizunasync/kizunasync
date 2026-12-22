@@ -1,7 +1,7 @@
 ---
 title: Drivers and the TCK
 description: The platform-port boundary a driver implements, the evidence the protocol corpus supplies, and the evidence it does not.
-status: alpha
+status: experimental
 docType: concept
 audience: driver-author
 ---
@@ -110,7 +110,7 @@ The Supabase adapter uses a [standard upload](https://supabase.com/docs/guides/s
 
 ## Current maturity boundary
 
-The public ports and the first-party adapters exist here, and the protocol corpus and cross-engine runners are executable. The standalone third-party TCK, a frozen transport error taxonomy, and a full physical qualification matrix do not exist; the [Packaged driver TCK](../resources/roadmap.md#packaged-driver-tck) entry tracks the first of those. Every driver claim belongs to one evidence lane, and "TCK", "corpus", and "device tested" are not three names for the same thing.
+`IStoreLocator` is [`experimental`](./status-taxonomy.md#maturity-labels): a minor release can change it, and the changelog names the change. The public ports and the first-party adapters exist here, and the protocol corpus and cross-engine runners are executable. The standalone third-party TCK, a frozen transport error taxonomy, and a full physical qualification matrix do not exist; the [Packaged driver TCK](../resources/roadmap.md#packaged-driver-tck) entry tracks the first of those. Every driver claim belongs to one evidence lane, and "TCK", "corpus", and "device tested" are not three names for the same thing.
 
 ## Related reference
 

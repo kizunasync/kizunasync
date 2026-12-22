@@ -1,7 +1,7 @@
 ---
 title: Using filters
 description: The filter, order, and cardinality vocabulary the local query evaluator implements.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: guide

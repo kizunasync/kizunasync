@@ -1,7 +1,7 @@
 ---
 title: List overwrites
 description: Read the durable journal of every column a peer's write replaced.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

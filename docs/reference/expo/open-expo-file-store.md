@@ -1,7 +1,7 @@
 ---
 title: File store
 description: Open the content-addressed attachment sandbox backed by expo-file-system.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: method
