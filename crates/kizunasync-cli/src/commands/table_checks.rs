@@ -3,10 +3,13 @@
 //! A pull renders every row under the reader's own policies, so a table whose
 //! row level security is disabled hands every row to any signed-in user. A run
 //! that read the catalog refuses such a table unless `--allow-no-rls` accepts
-//! it. A read-write table with neither a bucket column nor a soft-delete column
-//! is provisioned with a warning: its tombstones are table-scoped, so they reach
-//! every user who pulled any of its rows
-//! (@packages/protocol/decisions/D-tombstone-delivery.md).
+//! it. A table with neither a bucket column nor a soft-delete column is
+//! provisioned with a warning, `pull-only` or `read-write`: its tombstones are
+//! table-scoped, so they reach every user who pulled any of its rows
+//! (@packages/protocol/decisions/D-tombstone-delivery.md). A table whose only
+//! `select` policy is `using (true)` gets none, its rows being public already.
+//! A trigger or policy a pushed write gets past is warned about too
+//! ([`guards`]).
 //!
 //! The pack keys every change by the table's primary key, so a table without
 //! one is refused, and so is a key column whose type renders a different text
@@ -17,15 +20,18 @@
 //! default gets a note: offline inserts supply that value themselves
 //! (@packages/protocol/decisions/D-row-key.md).
 
+pub(crate) mod guards;
+
 use std::collections::BTreeSet;
 
 use crate::commands::UNUSABLE;
+use crate::commands::table_checks::guards::guard_findings;
 use crate::config::{KizunaSyncConfig, TableConfig};
 use crate::config_sql::ResolvedTableConfig;
 use crate::prompts::{Prompter, TableChoice};
 use crate::proposals::{
-    KeyColumn, PrimaryKey, SchemaCatalog, SyncMode, TableProposal, build_table_config,
-    describe_key_columns, listed,
+    GuardKind, GuardRow, KeyColumn, PrimaryKey, SchemaCatalog, SyncMode, TableProposal,
+    build_table_config, describe_key_columns, listed,
 };
 use crate::ui::Ui;
 
@@ -63,30 +69,60 @@ pub(crate) fn refuse_rls_disabled<'a>(
     Some(UNUSABLE)
 }
 
-/// Warn when `contract` leaves `table` read-write with neither a bucket column
-/// nor a soft-delete column.
-pub(crate) fn warn_unscoped_deletes(table: &str, contract: &TableConfig, ui: &mut Ui) {
-    if contract.sync != SyncMode::ReadWrite.as_str()
-        || contract.bucket_column().is_some()
+/// Warn when `contract` gives `table` neither a bucket column nor a soft-delete
+/// column, unless `guards` show its rows are public.
+fn warn_unscoped_deletes(table: &str, contract: &TableConfig, guards: &[GuardRow], ui: &mut Ui) {
+    if contract.bucket_column().is_some()
         || contract.soft_delete.is_some()
+        || has_public_rows(table, guards)
     {
         return;
     }
 
+    // A device cannot delete from a pull-only table, so the backend is who to tell.
+    let remedy = if contract.sync == SyncMode::PullOnly.as_str() {
+        "The backend should set a soft-delete column (--soft-delete <column>) instead of deleting the row, so each removal stays an ordinary row update under the reader's policies."
+    } else {
+        "A soft-delete column (--soft-delete <column>) keeps each removal an ordinary row update under the reader's policies."
+    };
+
     ui.warn(&format!(
-        "  {table} is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it, rows their policies hide included. A soft-delete column (--soft-delete <column>) keeps each removal an ordinary row update under the reader's policies."
+        "  {table} is {} with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it, rows their policies hide included. {remedy}",
+        contract.sync
     ));
 }
 
-/// [`warn_unscoped_deletes`] for every proposal, as it resolves.
-pub(crate) fn warn_unscoped_proposals(proposals: &[TableProposal], ui: &mut Ui) {
+/// Every warning about `table` as `contract` provisions it, over the triggers
+/// and policies `guards` the run read, none for a run that read no catalog.
+pub(crate) fn warn_table(table: &str, contract: &TableConfig, guards: &[GuardRow], ui: &mut Ui) {
+    for finding in guard_findings(table, &contract.sync, guards) {
+        ui.warn(&format!("  {finding}"));
+    }
+    warn_unscoped_deletes(table, contract, guards, ui);
+}
+
+/// [`warn_table`] for every proposal, as it resolves.
+pub(crate) fn warn_proposals(proposals: &[TableProposal], guards: &[GuardRow], ui: &mut Ui) {
     for proposal in proposals {
-        warn_unscoped_deletes(
+        warn_table(
             &proposal.table,
             &ResolvedTableConfig::from_proposal(proposal).as_table_config(),
+            guards,
             ui,
         );
     }
+}
+
+/// Whether the only policy `select` runs under on `table` is `using (true)`.
+fn has_public_rows(table: &str, guards: &[GuardRow]) -> bool {
+    let mut read_policies = guards
+        .iter()
+        .filter(|guard| guard.table == table && guard.kind == GuardKind::ReadPolicy);
+
+    matches!(
+        (read_policies.next(), read_policies.next()),
+        (Some(only), None) if only.source.as_deref() == Some("true")
+    )
 }
 
 // MARK: - the sync key
@@ -434,6 +470,29 @@ pub(crate) fn indented(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::proposals::{Identity, KeyColumn, SyncMode};
+
+    fn policy(kind: GuardKind, source: &str) -> GuardRow {
+        GuardRow {
+            table: "countries".to_owned(),
+            kind,
+            name: "read".to_owned(),
+            source: Some(source.to_owned()),
+            condition: None,
+        }
+    }
+
+    #[test]
+    fn rows_are_public_only_under_one_select_policy_that_is_true() {
+        let public = policy(GuardKind::ReadPolicy, "true");
+        let write = policy(GuardKind::WritePolicy, "(owner = auth.uid())");
+        let narrow = policy(GuardKind::ReadPolicy, "(owner = auth.uid())");
+
+        assert!(has_public_rows("countries", &[public.clone(), write]));
+        assert!(!has_public_rows("todos", std::slice::from_ref(&public)));
+        assert!(!has_public_rows("countries", &[]));
+        assert!(!has_public_rows("countries", std::slice::from_ref(&narrow)));
+        assert!(!has_public_rows("countries", &[public, narrow]));
+    }
 
     /// A catalog holding `table` with `key`, beside a `todos` keyed by a
     /// uuid `id`.

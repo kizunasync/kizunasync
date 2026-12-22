@@ -791,7 +791,7 @@ mod tests {
     /// The checks that read what the pack installed. This fixture answers for
     /// `kizunasync._config` and nothing else, so they are driven against a full
     /// catalog in `pack::tests` instead.
-    const PACK_CHECKS: [&str; 15] = [
+    const PACK_CHECKS: [&str; 16] = [
         "pg-cron",
         "jobs",
         "job-runs",
@@ -801,6 +801,7 @@ mod tests {
         "sync-key",
         "rls-enabled",
         "trigger-search-path",
+        "current-user-guards",
         "change-stamp",
         "realtime-policy",
         "role-and-grants",
@@ -831,6 +832,7 @@ mod tests {
                 "sync-key",
                 "rls-enabled",
                 "trigger-search-path",
+                "current-user-guards",
                 "change-stamp",
                 "realtime-policy",
                 "role-and-grants",

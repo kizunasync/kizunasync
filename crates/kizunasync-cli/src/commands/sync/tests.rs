@@ -18,7 +18,8 @@ use crate::prompts::{
     Answer, Ask, Entry, Prompter, ScriptedPrompter, SectionChoice, ServerSection, WizardMode,
 };
 use crate::proposals::{
-    Bucket, BucketAnswer, ConflictMode, PrimaryKey, SchemaCatalog, SyncMode, TableProposal,
+    Bucket, BucketAnswer, ConflictMode, GuardKind, GuardRow, PrimaryKey, SchemaCatalog, SyncMode,
+    TableProposal,
 };
 use crate::supabase_cli::fake::{NoopCli, RecordingCli, UnreachableCli, failed, pushed};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
@@ -3939,7 +3940,10 @@ fn a_bucket_or_a_soft_delete_column_leaves_no_warning() {
             soft_delete: Some("deleted_at".to_owned()),
             ..TableOptions::default()
         },
-        TableOptions::default(),
+        TableOptions {
+            soft_delete: Some("deleted_at".to_owned()),
+            ..TableOptions::default()
+        },
     ] {
         let dir = project();
         let (code, capture) = run_flags(
@@ -3979,6 +3983,101 @@ fn an_update_that_makes_an_unbucketed_table_read_write_is_warned_about() {
 
     assert_eq!(code, OK, "{}", capture.stderr());
     capture.says("notes is read-write with no bucket column and no soft-delete column");
+}
+
+#[test]
+fn a_pull_only_table_without_a_bucket_or_a_soft_delete_column_is_warned_about() {
+    let dir = project();
+    let (code, capture) = run_flags(&dir, &local_add("widgets"), &unlisted_schemas());
+    let stderr = capture.stderr();
+
+    assert_eq!(code, OK, "{stderr}");
+    stderr.says("widgets is pull-only with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it");
+    stderr.says("The backend should set a soft-delete column (--soft-delete <column>) instead of deleting the row");
+}
+
+#[test]
+fn a_pull_only_table_whose_only_select_policy_is_true_is_not_warned_about() {
+    let dir = project();
+    let schemas =
+        unlisted_schemas().with_guards(vec![guard("widgets", GuardKind::ReadPolicy, "true")]);
+    let (code, capture) = run_flags(&dir, &local_add("widgets"), &schemas);
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.never_says("no soft-delete column");
+}
+
+// MARK: - guards a pushed write gets past
+
+fn guard(table: &str, kind: GuardKind, source: &str) -> GuardRow {
+    GuardRow {
+        table: table.to_owned(),
+        kind,
+        name: "protect".to_owned(),
+        source: Some(source.to_owned()),
+        condition: None,
+    }
+}
+
+/// A trigger and a policy on `table`, each testing `current_user`.
+fn open_guards(table: &str) -> Vec<GuardRow> {
+    [GuardKind::Trigger, GuardKind::WritePolicy]
+        .into_iter()
+        .map(|kind| guard(table, kind, "current_user = 'authenticated'"))
+        .collect()
+}
+
+fn guard_warning(kind: &str, table: &str) -> String {
+    format!(
+        "{kind} \"protect\" on {table} tests current_user, which is kizunasync_rls for a pushed write"
+    )
+}
+
+#[test]
+fn an_added_pull_only_table_is_warned_about_its_policies_alone() {
+    let dir = project();
+    let schemas = project_schemas().with_guards(open_guards("widgets"));
+    let (code, capture) = run_flags(&dir, &local_add("widgets"), &schemas);
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.says(&guard_warning("policy", "widgets"));
+    capture.never_says(&guard_warning("trigger", "widgets"));
+}
+
+#[test]
+fn an_update_to_read_write_is_warned_about_its_triggers_and_policies() {
+    let dir = project();
+    let schemas = project_schemas().with_guards(open_guards("notes"));
+    let (code, capture) = run_flags(
+        &dir,
+        &SyncFlags {
+            options: TableOptions {
+                sync: Some(SyncMode::ReadWrite),
+                ..TableOptions::default()
+            },
+            ..local_add("notes")
+        },
+        &schemas,
+    );
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.says(&guard_warning("trigger", "notes"));
+    capture.says(&guard_warning("policy", "notes"));
+}
+
+#[test]
+fn the_wizard_warns_about_the_guards_of_the_tables_it_adds() {
+    let dir = project();
+    let schemas = project_schemas().with_guards(open_guards("widgets"));
+    let mut prompter = ScriptedPrompter::new(vec![
+        Answer::tables(&["todos", "notes", "widgets"]),
+        Answer::Mode(WizardMode::Recommended),
+        Answer::Confirm(true),
+    ]);
+    let (code, capture) = run_wizard(&dir, &wizard_flags(), &schemas, &mut prompter);
+
+    assert_eq!(code, OK, "{}", capture.stderr());
+    capture.says(&guard_warning("policy", "widgets"));
 }
 
 const SHIPPED_FILE: &str = "0001_kizuna_init.sql";

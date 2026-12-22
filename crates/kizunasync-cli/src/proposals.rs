@@ -26,9 +26,10 @@ use regex::Regex;
 
 use crate::applier::Applier;
 use crate::config::{KizunaSyncConfig, default_key_columns};
+use crate::constants::SCHEMA;
 use crate::db::{
-    auth_user_fk_query, columns_query, is_valid_schema_name, policies_query, primary_keys_query,
-    rls_disabled_query, tables_query,
+    assert_schema_literal, auth_user_fk_query, columns_query, is_valid_schema_name, policies_query,
+    primary_keys_query, rls_disabled_query, strip_control_chars, tables_query,
 };
 use crate::error::{Error, Result};
 use crate::row::{Row, optional_string, require_bool, require_string};
@@ -306,6 +307,32 @@ pub struct PolicyRow {
     pub qual: String,
 }
 
+/// What a [`GuardRow`] is, and for a policy whether it filters reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardKind {
+    /// A trigger on the table.
+    Trigger,
+    /// A policy `select` runs under: one for `select` or for every command.
+    ReadPolicy,
+    /// A policy for `insert`, `update`, or `delete` alone.
+    WritePolicy,
+}
+
+/// One trigger or policy of a table, with the texts that can refuse a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardRow {
+    /// The table it is attached to.
+    pub table: String,
+    /// A trigger, or a policy and what it filters.
+    pub kind: GuardKind,
+    /// The trigger's or the policy's name.
+    pub name: String,
+    /// A trigger function's source, or a policy's `using` expression.
+    pub source: Option<String>,
+    /// A trigger's `WHEN` clause, or a policy's `with check` expression.
+    pub condition: Option<String>,
+}
+
 /// One column of a catalogued table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -480,6 +507,9 @@ pub struct SchemaCatalog {
     pub rls_disabled: BTreeSet<String>,
     /// Each table's primary key; a table with none has no entry.
     pub primary_keys: BTreeMap<String, PrimaryKey>,
+    /// Every policy, and every trigger that is neither internal nor the
+    /// pack's.
+    pub guards: Vec<GuardRow>,
 }
 
 #[cfg(test)]
@@ -622,7 +652,68 @@ pub fn introspect_catalog(applier: &dyn Applier, schema: &str) -> Result<SchemaC
         auth_user_fks: read_auth_user_fks(applier, schema)?,
         rls_disabled: read_rls_disabled(applier, schema)?,
         primary_keys: read_primary_keys(applier, schema)?,
+        guards: read_guards(applier, schema)?,
     })
+}
+
+/// Every trigger of `schema` that is neither internal nor the pack's, with its
+/// function's source and its `WHEN` clause, and every policy, with its `using`
+/// and `with check` expressions.
+///
+/// # Errors
+/// Returns [`Error::Db`] when `schema` is not a valid Postgres identifier.
+pub(crate) fn guards_query(schema: &str) -> Result<String> {
+    let literal = assert_schema_literal(schema)?;
+
+    Ok(format!(
+        "select c.relname::text as table_name, 'trigger' as kind, user_trigger.tgname::text as name, p.prosrc as source, substring(pg_get_triggerdef(user_trigger.oid) from ' WHEN \\((.*)\\) EXECUTE ') as condition\n\
+         from pg_trigger user_trigger\n\
+         join pg_class c on c.oid = user_trigger.tgrelid\n\
+         join pg_namespace n on n.oid = c.relnamespace\n\
+         join pg_proc p on p.oid = user_trigger.tgfoid\n\
+         join pg_namespace pn on pn.oid = p.pronamespace\n\
+         where n.nspname = '{literal}' and not user_trigger.tgisinternal and pn.nspname <> '{SCHEMA}'\n\
+         union all\n\
+         select c.relname::text, case when pol.polcmd in ('r', '*') then 'read-policy' else 'write-policy' end, pol.polname::text, pg_get_expr(pol.polqual, pol.polrelid), pg_get_expr(pol.polwithcheck, pol.polrelid)\n\
+         from pg_policy pol\n\
+         join pg_class c on c.oid = pol.polrelid\n\
+         join pg_namespace n on n.oid = c.relnamespace\n\
+         where n.nspname = '{literal}'\n\
+         order by 1, 2, 3;"
+    ))
+}
+
+/// The triggers and policies of `schema`, as [`guards_query`] selects them.
+///
+/// # Errors
+/// Returns [`Error::Db`] when the schema name is not a valid identifier, the
+/// query cannot run, or a table name carries a control character, and
+/// [`Error::Boundary`] when a row does not carry the columns the read expects.
+pub(crate) fn read_guards(applier: &dyn Applier, schema: &str) -> Result<Vec<GuardRow>> {
+    let rows = applier.run_query(&guards_query(schema)?)?;
+    let mut guards = Vec::with_capacity(rows.len());
+    for row in &rows {
+        guards.push(GuardRow {
+            table: refuse_control_chars(require_string(row, "table_name")?)?,
+            kind: read_guard_kind(row)?,
+            name: strip_control_chars(&require_string(row, "name")?),
+            source: optional_string(row, "source")?,
+            condition: optional_string(row, "condition")?,
+        });
+    }
+
+    Ok(guards)
+}
+
+fn read_guard_kind(row: &Row) -> Result<GuardKind> {
+    match require_string(row, "kind")?.as_str() {
+        "trigger" => Ok(GuardKind::Trigger),
+        "read-policy" => Ok(GuardKind::ReadPolicy),
+        "write-policy" => Ok(GuardKind::WritePolicy),
+        other => Err(Error::Boundary(format!(
+            "row carries an unknown \"kind\": {other}"
+        ))),
+    }
 }
 
 /// The primary key of every table in `schema` that has one.

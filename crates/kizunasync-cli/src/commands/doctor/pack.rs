@@ -4,8 +4,9 @@
 //! database: the extension the retention jobs need, the jobs themselves, the
 //! RPCs a client calls, the triggers a synced table carries, the primary key
 //! they key its changes by and the key `_config` records for it, its row
-//! level security and the `search_path` of its own trigger
-//! functions, the stamp that numbers every change at commit, the wakeup
+//! level security, the `search_path` of its own trigger
+//! functions, the guards a pushed write gets past, the stamp that numbers
+//! every change at commit, the wakeup
 //! policy, the role and the grants that lock the surface down, the
 //! column-level privileges layered on top of them, and whether the ledger
 //! still describes the objects it claims and records this build's pack rather
@@ -22,8 +23,11 @@ use crate::applier::Applier;
 use crate::commands::deprovision::read_ledger;
 use crate::commands::jobs::{JobsReport, job_names_sql, read_jobs};
 use crate::commands::reconcile::describe_offenders;
+use crate::commands::table_checks::guards::{GUARD_HINT, guard_findings};
 use crate::commands::table_checks::key_reason;
-use crate::config::{TableConfig, config_query, load_config_from_db, settings_query};
+use crate::config::{
+    TableConfig, config_query, load_config_from_db, load_synced_tables, settings_query,
+};
 use crate::config_sql::{
     SYNCED_TABLE_SCHEMA, change_trigger_name, delete_trigger_name, truncate_trigger_name,
 };
@@ -31,7 +35,9 @@ use crate::constants::{INTERNAL_CONFIG, SCHEMA};
 use crate::error::{Error, Result};
 use crate::ledger::{ObjectKind, ProvisionRow};
 use crate::pack::PackFile;
-use crate::proposals::{PrimaryKey, SyncMode, describe_key_columns, listed, read_primary_keys};
+use crate::proposals::{
+    PrimaryKey, SyncMode, describe_key_columns, listed, read_guards, read_primary_keys,
+};
 use crate::provision::{ledger_newer, plan_provision, read_ledger_rows, read_pg_cron_present};
 use crate::row::{
     optional_bool, optional_string, require_bool, require_number, require_string, single_row,
@@ -49,6 +55,7 @@ pub(super) fn run_checks(applier: &dyn Applier, pack_files: Option<&[PackFile]>)
     checks.push(check_sync_key(applier));
     checks.push(check_rls_enabled(applier));
     checks.push(check_trigger_search_path(applier));
+    checks.push(check_current_user_guards(applier));
     checks.push(check_change_stamp(applier));
     checks.push(check_realtime_policy(applier));
     checks.push(check_role_and_grants(applier));
@@ -590,6 +597,38 @@ fn check_trigger_search_path(applier: &dyn Applier) -> Check {
             "{}\n      {TRIGGER_SEARCH_PATH_HINT}: a push applies its writes through the pack's definer helpers, which run with an empty search_path, so an unqualified name in the function fails the push that fires it",
             faults.join("\n      ")
         ),
+        false,
+    )
+}
+
+// MARK: - current_user guards on synced tables
+
+/// One fault per trigger or policy of a synced table that tests the caller's
+/// role and never names the role a pushed write runs as.
+fn check_current_user_guards(applier: &dyn Applier) -> Check {
+    let id = "current-user-guards";
+    let label = "every current_user guard on a synced table names kizunasync_rls";
+    let read = load_synced_tables(applier).and_then(|tables| {
+        let guards = read_guards(applier, SYNCED_TABLE_SCHEMA)?;
+
+        Ok((tables, guards))
+    });
+    let (tables, guards) = match read {
+        Ok(read) => read,
+        Err(cause) => return unreadable(id, label, &cause),
+    };
+    let faults: Vec<String> = tables
+        .iter()
+        .flat_map(|(table, config)| guard_findings(table, &config.sync, &guards))
+        .collect();
+    if faults.is_empty() {
+        return Check::new(id, label, GUARD_HINT, true);
+    }
+
+    Check::new(
+        id,
+        label,
+        &format!("{}\n      {GUARD_HINT}", faults.join("\n      ")),
         false,
     )
 }

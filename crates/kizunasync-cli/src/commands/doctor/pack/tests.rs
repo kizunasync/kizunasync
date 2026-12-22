@@ -29,6 +29,7 @@ const SEQUENCE_CACHE: &str = "from pg_sequences";
 const QUEUED_CHANGES: &str = "from kizunasync._change_pending";
 const RLS_DISABLED: &str = "not c.relrowsecurity";
 const UNPINNED_TRIGGERS: &str = "search_path=%";
+const GUARDS: &str = "pg_get_triggerdef";
 const PRIMARY_KEYS: &str = "indisprimary";
 
 /// One column of `table`'s primary key, as the key read returns it: its own
@@ -358,6 +359,7 @@ fn a_provisioned_database_passes_every_pack_check() {
             "sync-key",
             "rls-enabled",
             "trigger-search-path",
+            "current-user-guards",
             "change-stamp",
             "realtime-policy",
             "role-and-grants",
@@ -905,6 +907,60 @@ fn a_trigger_function_without_a_fixed_search_path_fails_its_check() {
         .says("alter function <function> set search_path = '';");
 }
 
+fn guard_row(table: &str, kind: &str, name: &str, source: &str) -> Row {
+    text_row(&[
+        ("table_name", table),
+        ("kind", kind),
+        ("name", name),
+        ("source", source),
+    ])
+}
+
+#[test]
+fn a_guard_that_tests_current_user_fails_its_check_once_per_trigger_and_policy() {
+    let open = "current_user = 'authenticated'";
+    let checks = run_pack_checks(&database(vec![(
+        GUARDS,
+        vec![
+            guard_row("todos", "trigger", "protect_owner", open),
+            guard_row("todos", "write-policy", "own rows", open),
+            guard_row("drafts", "trigger", "protect_draft", open),
+        ],
+    )]));
+    let guards = check_named(&checks, "current-user-guards");
+
+    assert_eq!(guards.level, CheckLevel::Error);
+    guards.hint.says("trigger \"protect_owner\" on todos tests current_user, which is kizunasync_rls for a pushed write");
+    guards.hint.says("policy \"own rows\" on todos tests current_user, which is kizunasync_rls for a pushed write");
+    guards.hint.says("Add 'kizunasync_rls' to the roles the guard names, for example current_user in ('authenticated', 'anon', 'kizunasync_rls'). The check reads the trigger or policy itself, not the functions it calls.");
+    assert!(!guards.hint.contains("protect_draft"), "{}", guards.hint);
+}
+
+#[test]
+fn a_guard_that_names_the_push_role_passes_its_check() {
+    let checks = run_pack_checks(&database(vec![(
+        GUARDS,
+        vec![guard_row(
+            "todos",
+            "trigger",
+            "protect_owner",
+            "current_user in ('authenticated', 'kizunasync_rls')",
+        )],
+    )]));
+
+    assert!(check_named(&checks, "current-user-guards").passed());
+}
+
+#[test]
+fn an_unreadable_guard_catalog_fails_its_check_with_the_cause() {
+    let applier = FakeApplier::new().fail(GUARDS, "permission denied");
+    let checks = run_pack_checks(&applier);
+
+    check_named(&checks, "current-user-guards")
+        .hint
+        .says("permission denied");
+}
+
 #[test]
 fn an_unreadable_catalog_fails_both_table_checks_with_the_cause() {
     let checks = run_pack_checks(&database(vec![
@@ -1293,7 +1349,7 @@ fn an_unreachable_database_fails_every_pack_check_with_the_transports_message() 
     let applier = FakeApplier::new().fail("", "connection refused");
     let checks = run_pack_checks(&applier);
 
-    assert_eq!(checks.len(), 15);
+    assert_eq!(checks.len(), 16);
     for check in &checks {
         assert_eq!(check.level, CheckLevel::Error, "{}", check.id);
         assert!(

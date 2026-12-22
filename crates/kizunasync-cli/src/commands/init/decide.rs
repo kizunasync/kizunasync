@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use crate::catalog::proposals_from_catalog;
 use crate::commands::table_checks::{
     keyed_choice, note_unavailable, refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals,
-    review_proposal_keys, warn_unscoped_proposals,
+    review_proposal_keys, warn_proposals,
 };
 use crate::commands::{OK, UNUSABLE};
 use crate::config::{KizunaSyncConfig, ProjectSettings};
@@ -214,7 +214,7 @@ impl<'a> InteractiveDecision<'a> {
                             return Err(code);
                         }
                     }
-                    warn_unscoped_proposals(&decided.proposals, ui);
+                    warn_proposals(&decided.proposals, &self.catalog.guards, ui);
 
                     return Ok(decided);
                 }
