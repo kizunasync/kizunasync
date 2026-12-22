@@ -8,7 +8,7 @@ audience: contributor
 
 # CI and CD
 
-The repository has six GitHub Actions workflows. Every pull request and every push to `develop` runs `ci.yml`. Pull requests that change Rust sources, dependencies, the toolchain or the proof workflow also run `proofs.yml`. A `v*` tag starts `release.yml`, which runs `ci.yml` with `full: true`, stages the release files, publishes Swift, Maven, and npm, then deploys the website and the demo. `rerun.yml` re-runs failed jobs of `ci` and `release` when every failed or cancelled job except `ok` lost its runner. Maintainers can also start `ci.yml`, `release.yml`, `proofs.yml`, and the two deploy workflows by hand.
+The repository has seven GitHub Actions workflows. Every pull request and every push to `develop` runs `ci.yml`. Pull requests that change Rust sources, dependencies, the toolchain or the proof workflow also run `proofs.yml`. A `v*` tag starts `release.yml`, which runs `ci.yml` with `full: true`, stages the release files, publishes Swift, Maven, and npm, then deploys the website and the demo. `explore.yml` runs the Rust tests once a week with new property cases. `rerun.yml` re-runs failed jobs of `ci` and `release` when every failed or cancelled job except `ok` lost its runner. Maintainers can also start `ci.yml`, `release.yml`, `proofs.yml`, `explore.yml`, and the two deploy workflows by hand.
 
 [Workflows](#workflows) and [Toolchain recorded by the repository](#toolchain-recorded-by-the-repository) are the inventory: what runs, and on which versions. [Bun/Turbo quality job](#bunturbo-quality-job), [Live Supabase database job](#live-supabase-database-job), [Live SQL conformance gate](#live-sql-conformance-gate), and [Rust workflow](#rust-workflow) walk the jobs that prove those lanes. [Release workflows](#release-workflows), [Documentation gates](#documentation-gates), [Deployment state](#deployment-state), and [Service-role key rule](#service-role-key-rule) cover what a tag triggers and the rules every job obeys. [Local commands](#local-commands) reproduces the gates on your own machine.
 
@@ -16,10 +16,11 @@ The repository has six GitHub Actions workflows. Every pull request and every pu
 
 | File | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `android-device`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `darwin-x64`, `ok` |
+| `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `android-device`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `package`, `installed`, `ok` |
 | `release.yml` | `v*` tag push, manual dispatch with `tag` and `run_id` | `guard`, `ci`, `stage`, `swift`, `kotlin`, `npm`, `demo`, `website` |
 | `rerun.yml` | `workflow_run` of `ci` and `release` when the run completes | Re-runs failed jobs when every failed or cancelled job except `ok` lost its runner, up to the fourth attempt |
 | `proofs.yml` | Pull requests that change `crates/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits, SQLite file lengths and read windows |
+| `explore.yml` | Weekly, Monday at 03:17 UTC, and manual dispatch | `rust-test`: the workspace nextest suite ten times, each on a new property seed |
 | `deploy-demo.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | `deploy-demo`: builds `apps/demo` and uploads it to Vercel |
 | `deploy-website.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | `deploy-website`: builds `apps/website` with the Vercel CLI and uploads the prebuilt output to Vercel |
 
@@ -32,10 +33,10 @@ A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `p
 | Tool | Declared version | Source |
 |---|---|---|
 | [Bun](https://bun.sh/docs/installation), workspace | `bun@1.5.0`, with `engines.bun` at `>=1.3.0` | Root `packageManager` and `engines` |
-| Bun, workflows | The `packageManager` pin | `.github/actions/setup` reads `bun-version-file: package.json`. No workflow names a Bun version |
+| Bun, workflows | The `packageManager` pin | `.github/actions/setup` and the `installed` job read `bun-version-file: package.json`. No workflow names a Bun version |
 | [Node](https://grokipedia.com/page/Node.js) | `^22.18.0 \|\| >=24.11.0` | Root `engines` |
 | Turbo | `2.11.17`, with private Cargo task adapters (`kizunasync-cargo` and `kizunasync-napi`) | Root `package.json` workspaces and `turbo.json` |
-| Supabase CLI | `3.7.0` | The `db` job installs this version through `supabase/setup-cli` |
+| Supabase CLI | `3.7.0` | The `db` and `installed` jobs install this version through `supabase/setup-cli` |
 | Next.js | `^16.5.3` | Website and sync-inspector dependency |
 | Rust | Stable, plus rustfmt, clippy, and `llvm-tools` | `rust-toolchain.toml`, which rustup reads to install all three locally and in CI |
 | Gradle | `9.9.4` in the workflow setup, with the committed wrapper for `./gradlew` | `ci.yml` `bindings`, `android`, `android-device`, and `expo-android`, and `release.yml` `kotlin` |
@@ -72,7 +73,7 @@ The same job then runs `bun test ./scripts/`, `bun run lint:js`, `bun run test:l
 
 ## Live Supabase database job
 
-The `db` job starts the repository's Supabase stack rather than a bare [Postgres](https://grokipedia.com/page/PostgreSQL) service. The tests need Supabase Auth, Realtime, and Storage configuration. They also need the applied migrations and the API-exposed `kizunasync` schema that [SQL pack](../reference/sql-pack.md) documents. Supabase documents the stack itself in [Local development](https://supabase.com/docs/guides/local-development#quickstart). Kizuna adds one installable migration and generated per-project table configuration on top of it. [Local Supabase](../cli/local-supabase.md#2-apply-pending-local-migrations) is the same sequence run by hand. The pack's `config.toml` turns the [stack commands](../cli/local-supabase.md#1-start-the-stack) on for local runs, and the job sets `SUPABASE_EXPERIMENTAL_STACK` to `0`, so it runs the classic local stack.
+The `db` job starts the repository's Supabase stack rather than a bare [Postgres](https://grokipedia.com/page/PostgreSQL) service. The tests need Supabase Auth, Realtime, and Storage configuration. They also need the applied migrations and the API-exposed `kizunasync` schema that [SQL pack](../reference/sql-pack.md) documents. Supabase documents the stack itself in [Local development](https://supabase.com/docs/guides/local-development#quickstart). Kizuna adds one installable migration and generated per-project table configuration on top of it. [Local Supabase](../cli/local-supabase.md#2-apply-pending-local-migrations) is the same sequence run by hand. The job runs on Postgres 17, and a `full` run runs it on Postgres 17 and on Postgres 15. The pack's `config.toml` turns the [stack commands](../cli/local-supabase.md#1-start-the-stack) on for local runs, and the job sets `SUPABASE_EXPERIMENTAL_STACK` to `0`, so it runs the classic local stack.
 
 The job:
 
@@ -80,14 +81,14 @@ The job:
 2. Runs the setup action, and installs the `kizunasync-pack` Cargo cache only when `pack` is true;
 3. Downloads the `js-engine` artifact;
 4. Installs Supabase CLI `3.7.0` through `supabase/setup-cli`, then runs the setup action again so later steps use the pinned Bun;
-5. Runs `bun run db:start`;
+5. Writes the Postgres version of the run into `major_version` in `packages/supabase-pack/supabase/config.toml` when it is not 17, failing when the line did not change, then runs `bun run db:start`;
 6. Polls Postgres at `127.0.0.1:55322` for at most 60 seconds;
 7. Fails unless the downloaded artifact placed `target/debug/libkizunasync_napi.so`, which the client kill test needs;
 8. Runs `bun run turbo run test --filter=@kizunasync/supabase-pack` with an explicit `SUPABASE_DB_URL`;
 9. When `pack` is true, runs `bun run --filter @kizunasync/supabase-pack test:scale` with the same `SUPABASE_DB_URL`. It seeds a 2,000,000-row synced table and writes 1,000,000 synced rows in one transaction. Before that write it commits a small synced write and runs `analyze` on `_change_pending`, so the write starts from the statistics a busy project has, with the queue recorded as empty. It checks that each run numbers every row exactly once with contiguous sequence numbers. It also samples the database backend's private memory during the seed and fails when the peak reaches 200 MiB, once it has read at least ten samples from the stack's database container. The default `test` script never runs these two tests;
 10. When `pack` is true, runs `cargo test -p kizunasync-cli --test postgres` with the same `SUPABASE_DB_URL`. This is the one lane where the CLI's DB-first commands execute the SQL they emit against a real pack instead of a `FakeApplier`, covering `init`, `sync`, `status`, `doctor`, `lint`, `jobs`, `upgrade`, and `deprovision`. It fails the job when any of those tests reports a skip;
 11. Installs Chromium, writes the repo-root `.env.local` from `supabase status` (`VITE_DEMO_SUPABASE_URL` / `VITE_DEMO_SUPABASE_PUBLISHABLE_KEY`), and fails when that reports no API URL or publishable key;
-12. Runs `bun run --filter @kizunasync/web test:browser:demo`, uploading the [Playwright](https://playwright.dev) report when it fails;
+12. Runs `bun run --filter @kizunasync/web test:browser:demo`, uploading the [Playwright](https://playwright.dev) report when it fails, under a name that carries the Postgres version;
 13. Runs `bun run db:stop` even after a failure.
 
 The database suites use `describe.skipIf` for developer machines with no reachable database. The workflow's reachability step fails the job instead, and it names the reason. A local convenience skip therefore cannot pass as a green database job. The CLI's Postgres suite keeps one skip for those same machines. Step 10 reads its own output back, so that skip fails the job here rather than passing.
@@ -126,6 +127,8 @@ When `rust` is true, `rust-lint` runs:
 
 When `rust` is true, `rust-test` runs `cargo nextest run --workspace --features kizunasync-ffi/http --profile ci`, `cargo test --doc --workspace`, and `cargo build --workspace --locked --features kizunasync-ffi/http --bins`, then runs the `kizunasync-conformance` binary.
 
+The property tests of those runs draw from the seed `.cargo/config.toml` pins, so `ci` is repeatable. `explore.yml` runs the same nextest command ten times every Monday, and on manual dispatch, with `PROPTEST_RNG_SEED` set to the run id followed by the round, 0 to 9, so each round draws new cases. Exporting that value as `PROPTEST_RNG_SEED` reproduces a failure locally.
+
 The conformance binary prints `corpus: passed=<n> failed=<n> skipped_steps=<n>` and exits non-zero on any failure. It reports `passed=50 failed=0 skipped_steps=1` for the current manifest, where the skipped step is the pull step whose recorded request is not this client's identity pull.
 
 `msrv` runs when `rust` is true. It installs the exact toolchain named in the root `Cargo.toml`'s `rust-version` and runs `cargo check --workspace --locked --features kizunasync-ffi/http`. A dependency bump that raises the workspace's real minimum supported Rust version therefore fails here, instead of surfacing only on `stable`.
@@ -146,7 +149,7 @@ The lane sits outside the Turbo `test` pipeline on purpose, because it needs a b
 
 ### Conditional native jobs
 
-`apple-expo` builds the arm64 simulator library itself with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`. `android-device`, `apple-xcframework` and `binaries` run only on a `full` run.
+`apple-expo` builds the arm64 simulator library itself with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`. `android-device`, `apple-xcframework`, `binaries`, `package`, and `installed` run only on a `full` run.
 
 On a `full` run, `android-device` runs the Kotlin client tests inside API 26 and API 35 emulators against the packaged `libkizunasync_ffi.so`. Its API 35 machine also starts the todo-android app and requires the process to stay alive. `expo-android` installs a release APK of todo-expo on an API 35 emulator and requires the app to report the Rust engine. `apple-xcframework` runs the Swift client tests inside an iOS simulator against the packaged XCFramework.
 
@@ -170,8 +173,15 @@ This table lists what each job proves. Android jobs use JDK 17 and the committed
 | `apple-expo` | Expo iOS simulator launch against the arm64 simulator framework |
 | `apple-xcframework` | Five-target XCFramework zip, the Swift client tests in an iOS simulator, and the todo-ios simulator launch |
 | `binaries` | Release N-API and CLI binaries for the five platform triples, plus native store tests |
-| `darwin-x64` | The Intel macOS CLI reports its version and the addon loads |
+| `package` | The six npm packages, packed once from the `binaries` and `js-engine` artifacts and uploaded as `npm-packages` |
+| `installed` | Those tarballs installed and run on Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows |
 | `ok` | Fails when any other job failed or was cancelled |
+
+### Published npm packages
+
+`package` runs `bun scripts/prepare-npm-release.ts <version> --binaries dist/binaries --smoke` with the version of the root `package.json`, and keeps the tarballs and their `publish-order.txt` for 30 days. `installed` installs no workspace. It runs `bun scripts/test-npm-install.ts dist/npm/tarballs`, which serves the tarballs from a registry on `127.0.0.1` and passes every other package through to npm. Under Node 22.12.0 and Node 24 it uses npm, and under Node 26 it uses npm, pnpm, Yarn with Plug'n'Play, Bun, and Deno. Each one runs the one-shot `kizunasync` command, installs the package into a new project, runs a client through offline writes, a sync, and a reopen, and runs the installed CLI.
+
+On `ubuntu-24.04` the job also passes `--apps` and `--database`. `--apps` type-checks the published subpaths, builds a [Vite](https://vite.dev) app and opens it in Chrome, and exports an [Expo](https://expo.dev) app for Android and iOS. `--database` runs `kizunasync init` and `kizunasync status` from the installed package against a Postgres 17 server.
 
 With path filters, a successful workflow may skip jobs that aren't relevant to a given change. Any N-API, XCFramework, AAR, or APK produced here is a temporary CI artifact, not a public release. Simulator, emulator, and assembly jobs do not serve as evidence of running on real physical devices.
 
@@ -179,7 +189,7 @@ Both `bun run test:swift` and `bun run test:todo-ios` execute `scripts/check-xcf
 
 ## Release workflows
 
-A pushed `v*` tag runs `release.yml`. `guard` checks out the tag and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, and `prerelease`. `ci` then runs `ci.yml` with `full: true`. `stage` downloads that run's artifacts, builds the workspace, stages the npm packages, names the GitHub Release files, creates the release when it is missing, and compares the published files with the staged ones. `swift` and `kotlin` publish next. `npm` publishes after both succeed. `demo` and `website` deploy after `npm` succeeds.
+A pushed `v*` tag runs `release.yml`. `guard` checks out the tag and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, and `prerelease`. `ci` then runs `ci.yml` with `full: true`. `stage` downloads that run's artifacts, names the GitHub Release files, creates the release when it is missing, and compares the published files with the staged ones. `swift` and `kotlin` publish next. `npm` publishes after both succeed. It publishes the tarballs of that run's `npm-packages` artifact, the files `installed` tested, in the order of `publish-order.txt`, and skips a version npm already has. `demo` and `website` deploy after `npm` succeeds.
 
 A maintainer finishes a stopped release from the same workflow:
 
@@ -195,16 +205,16 @@ A maintainer finishes a stopped release from the same workflow:
 
 | Job | Builds | Publishes to | Secrets |
 |---|---|---|---|
-| `stage` | Workspace packages, staged npm tree, CLI binaries, XCFramework zip, and both AARs | The matching GitHub Release | none beyond `GITHUB_TOKEN` |
+| `stage` | Release files from the run: CLI binaries, XCFramework zip, and both AARs | The matching GitHub Release | none beyond `GITHUB_TOKEN` |
 | `swift` | The checksum already attached to the GitHub Release | A version tag on `kizunasync/kizunasync-swift`, which is the coordinate [Swift: Installing](../reference/swift/installing.md) gives readers; that package exports the `KizunaSync` and `KizunaSyncEngine` products | `KSYNC_SWIFT_DEPLOY_KEY` |
 | `kotlin` | The client and engine AARs through `scripts/build-android-aar.sh --prebuilt` | Maven Central as `com.kizunasync:kizunasync`, which is the coordinate [Kotlin: Installing](../reference/kotlin/installing.md) gives readers, and `com.kizunasync:kizunasync-engine`, which it depends on | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_SIGNING_KEY`, `MAVEN_SIGNING_KEY_ID`, `MAVEN_SIGNING_PASSWORD` |
-| `npm` | The staged packages from `stage` | npm for the five `@kizunasync/<platform>` packages and then `kizunasync`, the coordinate [JavaScript: Installing](../reference/javascript/installing.md) and [Install](../cli/install.md) give readers | none |
+| `npm` | Nothing. It takes the tarballs `package` packed | npm for the five `@kizunasync/<platform>` packages and then `kizunasync`, the coordinate [JavaScript: Installing](../reference/javascript/installing.md) and [Install](../cli/install.md) give readers | none |
 
 `guard` refuses a version that does not match `X.Y.Z` with an optional prerelease identifier, and one that disagrees with root `Cargo.toml`'s `[workspace.package].version` or root `package.json`'s `version`. A mistagged release therefore fails before any artifact publishes. `npm` publishes with the `npm_tag` that `guard` wrote. The publish job installs npm 11.20.0 and authenticates with GitHub OIDC. `binaries` asserts that each collected directory holds two files larger than 100 KiB.
 
 The npm binary matrix covers `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, and `win32-x64-msvc`. Each triple becomes one `@kizunasync/<triple>` package with `os` and `cpu` set, carrying the `kizunasync` binary under `bin/` and the N-API library at the package root. `kizunasync` pins the five as optional dependencies, so npm installs only the package your platform matches.
 
-`stage` copies the browser glue from the `js-engine` artifact. `kizunasync/web` publishes its `src/wasm/` directory, and two of those four files are generated rather than tracked. `scripts/prepare-npm-release.ts` stops the run when the staged web package lacks them.
+`package` takes the browser glue from the `js-engine` artifact. `kizunasync/web` publishes its `src/wasm/` directory, and two of those four files are generated rather than tracked. `scripts/prepare-npm-release.ts` stops the run when the staged web package lacks them.
 
 A `full` `ci.yml` run is what a `v*` tag starts, and a manual dispatch of `ci.yml` with `full: true` starts the same jobs on the selected ref.
 

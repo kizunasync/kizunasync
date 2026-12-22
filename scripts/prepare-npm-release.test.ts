@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { build } from 'esbuild'
 import core from '../packages/core/package.json'
 import { getRuntimeBuildOptions } from './build-package'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, packStagedPackages, placeWorkspace, PLATFORM_TARGETS, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, listPublishOrder, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -459,4 +459,56 @@ describe('packed third-party notice', () => {
     expect(listing).not.toContain(NOTICE)
     expect(() => validatePackedNotice(listing)).toThrow(NOTICE)
   }, NPM_TIMEOUT_MS)
+})
+
+describe('packed tarballs', () => {
+  // npm starts once for each of the six packages.
+  const NPM_PACK_TIMEOUT_MS = 120_000
+
+  const stageRelease = (): string => {
+    const outDir = tempRoot('kizunasync-release-tarballs-')
+
+    for (const target of PLATFORM_TARGETS) {
+      writeFixture(outDir, `binaries/${target.triple}/${target.napiLibrary}`, 'napi')
+      writeFixture(outDir, `binaries/${target.triple}/${target.cliBinary}`, 'cli')
+      stagePlatformPackage({ target, version: '1.2.3', binariesDir: join(outDir, 'binaries'), outDir })
+    }
+    writeFixture(outDir, 'kizunasync/package.json', JSON.stringify({ name: 'kizunasync', version: '1.2.3' }))
+    writeFixture(outDir, 'kizunasync/THIRD_PARTY_NOTICES.md', 'notices')
+
+    return outDir
+  }
+
+  test('the order file lists each tarball by name, platform packages first and kizunasync last', () => {
+    const outDir = stageRelease()
+
+    packStagedPackages(outDir, listPublishOrder(true))
+
+    const order = readFileSync(join(outDir, 'tarballs/publish-order.txt'), 'utf8')
+
+    expect(order).toBe([
+      '@kizunasync/darwin-arm64 kizunasync-darwin-arm64-1.2.3.tgz',
+      '@kizunasync/darwin-x64 kizunasync-darwin-x64-1.2.3.tgz',
+      '@kizunasync/linux-x64-gnu kizunasync-linux-x64-gnu-1.2.3.tgz',
+      '@kizunasync/linux-arm64-gnu kizunasync-linux-arm64-gnu-1.2.3.tgz',
+      '@kizunasync/win32-x64-msvc kizunasync-win32-x64-msvc-1.2.3.tgz',
+      'kizunasync kizunasync-1.2.3.tgz',
+      '',
+    ].join('\n'))
+
+    for (const line of order.trim().split('\n')) {
+      expect(existsSync(join(outDir, 'tarballs', line.split(' ')[1] ?? ''))).toBe(true)
+    }
+  }, NPM_PACK_TIMEOUT_MS)
+
+  test('a platform package asks Yarn to keep it unpacked', () => {
+    const outDir = stageRelease()
+    const manifest = JSON.parse(readFileSync(join(outDir, '@kizunasync+linux-x64-gnu/package.json'), 'utf8')) as IPackageJson
+
+    expect(manifest.preferUnplugged).toBe(true)
+  })
+
+  test('without binaries only kizunasync is published', () => {
+    expect(listPublishOrder(false)).toEqual(['kizunasync'])
+  })
 })

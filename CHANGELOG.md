@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `llms-full.txt` with the Markdown of every published docs page.
 - Tested the browser client in Chromium, Firefox and WebKit, and through a killed browser.
 - Ran the Kotlin and Swift client tests inside Android emulators and an iOS simulator.
+- Tested the published npm packages with npm, pnpm, Yarn, Bun and Deno on Linux, macOS and Windows before a release.
 
 ### Changed
 
@@ -35,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Checked the website's feedback rate limit without scanning every visitor on each request.
 - Moved the Rust dependencies to their newest stable releases, including reqwest 0.13, keyring 4, napi 3, jiff 1 and toml 1.
 - Dropped the libdbus requirement for building the CLI on Linux.
+- Raised the Node.js floor to 22.12.
 
 ### Fixed
 

@@ -1142,7 +1142,7 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     assert.ok(page.includes(`\`${pkg.engines.bun}\``), 'engines.bun')
     assert.ok(setup.includes('bun-version-file: package.json'), 'setup reads packageManager')
 
-    const skipSetup = new Set(['changes', 'darwin-x64', 'ok'])
+    const skipSetup = new Set(['changes', 'installed', 'ok'])
     const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
     const jobs = workflow.split('\njobs:\n')[1] ?? ''
     const jobNames = [...jobs.matchAll(/^  ([a-z0-9-]+):/gm)].map((match) => match[1])

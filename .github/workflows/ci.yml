@@ -151,6 +151,10 @@ jobs:
     if: needs.changes.outputs.db == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ${{ fromJSON(inputs.full && '[17, 15]' || '[17]') }}
     env:
       # config.toml turns on the experimental supabase stack for local runs; this job keeps the classic stack.
       SUPABASE_EXPERIMENTAL_STACK: "0"
@@ -168,6 +172,17 @@ jobs:
           version: 3.7.0
       # supabase/setup-cli installs its own Bun into ~/.bun/bin, so the pinned Bun is set up after it.
       - uses: ./.github/actions/setup
+      - name: Select the Postgres major version
+        if: matrix.postgres != 17
+        env:
+          POSTGRES: ${{ matrix.postgres }}
+        run: |
+          config=packages/supabase-pack/supabase/config.toml
+          sed -i "s/^major_version = .*/major_version = $POSTGRES/" "$config"
+          if git diff --quiet -- "$config"; then
+            echo "::error::major_version in $config did not change to $POSTGRES"
+            exit 1
+          fi
       - name: Start Supabase stack
         run: bun run db:start
       - name: Verify Postgres is reachable
@@ -229,7 +244,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: demo-lane-report
+          name: demo-lane-report-postgres-${{ matrix.postgres }}
           path: |
             packages/web/playwright-report
             packages/web/test-results
@@ -787,20 +802,71 @@ jobs:
           path: dist/binaries
           if-no-files-found: error
           retention-days: 30
-  darwin-x64:
-    needs: binaries
+  package: # The six npm packages, packed once: `installed` tests these tarballs and release.yml publishes them.
+    needs: [js-engine, binaries]
     if: inputs.full == true
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - *checkout
+      - uses: ./.github/actions/setup
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: binaries-macos-latest
+          name: js-engine
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: binaries-*
           path: dist/binaries
-      - run: chmod +x dist/binaries/darwin-x64/kizunasync && dist/binaries/darwin-x64/kizunasync --version
-      - shell: bash
+          merge-multiple: true
+      - run: |
+          bun run turbo run build --filter=kizunasync...
+          bun scripts/prepare-npm-release.ts "$(bun -p "require('./package.json').version")" --binaries dist/binaries --smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-packages
+          path: dist/npm/tarballs
+          if-no-files-found: error
+          retention-days: 30
+  installed: # The packed tarballs, installed and run the way an app does, on every published platform.
+    needs: package
+    if: inputs.full == true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest] }
+    steps:
+      - *checkout
+      # `kizunasync init` runs `supabase db push`. This action installs its own Bun, so the pinned Bun is set up after it.
+      - if: matrix.os == 'ubuntu-24.04'
+        uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
+        with:
+          version: 3.7.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-packages
+          path: dist/npm/tarballs
+      - { uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce, with: { node-version: 22.12.0, package-manager-cache: false } } # v7
+      - run: bun scripts/test-npm-install.ts dist/npm/tarballs --managers npm
+      - { uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce, with: { node-version: 24, package-manager-cache: false } } # v7
+      - run: bun scripts/test-npm-install.ts dist/npm/tarballs --managers npm
+      - { uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce, with: { node-version: 26, package-manager-cache: false } } # v7
+      - run: bun scripts/test-npm-install.ts dist/npm/tarballs
+      - name: Start a Postgres server with the API roles and a table to sync
+        if: matrix.os == 'ubuntu-24.04'
         run: |
-          node -e 'process.dlopen({ exports: {} }, require("path").resolve("dist/binaries/darwin-x64/libkizunasync_napi.dylib"))'
+          docker run -d --name installed-db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+          # Over TCP: the server that initializes the cluster listens on the socket only.
+          for _ in $(seq 1 60); do docker exec installed-db pg_isready -h 127.0.0.1 -U postgres -q && break; sleep 1; done
+          for file in scripts/npm-install/roles.sql scripts/pg-vendor-stub.sql scripts/npm-install/todos.sql; do
+            docker exec -i installed-db psql -v ON_ERROR_STOP=1 -U postgres -q -f - < "$file"
+          done
+      - if: matrix.os == 'ubuntu-24.04'
+        run: bun scripts/test-npm-install.ts dist/npm/tarballs --managers npm --apps --database postgresql://postgres:postgres@127.0.0.1:5432/postgres
   ok:
     needs:
       - changes
@@ -820,7 +886,8 @@ jobs:
       - apple-expo
       - apple-xcframework
       - binaries
-      - darwin-x64
+      - package
+      - installed
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
