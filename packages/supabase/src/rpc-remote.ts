@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, type IProtocolRemote, type TColumnValues, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '@kizunasync/core'
+import { createRequestSignal, type IProtocolRemote, type IRemoteContext, type TColumnValues, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 
 // MARK: - Kizuna RPC remote
@@ -50,7 +50,10 @@ type TRpcResult = { data: unknown; error: { message: string; code?: string } | n
  * on its own, and chainable with `.abortSignal()` to bind the underlying fetch
  * to an AbortController.
  */
-type TRpcBuilder = PromiseLike<TRpcResult> & { abortSignal: (signal: AbortSignal) => PromiseLike<TRpcResult> }
+type TRpcBuilder = PromiseLike<TRpcResult> & {
+  abortSignal: (signal: AbortSignal) => PromiseLike<TRpcResult>
+  setHeader: (name: string, value: string) => unknown
+}
 
 /**
  * Tag an RPC failure retryable/permanent so the engine's dead-letter budget only
@@ -131,7 +134,18 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
 
   // Runs one RPC under a hard deadline. supabase-js has no timeout of its own, so without an abort a half-open socket keeps the scheduler's in-flight slot until the OS gives up.
-  const callRpc = async (prefix: string, build: () => TRpcBuilder): Promise<unknown> => {
+  const callRpc = async (prefix: string, context: IRemoteContext | undefined, prepare: () => TRpcBuilder): Promise<unknown> => {
+    const build = (): TRpcBuilder => {
+      const builder = prepare()
+      const token = context?.accessToken
+
+      // supabase-js keeps a header already set, so the request leaves under this token even when its own session has moved on.
+      if (token !== undefined) {
+        builder.setHeader('Authorization', `Bearer ${token}`)
+      }
+      return builder
+    }
+
     if (timeoutMs <= 0) {
       return unwrap(prefix, await build())
     }
@@ -147,8 +161,8 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
     }
   }
 
-  const pull = async (request: TPullRequest): Promise<TPullResponse> => {
-    const data = await callRpc('kizunasync.pull failed', () =>
+  const pull = async (request: TPullRequest, context?: IRemoteContext): Promise<TPullResponse> => {
+    const data = await callRpc('kizunasync.pull failed', context, () =>
       kizunasync.rpc('pull', {
         buckets: request.buckets,
         cursor: request.cursor,
@@ -161,7 +175,7 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
     return data as TPullResponse
   }
 
-  const push = async (request: TPushRequest): Promise<TPushResponse> => {
+  const push = async (request: TPushRequest, context?: IRemoteContext): Promise<TPushResponse> => {
     const batch = {
       ...request.batch,
       mutations: request.batch.mutations.map((mutation) => ({
@@ -169,7 +183,7 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
         columns: stripLocalColumns(mutation.columns),
       })),
     }
-    const data = await callRpc('kizunasync.push failed', () =>
+    const data = await callRpc('kizunasync.push failed', context, () =>
       kizunasync.rpc('push', {
         batch,
         last_mutation_id: request.last_mutation_id,

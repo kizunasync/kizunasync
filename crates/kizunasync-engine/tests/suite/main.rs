@@ -40,4 +40,5 @@ mod rpc_methods;
 mod soft_delete;
 mod stored_vocabulary;
 mod unknown_outbox_op;
+mod unreadable_values;
 mod write_targets;

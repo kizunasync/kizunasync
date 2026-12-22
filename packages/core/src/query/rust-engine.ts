@@ -40,6 +40,7 @@ import { createSyncHealthTracker, errorCode, type ISyncHealth } from '../host/sy
 import { alwaysOnline, type IConnectivity } from '../ports/connectivity'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ILogger } from '../util/logger'
+import { readTokenSubject } from '../util/token-subject'
 import { verdictToMessage } from '../util/verdict-message'
 import type { IInspectorSnapshot } from './inspector'
 import type { IAppClientEngine } from './select-engine'
@@ -124,29 +125,22 @@ function isRustEvent(value: unknown): value is TRustEvent {
   return typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string'
 }
 
-/** The mapped event, or `null` for a type this build does not know. */
-const toEngineEvent = (raw: TRustEvent): TEngineEvent | null => {
-  switch (raw.type) {
-    case EEngineEventType.LOCAL_CHANGED:
-      return toLocalChanged(raw)
-    case EEngineEventType.QUEUE_DEPTH:
-      return { type: EEngineEventType.QUEUE_DEPTH, depth: raw.depth ?? 0 }
-    case EEngineEventType.MUTATION_REJECTED:
-      return toMutationRejected(raw)
-    case EEngineEventType.BATCH_ABORTED:
-      return toBatchAborted(raw)
-    case EEngineEventType.DEAD_LETTER:
-      return toDeadLetter(raw)
-    case EEngineEventType.CHECKPOINT_EXPIRED:
-      return { type: EEngineEventType.CHECKPOINT_EXPIRED }
-    case EEngineEventType.RESET_REQUIRED:
-      return toResetRequired(raw)
-    case EEngineEventType.COLUMN_OVERWRITTEN:
-      return toColumnOverwritten(raw)
-    default:
-      return null
-  }
+/** One mapper per event type, so a type added to the union without one fails the type check. */
+const EVENT_MAPPERS: Record<TEngineEventType, (raw: TRustEvent) => TEngineEvent> = {
+  [EEngineEventType.LOCAL_CHANGED]: (raw) => toLocalChanged(raw),
+  [EEngineEventType.QUEUE_DEPTH]: (raw) => ({ type: EEngineEventType.QUEUE_DEPTH, depth: raw.depth ?? 0 }),
+  [EEngineEventType.MUTATION_REJECTED]: (raw) => toMutationRejected(raw),
+  [EEngineEventType.BATCH_ABORTED]: (raw) => toBatchAborted(raw),
+  [EEngineEventType.DEAD_LETTER]: (raw) => toDeadLetter(raw),
+  [EEngineEventType.CHECKPOINT_EXPIRED]: () => ({ type: EEngineEventType.CHECKPOINT_EXPIRED }),
+  [EEngineEventType.RESET_REQUIRED]: (raw) => toResetRequired(raw),
+  [EEngineEventType.COLUMN_OVERWRITTEN]: (raw) => toColumnOverwritten(raw),
+  [EEngineEventType.ROW_UNREADABLE]: (raw) => toRowUnreadable(raw),
 }
+
+/** The mapped event, or `null` for a type this build does not know. */
+const toEngineEvent = (raw: TRustEvent): TEngineEvent | null =>
+  Object.hasOwn(EVENT_MAPPERS, raw.type) ? EVENT_MAPPERS[raw.type as TEngineEventType](raw) : null
 
 function toLocalChanged(raw: TRustEvent): TEngineEvent {
   if (raw.tables === undefined) {
@@ -182,6 +176,10 @@ function toResetRequired(raw: TRustEvent): TEngineEvent {
 
 function toDeadLetter(raw: TRustEvent): TEngineEvent {
   return { type: EEngineEventType.DEAD_LETTER, mutationId: raw.mutation_id ?? '', reason: raw.reason ?? '' }
+}
+
+function toRowUnreadable(raw: TRustEvent): TEngineEvent {
+  return { type: EEngineEventType.ROW_UNREADABLE, table: raw.table ?? '', pk: raw.pk ?? '', reason: raw.reason ?? '' }
 }
 
 function toColumnOverwritten(raw: TRustEvent): TEngineEvent {
@@ -369,8 +367,8 @@ export interface IRustEngineOptions {
 /** The config and the three callbacks every backend opens an engine with. */
 interface INativePorts {
   configJson: string
-  pull: (requestJson: string) => Promise<string>
-  push: (requestJson: string) => Promise<string>
+  pull: (requestJson: string, owner?: string | null) => Promise<string>
+  push: (requestJson: string, owner?: string | null) => Promise<string>
   onEvent: (eventJson: string) => void
 }
 
@@ -489,33 +487,15 @@ interface ISessionState {
   initialUploads: Set<string> | null
 }
 
-/** An opaque token cannot authorize the host queue. The engine checks ownership and Storage enforces RLS. */
-function storageSubject(token: string): string | null {
-  const parts = token.split('.')
-  const payload = parts[1]
-
-  if (parts.length !== 3 || !payload || !/^[a-zA-Z0-9_-]+=*$/.test(payload)) return null
-
-  try {
-    const decoded = globalThis.atob(payload.replaceAll('-', '+').replaceAll('_', '/'))
-    const bytes = Uint8Array.from(decoded, (value) => value.charCodeAt(0))
-    const claims: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-
-    return typeof claims === 'object' && claims !== null && 'sub' in claims &&
-      typeof claims.sub === 'string' && claims.sub.length > 0 ? claims.sub : null
-  } catch {
-    return null
-  }
-}
-
 async function setAccessToken(call: TEngineCall, session: ISessionState, token: string | null): Promise<void> {
-  const subject = token === null ? null : storageSubject(token)
+  const subject = token === null ? null : readTokenSubject(token)
   const revision = ++session.revision
 
   session.initialUploads = null
 
   // The local lane orders the handover before any checkpoint that can authorize this generation. Concurrent Supabase refreshes for one subject share it.
   if (subject === null) {
+    // An opaque token cannot authorize the host queue. The engine checks ownership and Storage enforces RLS.
     session.storageSession = null
   } else if (session.storageSession?.subject !== subject) {
     session.storageSession = { subject, generation: Symbol() }
@@ -605,6 +585,7 @@ type TSyncHealthTracker = ReturnType<typeof createSyncHealthTracker>
 const SIGNAL_EVENTS = new Set<TEngineEventType>([
   EEngineEventType.RESET_REQUIRED,
   EEngineEventType.CHECKPOINT_EXPIRED,
+  EEngineEventType.ROW_UNREADABLE,
 ])
 
 /** The app client's event subscribers and the one `emit` that fans an engine event out to them. */
@@ -713,8 +694,8 @@ function createNativePorts(options: IRustEngineOptions, emit: IEventBus['emit'])
 
   return {
     configJson: JSON.stringify(toRustConfig(options.config, options.clientId)),
-    pull: bridgeRemote((request) => options.remote.pull(request), isPullRequest),
-    push: bridgeRemote((request) => options.remote.push(request), isPushRequest),
+    pull: bridgeRemote((request, context) => options.remote.pull(request, context), isPullRequest),
+    push: bridgeRemote((request, context) => options.remote.push(request, context), isPushRequest),
     onEvent: (eventJson: string) => {
       // The addon runs this callback from a threadsafe function, where a throw reaches `napi_fatal_exception` and ends the process, so every failure stops here.
       try {

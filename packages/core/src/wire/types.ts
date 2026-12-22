@@ -258,6 +258,7 @@ export const EEngineEventType = {
   DEAD_LETTER: 'DEAD_LETTER',
   QUEUE_DEPTH: 'QUEUE_DEPTH',
   COLUMN_OVERWRITTEN: 'COLUMN_OVERWRITTEN',
+  ROW_UNREADABLE: 'ROW_UNREADABLE',
 } as const
 export type TEngineEventType = (typeof EEngineEventType)[keyof typeof EEngineEventType]
 
@@ -285,6 +286,14 @@ export type TEngineEvent =
       winnerMutationId: TUuid
       conflictMode: TConflictMode
     }
+  /**
+   * A reply carried a value this client cannot read: nesting past the JSON
+   * parser's depth limit, or a number outside its range. The rest of the reply
+   * applied: a pulled row keeps its local copy unless the change deletes it, a
+   * refused write goes back to the copy before it, and the next readable change
+   * to the row on the server delivers it again.
+   */
+  | { type: typeof EEngineEventType.ROW_UNREADABLE; table: string; pk: TRowKey; reason: string }
 
 // MARK: - Wire observation catalogs
 

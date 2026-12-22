@@ -1299,12 +1299,14 @@ public protocol KizunaSyncEngineProtocol: AnyObject, Sendable {
     func unwatch(watchId: UInt64) throws 
     
     /**
-     * Delete the Storage object, the sandbox file and the row of every
-     * orphaned attachment, and the cached bytes of every evicted one without
-     * asking Storage. A removal Storage refuses with 401 or 403, or one still
-     * failing once the attachment budget is spent, leaves its row evicted.
-     * Does nothing without a session or on a soft-blocked store, and waits
-     * for a `sync` in flight.
+     * Ask the project about the Storage object of every orphaned attachment,
+     * and delete each object it allows with its sandbox file and its row. An
+     * object the project keeps leaves its row evicted, and one it cannot
+     * answer for stays orphaned until a later call. A question or a removal
+     * refused with 401 or 403, or one still failing once the attachment budget
+     * is spent, leaves its row evicted too. The cached bytes of every evicted
+     * attachment are deleted without asking. Does nothing without a session or
+     * on a soft-blocked store, and waits for a `sync` in flight.
      *
      * # Errors
      *
@@ -1887,12 +1889,14 @@ open func unwatch(watchId: UInt64)throws   {try rustCallWithError(FfiConverterTy
 }
     
     /**
-     * Delete the Storage object, the sandbox file and the row of every
-     * orphaned attachment, and the cached bytes of every evicted one without
-     * asking Storage. A removal Storage refuses with 401 or 403, or one still
-     * failing once the attachment budget is spent, leaves its row evicted.
-     * Does nothing without a session or on a soft-blocked store, and waits
-     * for a `sync` in flight.
+     * Ask the project about the Storage object of every orphaned attachment,
+     * and delete each object it allows with its sandbox file and its row. An
+     * object the project keeps leaves its row evicted, and one it cannot
+     * answer for stays orphaned until a later call. A question or a removal
+     * refused with 401 or 403, or one still failing once the attachment budget
+     * is spent, leaves its row evicted too. The cached bytes of every evicted
+     * attachment are deleted without asking. Does nothing without a session or
+     * on a soft-blocked store, and waits for a `sync` in flight.
      *
      * # Errors
      *
@@ -2528,6 +2532,20 @@ public enum FfiEngineEvent: Equatable, Hashable {
          * The conflict rule that decided it.
          */conflictMode: String
     )
+    /**
+     * A reply carried a value this client cannot read; the rest of it applied.
+     */
+    case rowUnreadable(
+        /**
+         * The row's table.
+         */table: String, 
+        /**
+         * The row's primary key.
+         */pk: String, 
+        /**
+         * What the parser answered.
+         */reason: String
+    )
 
 
 
@@ -2570,6 +2588,9 @@ public struct FfiConverterTypeFfiEngineEvent: FfiConverterRustBuffer {
         )
         
         case 8: return .columnOverwritten(table: try FfiConverterString.read(from: &buf), pk: try FfiConverterString.read(from: &buf), column: try FfiConverterString.read(from: &buf), loserValueJson: try FfiConverterString.read(from: &buf), winnerMutationId: try FfiConverterString.read(from: &buf), conflictMode: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 9: return .rowUnreadable(table: try FfiConverterString.read(from: &buf), pk: try FfiConverterString.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -2625,6 +2646,13 @@ public struct FfiConverterTypeFfiEngineEvent: FfiConverterRustBuffer {
             FfiConverterString.write(loserValueJson, into: &buf)
             FfiConverterString.write(winnerMutationId, into: &buf)
             FfiConverterString.write(conflictMode, into: &buf)
+            
+        
+        case let .rowUnreadable(table,pk,reason):
+            writeInt(&buf, Int32(9))
+            FfiConverterString.write(table, into: &buf)
+            FfiConverterString.write(pk, into: &buf)
+            FfiConverterString.write(reason, into: &buf)
             
         }
     }
@@ -2999,7 +3027,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_unwatch() != 40869) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() != 20890) {
+    if (uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() != 40693) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_watch() != 24601) {

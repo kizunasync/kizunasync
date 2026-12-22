@@ -20,14 +20,14 @@ Eight interfaces sit on the boundary. Five move data or bytes or open the engine
 |---|---|---|
 | `IStoreLocator` | `databasePath` (a file path, or `null` for a private in-memory store), an optional `engineTransport`, an optional `loadNativeEngine` that answers `{ ok: true, handle }` or `{ ok: false, message }`, and optional `platformPorts`, `{ connectivity?, foreground? }`, which carry the platform's own signals | Work |
 | `IEngineTransport` | `call(method, paramsJson)` and `close()`, an engine a locator's `engineTransport` factory already opened, plus an optional `leadership` on a transport shared with other hosts | Work |
-| `IProtocolRemote` | `pull(request)` and `push(request)` | Work |
+| `IProtocolRemote` | `pull(request, context?)` and `push(request, context?)` | Work |
 | `IFileStore` | `writeAtomic`, `read`, `readRange`, `exists`, `stat`, `delete`, `list`, `sha256`, `importFromUri`, `toUri`, and a required capability descriptor | Work |
 | `ITransfer` | `createUpload`, `download`, `confirm`, `metadata`, `remove`, and an optional `removable`, asked before `remove` | Work |
 | `IWakeup` | `subscribe(onSignal)`, returning an unsubscribe function | Hint |
 | `IConnectivity` | `isOnline()` and `subscribe(onChange)` | Hint |
 | `IForeground` | `subscribe(onForeground)`, returning an unsubscribe function | Hint |
 
-`IProtocolRemote` is the thinnest of the five. The first-party adapter is one call to [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) per direction, because Kizuna adds no envelope of its own over the [Postgres](https://grokipedia.com/page/PostgreSQL) function call; a driver for another backend has to produce the same request and response bytes some other way.
+`IProtocolRemote` is the thinnest of the five. The first-party adapter is one call to [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) per direction, because Kizuna adds no envelope of its own over the [Postgres](https://grokipedia.com/page/PostgreSQL) function call; a driver for another backend has to produce the same request and response bytes some other way. The optional second argument, `IRemoteContext`, is never part of the request body: `owner` is the user the local store belongs to, or `null`, and `accessToken` is the token to send the request with when the composition has checked it against that owner. A remote that ignores the argument keeps working.
 
 The three signal ports are separate on purpose, because they answer different questions. Connectivity is the device's network state. The engine uses it to keep mutations queued while offline, and to flush the outbox on the transition back. Wake-up is the server saying something changed, delivered on this stack as a private [broadcast from the database](https://supabase.com/docs/guides/realtime/broadcast#broadcast-from-the-database). Kizuna discards the message and pulls, so a wake-up adapter owes correctness nothing. Foreground is the app becoming visible again. It matters because a backgrounded timer may not run while an access token expires anyway, and the adapter that owns the session refreshes it before forwarding that signal.
 

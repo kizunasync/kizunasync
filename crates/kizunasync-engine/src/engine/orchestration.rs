@@ -440,6 +440,8 @@ mod tests {
                 tombstones: vec![],
                 signal: None,
                 conflicts: None,
+                unreadable: vec![],
+                unreadable_conflicts: vec![],
             })
         }
 

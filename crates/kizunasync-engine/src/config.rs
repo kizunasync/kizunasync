@@ -215,6 +215,19 @@ pub enum EngineEvent {
         /// The conflict-resolution mode that produced this overwrite.
         conflict_mode: String,
     },
+    /// A reply carried a value this client cannot read: nesting past the JSON
+    /// parser's depth limit, or a number outside its range. The rest of the
+    /// reply applied: a pulled row keeps its local copy unless the change deletes
+    /// it, a refused write goes back to the copy before it, and a conflict is
+    /// dropped.
+    RowUnreadable {
+        /// The synced table of the row that holds the value.
+        table: String,
+        /// The row's primary key.
+        pk: String,
+        /// What the parser answered. It never repeats the value.
+        reason: String,
+    },
 }
 
 impl EngineEvent {
@@ -230,6 +243,7 @@ impl EngineEvent {
             Self::BatchAborted { .. } => "BATCH_ABORTED",
             Self::DeadLetter { .. } => "DEAD_LETTER",
             Self::ColumnOverwritten { .. } => "COLUMN_OVERWRITTEN",
+            Self::RowUnreadable { .. } => crate::error_catalog::ROW_UNREADABLE,
         }
     }
 
@@ -245,6 +259,7 @@ impl EngineEvent {
             "BATCH_ABORTED",
             "DEAD_LETTER",
             "COLUMN_OVERWRITTEN",
+            crate::error_catalog::ROW_UNREADABLE,
         ]
     }
 }
@@ -339,6 +354,34 @@ pub trait ProtocolRemote: MaybeSendSync {
     /// Returns [`EngineError`] when the transport fails or the server
     /// rejects the request.
     async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError>;
+    /// [`Self::pull`] for a store that belongs to `owner`, the `sub` of the
+    /// token the engine checked before this request. A remote that reads its
+    /// session on its own refuses the request when that session is another
+    /// user's; every other remote sends it as [`Self::pull`] does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::pull`].
+    async fn pull_for(
+        &self,
+        _owner: Option<&str>,
+        req: PullRequest,
+    ) -> Result<PullResponse, EngineError> {
+        self.pull(req).await
+    }
+    /// [`Self::push`] for a store that belongs to `owner`: see
+    /// [`Self::pull_for`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::push`].
+    async fn push_for(
+        &self,
+        _owner: Option<&str>,
+        req: PushRequest,
+    ) -> Result<PushResponse, EngineError> {
+        self.push(req).await
+    }
     /// Replace the user JWT used on the next pull/push. Default is a no-op
     /// (scripted remotes have no Authorization header).
     fn set_access_token(&self, _token: Option<String>) {}

@@ -482,6 +482,8 @@ async fn a_pull_retries_an_owner_fill_the_open_could_not_keep() {
             tombstones: vec![],
             signal: None,
             conflicts: None,
+            unreadable: vec![],
+            unreadable_conflicts: vec![],
         });
         engine.pull_once().await.unwrap();
     }

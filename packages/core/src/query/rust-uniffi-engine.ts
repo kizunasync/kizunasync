@@ -30,6 +30,7 @@ export const EUniffiEngineEventTag = {
   BatchAborted: 'BatchAborted',
   DeadLetter: 'DeadLetter',
   ColumnOverwritten: 'ColumnOverwritten',
+  RowUnreadable: 'RowUnreadable',
 } as const
 export type TUniffiEngineEventTag = (typeof EUniffiEngineEventTag)[keyof typeof EUniffiEngineEventTag]
 
@@ -52,6 +53,7 @@ export type TUniffiEngineEvent =
         conflictMode: string
       }
     }
+  | { tag: typeof EUniffiEngineEventTag.RowUnreadable; inner: { table: string; pk: string; reason: string } }
 
 /**
  * What `subscribe` registers. The engine calls `onEvent` from the handle's
@@ -141,6 +143,13 @@ function toTaggedEventJson(event: TUniffiEngineEvent): string {
         loser_value: parseEngineJson(event.inner.loserValueJson),
         winner_mutation_id: event.inner.winnerMutationId,
         conflict_mode: event.inner.conflictMode,
+      })
+    case EUniffiEngineEventTag.RowUnreadable:
+      return JSON.stringify({
+        type: EEngineEventType.ROW_UNREADABLE,
+        table: event.inner.table,
+        pk: event.inner.pk,
+        reason: event.inner.reason,
       })
     default:
       return assertNever(event)

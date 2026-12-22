@@ -41,6 +41,8 @@ fn empty_pull() -> PullResponse {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -49,6 +51,7 @@ const fn no_verdicts() -> PushResponse {
         verdicts: Some(vec![]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     }
 }
 
@@ -122,6 +125,8 @@ impl ProtocolRemote for PageRemote {
             tombstones: vec![],
             signal: None,
             conflicts: None,
+            unreadable: vec![],
+            unreadable_conflicts: vec![],
         })
     }
 
@@ -172,6 +177,8 @@ fn partial_page(pk: &str, cursor: &str) -> PullResponse {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 

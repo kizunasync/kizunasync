@@ -27,6 +27,7 @@ pub mod error_catalog;
 mod host_runtime;
 pub mod platform;
 pub mod remote_envelope;
+pub mod remote_reply;
 mod row_key;
 pub mod rpc;
 pub mod rpc_methods;

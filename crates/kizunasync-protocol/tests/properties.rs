@@ -200,6 +200,7 @@ fn push_response() -> impl Strategy<Value = PushResponse> {
             verdicts,
             signal,
             batch,
+            unreadable: vec![],
         })
 }
 
@@ -267,6 +268,8 @@ fn pull_response() -> impl Strategy<Value = PullResponse> {
                 tombstones,
                 signal,
                 conflicts,
+                unreadable: vec![],
+                unreadable_conflicts: vec![],
             },
         )
 }

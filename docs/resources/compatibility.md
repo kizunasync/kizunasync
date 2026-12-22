@@ -61,7 +61,7 @@ Fixes, including security fixes, go into the newest release. A minor version can
 | Browsers | Tested in the Chromium, Firefox, and WebKit builds of [Playwright](https://playwright.dev). WebKit there is close to Safari, not Safari itself. |
 | [Node](https://grokipedia.com/page/Node.js) | 22.12 and newer |
 | [Bun](https://bun.sh) | 1.3 and newer |
-| `@supabase/supabase-js` | 2.x |
+| `@supabase/supabase-js` | 2.45.4 and newer 2.x versions |
 | [React](https://react.dev) | 19 and newer |
 | [Vue](https://vuejs.org) | 3.5.13 and newer 3.x versions |
 | [Expo](https://expo.dev) | SDK 58 and 59 |

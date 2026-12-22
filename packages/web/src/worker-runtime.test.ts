@@ -31,7 +31,7 @@ interface IFakeEngine extends IWasmEngine {
   readonly maxConcurrentNetworkCalls: () => number
   freed: number
   emit: (eventJson: string) => void
-  pullThrough: (requestJson: string) => Promise<string>
+  pullThrough: (requestJson: string, owner?: string | null) => Promise<string>
 }
 
 /** The methods the engine's gate runs one at a time. */
@@ -66,7 +66,7 @@ const createFakeEngine = (
   let networkPending = 0
   let gate: Promise<void> = Promise.resolve()
   let listener: ((eventJson: string) => void) | undefined
-  let pull: ((requestJson: string) => Promise<string>) | undefined
+  let pull: ((requestJson: string, owner?: string | null) => Promise<string>) | undefined
 
   const run = (method: string): Promise<string> => {
     started.push(method)
@@ -131,7 +131,7 @@ const createFakeEngine = (
       this.freed += 1
     },
     emit: (eventJson) => listener?.(eventJson),
-    pullThrough: (requestJson) => pull?.(requestJson) ?? Promise.reject(new Error('not created')),
+    pullThrough: (requestJson, owner) => pull?.(requestJson, owner) ?? Promise.reject(new Error('not created')),
   }
 }
 
@@ -378,10 +378,23 @@ describe('worker runtime', () => {
     await flush()
     const remote = posted.find((message) => message.type === 'remote')
 
-    expect(remote).toEqual({ type: 'remote', id: 1, kind: 'pull', requestJson: '{"bucket":"b"}' })
+    expect(remote).toEqual({ type: 'remote', id: 1, kind: 'pull', requestJson: '{"bucket":"b"}', owner: null })
 
     handle({ type: 'remote-result', id: 1, ok: true, value: '{"ok":true,"data":{}}' })
     expect(await answered).toBe('{"ok":true,"data":{}}')
+  })
+
+  test('the owner the engine hands over is posted beside the request', async () => {
+    const engine = createFakeEngine()
+    const posted: TWorkerResponse[] = []
+    const handle = createWorkerRuntime(async () => engine, (message) => posted.push(message))
+
+    handle({ type: 'open', id: 1, configJson: '{}' })
+    await flush()
+    void engine.pullThrough('{}', 'user-a')
+    await flush()
+
+    expect(posted.find((message) => message.type === 'remote')).toMatchObject({ requestJson: '{}', owner: 'user-a' })
   })
 
   test('a remote-result settles even while a call is in flight', async () => {

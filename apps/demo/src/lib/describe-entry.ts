@@ -63,22 +63,38 @@ export function describeEntry(entry: TWireEntry): string {
 
 function describeEngineEvent(pane: TPaneId, event: TEngineEvent): string {
   switch (event.type) {
-    case EEngineEventType.LOCAL_CHANGED:
-      return `Pane ${pane}'s local database changed; the UI re-reads.`
     case EEngineEventType.MUTATION_REJECTED:
       return `Pane ${pane} reverted the refused write (${reasonPhrase(event.reason)}) and journaled it.`
     case EEngineEventType.BATCH_ABORTED:
       return `Pane ${pane}'s atomic batch aborted (${reasonPhrase(event.reason)}); every write in it reverted too.`
-    case EEngineEventType.CHECKPOINT_EXPIRED:
-      return `Pane ${pane}'s cursor is older than the server's retained history; it re-hydrates via keyset pagination.`
-    case EEngineEventType.RESET_REQUIRED:
-      return `Pane ${pane}'s local schema is behind the server's minimum; sync is soft-blocked until it resets.`
     case EEngineEventType.DEAD_LETTER:
       return `Pane ${pane}'s write exhausted its retry budget (${reasonPhrase(event.reason)}) and moved to the dead letter.`
     case EEngineEventType.QUEUE_DEPTH:
       return `Pane ${pane} has ${String(event.depth)} write${event.depth === 1 ? '' : 's'} queued.`
     case EEngineEventType.COLUMN_OVERWRITTEN:
       return `Pane ${pane} recorded an overwritten column ${event.table}.${event.column} (${event.conflictMode}).`
+    default:
+      return describeReplicaEvent(pane, event)
+  }
+}
+
+type TReplicaEventType =
+  | typeof EEngineEventType.LOCAL_CHANGED
+  | typeof EEngineEventType.CHECKPOINT_EXPIRED
+  | typeof EEngineEventType.RESET_REQUIRED
+  | typeof EEngineEventType.ROW_UNREADABLE
+
+/** The events about what the local database holds, as against what became of a write. */
+function describeReplicaEvent(pane: TPaneId, event: Extract<TEngineEvent, { type: TReplicaEventType }>): string {
+  switch (event.type) {
+    case EEngineEventType.LOCAL_CHANGED:
+      return `Pane ${pane}'s local database changed; the UI re-reads.`
+    case EEngineEventType.CHECKPOINT_EXPIRED:
+      return `Pane ${pane}'s cursor is older than the server's retained history; it re-hydrates via keyset pagination.`
+    case EEngineEventType.RESET_REQUIRED:
+      return `Pane ${pane}'s local schema is behind the server's minimum; sync is soft-blocked until it resets.`
+    case EEngineEventType.ROW_UNREADABLE:
+      return `Pane ${pane} received a ${event.table} row holding a value it cannot read; the rest of the reply applied.`
     default:
       return assertNeverEngineEvent(event)
   }

@@ -148,6 +148,8 @@ fn page(cursor: &str, rows: Vec<RowChange>) -> PullResponse {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -222,6 +224,7 @@ fn verdicts(verdicts: Vec<Verdict>) -> PushResponse {
         verdicts: Some(verdicts),
         signal: None,
         batch: None,
+        unreadable: vec![],
     }
 }
 
@@ -253,6 +256,7 @@ fn abort(offender: &str, server_row: Option<ColumnValues>) -> PushResponse {
             reason: Some("PRECONDITION".into()),
             server_row,
         }),
+        unreadable: vec![],
     }
 }
 

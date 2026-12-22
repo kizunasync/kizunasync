@@ -206,6 +206,7 @@ impl ProtocolRemote for VectorRemote {
             verdicts: step.verdicts,
             signal: step.signal,
             batch: step.batch,
+            unreadable: vec![],
         })
     }
 }

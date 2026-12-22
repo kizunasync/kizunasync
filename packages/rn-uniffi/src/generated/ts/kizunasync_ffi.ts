@@ -412,7 +412,8 @@ export enum FfiEngineEvent_Tags {
     CheckpointExpired = "CheckpointExpired",
     BatchAborted = "BatchAborted",
     DeadLetter = "DeadLetter",
-    ColumnOverwritten = "ColumnOverwritten"
+    ColumnOverwritten = "ColumnOverwritten",
+    RowUnreadable = "RowUnreadable"
 }
 /**
  * FFI copy of [`EngineEvent`]. `loser_value` stays JSON because `UniFFI` has no
@@ -685,6 +686,40 @@ inner: {table: string; pk: string; column: string; loserValueJson: string; winne
 
     }
 
+    type RowUnreadable__interface = {
+        tag: FfiEngineEvent_Tags.RowUnreadable;
+        inner: 
+Readonly<{table: string; pk: string; reason: string}>
+    };
+    /**
+     * A reply carried a value this client cannot read; the rest of it applied.
+     */
+    class RowUnreadable_ extends UniffiEnum implements RowUnreadable__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "FfiEngineEvent";
+        readonly tag = FfiEngineEvent_Tags.RowUnreadable;
+        readonly inner: 
+Readonly<{table: string; pk: string; reason: string}>;
+        constructor(
+inner: {table: string; pk: string; reason: string }) {
+            super("FfiEngineEvent", "RowUnreadable");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {table: string; pk: string; reason: string }): RowUnreadable_ {
+            return new RowUnreadable_(inner);
+        }
+
+        static instanceOf(obj: any): obj is RowUnreadable_ {
+            return obj.tag === FfiEngineEvent_Tags.RowUnreadable;
+        }
+
+    }
+
     function instanceOf(obj: any): obj is FfiEngineEvent {
         return obj[uniffiTypeNameSymbol] === "FfiEngineEvent";
     }
@@ -698,7 +733,8 @@ inner: {table: string; pk: string; column: string; loserValueJson: string; winne
   CheckpointExpired: CheckpointExpired_, 
   BatchAborted: BatchAborted_, 
   DeadLetter: DeadLetter_, 
-  ColumnOverwritten: ColumnOverwritten_
+  ColumnOverwritten: ColumnOverwritten_, 
+  RowUnreadable: RowUnreadable_
     });
 
 })();
@@ -707,7 +743,7 @@ inner: {table: string; pk: string; column: string; loserValueJson: string; winne
  * `serde_json::Value`.
  */
 export type FfiEngineEvent = InstanceType<
-    typeof FfiEngineEvent['LocalChanged' | 'MutationRejected' | 'QueueDepth' | 'ResetRequired' | 'CheckpointExpired' | 'BatchAborted' | 'DeadLetter' | 'ColumnOverwritten']
+    typeof FfiEngineEvent['LocalChanged' | 'MutationRejected' | 'QueueDepth' | 'ResetRequired' | 'CheckpointExpired' | 'BatchAborted' | 'DeadLetter' | 'ColumnOverwritten' | 'RowUnreadable']
 >;
 
 // FfiConverter for enum FfiEngineEvent
@@ -724,6 +760,7 @@ const FfiConverterTypeFfiEngineEvent = (() => {
                 case 6: return new FfiEngineEvent.BatchAborted({offenderMutationId: FfiConverterString.readFromCursor(c), reason: FfiConverterString.readFromCursor(c) });
                 case 7: return new FfiEngineEvent.DeadLetter({mutationId: FfiConverterString.readFromCursor(c), reason: FfiConverterString.readFromCursor(c) });
                 case 8: return new FfiEngineEvent.ColumnOverwritten({table: FfiConverterString.readFromCursor(c), pk: FfiConverterString.readFromCursor(c), column: FfiConverterString.readFromCursor(c), loserValueJson: FfiConverterString.readFromCursor(c), winnerMutationId: FfiConverterString.readFromCursor(c), conflictMode: FfiConverterString.readFromCursor(c) });
+                case 9: return new FfiEngineEvent.RowUnreadable({table: FfiConverterString.readFromCursor(c), pk: FfiConverterString.readFromCursor(c), reason: FfiConverterString.readFromCursor(c) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -781,6 +818,14 @@ const FfiConverterTypeFfiEngineEvent = (() => {
                     FfiConverterString.writeIntoCursor(inner.loserValueJson, c);
                     FfiConverterString.writeIntoCursor(inner.winnerMutationId, c);
                     FfiConverterString.writeIntoCursor(inner.conflictMode, c);
+                    return;
+                }
+                case FfiEngineEvent_Tags.RowUnreadable: {
+                    c.writeI32(9);
+                    const inner = value.inner;
+                    FfiConverterString.writeIntoCursor(inner.table, c);
+                    FfiConverterString.writeIntoCursor(inner.pk, c);
+                    FfiConverterString.writeIntoCursor(inner.reason, c);
                     return;
                 }
                 default:
@@ -841,6 +886,14 @@ const FfiConverterTypeFfiEngineEvent = (() => {
                     size += FfiConverterString.allocationSize(inner.loserValueJson);
                     size += FfiConverterString.allocationSize(inner.winnerMutationId);
                     size += FfiConverterString.allocationSize(inner.conflictMode);
+                    return size;
+                }
+                case FfiEngineEvent_Tags.RowUnreadable: {
+                    const inner = value.inner;
+                    let size = 4;
+                    size += FfiConverterString.allocationSize(inner.table);
+                    size += FfiConverterString.allocationSize(inner.pk);
+                    size += FfiConverterString.allocationSize(inner.reason);
                     return size;
                 }
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
@@ -1593,12 +1646,14 @@ export interface KizunaSyncEngineLike {
  */
     unwatch(watchId: bigint) /*throws*/: void;
 /**
- * Delete the Storage object, the sandbox file and the row of every
- * orphaned attachment, and the cached bytes of every evicted one without
- * asking Storage. A removal Storage refuses with 401 or 403, or one still
- * failing once the attachment budget is spent, leaves its row evicted.
- * Does nothing without a session or on a soft-blocked store, and waits
- * for a `sync` in flight.
+ * Ask the project about the Storage object of every orphaned attachment,
+ * and delete each object it allows with its sandbox file and its row. An
+ * object the project keeps leaves its row evicted, and one it cannot
+ * answer for stays orphaned until a later call. A question or a removal
+ * refused with 401 or 403, or one still failing once the attachment budget
+ * is spent, leaves its row evicted too. The cached bytes of every evicted
+ * attachment are deleted without asking. Does nothing without a session or
+ * on a soft-blocked store, and waits for a `sync` in flight.
  *
  * # Errors
  *
@@ -2313,12 +2368,14 @@ export class KizunaSyncEngine extends UniffiAbstractObject implements KizunaSync
     }
     
 /**
- * Delete the Storage object, the sandbox file and the row of every
- * orphaned attachment, and the cached bytes of every evicted one without
- * asking Storage. A removal Storage refuses with 401 or 403, or one still
- * failing once the attachment budget is spent, leaves its row evicted.
- * Does nothing without a session or on a soft-blocked store, and waits
- * for a `sync` in flight.
+ * Ask the project about the Storage object of every orphaned attachment,
+ * and delete each object it allows with its sandbox file and its row. An
+ * object the project keeps leaves its row evicted, and one it cannot
+ * answer for stays orphaned until a later call. A question or a removal
+ * refused with 401 or 403, or one still failing once the attachment budget
+ * is spent, leaves its row evicted too. The cached bytes of every evicted
+ * attachment are deleted without asking. Does nothing without a session or
+ * on a soft-blocked store, and waits for a `sync` in flight.
  *
  * # Errors
  *
@@ -2555,7 +2612,7 @@ function uniffiEnsureInitialized() {
     if (nativeModule().ubrn_uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_unwatch() !== 40869) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_unwatch");
     }
-    if (nativeModule().ubrn_uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() !== 20890) {
+    if (nativeModule().ubrn_uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() !== 40693) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum");
     }
     if (nativeModule().ubrn_uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_watch() !== 24601) {

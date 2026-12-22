@@ -67,12 +67,12 @@ The listener runs until the returned function is called, so hold it wherever the
 | `attemptStartedAt` | `number \| null` | — | Epoch milliseconds when the attempt in flight started. `null` when no attempt is running, and cleared the moment one settles. |
 | `lastSuccessAt` | `number \| null` | — | Epoch milliseconds of the last attempt that settled successfully. `null` before the first one. |
 | `lastError` | `ISyncHealthError \| null` | — | The last failure, or a server signal an otherwise-successful attempt carried. `null` after a clean attempt that carried neither. |
-| `lastError.code` | `string \| null` | — | The failure's own code when it carried one, such as `AUTH_SESSION_TIMEOUT`, or `'RESET_REQUIRED'` / `'CHECKPOINT_EXPIRED'` for a signal. `null` for a failure that carried none. |
+| `lastError.code` | `string \| null` | — | The failure's own code when it carried one, such as `AUTH_SESSION_TIMEOUT`, or `'RESET_REQUIRED'` / `'CHECKPOINT_EXPIRED'` / `'ROW_UNREADABLE'` for a signal. `null` for a failure that carried none. |
 | `lastError.message` | `string` | — | The failure's message, or the [verdict copy](./on.md#returns) for a signal. |
 | `lastError.at` | `number` | — | Epoch milliseconds the failure or signal was recorded. |
 | `softBlockReason` | `'reset_required' \| 'identity_changed' \| null` | — | Why sync is soft-blocked until [Reset](./reset.md) runs: `reset_required` when the server's schema gate refused this client, `identity_changed` when a token of another user than the one the local database belongs to reached the engine. The engine records it from the `RESET_REQUIRED` event that latches the block, and reads it once from the checkpoint when a client opens a database that is already blocked. `null` while sync is not soft-blocked, and again once `reset()` clears the block. |
 
-A `RESET_REQUIRED` or `CHECKPOINT_EXPIRED` event arrives on the event bus while the pull or push that carried it still resolves successfully. `lastError` records the signal, `consecutiveFailures` stays at `0`, and `lastSuccessAt` advances. The attempt itself completed, so there is no failure streak to back off from. The next attempt that carries no signal clears `lastError`, the same as an ordinary failure. `softBlockReason` stays until `reset()` runs, because a clean attempt does not lift the block.
+A `RESET_REQUIRED`, `CHECKPOINT_EXPIRED`, or `ROW_UNREADABLE` event arrives on the event bus while the pull or push that carried it still resolves successfully. `lastError` records the signal, `consecutiveFailures` stays at `0`, and `lastSuccessAt` advances. The attempt itself completed, so there is no failure streak to back off from. The next attempt that carries no signal clears `lastError`, the same as an ordinary failure. `softBlockReason` stays until `reset()` runs, because a clean attempt does not lift the block.
 
 ### The five phases
 

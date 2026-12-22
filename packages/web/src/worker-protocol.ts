@@ -21,7 +21,8 @@ export type TWorkerRequest =
 export type TWorkerResponse =
   | { type: 'result'; id: number; ok: true; value: string }
   | { type: 'result'; id: number; ok: false; error: string }
-  | { type: 'remote'; id: number; kind: 'pull' | 'push'; requestJson: string }
+  /** `owner` is the store's owner subject, which travels beside the request and outside its wire body. */
+  | { type: 'remote'; id: number; kind: 'pull' | 'push'; requestJson: string; owner: string | null }
   | { type: 'event'; eventJson: string }
 
 /**

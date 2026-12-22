@@ -142,6 +142,8 @@ pub fn page(cursor: &str, rows: Vec<RowChange>, tombstones: Vec<Tombstone>) -> P
         tombstones,
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -156,6 +158,8 @@ pub fn signal(signal_type: &str) -> PullResponse {
             signal_type: signal_type.into(),
         }),
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 

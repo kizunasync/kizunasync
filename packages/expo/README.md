@@ -122,7 +122,7 @@ const kizunasync = createKizunaSync(driver, remote, config, { fileStore, transfe
 | `expo` | Yes | `>=58.0.13 <60` |
 | `expo-file-system` | Only with `openExpoFileStore` | `~58.0.9 \|\| ~59.0.0` |
 | `expo-asset` | Yes | `~58.0.16 \|\| ~59.0.0` |
-| `@supabase/supabase-js` | Only with `createExpoSupabaseDownload` | `^2.0.0` |
+| `@supabase/supabase-js` | Only with `createExpoSupabaseDownload` | `^2.45.4` |
 | `@op-engineering/op-sqlite` | Only with `openOpSqliteDriver` | any (optional) |
 
 ## Related

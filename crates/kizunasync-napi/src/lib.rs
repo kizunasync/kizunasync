@@ -55,7 +55,7 @@ mod engine_object {
     #![allow(missing_docs)]
 
     use crate::actor::{self, Command, EngineSpec};
-    use crate::remote::RemoteCallback;
+    use crate::remote::{EventCallback, RemoteCallback};
     use napi::bindgen_prelude::*;
     use napi_derive::napi;
     use std::sync::Mutex;
@@ -97,8 +97,9 @@ mod engine_object {
         /// reads `CONFIG_INVALID: …` and the store's own codes reach the caller the
         /// same way.
         ///
-        /// `pull` and `push` receive a request JSON string and resolve the response
-        /// envelope; `on_event` receives engine events as JSON.
+        /// `pull` and `push` receive a request JSON string and the store's owner
+        /// subject (`null` for none) and resolve the response envelope;
+        /// `on_event` receives engine events as JSON.
         ///
         /// # Errors
         ///
@@ -110,7 +111,7 @@ mod engine_object {
             database_path: Option<String>,
             pull: RemoteCallback,
             push: RemoteCallback,
-            on_event: RemoteCallback,
+            on_event: EventCallback,
         ) -> Result<Self> {
             let spec = EngineSpec {
                 config_json,

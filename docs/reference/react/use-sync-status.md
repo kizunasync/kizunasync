@@ -96,7 +96,7 @@ export function SyncBanner() {
 
 A component that renders outside [`KizunaSyncProvider`](./initializing.md) and passes no `{ client }` override throws from [useKizunaSync](./use-kizunasync.md) instead.
 
-`MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER` also reach `lastError`, worded by the shared verdict mapping: `Write rejected`, `Batch aborted`, and `Sync gave up`. The durable record of the same events is the journal that [useRejections](./use-rejections.md) reads, and `lastError` holds only the most recent one.
+`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, and `ROW_UNREADABLE` also reach `lastError`, worded by the shared verdict mapping: `Write rejected`, `Batch aborted`, `Sync gave up`, and `Row unreadable`. The journal that [useRejections](./use-rejections.md) reads is the durable record of the first three, and `lastError` holds only the most recent one.
 
 ## Notes
 

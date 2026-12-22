@@ -92,6 +92,8 @@ async fn pulled_engine() -> SyncEngine {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     let engine = SyncEngine::new(
         LocalStore::open_in_memory().expect("store"),

@@ -222,6 +222,15 @@ pub enum FfiEngineEvent {
         /// The conflict rule that decided it.
         conflict_mode: String,
     },
+    /// A reply carried a value this client cannot read; the rest of it applied.
+    RowUnreadable {
+        /// The row's table.
+        table: String,
+        /// The row's primary key.
+        pk: String,
+        /// What the parser answered.
+        reason: String,
+    },
 }
 
 impl From<EngineEvent> for FfiEngineEvent {
@@ -275,6 +284,9 @@ impl From<EngineEvent> for FfiEngineEvent {
                 winner_mutation_id,
                 conflict_mode,
             },
+            EngineEvent::RowUnreadable { table, pk, reason } => {
+                Self::RowUnreadable { table, pk, reason }
+            }
         }
     }
 }

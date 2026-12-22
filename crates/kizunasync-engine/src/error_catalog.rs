@@ -44,6 +44,9 @@ pub const MALFORMED_PUSH_RESPONSE: &str = "MALFORMED_PUSH_RESPONSE";
 pub const PERMANENT_TRANSPORT: &str = "PERMANENT_TRANSPORT";
 /// A transient remote or transport fault.
 pub const REMOTE: &str = "REMOTE";
+/// A reply carried a value this client cannot read; reported on the event of
+/// the same name.
+pub const ROW_UNREADABLE: &str = "ROW_UNREADABLE";
 /// A hard delete refused on a soft-delete table.
 pub const SOFT_DELETE_VIOLATION: &str = "SOFT_DELETE_VIOLATION";
 /// A local store operation failed.
@@ -180,6 +183,11 @@ pub static CATALOG: &[CatalogEntry] = &[
         code: REMOTE,
         retryable: true,
         description: "a transient remote or transport fault",
+    },
+    CatalogEntry {
+        code: ROW_UNREADABLE,
+        retryable: false,
+        description: "a row, verdict or conflict value nests past the JSON parser's depth limit or holds a number outside its range, so it is left out and the rest of the reply applies",
     },
     CatalogEntry {
         code: SOFT_DELETE_VIOLATION,

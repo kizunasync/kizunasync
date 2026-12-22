@@ -439,6 +439,13 @@ pub(crate) mod tests {
     #[test]
     fn the_variant_codes_and_the_catalog_codes_are_the_same_set() {
         let mut codes: Vec<String> = every_variant().iter().map(EngineError::code).collect();
+        // The one code no error carries: it is reported on an event of the same name.
+        let reported = crate::EngineEvent::RowUnreadable {
+            table: String::new(),
+            pk: String::new(),
+            reason: String::new(),
+        };
+        codes.push(reported.name().to_owned());
         codes.sort_unstable();
         codes.dedup();
         let catalog: Vec<&str> = error_catalog::CATALOG
@@ -447,7 +454,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             codes, catalog,
-            "a catalog code has no EngineError producing it"
+            "a catalog code has no EngineError or event producing it"
         );
     }
 }

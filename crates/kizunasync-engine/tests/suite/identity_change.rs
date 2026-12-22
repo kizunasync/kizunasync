@@ -10,13 +10,14 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use async_trait::async_trait;
 use kizunasync_db::Connection;
 use kizunasync_engine::{
     AttachmentSpec, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps,
-    EngineEvent, EnqueueUpload, MapAttachmentBytes, ScriptedRemote, SyncEngine, SyncMode,
-    TableConfig, rpc,
+    EngineError, EngineEvent, EnqueueUpload, MapAttachmentBytes, ProtocolRemote, ScriptedRemote,
+    SyncEngine, SyncMode, TableConfig, rpc,
 };
-use kizunasync_protocol::{Op, PullResponse, PushResponse, Signal};
+use kizunasync_protocol::{Op, PullRequest, PullResponse, PushRequest, PushResponse, Signal};
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::FakeTransfer;
 use serde_json::{Map, Value, json};
@@ -481,6 +482,8 @@ async fn a_schema_block_names_reset_required_and_a_later_identity_change_names_i
             signal_type: "RESET_REQUIRED".into(),
         }),
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
 
@@ -509,6 +512,7 @@ async fn a_push_refused_by_the_schema_gate_names_reset_required() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         batch: None,
+        unreadable: vec![],
     });
 
     engine.push_once().await.unwrap();
@@ -547,6 +551,8 @@ async fn the_event_of_a_pull_refused_by_the_schema_gate_names_reset_required() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
 
     engine.pull_once().await.unwrap();
@@ -569,6 +575,7 @@ async fn the_event_of_a_push_refused_by_the_schema_gate_names_reset_required() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         batch: None,
+        unreadable: vec![],
     });
 
     engine.push_once().await.unwrap();
@@ -622,6 +629,7 @@ async fn a_sync_the_schema_gate_blocks_makes_no_transfer_call() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         batch: None,
+        unreadable: vec![],
     });
 
     engine.sync().await.unwrap();
@@ -769,4 +777,86 @@ async fn a_latch_the_store_could_not_write_is_written_before_the_next_sync() {
     assert!(engine.is_soft_blocked().unwrap());
     assert!(!remote_was_called(&remote));
     assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+}
+
+// MARK: - The owner of a request
+
+/// Records the owner each request is handed beside its wire body.
+#[derive(Default)]
+struct OwnerRemote {
+    inner: ScriptedRemote,
+    owners: Mutex<Vec<Option<String>>>,
+}
+
+impl OwnerRemote {
+    fn record(&self, owner: Option<&str>) {
+        self.owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(owner.map(str::to_owned));
+    }
+}
+
+#[async_trait]
+impl ProtocolRemote for OwnerRemote {
+    async fn pull(&self, req: PullRequest) -> Result<PullResponse, EngineError> {
+        self.inner.pull(req).await
+    }
+
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        self.inner.push(req).await
+    }
+
+    async fn pull_for(
+        &self,
+        owner: Option<&str>,
+        req: PullRequest,
+    ) -> Result<PullResponse, EngineError> {
+        self.record(owner);
+        self.pull(req).await
+    }
+
+    async fn push_for(
+        &self,
+        owner: Option<&str>,
+        req: PushRequest,
+    ) -> Result<PushResponse, EngineError> {
+        self.record(owner);
+        self.push(req).await
+    }
+}
+
+#[tokio::test]
+async fn every_request_carries_the_owner_the_engine_checked() {
+    let remote = Arc::new(OwnerRemote::default());
+    let engine = SyncEngine::new(
+        LocalStore::open_in_memory().expect("store"),
+        config(),
+        Arc::clone(&remote) as Arc<dyn ProtocolRemote>,
+        EngineDeps::default(),
+    );
+
+    engine.pull_once().await.expect("pull before any session");
+    sign_in(&engine, USER_A);
+    engine
+        .apply(LocalMutation {
+            table: "todos".into(),
+            pk: "p1".into(),
+            op: Op::Insert,
+            columns: Map::from_iter([("id".into(), json!("p1"))]),
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: None,
+        })
+        .expect("apply");
+    engine.push_once().await.expect("push");
+    engine.sync_pull().await.expect("pull");
+
+    let owner = Some(USER_A.to_string());
+    assert_eq!(
+        *remote.owners.lock().unwrap_or_else(PoisonError::into_inner),
+        [None, owner.clone(), owner]
+    );
 }

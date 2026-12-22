@@ -195,6 +195,19 @@ pub struct PushResponse {
     /// Transcript atomic abort envelope: `{ "batch": { "outcome": "aborted", ... } }`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchOutcome>,
+    /// The server rows this client cannot read, each left out of its verdict or
+    /// abort. Filled by the client's decoder, never sent by a server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableServerRow>,
+}
+
+/// One server row of a push reply this client cannot read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableServerRow {
+    /// The mutation whose verdict or abort carried the row.
+    pub mutation_id: Uuid,
+    /// What the parser answered. It never repeats the value.
+    pub reason: String,
 }
 
 /// How an atomic batch ended.
@@ -303,6 +316,29 @@ pub struct PullResponse {
     /// Columns a concurrent write took from this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<Vec<Conflict>>,
+    /// The changed rows whose columns this client cannot read, each left out of
+    /// `rows` unless the change is a deletion, which keeps its key there.
+    /// Filled by the client's decoder, never sent by a server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableRow>,
+    /// The rows of the conflicts whose losing value this client cannot read,
+    /// each left out of `conflicts`. Filled by the client's decoder, never sent
+    /// by a server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_conflicts: Vec<UnreadableRow>,
+}
+
+/// One value of a pull reply this client cannot read, by the row that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRow {
+    /// The row's table.
+    pub table: String,
+    /// The row's key text (D-row-key).
+    pub pk: RowKey,
+    /// The server sequence of the change that carried the value.
+    pub seq: Seq,
+    /// What the parser answered. It never repeats the value.
+    pub reason: String,
 }
 
 /// One column a concurrent write took from this client.

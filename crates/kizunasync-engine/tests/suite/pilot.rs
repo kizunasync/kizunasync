@@ -422,6 +422,7 @@ fn respond_to_update(sender: &SyncEngine, outbound: &ScriptedRemote, key: &str) 
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
 }
 

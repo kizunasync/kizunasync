@@ -53,14 +53,15 @@ export interface IEngineLeadership {
  * Opens one engine. Mirrors `TNapiEngineConstructor` argument for argument:
  * a transport and the addon constructor are interchangeable at the one call
  * site that builds a native handle. `databasePath` is `null` for a private
- * in-memory store. `pull` and `push` never reject (a transport failure is an
+ * in-memory store. `pull` and `push` take the request JSON and the store's owner
+ * subject (`null` for none), and never reject (a transport failure is an
  * envelope). `onEvent` receives the engine's tagged event JSON.
  */
 export type TEngineTransportFactory = (
   configJson: string,
   databasePath: string | null,
-  pull: (requestJson: string) => Promise<string>,
-  push: (requestJson: string) => Promise<string>,
+  pull: (requestJson: string, owner?: string | null) => Promise<string>,
+  push: (requestJson: string, owner?: string | null) => Promise<string>,
   onEvent: (eventJson: string) => void,
 ) => IEngineTransport
 /* eslint-enable max-params */

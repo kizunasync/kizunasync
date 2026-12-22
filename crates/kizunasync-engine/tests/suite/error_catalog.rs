@@ -97,6 +97,12 @@ fn engine_event_names_match_the_protocol_list() {
             conflict_mode: String::new(),
         }
         .name(),
+        EngineEvent::RowUnreadable {
+            table: String::new(),
+            pk: String::new(),
+            reason: String::new(),
+        }
+        .name(),
     ];
     assert_eq!(from_variants, EngineEvent::all_names());
 }

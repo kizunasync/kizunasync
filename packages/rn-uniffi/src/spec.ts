@@ -31,6 +31,7 @@ export type TKizunaSyncEngineEvent =
         conflictMode: string
       }
     }
+  | { tag: 'RowUnreadable'; inner: { table: string; pk: string; reason: string } }
 
 /**
  * What `subscribe` registers. The engine calls `onEvent` from the handle's

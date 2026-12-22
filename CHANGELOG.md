@@ -44,6 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Re-read a live query only when its own table changes.
 - Named the changed tables on the `LOCAL_CHANGED` event, and on `localChanged` in Swift and `LocalChanged` in Kotlin.
 - Shrank the browser engine's download from 2.8 MB to 2.2 MB.
+- Raised the lowest supported @supabase/supabase-js to 2.45.4.
 
 ### Fixed
 
@@ -104,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Warned about deleted row keys on pull-only tables too.
 - Finished a purge when a `kizunasync` role belongs to another login.
 - Shipped the R8 rules JNA needs, without which a shrunk Android app failed to build or to open its database.
+- Kept syncing when one row holds a value the client cannot read.
 
 ### Security
 
@@ -120,6 +122,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Limited a row key to 2,600 bytes.
 - Asked the server before deleting an attachment's Storage object.
 - Opened downloaded files with an inert type in the browser.
+- Refused to send one user's writes under another user's session.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

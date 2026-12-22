@@ -55,6 +55,30 @@ describe.skipIf(!hasAddon)('the owner bucket on the Rust engine', () => {
     expect(remote.pulls[0]?.buckets).toEqual([{ table: 'items', params: { user_id: 'user-a' } }])
   })
 
+  test('each request reaches the remote with the owner of the store beside it', async () => {
+    const owners: Array<string | null | undefined> = []
+    const recording = createRecordingRemote()
+    const kizunasync = start({
+      pull: (request, context) => {
+        owners.push(context?.owner)
+
+        return recording.pull(request)
+      },
+      push: (request, context) => {
+        owners.push(context?.owner)
+
+        return recording.push(request)
+      },
+    })
+
+    await kizunasync.setRemoteAccessToken(tokenFor('user-a'))
+    await kizunasync.from('items').insert({ id: 'item-a' })
+    await kizunasync.pushOnce()
+    await kizunasync.pullOnce()
+
+    expect(owners).toEqual(['user-a', 'user-a'])
+  })
+
   test('a reopened store pulls under its owner before any token arrives', async () => {
     const database = createTempDatabase()
     const first = start(createRecordingRemote(), database.driver)

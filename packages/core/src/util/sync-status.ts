@@ -15,9 +15,10 @@
  *
  * `lastError` is the action-and-verdict channel: a verdict whose level is
  * `error` (MUTATION_REJECTED, BATCH_ABORTED, DEAD_LETTER, CHECKPOINT_EXPIRED,
- * RESET_REQUIRED, per verdictToMessage), a failed read, or a failed syncNow.
- * The automatic loop's own failures stay in `health.lastError`: they are
- * diagnostics, not something to raise at the user as an action error.
+ * RESET_REQUIRED, ROW_UNREADABLE, per verdictToMessage), a failed read, or a
+ * failed syncNow. The automatic loop's own failures stay in
+ * `health.lastError`: they are diagnostics, not something to raise at the user
+ * as an action error.
  *
  * `health` is the automatic sync loop's phase, failure streak, and next
  * attempt. `isSyncing` tracks syncNow only, so a button's spinner does not
