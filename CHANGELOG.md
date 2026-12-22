@@ -97,6 +97,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Kept a cached attachment file that a queued row still needs when its path was spelled another way.
 - Refused an unusable `regexMatch` pattern on every read and write, even when no row reached it.
 - Stopped raising `LOCAL_CHANGED` after a pull that changes no row.
+- Fixed the offline test example for Swift and Kotlin, which left out the required remote.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

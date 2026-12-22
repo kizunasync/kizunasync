@@ -77,19 +77,23 @@ import KizunaSync
 import XCTest
 
 final class TodoClientTests: XCTestCase {
-  func testOpensWithoutARemote() async throws {
-    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("todos-test.sqlite")
+  func testWritesOffline() async throws {
+    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).sqlite")
     let client = KizunaSyncClient()
     try await client.create(KizunaSyncClientConfig(
       tables: ["todos": KizunaSyncTableConfig()],
-      databasePath: databaseURL.path
+      databasePath: databaseURL.path,
+      remote: KizunaSyncRemoteConfig(url: "http://127.0.0.1:9", publishableKey: "test")
     ))
+    try await client.from("todos").insert(["title": "works on a plane", "done": false])
+    let rows = try await client.from("todos").select().execute() as? [[String: Any]]
+    XCTAssertEqual(rows?.count, 1)
     await client.dispose()
   }
 }
 ```
 
-`clientId` is left unset here, so the client mints its own uuid for the device. A packaged build of `KizunaSync` (the xcframework an app links) refuses a missing `remote` with `CONFIG_INVALID`; only a build without the `http` feature, such as this package's own test target, falls back to an offline scripted remote.
+`clientId` is left unset here, so the client mints its own uuid for the device. `remote` is required, so the test names an address where nothing listens. Opening a client, writing, and reading send no request, and the test never calls [Sync](./sync.md).
 
 ## Parameters
 

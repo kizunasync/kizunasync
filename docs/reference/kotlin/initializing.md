@@ -107,28 +107,35 @@ package com.example.todo
 
 import com.kizunasync.kizunasync.KizunaSyncClient
 import com.kizunasync.kizunasync.KizunaSyncClientConfig
+import com.kizunasync.kizunasync.KizunaSyncRemoteConfig
 import com.kizunasync.kizunasync.KizunaSyncTableConfig
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 
 class TodoClientTest {
     @Test
-    fun opensWithoutARemote() = runBlocking {
+    fun writesOffline() = runBlocking {
         val databaseFile = File.createTempFile("todos-test", ".sqlite")
         val client = KizunaSyncClient()
         client.create(
             KizunaSyncClientConfig(
                 tables = mapOf("todos" to KizunaSyncTableConfig()),
                 databasePath = databaseFile.absolutePath,
+                remote = KizunaSyncRemoteConfig(url = "http://127.0.0.1:9", publishableKey = "test"),
             ),
         )
+        client.from("todos").insert(mapOf("title" to "works on a plane", "done" to false))
+        val rows = client.from("todos").select().execute() as JSONArray
+        assertEquals(1, rows.length())
         client.dispose()
     }
 }
 ```
 
-`clientId` is left unset here, so the client mints its own uuid for the device. A packaged build of the library (the `.aar` an app links) refuses a missing `remote` with `CONFIG_INVALID`; only a build without the `http` Cargo feature, such as this package's own JVM test target, falls back to an offline scripted remote.
+`clientId` is left unset here, so the client mints its own uuid for the device. `remote` is required, so the test names an address where nothing listens. Opening a client, writing, and reading send no request, and the test never calls [Sync](./sync.md). The AAR carries Android libraries only, so run it as an instrumented test on a device or an emulator.
 
 ## Parameters
 
