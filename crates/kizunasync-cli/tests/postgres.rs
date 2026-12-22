@@ -4599,78 +4599,93 @@ fn drop_property_roles(applier: &PgApplier) {
     );
 }
 
-/// The extra roles one teardown meets: `roles` are those the setup creates,
-/// `owners` those that own a public table.
+/// The extra roles one teardown meets: `roles` are those the case creates, `setup` makes its tables, and `owned` hands a public table to a role.
 struct RoleCase {
     name: &'static str,
-    setup: &'static str,
     roles: &'static [&'static str],
-    owners: &'static [&'static str],
+    setup: &'static str,
+    owned: &'static [(&'static str, &'static str)],
+}
+
+impl RoleCase {
+    fn owners(&self) -> impl Iterator<Item = &'static str> {
+        self.owned.iter().map(|(_, role)| *role)
+    }
+
+    /// The case as SQL for a login that is no superuser, as `postgres` is on a Supabase project: it must be a member of the new owner, which must be able to create in the schema while it takes the table.
+    fn script(&self) -> String {
+        let roles = self
+            .roles
+            .iter()
+            .map(|role| format!("create role {role}; grant {role} to current_user;\n"));
+        let owned = self.owned.iter().map(|(table, role)| {
+            format!(
+                "grant create on schema public to {role};\n\
+                 alter table public.{table} owner to {role};\n\
+                 revoke create on schema public from {role};\n"
+            )
+        });
+
+        roles
+            .chain(std::iter::once(format!("{}\n", self.setup)))
+            .chain(owned)
+            .collect()
+    }
 }
 
 const ROLE_CASES: [RoleCase; 6] = [
     RoleCase {
         name: "no extra role",
-        setup: "",
         roles: &[],
-        owners: &[],
+        setup: "",
+        owned: &[],
     },
     RoleCase {
         name: "an app_ owner",
-        setup: "create role app_owner;\n\
-                create table public.kizunasync_keep_app (id int primary key);\n\
-                alter table public.kizunasync_keep_app owner to app_owner;",
         roles: &["app_owner"],
-        owners: &["app_owner"],
+        setup: "create table public.kizunasync_keep_app (id int primary key);",
+        owned: &[("kizunasync_keep_app", "app_owner")],
     },
     RoleCase {
         name: "an owner",
-        setup: "create role kizunasync_owner;\n\
-                create table public.kizunasync_keep_owned (id int primary key, title text);\n\
-                insert into public.kizunasync_keep_owned values (1, 'kept'), (2, 'kept');\n\
-                alter table public.kizunasync_keep_owned owner to kizunasync_owner;",
         roles: &["kizunasync_owner"],
-        owners: &["kizunasync_owner"],
+        setup: "create table public.kizunasync_keep_owned (id int primary key, title text);\n\
+                insert into public.kizunasync_keep_owned values (1, 'kept'), (2, 'kept');",
+        owned: &[("kizunasync_keep_owned", "kizunasync_owner")],
     },
     RoleCase {
         name: "a grant and an idle role",
-        setup: "create role kizunasync_grant;\n\
-                create role kizunasync_idle;\n\
-                create table public.kizunasync_keep_granted (id int primary key, title text);\n\
+        roles: &["kizunasync_grant", "kizunasync_idle"],
+        setup: "create table public.kizunasync_keep_granted (id int primary key, title text);\n\
                 insert into public.kizunasync_keep_granted values (1, 'kept');\n\
                 grant select on public.kizunasync_keep_granted to kizunasync_grant;",
-        roles: &["kizunasync_grant", "kizunasync_idle"],
-        owners: &[],
+        owned: &[],
     },
     RoleCase {
         name: "kizunasync_rls owns a table",
-        setup: "create table public.kizunasync_keep_owned (id int primary key, title text);\n\
-                insert into public.kizunasync_keep_owned values (1, 'kept');\n\
-                alter table public.kizunasync_keep_owned owner to kizunasync_rls;",
         roles: &[],
-        owners: &["kizunasync_rls"],
+        setup: "create table public.kizunasync_keep_owned (id int primary key, title text);\n\
+                insert into public.kizunasync_keep_owned values (1, 'kept');",
+        owned: &[("kizunasync_keep_owned", "kizunasync_rls")],
     },
     RoleCase {
         name: "every kind together",
-        setup: "create role kizunasync_owner;\n\
-                create role kizunasync_grant;\n\
-                create role kizunasync_idle;\n\
-                create role app_owner;\n\
-                create table public.kizunasync_keep_owned (id int primary key);\n\
-                insert into public.kizunasync_keep_owned values (1), (2), (3);\n\
-                alter table public.kizunasync_keep_owned owner to kizunasync_owner;\n\
-                create table public.kizunasync_keep_granted (id int primary key);\n\
-                grant select on public.kizunasync_keep_granted to kizunasync_grant;\n\
-                create table public.kizunasync_keep_app (id int primary key);\n\
-                insert into public.kizunasync_keep_app values (1);\n\
-                alter table public.kizunasync_keep_app owner to app_owner;",
         roles: &[
             "kizunasync_owner",
             "kizunasync_grant",
             "kizunasync_idle",
             "app_owner",
         ],
-        owners: &["kizunasync_owner", "app_owner"],
+        setup: "create table public.kizunasync_keep_owned (id int primary key);\n\
+                insert into public.kizunasync_keep_owned values (1), (2), (3);\n\
+                create table public.kizunasync_keep_granted (id int primary key);\n\
+                grant select on public.kizunasync_keep_granted to kizunasync_grant;\n\
+                create table public.kizunasync_keep_app (id int primary key);\n\
+                insert into public.kizunasync_keep_app values (1);",
+        owned: &[
+            ("kizunasync_keep_owned", "kizunasync_owner"),
+            ("kizunasync_keep_app", "app_owner"),
+        ],
     },
 ];
 
@@ -4679,9 +4694,7 @@ const ROLE_CASES: [RoleCase; 6] = [
 /// teardown only the ledgered `kizunasync_rls`.
 fn assert_kept_role_lines(case: &RoleCase, purge: bool, output: &str) {
     let meant: Vec<&str> = case
-        .owners
-        .iter()
-        .copied()
+        .owners()
         .filter(|role| {
             if purge {
                 role.starts_with("kizunasync")
@@ -4720,7 +4733,7 @@ fn assert_teardown_keeps_application_objects(
     reset_scratch(applier, url);
     drop_property_roles(applier);
     let project = install_scratch(applier, url, env);
-    applier.run_script(case.setup).unwrap();
+    applier.run_script(&case.script()).unwrap();
     let before = public_tables(applier);
     let mut args = vec![
         "deprovision",
@@ -4742,7 +4755,8 @@ fn assert_teardown_keeps_application_objects(
     );
     assert_kept_role_lines(case, purge, &stderr(&output));
     for role in case.roles {
-        let stays = !purge || case.owners.contains(role) || !role.starts_with("kizunasync");
+        let stays =
+            !purge || case.owners().any(|owner| owner == *role) || !role.starts_with("kizunasync");
         assert_eq!(
             role_exists(applier, role),
             stays,
@@ -4751,7 +4765,7 @@ fn assert_teardown_keeps_application_objects(
         );
     }
     // Another database of the server may hold `kizunasync_rls` as well.
-    if case.owners.contains(&"kizunasync_rls") {
+    if case.owners().any(|owner| owner == "kizunasync_rls") {
         assert!(role_exists(applier, "kizunasync_rls"), "{name}");
     }
     if purge {
@@ -4769,9 +4783,7 @@ fn assert_teardown_keeps_application_objects(
             "roles",
         );
         let owning: Vec<&str> = case
-            .owners
-            .iter()
-            .copied()
+            .owners()
             .filter(|role| role.starts_with("kizunasync") && *role != "kizunasync_rls")
             .collect();
         assert_eq!(
