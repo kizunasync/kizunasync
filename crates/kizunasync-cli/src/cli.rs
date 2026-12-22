@@ -417,7 +417,7 @@ pub(crate) struct DeprovisionArgs {
     /// Also drop the schema: every table, sequence, index, policy, and grant
     #[arg(long)]
     pub(crate) purge: bool,
-    /// Type the project ref, or "local", to confirm --purge (--yes is not enough)
+    /// Type the project ref, the host name, or "local" for this machine, to confirm --purge (--yes is not enough)
     #[arg(long, value_name = "TARGET")]
     pub(crate) confirm: Option<String>,
     /// Refused: the ledger lives in your project database

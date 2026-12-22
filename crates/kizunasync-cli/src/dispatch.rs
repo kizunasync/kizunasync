@@ -665,6 +665,12 @@ fn run_deprovision(args: &DeprovisionArgs, context: &Context<'_>, ui: &mut Ui) -
     ) else {
         return UNUSABLE;
     };
+    let expected = deprovision::expected_confirmation(&url);
+    if args.purge && expected.is_none() {
+        ui.error(deprovision::UNREADABLE_TARGET);
+
+        return UNUSABLE;
+    }
     let applier = PgApplier::new(&url);
     let execute = |sql: &str| applier.run_script(sql);
     let connection = init_command::DirectConnection {
@@ -691,7 +697,7 @@ fn run_deprovision(args: &DeprovisionArgs, context: &Context<'_>, ui: &mut Ui) -
 
     deprovision::run_over(
         &applier,
-        &deprovision::expected_confirmation(&url),
+        expected.as_deref().unwrap_or_default(),
         &request,
         &delivery,
         &exposure,

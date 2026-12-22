@@ -266,7 +266,7 @@ pub fn linked_connection(
         });
     }
 
-    let pooler = match saved_pooler_url(paths)? {
+    let pooler = match saved_pooler_url(paths, project_ref)? {
         Some(saved) => saved,
         None => pooler_primary(
             ports.transport,
@@ -293,15 +293,17 @@ fn require_token(token: Option<&str>) -> Result<&str> {
 /// `supabase link` ever saves.
 const POOLER_HOST_SUFFIX: &str = ".pooler.supabase.com";
 
-/// The pooler URL `supabase link` saved, trimmed, when it is there and not
-/// blank. `supabase/.temp/pooler-url` is a local file, not an API answer, so
-/// its host is checked before [`pooler_url`] ever attaches the freshly minted
-/// login to it: a wrong or tampered file must never receive that password.
+/// The pooler URL built from the one `supabase link` saved, when that file is
+/// there and not blank. `supabase/.temp/pooler-url` is a file of the checkout,
+/// not an API answer, so only a host that is one Supabase pooler and the
+/// database name are taken from it: a wrong or tampered file never receives the
+/// login [`pooler_url`] attaches.
 ///
 /// # Errors
-/// Returns [`Error::Db`] when the file holds a value whose URL does not parse
-/// or whose host does not end with [`POOLER_HOST_SUFFIX`].
-fn saved_pooler_url(paths: &ProjectPaths) -> Result<Option<String>> {
+/// Returns [`Error::Db`] when the file holds a value whose URL does not parse,
+/// whose host is not one label before [`POOLER_HOST_SUFFIX`], or which names no
+/// database.
+fn saved_pooler_url(paths: &ProjectPaths, project_ref: &ProjectRef) -> Result<Option<String>> {
     let path = POOLER_URL_FILE
         .iter()
         .fold(paths.supabase_dir.clone(), |path, segment| {
@@ -315,14 +317,33 @@ fn saved_pooler_url(paths: &ProjectPaths) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let host = parse(trimmed)?.host_str().unwrap_or_default().to_owned();
-    if !host.ends_with(POOLER_HOST_SUFFIX) {
+    let saved = parse(trimmed)?;
+    let host = saved.host_str().unwrap_or_default();
+    if !is_pooler_host(host) {
         return Err(Error::Db(format!(
             "supabase/.temp/pooler-url names {host:?}, not a {POOLER_HOST_SUFFIX} host: refusing to attach credentials to it"
         )));
     }
+    let database = saved.path().trim_start_matches('/');
+    if database.is_empty() {
+        return Err(Error::Db(
+            "supabase/.temp/pooler-url names no database: refusing to attach credentials to it"
+                .into(),
+        ));
+    }
 
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(format!(
+        "postgresql://postgres.{project_ref}@{host}:{POSTGRES_PORT}/{database}?{SSLMODE}={REQUIRE}"
+    )))
+}
+
+fn is_pooler_host(host: &str) -> bool {
+    host.strip_suffix(POOLER_HOST_SUFFIX).is_some_and(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
 }
 
 fn direct_url(host: &str, login: &LoginRole) -> Result<String> {
@@ -658,6 +679,102 @@ mod tests {
         assert!(run.connects.borrow().is_empty());
     }
 
+    /// The URL the pooler route connects with for the saved file `body`.
+    fn url_from_saved(body: &str) -> Result<String> {
+        let dir = tempfile::tempdir().unwrap();
+        write_saved_pooler(dir.path(), body);
+        let run = Run::new(&[("/cli/login-role", 201, MINTED)], false);
+        let outcome = run.connect(dir.path(), Some(TOKEN), &Env::default());
+        if outcome.is_err() {
+            assert!(run.connects.borrow().is_empty(), "{body}");
+        }
+
+        outcome.map(|connection| connection.url)
+    }
+
+    const BUILT: &str = "postgresql://cli_login_postgres.abcdefghijklmnopqrst:p%40ss%3Aw%2Frd@aws-0.pooler.supabase.com:5432/postgres?sslmode=require";
+
+    #[test]
+    fn a_saved_pooler_url_contributes_its_host_and_database_and_nothing_else() {
+        for saved in [
+            "postgresql://postgres@aws-0.pooler.supabase.com/postgres",
+            "postgresql://someone:secret@aws-0.pooler.supabase.com:1/postgres?host=evil.example",
+            "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?hostaddr=203.0.113.7&sslrootcert=evil.pem",
+            "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?sslmode=disable&load_balance_hosts=random#x",
+        ] {
+            assert_eq!(url_from_saved(saved).unwrap(), BUILT, "{saved}");
+        }
+    }
+
+    #[test]
+    fn a_saved_pooler_url_whose_host_is_not_one_pooler_host_is_never_used() {
+        for host in [
+            "evil.example,aws-0.pooler.supabase.com",
+            "aws-0.pooler.supabase.com,evil.example",
+            "evil%2Cx.pooler.supabase.com",
+            "a.b.pooler.supabase.com",
+            ".pooler.supabase.com",
+            "evil.example",
+        ] {
+            let saved = format!("postgresql://postgres@{host}/postgres");
+
+            assert!(
+                matches!(url_from_saved(&saved), Err(Error::Db(_))),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_pooler_url_naming_no_database_is_never_used() {
+        for tail in ["", "/", "?dbname=postgres"] {
+            let saved = format!("postgresql://postgres@aws-0.pooler.supabase.com{tail}");
+
+            assert!(
+                matches!(url_from_saved(&saved), Err(Error::Db(_))),
+                "{saved}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn no_query_of_a_saved_pooler_url_reaches_the_connection(
+            pairs in prop::collection::vec(
+                (
+                    prop::sample::select(vec![
+                        "host",
+                        "hostaddr",
+                        "port",
+                        "user",
+                        "password",
+                        "dbname",
+                        "sslmode",
+                        "sslrootcert",
+                        "options",
+                        "load_balance_hosts",
+                    ]),
+                    "[a-z0-9.,%/:-]{0,20}",
+                ),
+                0..=4,
+            ),
+        ) {
+            let query: Vec<String> = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            let saved = format!(
+                "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?{}",
+                query.join("&")
+            );
+            let url = url_from_saved(&saved).map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+
+            prop_assert_eq!(url, BUILT, "{}", saved);
+        }
+    }
+
     #[test]
     fn without_a_saved_pooler_url_the_api_primary_pooler_is_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -958,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pooler_rewrite_changes_only_the_sslmode_pair() {
+    fn the_rewrite_of_the_apis_pooler_url_changes_only_the_sslmode_pair() {
         for (query, sslmode, path) in [
             (
                 "sslrootcert=/etc/ssl/custom-ca_2.pem",

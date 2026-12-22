@@ -45,6 +45,8 @@ toml = "1.2"
 jsonc-parser = "0.34.2"
 # Migration timestamps: a calendar the standard library lacks, the way the Supabase CLI uses Go's time package.
 jiff = { version = "1.1", default-features = false, features = ["std"] }
+# The private file (mode 0600, removed on drop) that hands Supabase's root certificate to a spawned `supabase`.
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # Terminal modes and signals without unsafe code: a question turns ISIG off so Ctrl+C reaches it as a key while it is still drawn, the SIGINT handler puts back the mode the run started in, and it stops a running `supabase db push` with SIGINT, then SIGTERM. Already in the lockfile through ctrlc, which enables its signal feature.
@@ -56,7 +58,6 @@ keyring-core = "1"
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -430,6 +430,28 @@ fn deprovision_without_a_guard_never_reaches_the_database() {
     stderr(&output).says("--local-only");
 }
 
+#[test]
+fn a_purge_over_a_connection_string_nobody_can_read_removes_nothing() {
+    for url in [
+        "postgresql:///postgres",
+        "postgresql://u@db.example:port/postgres",
+    ] {
+        let (_guard, output) = kizunasync(&[
+            "deprovision",
+            "--purge",
+            "--yes",
+            "--confirm",
+            "local",
+            "--db-url",
+            url,
+        ]);
+
+        assert_eq!(code(&output), 2, "{url}");
+        stderr(&output).says("could not connect to the database");
+        assert_eq!(stdout(&output), "", "{url}");
+    }
+}
+
 /// `--purge` is refused before a connection is even resolved when the ledger
 /// cannot be read, so the flag never reaches a database it was not confirmed
 /// for.

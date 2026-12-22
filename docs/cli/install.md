@@ -60,7 +60,7 @@ bunx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
 
 The dry run reads your policies, prints the pack and config plan, and writes nothing at all. You should now see the SQL pack and the generated project-config SQL on stdout, with no new file in `supabase/migrations/`.
 
-Any host that is not loopback connects over TLS, with the certificate and the hostname verified, so the connection strings the Supabase dashboard's Connect panel shows work as they are. Kizuna decides TLS before the connection opens and refuses `sslmode=disable` or `sslmode=allow` on such a host. Supabase covers the parameter in [Connecting with SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#connecting-with-ssl). Take the string from your project's Supabase settings rather than assembling one, since pooler endpoints are project-specific. [Database connection](./cli.md#database-connection) lists every place the CLI looks for it.
+Any host that is not loopback connects over TLS, with the certificate and the hostname verified, so the connection strings the Supabase dashboard's Connect panel shows work as they are. Kizuna decides TLS before the connection opens and refuses `sslmode=disable` or `sslmode=allow` on such a host. The `supabase` runs it starts for a `--db-url` database verify the certificate too. Supabase covers the parameter in [Connecting with SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#connecting-with-ssl). Take the string from your project's Supabase settings rather than assembling one, since pooler endpoints are project-specific. [Database connection](./cli.md#database-connection) lists every place the CLI looks for it.
 
 ## 2. Apply the local-file path
 

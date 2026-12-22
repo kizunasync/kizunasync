@@ -23,9 +23,10 @@ use postgres::Config;
 use postgres::config::{Host, SslMode};
 
 use crate::error::{Error, Result};
+use crate::target_url::{self, Param};
 
-const SSLMODE: &str = "sslmode";
-const SSLROOTCERT: &str = "sslrootcert";
+pub(crate) const SSLMODE: &str = "sslmode";
+pub(crate) const SSLROOTCERT: &str = "sslrootcert";
 
 /// rustls vs cleartext, chosen by [`prepare_connect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,28 +125,22 @@ pub fn prepare_connect(url: &str) -> Result<PreparedConnect> {
     }
 }
 
-/// Every value `key` takes in `conn`, a URL's query or a key-value string,
-/// exactly as written.
-fn param_values<'a>(conn: &'a str, key: &str) -> Vec<&'a str> {
-    let pairs: Vec<&str> = if conn.contains("://") {
-        conn.split_once('?')
-            .map_or_else(Vec::new, |(_, query)| query.split('&').collect())
-    } else {
-        conn.split_whitespace().collect()
-    };
-
-    pairs
-        .into_iter()
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(name, _)| name.eq_ignore_ascii_case(key))
-        .map(|(_, value)| value)
-        .collect()
+/// Every value `key` takes in `conn`, a URL's query or a key-value string.
+fn param_values(conn: &str, key: &str) -> Vec<String> {
+    target_url::layout(conn).map_or_else(Vec::new, |layout| {
+        layout
+            .params
+            .into_iter()
+            .filter(|param| param.key.eq_ignore_ascii_case(key))
+            .map(|param| param.value)
+            .collect()
+    })
 }
 
 /// The `sslrootcert` path `conn` names. A URL's value is percent-decoded the
-/// way libpq and the driver read URL parameters; a key-value string's is taken
-/// as written, as libpq takes it.
-fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
+/// way libpq and the driver read URL parameters; a key-value string's has its
+/// quotes and backslashes resolved and nothing decoded, as libpq reads it.
+pub(crate) fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
     let values = param_values(conn, SSLROOTCERT);
     if values.len() > 1 {
         return Err(Error::Db(
@@ -153,14 +148,14 @@ fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
         ));
     }
 
-    let Some(&raw) = values.first() else {
+    let Some(raw) = values.first() else {
         return Ok(None);
     };
-    let path = if conn.contains("://") {
+    let path = if target_url::layout(conn).is_some_and(|layout| layout.is_url) {
         percent_decode(raw)
             .ok_or_else(|| Error::Db(format!("invalid percent-encoding in sslrootcert={raw}")))?
     } else {
-        raw.to_owned()
+        raw.clone()
     };
 
     Ok(Some(PathBuf::from(path)))
@@ -168,8 +163,8 @@ fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
 
 /// `value` with each `%XX` escape decoded. `+` stays a plus sign, as libpq
 /// reads it; a truncated or non-hex escape, or bytes that are not UTF-8, is
-/// `None`. `pub(crate)`: [`crate::db::split_db_url_password`] decodes a
-/// `--db-url` userinfo or query password with it too.
+/// `None`. `pub(crate)`: [`crate::target_url`] decodes a URL's query keys with
+/// it too.
 pub(crate) fn percent_decode(value: &str) -> Option<String> {
     let mut decoded = Vec::with_capacity(value.len());
     let mut bytes = value.bytes();
@@ -193,49 +188,39 @@ fn hex_digit(byte: u8) -> Option<u8> {
         .and_then(|digit| u8::try_from(digit).ok())
 }
 
-/// `url` as the driver must parse it: without `sslrootcert`, which the driver
+/// `conn` as the driver must parse it: without `sslrootcert`, which the driver
 /// rejects and the rustls store reads instead, and with its `sslmode` value
 /// spelled the way the driver parses it. The driver knows neither `verify-ca`,
 /// `verify-full`, nor `allow`: both verifying modes become `require` (rustls
 /// verifies anyway) and `allow` becomes `disable`, so the URL parses and the
 /// policy above, not the driver, decides what a cleartext-capable mode means
 /// for the host it names.
-fn driver_url(url: &str) -> String {
-    if let Some((head, query)) = url.split_once('?') {
-        let pairs = query
-            .split('&')
-            .filter_map(driver_pair)
-            .collect::<Vec<_>>()
-            .join("&");
-        return format!("{head}?{pairs}");
+pub(crate) fn driver_url(conn: &str) -> String {
+    match target_url::layout(conn) {
+        Some(layout) if !layout.is_url || layout.query.is_some() => {
+            target_url::rewrite(conn, &layout, |param| driver_pair(conn, param), &[])
+        }
+        _ => conn.to_owned(),
     }
-    if url.contains("://") {
-        return url.to_owned();
-    }
-
-    url.split_whitespace()
-        .filter_map(driver_pair)
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
-fn driver_pair(pair: &str) -> Option<String> {
-    let Some((key, value)) = pair.split_once('=') else {
-        return Some(pair.to_owned());
-    };
-    if key.eq_ignore_ascii_case(SSLROOTCERT) {
+fn driver_pair(conn: &str, param: &Param) -> Option<String> {
+    if param.key.eq_ignore_ascii_case(SSLROOTCERT) {
         return None;
     }
-    if !key.eq_ignore_ascii_case(SSLMODE) {
+    let pair = &conn[param.pair.clone()];
+    if !param.key.eq_ignore_ascii_case(SSLMODE) {
         return Some(pair.to_owned());
     }
 
-    let value = value.to_ascii_lowercase();
+    let value = param.value.to_ascii_lowercase();
     let driver = match value.as_str() {
         "verify-ca" | "verify-full" => "require",
         "allow" => "disable",
         other => other,
     };
+    // The key stays as written, so the driver still refuses a spelling it does not know.
+    let key = pair.split_once('=').map_or(pair, |(key, _)| key);
 
     Some(format!("{key}={driver}"))
 }
@@ -255,7 +240,7 @@ fn has_unix_host(config: &Config) -> bool {
     }
 }
 
-fn has_remote_tcp(config: &Config) -> bool {
+pub(crate) fn has_remote_tcp(config: &Config) -> bool {
     let remote_name = config.get_hosts().iter().any(|host| match host {
         Host::Tcp(name) => !is_loopback_host(name),
         #[cfg(unix)]
@@ -529,6 +514,10 @@ mod tests {
             ),
             (
                 "host=db.example.com user=postgres sslrootcert=/etc/ssl/100%25.pem",
+                "/etc/ssl/100%25.pem",
+            ),
+            (
+                "host=db.example.com user=postgres password='a://b' sslrootcert=/etc/ssl/100%25.pem",
                 "/etc/ssl/100%25.pem",
             ),
         ] {
