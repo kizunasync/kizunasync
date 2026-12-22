@@ -28,8 +28,8 @@ Supabase documents that policy shape in [UPDATE policies](https://supabase.com/d
 -- supabase/migrations/20260928120000_projects_policies.sql
 create policy "members edit their own projects"
   on public.projects for update
-  using (auth.uid() = owner_id)
-  with check (auth.uid() = owner_id);
+  using ((select auth.uid()) = owner_id)
+  with check ((select auth.uid()) = owner_id);
 ```
 
 A member who edits a project they do not own gets a clean rejection. Say device B holds a cached copy of a project it owned earlier, loses that ownership through a transfer to another member, and edits the row while offline:

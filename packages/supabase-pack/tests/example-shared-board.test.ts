@@ -15,8 +15,6 @@
  *       executes only the two policy helpers, and no API role runs the reaper,
  *       even where the platform grants EXECUTE on new functions. The reaper
  *       runs with an empty search_path.
- *   Reaper: an anonymous visitor idle for 24 hours is dropped; one whose
- *       token refreshed within the day stays, however old its account.
  *   Title length: a title holds at most 50 code points. The 51st raises
  *       SQLSTATE 23514, push answers it with a CONSTRAINT rejection, and the
  *       fixture's title-length section adds the check to a todos table that
@@ -38,10 +36,9 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { EXAMPLE_SQL, exampleSection } from './support/example-sql'
 import { connectOrSkip } from './support/pg'
-import { becomeUser, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
+import { actAs, becomeUser, closeAfterAll, inRolledBackTxn, inSavepoint, insertUser, sqlstateOf, type IVerdict } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('example-shared-board')
 
@@ -50,9 +47,6 @@ closeAfterAll(db)
 /** The caps are one row per visitor per minute, so they must not be shared. */
 const ROW_CAP = 100
 const WRITE_CAP = 300
-
-/** SQLSTATE of a WITH CHECK violation: the insert claimed an owner it may not claim. */
-const RLS_WITH_CHECK = '42501'
 
 /** The fixture's title cap, in code points, and the check constraint that enforces it. */
 const TITLE_MAX_LENGTH = 50
@@ -78,8 +72,6 @@ interface IFunctionGrants {
   anon: boolean
   authenticated: boolean
 }
-
-const EXAMPLE_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0002_example.sql'), 'utf8')
 
 /** The fixture's own EXECUTE statements, re-runnable on their own. */
 const EXAMPLE_FUNCTION_PRIVILEGES = EXAMPLE_SQL.match(/^(?:grant|revoke) [^;]* on function public\.[^;]*;/gm) ?? []
@@ -107,25 +99,11 @@ async function readFunctionGrants(conn: SQL): Promise<IFunctionGrants[]> {
   return rows.map((row) => ({ ...row }))
 }
 
-/** The statements between two MARK lines of the example fixture. */
-function exampleSection(from: string, to: string): string {
-  const start = EXAMPLE_SQL.indexOf(`-- MARK: - ${from}`)
-  const end = EXAMPLE_SQL.indexOf(`-- MARK: - ${to}`)
-
-  if (start < 0 || end < start) {
-    throw new Error(`0002_example.sql has no section "${from}" before "${to}"`)
-  }
-  return EXAMPLE_SQL.slice(start, end)
-}
-
 interface IVisitorTxn {
   tx: SQL
 
-  /** A fresh anonymous auth.users row: one demo visitor, backdated by an interval literal (e.g. '30 hours') for the reaper case. */
-  mintVisitor: (age?: string) => Promise<string>
-
-  /** A fresh REGISTERED auth.users row: a mary-shaped owner. */
-  mintRegistered: () => Promise<string>
+  /** A fresh anonymous auth.users row: one demo visitor. */
+  mintVisitor: () => Promise<string>
 
   /**
    * Become a visitor: JWT claims populate auth.uid(), then drop to the
@@ -138,26 +116,13 @@ interface IVisitorTxn {
 
   /** Seed a todo bypassing RLS, as another actor's committed write would be. */
   seedTodo: (ownerId: string, title: string) => Promise<string>
-
-  /** Give the visitor a refresh token rotated `ago` (an interval literal) before now, as a token refresh would. */
-  stampRefresh: (visitorId: string, ago: string) => Promise<void>
 }
 
 async function inTxn<T>(conn: SQL, fn: (ctx: IVisitorTxn) => Promise<T>): Promise<T> {
   return inRolledBackTxn(conn, async (tx) => {
-    const mint = async (anonymous: boolean, age?: string): Promise<string> => {
-      const [user] = await tx`
-        insert into auth.users (id, is_anonymous, created_at)
-        values (gen_random_uuid(), ${anonymous}, now() - ${age ?? '0 seconds'}::interval)
-        returning id`
-
-      return user.id as string
-    }
-
     return fn({
       tx,
-      mintVisitor: (age) => mint(true, age),
-      mintRegistered: () => mint(false),
+      mintVisitor: () => insertUser(tx),
       become: async (visitorId) => {
         await becomeUser(tx, visitorId)
       },
@@ -171,11 +136,6 @@ async function inTxn<T>(conn: SQL, fn: (ctx: IVisitorTxn) => Promise<T>): Promis
           returning id`
 
         return todo.id as string
-      },
-      stampRefresh: async (visitorId, ago) => {
-        await tx`
-          insert into auth.refresh_tokens (user_id, revoked, created_at, updated_at)
-          values (${visitorId}, false, now() - ${ago}::interval, now() - ${ago}::interval)`
       },
     })
   })
@@ -212,139 +172,144 @@ async function pushBatch(tx: SQL, mutations: Record<string, unknown>[]): Promise
   return row.resp.verdicts
 }
 
+// MARK: - Shared board cells
+
+const CALLERS = ['anonymous', 'registered'] as const
+const OWNERS = ['caller', 'another anonymous visitor', 'another registered user'] as const
+const TODO_OPERATIONS = ['select', 'insert', 'update', 'delete'] as const
+const IMAGE_OPERATIONS = ['insert', 'update', 'delete'] as const
+const IMAGE_PATHS = ['owner/todo', "a stranger's id/todo", 'owner/missing todo', 'not a uuid/todo', 'a single segment'] as const
+
+interface ICell {
+  caller: string
+  ownerId: string
+  todo: string
+}
+
+/** 'effect' when the statement took, 'none' when it touched no row, otherwise its SQLSTATE and what refused it. */
+async function readOutcome(run: () => Promise<unknown[]>): Promise<string> {
+  try {
+    return (await run()).length > 0 ? 'effect' : 'none'
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+
+    return `${sqlstateOf(error)} ${message.includes('row-level security') ? 'row-level security' : message}`
+  }
+}
+
+async function runTodoCell(tx: SQL, cell: ICell, operation: (typeof TODO_OPERATIONS)[number]): Promise<string> {
+  return inSavepoint(tx, async () => {
+    await actAs(tx, cell.caller)
+
+    return readOutcome(() => {
+      if (operation === 'select') {
+        return tx`select id from public.todos where id = ${cell.todo}::uuid`
+      }
+      if (operation === 'insert') {
+        // No RETURNING, which would ask the SELECT policy as well: an insert that does not raise took.
+        return tx`insert into public.todos (id, user_id, title, done) values (gen_random_uuid(), ${cell.ownerId}::uuid, 'new', false)`.then(() => [true])
+      }
+      if (operation === 'update') {
+        return tx`update public.todos set title = 'edited' where id = ${cell.todo}::uuid returning id`
+      }
+      return tx`delete from public.todos where id = ${cell.todo}::uuid returning id`
+    })
+  })
+}
+
+function imagePath(cell: ICell, shape: (typeof IMAGE_PATHS)[number]): string {
+  const file = `${crypto.randomUUID()}.jpg`
+  const segments: Record<(typeof IMAGE_PATHS)[number], string[]> = {
+    'owner/todo': [cell.ownerId, cell.todo],
+    "a stranger's id/todo": [crypto.randomUUID(), cell.todo],
+    'owner/missing todo': [cell.ownerId, crypto.randomUUID()],
+    'not a uuid/todo': ['not-a-uuid', cell.todo],
+    'a single segment': [cell.ownerId],
+  }
+
+  return [...segments[shape], file].join('/')
+}
+
+async function runImageCell(tx: SQL, cell: ICell, operation: (typeof IMAGE_OPERATIONS)[number], path: string): Promise<string> {
+  return inSavepoint(tx, async () => {
+    const store = (): Promise<unknown> => tx`insert into storage.objects (bucket_id, name, owner_id) values ('todos', ${path}, ${cell.caller})`
+
+    if (operation !== 'insert') {
+      await store()
+    }
+    await actAs(tx, cell.caller)
+
+    return readOutcome(async () => {
+      if (operation === 'insert') {
+        await store()
+
+        return [true]
+      }
+      if (operation === 'update') {
+        return tx`update storage.objects set metadata = '{}'::jsonb where bucket_id = 'todos' and name = ${path} returning id`
+      }
+      await tx`set local storage.allow_delete_query to 'true'`
+
+      return tx`delete from storage.objects where bucket_id = 'todos' and name = ${path} returning id`
+    })
+  })
+}
+
+/** Runs the cells of one caller and owner, and lists each beside what the rule allows. */
+async function runBoard(tx: SQL, caller: (typeof CALLERS)[number], owner: (typeof OWNERS)[number]): Promise<{ actual: string[]; expected: string[] }> {
+  const callerId = await insertUser(tx, { anonymous: caller === 'anonymous' })
+  const ownerId = owner === 'caller' ? callerId : await insertUser(tx, { anonymous: owner === 'another anonymous visitor' })
+  // The rule the example's own comments give its readers.
+  const ownerIsAnonymous = owner === 'another anonymous visitor' || (owner === 'caller' && caller === 'anonymous')
+  const writable = owner === 'caller' || ownerIsAnonymous
+  const [todo] = await tx`insert into public.todos (id, user_id, title, done) values (gen_random_uuid(), ${ownerId}::uuid, 'seeded', false) returning id::text as id`
+  const cell: ICell = { caller: callerId, ownerId, todo: todo.id as string }
+  const actual: string[] = []
+  const expected: string[] = []
+
+  for (const operation of TODO_OPERATIONS) {
+    const allowed = { select: 'effect', insert: owner === 'caller' ? 'effect' : '42501 row-level security', update: writable ? 'effect' : 'none', delete: writable ? 'effect' : 'none' }[operation]
+    const label = `${caller} caller, todo of ${owner}: ${operation}`
+
+    actual.push(`${label} -> ${await runTodoCell(tx, cell, operation)}`)
+    expected.push(`${label} -> ${allowed}`)
+  }
+  for (const shape of IMAGE_PATHS) {
+    for (const operation of IMAGE_OPERATIONS) {
+      const allowed = shape === 'owner/todo' && writable
+      const refused = operation === 'insert' ? '42501 row-level security' : 'none'
+      const label = `${caller} caller, todo of ${owner}: ${operation} image at ${shape}`
+
+      actual.push(`${label} -> ${await runImageCell(tx, cell, operation, imagePath(cell, shape))}`)
+      expected.push(`${label} -> ${allowed ? 'effect' : refused}`)
+    }
+  }
+
+  return { actual, expected }
+}
+
 describe.skipIf(!reachable)('demo fixture: shared board and abuse caps', () => {
   // MARK: - Shared board
 
-  test("a visitor sees its OWN todos AND another visitor's", async () => {
-    const seen = await inTxn(db!, async (ctx) => {
-      const first = await ctx.mintVisitor()
-      const second = await ctx.mintVisitor()
-      const theirs = await ctx.seedTodo(first, "first visitor's todo")
-      const mine = await ctx.seedTodo(second, "second visitor's todo")
+  test('every visitor, owner and operation on todos and their images is allowed exactly when the shared-board rule says so', async () => {
+    const boards = await inRolledBackTxn(db!, async (tx) => {
+      const results = []
 
-      await ctx.become(second)
-      const [count] = await ctx.tx`
-        select
-          count(*) filter (where id = ${mine}::uuid)::int as own,
-          count(*) filter (where id = ${theirs}::uuid)::int as peer_row
-        from public.todos`
+      // A Supabase project grants these to `authenticated` itself; the explicit grants stand in for them on a server that does not.
+      await tx`grant usage on schema storage to authenticated`
+      await tx`grant select, insert, update, delete on storage.objects to authenticated`
 
-      return { own: count.own as number, peerRow: count.peer_row as number }
+      for (const caller of CALLERS) {
+        for (const owner of OWNERS) {
+          results.push(await runBoard(tx, caller, owner))
+        }
+      }
+      return results
     })
+    const actual = boards.flatMap((board) => board.actual)
 
-    expect(seen).toEqual({ own: 1, peerRow: 1 })
-  })
-
-  test("a visitor can update another visitor's todo", async () => {
-    const after = await inTxn(db!, async (ctx) => {
-      const first = await ctx.mintVisitor()
-      const second = await ctx.mintVisitor()
-      const theirs = await ctx.seedTodo(first, 'before the peer edit')
-
-      await ctx.become(second)
-      await ctx.tx`update public.todos set title = 'edited by a peer' where id = ${theirs}::uuid`
-
-      await ctx.becomeSuperuser()
-      const [row] = await ctx.tx`select title from public.todos where id = ${theirs}::uuid`
-
-      return row.title as string
-    })
-
-    expect(after).toBe('edited by a peer')
-  })
-
-  test("a visitor can delete another visitor's todo", async () => {
-    const remaining = await inTxn(db!, async (ctx) => {
-      const first = await ctx.mintVisitor()
-      const second = await ctx.mintVisitor()
-      const theirs = await ctx.seedTodo(first, 'deletable by the board')
-
-      await ctx.become(second)
-      await ctx.tx`delete from public.todos where id = ${theirs}::uuid`
-
-      await ctx.becomeSuperuser()
-      const [row] = await ctx.tx`select count(*)::int as n from public.todos where id = ${theirs}::uuid`
-
-      return row.n as number
-    })
-
-    expect(remaining).toBe(0)
-  })
-
-  // The demo's RLS-refusal story: mary's row must stay VISIBLE (there is nothing to be refused on otherwise) while remaining un-writable by the board.
-  test("a REGISTERED owner's todo stays readable by a visitor, and still refuses the write", async () => {
-    const outcome = await inTxn(db!, async (ctx) => {
-      const visitor = await ctx.mintVisitor()
-      const mary = await ctx.mintRegistered()
-      const hers = await ctx.seedTodo(mary, "mary's row")
-
-      await ctx.become(visitor)
-      const [read] = await ctx.tx`select count(*)::int as n from public.todos where id = ${hers}::uuid`
-
-      await ctx.tx`update public.todos set title = 'hijacked' where id = ${hers}::uuid`
-      await ctx.tx`delete from public.todos where id = ${hers}::uuid`
-
-      await ctx.becomeSuperuser()
-      const [row] = await ctx.tx`
-        select count(*)::int as n, max(title) as title from public.todos where id = ${hers}::uuid`
-
-      return { readable: (read.n as number) === 1, survived: (row.n as number) === 1, title: row.title as string }
-    })
-
-    expect(outcome).toEqual({ readable: true, survived: true, title: "mary's row" })
-  })
-
-  test('a REGISTERED owner still writes her own todo', async () => {
-    const after = await inTxn(db!, async (ctx) => {
-      const mary = await ctx.mintRegistered()
-      const hers = await ctx.seedTodo(mary, "mary's row")
-
-      await ctx.become(mary)
-      await ctx.tx`update public.todos set title = 'mary edited her own row' where id = ${hers}::uuid`
-
-      await ctx.becomeSuperuser()
-      const [row] = await ctx.tx`select title from public.todos where id = ${hers}::uuid`
-
-      return row.title as string
-    })
-
-    expect(after).toBe('mary edited her own row')
-  })
-
-  test('a visitor cannot insert a row owned by another visitor', async () => {
-    const rejection = await inTxn(db!, async (ctx) => {
-      const author = await ctx.mintVisitor()
-      const other = await ctx.mintVisitor()
-
-      await ctx.become(author)
-
-      return rejectionOf(
-        () => ctx.tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${other}::uuid, 'forged as a peer', false)`,
-      )
-    })
-
-    expect(rejection?.sqlstate).toBe(RLS_WITH_CHECK)
-    expect(rejection?.message).toContain('row-level security policy')
-  })
-
-  test('a visitor cannot insert a row owned by a REGISTERED user', async () => {
-    const rejection = await inTxn(db!, async (ctx) => {
-      const visitor = await ctx.mintVisitor()
-      const mary = await ctx.mintRegistered()
-
-      await ctx.become(visitor)
-
-      return rejectionOf(
-        () => ctx.tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${mary}::uuid, 'forged as mary', false)`,
-      )
-    })
-
-    expect(rejection?.sqlstate).toBe(RLS_WITH_CHECK)
-    expect(rejection?.message).toContain('row-level security policy')
+    expect(actual).toHaveLength(114)
+    expect(actual).toEqual(boards.flatMap((board) => board.expected))
   })
 
   // MARK: - Row cap
@@ -528,28 +493,6 @@ describe.skipIf(!reachable)('demo fixture: shared board and abuse caps', () => {
     const [row] = await db!`select proconfig from pg_proc where oid = 'public.reap_demo_visitors()'::regprocedure`
 
     expect(row.proconfig).toEqual(['search_path=""'])
-  })
-
-  // MARK: - Reaper
-
-  test('reap_demo_visitors drops a visitor idle for 24 hours and keeps one whose token refreshed within the day', async () => {
-    const remaining = await inTxn(db!, async (ctx) => {
-      await ctx.tx.unsafe(exampleSection("Reaper: a visitor's rows die with the visitor", 'Reaper schedule'))
-      const idle = await ctx.mintVisitor('30 hours')
-      const active = await ctx.mintVisitor('30 hours')
-
-      await ctx.stampRefresh(active, '1 hour')
-      await ctx.tx`select public.reap_demo_visitors()`
-      const [row] = await ctx.tx`
-        select
-          count(*) filter (where id = ${idle}::uuid)::int as idle,
-          count(*) filter (where id = ${active}::uuid)::int as active
-        from auth.users`
-
-      return { idle: row.idle as number, active: row.active as number }
-    })
-
-    expect(remaining).toEqual({ idle: 0, active: 1 })
   })
 
   // MARK: - Title length

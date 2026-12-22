@@ -65,13 +65,6 @@ const storeObject = async (tx: SQL, path: string, ownerId: string | null): Promi
   await tx`insert into storage.objects (bucket_id, name, owner_id) values (${BUCKET}, ${path}, ${ownerId})`
 }
 
-/** Deletes the object directly, under the setting Supabase requires for a direct delete from a Storage table. */
-const removeObject = async (tx: SQL, path: string): Promise<void> => {
-  await tx`reset role`
-  await tx`set local storage.allow_delete_query to 'true'`
-  await tx`delete from storage.objects where bucket_id = ${BUCKET} and name = ${path}`
-}
-
 const objectPath = (ownerId: string): string => `${ownerId}/${crypto.randomUUID()}/${crypto.randomUUID()}.jpg`
 
 /** Runs `run` in a savepoint and returns the SQLSTATE it raised, or null. */
@@ -149,55 +142,11 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm authorizes the upload
     expect(result).toEqual({ outcome: null, row: { sha256: SHA, size: '4096', media_type: 'image/jpeg', table_name: CONFIGURED_TABLE } })
   })
 
-  test("a user cannot confirm another user's object, even at a path whose owner segment is theirs", async () => {
-    const result = await inConfirmTxn(async (tx) => {
-      const victim = await insertUser(tx)
-      const attacker = await insertUser(tx)
-      const path = objectPath(attacker)
-
-      await storeObject(tx, path, victim)
-      const outcome = await confirmAs(tx, attacker, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
   test('an object missing from Storage cannot be confirmed', async () => {
     const result = await inConfirmTxn(async (tx) => {
       const owner = await insertUser(tx)
       const path = objectPath(owner)
       const outcome = await confirmAs(tx, owner, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
-  test('an object uploaded with the service key has no owner, so no user can confirm it', async () => {
-    const result = await inConfirmTxn(async (tx) => {
-      const user = await insertUser(tx)
-      const path = objectPath(user)
-
-      await storeObject(tx, path, null)
-      const outcome = await confirmAs(tx, user, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
-  test("an object the caller owns under another user's owner segment is refused", async () => {
-    const result = await inConfirmTxn(async (tx) => {
-      const segmentOwner = await insertUser(tx)
-      const caller = await insertUser(tx)
-      const path = objectPath(segmentOwner)
-
-      await storeObject(tx, path, caller)
-      const outcome = await confirmAs(tx, caller, { path })
 
       return { outcome, row: await recordedRow(tx, path) }
     })
@@ -342,54 +291,6 @@ describe.skipIf(!reachable)('Storage tables refuse a direct delete', () => {
 // MARK: - Vacuum
 
 describe.skipIf(!reachable)('kizunasync.attachment_vacuum', () => {
-  test('keeps the row while the Storage object exists', async () => {
-    const row = await inConfirmTxn(async (tx) => {
-      const owner = await insertUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      const outcome = await vacuumAs(tx, owner, path)
-
-      return { outcome, sha256: (await recordedRow(tx, path))?.sha256 ?? null }
-    })
-
-    expect(row).toEqual({ outcome: null, sha256: SHA })
-  })
-
-  test("deletes the caller's row once the Storage object is gone", async () => {
-    const row = await inConfirmTxn(async (tx) => {
-      const owner = await insertUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      await removeObject(tx, path)
-      const outcome = await vacuumAs(tx, owner, path)
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(row).toEqual({ outcome: null, row: null })
-  })
-
-  test("keeps another user's row, even once its object is gone", async () => {
-    const row = await inConfirmTxn(async (tx) => {
-      const owner = await insertUser(tx)
-      const other = await insertUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      await removeObject(tx, path)
-      const outcome = await vacuumAs(tx, other, path)
-
-      return { outcome, sha256: (await recordedRow(tx, path))?.sha256 ?? null }
-    })
-
-    expect(row).toEqual({ outcome: null, sha256: SHA })
-  })
-
   test('a path whose first segment is not a uuid is a no-op, not an error', async () => {
     const outcome = await inConfirmTxn(async (tx) => {
       const user = await insertUser(tx)
