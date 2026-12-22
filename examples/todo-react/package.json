@@ -18,7 +18,7 @@
     "@heroui/styles": "^3.2.9",
     "@kizunasync/ui": "workspace:*",
     "@kizunasync/utilities": "workspace:*",
-    "@supabase/supabase-js": "^2.120.1",
+    "@supabase/supabase-js": "^2.121.0",
     "kizunasync": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -32,6 +32,6 @@
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "~7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.5"
   }
 }
