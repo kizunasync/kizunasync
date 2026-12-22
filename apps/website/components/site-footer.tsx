@@ -1,4 +1,4 @@
-import { CookieSettingsLink } from '@kizunasync/ui'
+import { CookieSettingsLink, DoNotSellLink, OptOutSignalNotice } from '@kizunasync/ui'
 import { GITHUB_URL, SITE_FULL_NAME } from '@/lib/site'
 import { HeroCommand } from '@/components/hero-command'
 import { SITE_FOOTER_COLUMNS } from '@/components/site-footer.data'
@@ -56,6 +56,11 @@ export function SiteFooter() {
               gtmId={process.env.NEXT_PUBLIC_WEBSITE_GTM_ID ?? ''}
               className="hover:text-site-text ml-3 transition-colors"
             />
+            <DoNotSellLink
+              gtmId={process.env.NEXT_PUBLIC_WEBSITE_GTM_ID ?? ''}
+              className="hover:text-site-text ml-3 transition-colors"
+            />
+            <OptOutSignalNotice gtmId={process.env.NEXT_PUBLIC_WEBSITE_GTM_ID ?? ''} className="ml-3" />
           </p>
           <p className="font-mono">kee-zoo-nah · 絆 · the red thread holds</p>
         </div>
