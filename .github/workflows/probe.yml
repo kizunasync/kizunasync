@@ -1,0 +1,12 @@
+name: probe
+on: push
+permissions: {}
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-14] }
+    steps:
+      - run: sw_vers; uname -m; sysctl -n hw.ncpu; ls /Applications | grep -i xcode; xcodebuild -version
