@@ -925,7 +925,8 @@ const SCRATCH_KEEP_TABLE: &str = "public.kizunasync_purge_keeps_this";
 const SCRATCH_DEPENDENT_VIEW: &str = "public.kizunasync_purge_dependent_probe";
 
 /// `Some(url)` when the scratch database answers, after building it if the
-/// cluster does not carry it yet.
+/// cluster does not carry it yet and emptying it with [`reset_scratch`]. A test
+/// calls it once, before anything else touches the database.
 ///
 /// This lane owns `kizunasync_cli_scratch` end to end: it creates the database from
 /// the maintenance connection every other test uses, applies the vendor stub
@@ -952,9 +953,8 @@ fn scratch_url() -> Option<String> {
             "[pg-it] no {SCRATCH_DATABASE} database at {url}, after creating and stubbing it from {maintenance}. ({cause})"
         );
     }
-    // Whatever the schema holds is not this gate's business: the scenario
-    // drops it and provisions its own, so a database left behind by a purge or
-    // by a half-finished run is all the same starting point.
+    reset_scratch(&PgApplier::new(&url), &url);
+
     Some(url)
 }
 
@@ -3496,13 +3496,6 @@ fn init_after_a_purge_installs_again_and_the_directory_replays_to_the_same_statu
         maintenance: PgApplier::new(&url.replace(SCRATCH_DATABASE, "postgres")),
         scratch: PgApplier::new(&url),
     };
-    applier
-        .run_script(&format!(
-            "drop table if exists public.{REBUILD_TABLE};\n\
-             drop schema if exists kizunasync cascade;\n\
-             drop schema if exists supabase_migrations cascade;"
-        ))
-        .unwrap();
     let pack = pack_copy();
     let pack_path = pack.path().to_string_lossy().into_owned();
     let home = std::env::var("HOME").unwrap_or_default();
@@ -3885,6 +3878,9 @@ fn fingerprint(applier: &PgApplier, project: &Path) -> String {
     )
 }
 
+/// The scratch database without a table, the pack or a migration history. It
+/// drops every `public` table, because the tests take turns in no fixed order
+/// and `init` proposes each table an earlier one left.
 fn reset_scratch(applier: &PgApplier, url: &str) {
     assert!(
         url.ends_with(&format!("/{SCRATCH_DATABASE}")),
@@ -3892,13 +3888,13 @@ fn reset_scratch(applier: &PgApplier, url: &str) {
     );
     applier
         .run_script(
-            "drop table if exists public.kizunasync_property_items cascade;\n\
-             drop table if exists public.kizunasync_bucket_items cascade;\n\
-             drop table if exists public.kizunasync_defer_single cascade;\n\
-             drop table if exists public.kizunasync_defer_composite cascade;\n\
-             drop table if exists public.kizunasync_keep_owned cascade;\n\
-             drop table if exists public.kizunasync_keep_granted cascade;\n\
-             drop table if exists public.kizunasync_keep_app cascade;\n\
+            "do $$\n\
+             declare leftover text;\n\
+             begin\n\
+               for leftover in select tablename from pg_tables where schemaname = 'public' loop\n\
+                 execute format('drop table if exists public.%I cascade', leftover);\n\
+               end loop;\n\
+             end $$;\n\
              drop schema if exists kizunasync cascade;\n\
              drop schema if exists supabase_migrations cascade;",
         )
