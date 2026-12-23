@@ -122,7 +122,7 @@ This 47-family live replay is not the full corpus count. `packages/protocol/case
 When `rust` is true, `rust-lint` runs:
 
 - `cargo fmt --all -- --check`;
-- `cargo deny --locked check`;
+- `cargo deny --locked check`, which ignores the advisories [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), [RUSTSEC-2026-0374](https://rustsec.org/advisories/RUSTSEC-2026-0374.html), [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370.html), [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371.html) and [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372.html), each with its reason in `deny.toml`;
 - workspace clippy with warnings, `unwrap_used`, `expect_used`, and `panic` denied;
 - `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`, so a broken intra-doc link or a public item documenting a private one fails the job.
 

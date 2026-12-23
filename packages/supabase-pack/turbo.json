@@ -3,7 +3,10 @@
   "extends": ["//"],
   "tasks": {
     "test": {
-      "cache": false
+      "cache": false,
+      "dependsOn": [
+        "kizunasync-napi#build"
+      ]
     }
   }
 }
