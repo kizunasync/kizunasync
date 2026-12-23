@@ -1051,14 +1051,49 @@ pub(crate) mod tests {
     use kizunasync_protocol::{ColumnValues, Op};
     use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
     use proptest::prelude::*;
-    use proptest::test_runner::{TestCaseError, TestRunner};
+    use proptest::test_runner::{TestCaseError, TestCaseResult, TestRunner};
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
+
+    /// Check every `pinned` case, then `cases` drawn from `strategy`.
+    pub(crate) fn check_cases<S>(
+        cases: u32,
+        pinned: Vec<S::Value>,
+        strategy: &S,
+        check: impl Fn(S::Value) -> TestCaseResult,
+    ) where
+        S: Strategy,
+        S::Value: Clone + std::fmt::Debug,
+    {
+        for case in pinned {
+            if let Err(error) = check(case.clone()) {
+                panic!("pinned case {case:?}: {error}");
+            }
+        }
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(cases));
+        if let Err(error) = runner.run(strategy, check) {
+            panic!("{error}");
+        }
+    }
+
+    /// Poll `future` to its end. The sources of this crate own no runtime, their
+    /// tests included, and nothing a fake remote or transfer awaits needs one.
+    pub(crate) fn poll_to_end<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        (0..10_000)
+            .find_map(|_| match future.as_mut().poll(&mut context) {
+                Poll::Ready(output) => Some(output),
+                Poll::Pending => None,
+            })
+            .expect("the future never finishes")
+    }
 
     /// An engine over an empty in-memory store with no tables, client `c1`, and a
     /// scripted remote, for the tests that need an engine and no synced table.

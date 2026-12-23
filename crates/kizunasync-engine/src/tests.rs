@@ -1111,3 +1111,36 @@ fn pushed_client_id(remote: &ScriptedRemote) -> Option<String> {
         .client_id
         .clone()
 }
+
+#[test]
+fn every_day_of_eight_centuries_formats_as_its_own_date() {
+    const TIMES: [(i64, &str); 7] = [
+        (0, "00:00:00.000"),
+        (1, "00:00:00.001"),
+        (59_999, "00:00:59.999"),
+        (3_599_999, "00:59:59.999"),
+        (3_600_000, "01:00:00.000"),
+        (45_296_789, "12:34:56.789"),
+        (86_399_999, "23:59:59.999"),
+    ];
+    let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let before_1970: i64 = (1600..1970).map(|year| 365 + i64::from(leap(year))).sum();
+    let mut times = TIMES.iter().cycle();
+    // Days since 1600-01-01.
+    let mut days = 0;
+    for year in 1600..=2399 {
+        let february = 28 + i64::from(leap(year));
+        let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (month, length) in (1..).zip(lengths) {
+            for day in 1..=length {
+                let (of_day, clock) = times.next().unwrap();
+                assert_eq!(
+                    format_rfc3339_millis((days - before_1970) * 86_400_000 + of_day),
+                    format!("{year:04}-{month:02}-{day:02}T{clock}Z")
+                );
+                days += 1;
+            }
+        }
+    }
+    assert_eq!(days, 292_194);
+}

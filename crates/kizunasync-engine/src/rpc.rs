@@ -1338,4 +1338,330 @@ mod tests {
             json!(crate::error_catalog::BUCKET_UNSET)
         );
     }
+
+    // MARK: - Properties
+
+    use crate::engine::tests::{check_cases, poll_to_end};
+    use crate::rpc_methods::METHODS;
+    use proptest::prelude::*;
+    use proptest::sample::{Index, select};
+    use proptest::test_runner::TestCaseResult;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Parameters each attachment method accepts.
+    fn attachment_params(method: &str) -> Option<Value> {
+        let reference = "u1/p1/a.png";
+        Some(match method {
+            "attachment_status" | "attachment_get" | "attachment_orphan" | "attachment_purge"
+            | "attachment_retry" | "attachment_cancel" | "attachment_remove" => {
+                json!({ "reference": reference })
+            }
+            "attachment_put" => json!({
+                "reference": reference,
+                "upload_id": "a",
+                "table": "todos",
+                "pk": "p1",
+                "column": "photo",
+                "bucket": "media",
+                "owner": "u1",
+                "sha256": "abc",
+                "content_type": "image/png",
+                "size": 3,
+                "local_path": "sandbox/a.png",
+                "direction": "upload",
+                "state": "queued",
+                "created_at": "2024-01-01T00:00:00.000Z",
+            }),
+            "attachment_pending" => json!({ "direction": "upload" }),
+            "attachment_claim" => json!({
+                "reference": reference,
+                "state": "downloading",
+                "repair": { "upload_id": "a" },
+            }),
+            "attachment_patch" => json!({
+                "reference": reference,
+                "patch": { "state": "queued", "attempts": 1, "progress": 2 },
+            }),
+            "attachment_collect" => json!({
+                "reference": reference,
+                "expected": { "upload_id": "a", "state": "synced", "local_path": null },
+                "change": { "patch": { "local_path": null } },
+            }),
+            "attachment_count_at_path" => json!({
+                "local_path": "sandbox/a.png",
+                "excluding_reference": reference,
+            }),
+            "attachment_orphaned" | "attachment_recover" => json!({}),
+            _ => return None,
+        })
+    }
+
+    /// Parameters each method accepts.
+    fn valid_params(method: &str) -> Option<Value> {
+        Some(match method {
+            "apply" => json!({
+                "table": "todos",
+                "pk": "p1",
+                "op": "insert",
+                "columns": { "owner_id": "u1", "title": "x" },
+                "transforms": null,
+                "precondition": null,
+                "batch_id": null,
+                "hlc": null,
+                "mutation_id": "m1",
+                "now": "2024-01-01T00:00:00.000Z",
+                "now_ms": 1_704_067_200_000_i64,
+            }),
+            "apply_where" => json!({
+                "table": "todos",
+                "op": "update",
+                "filters": [{ "kind": "eq", "column": "id", "value": "p1" }],
+                "columns": { "title": "y" },
+                "transforms": null,
+                "precondition": null,
+                "includeDeleted": false,
+                "maxAffected": 10,
+                "returning": true,
+                "cardinality": "maybeSingle",
+            }),
+            "query" => json!({
+                "table": "todos",
+                "plan": {
+                    "filters": [{ "kind": "eq", "column": "title", "value": "x" }],
+                    "orders": [{ "column": "title", "ascending": true, "nullsFirst": false }],
+                    "limit": 10,
+                    "offset": 0,
+                    "projection": ["id"],
+                    "cardinality": "many",
+                    "includeDeleted": false,
+                },
+            }),
+            "read" | "has_tombstone" => json!({ "table": "todos", "pk": "p1" }),
+            "seed_checkpoint" => json!({ "cursor": "5" }),
+            "rejections" | "overwrites" => json!({ "include_dismissed": false }),
+            "dismiss_rejection" => json!({ "mutation_id": "m1" }),
+            "dismiss_overwrite" => json!({ "id": 1 }),
+            "set_bucket" => json!({ "params": { "owner_id": "u1" } }),
+            "set_access_token" => json!({ "token": SESSION_U1 }),
+            "ping" | "outbox_depth" | "store_kind" | "checkpoint" | "inspect" | "reset"
+            | "sync" | "sync_push" | "sync_pull" | "pull_once" | "push_once" | "no_such_method" => {
+                json!({})
+            }
+            _ => return attachment_params(method),
+        })
+    }
+
+    /// Where every member of `value` sits, as JSON pointers.
+    fn member_paths(value: &Value, at: &str, paths: &mut Vec<String>) {
+        let Some(members) = value.as_object() else {
+            return;
+        };
+        for (name, member) in members {
+            let path = format!("{at}/{name}");
+            member_paths(member, &path, paths);
+            paths.push(path);
+        }
+    }
+
+    /// What one call sends as its parameters.
+    #[derive(Debug, Clone)]
+    enum Sent {
+        Valid,
+        Without(Index),
+        With(Index, Value),
+        /// One member wrapped in 64 arrays.
+        Nested(Index),
+        Text(String),
+    }
+
+    fn params_text(method: &str, sent: Sent) -> String {
+        let mut params = valid_params(method).expect("valid parameters for every method");
+        let mut paths = Vec::new();
+        member_paths(&params, "", &mut paths);
+        let path_at = |index: Index| (!paths.is_empty()).then(|| index.get(&paths).clone());
+        match sent {
+            Sent::Valid => {}
+            Sent::Text(text) => return text,
+            Sent::Without(index) => {
+                if let Some(path) = path_at(index) {
+                    let (parent, name) = path.rsplit_once('/').unwrap();
+                    params
+                        .pointer_mut(parent)
+                        .and_then(Value::as_object_mut)
+                        .unwrap()
+                        .remove(name);
+                }
+            }
+            Sent::With(index, value) => {
+                if let Some(path) = path_at(index) {
+                    *params.pointer_mut(&path).unwrap() = value;
+                }
+            }
+            Sent::Nested(index) => {
+                if let Some(path) = path_at(index) {
+                    let member = params.pointer_mut(&path).unwrap();
+                    *member = (0..64).fold(member.take(), |inner, _| json!([inner]));
+                }
+            }
+        }
+        params.to_string()
+    }
+
+    fn any_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            select(vec![
+                json!(i64::MIN),
+                json!(i64::MAX),
+                json!(u64::MAX),
+                json!(1e308),
+                json!(-1),
+                json!(0),
+                json!(""),
+                json!("\u{0}"),
+                json!("k".repeat(4096)),
+                json!("todos"),
+                json!("p1"),
+            ]),
+            any::<i64>().prop_map(Value::from),
+            any::<String>().prop_map(Value::from),
+        ];
+        leaf.prop_recursive(3, 16, 4, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::from),
+                proptest::collection::btree_map("\\PC{0,4}", inner, 0..4)
+                    .prop_map(|members| Value::Object(members.into_iter().collect())),
+            ]
+        })
+    }
+
+    fn any_call() -> impl Strategy<Value = (&'static str, Sent)> {
+        let methods: Vec<&str> = METHODS
+            .iter()
+            .map(|method| method.name)
+            .chain(["no_such_method"])
+            .collect();
+        let sent = prop_oneof![
+            2 => Just(Sent::Valid),
+            1 => any::<Index>().prop_map(Sent::Without),
+            3 => (any::<Index>(), any_json()).prop_map(|(at, value)| Sent::With(at, value)),
+            1 => any::<Index>().prop_map(Sent::Nested),
+            1 => any_json().prop_map(|value| Sent::Text(value.to_string())),
+            1 => any::<String>().prop_map(Sent::Text),
+        ];
+        (select(methods), sent)
+    }
+
+    fn catalog_codes() -> Vec<String> {
+        let catalog: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../packages/protocol/spec/engine-errors.json"
+        ))
+        .unwrap();
+        catalog
+            .iter()
+            .map(|entry| entry["code"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The answer of one call, when it is the envelope the hosts read.
+    fn answered(engine: &SyncEngine, method: &str, params: &str) -> Result<Value, TestCaseError> {
+        let call = AssertUnwindSafe(|| poll_to_end(dispatch(engine, method, params)));
+        let Ok(answer) = catch_unwind(call) else {
+            return Err(TestCaseError::fail(format!(
+                "{method} panicked on {params:?}"
+            )));
+        };
+        let envelope: Value = serde_json::from_str(&answer)
+            .map_err(|error| TestCaseError::fail(format!("{method}: {error}: {answer}")))?;
+        match envelope["ok"].as_bool() {
+            Some(true) => prop_assert!(envelope.get("value").is_some(), "{answer}"),
+            Some(false) => {
+                let error = &envelope["error"];
+                prop_assert!(error["message"].is_string(), "{answer}");
+                let Some(kind) = error["kind"].as_str() else {
+                    return Err(TestCaseError::fail(format!("no kind: {answer}")));
+                };
+                if !matches!(kind, "remote" | "unknown_method") {
+                    let code = error["code"].as_str().unwrap_or_default();
+                    prop_assert!(catalog_codes().iter().any(|c| c == code), "{answer}");
+                }
+            }
+            None => prop_assert!(false, "no ok flag: {answer}"),
+        }
+        Ok(envelope)
+    }
+
+    fn check_calls(calls: Vec<(&'static str, Sent)>) -> TestCaseResult {
+        let engine = todos_engine();
+        for (method, sent) in calls {
+            answered(&engine, method, &params_text(method, sent))?;
+        }
+        let depth = answered(&engine, "outbox_depth", "{}")?;
+        prop_assert_eq!(&depth["ok"], &json!(true));
+        Ok(())
+    }
+
+    fn todos_engine() -> SyncEngine {
+        let todos = json!({ "bucket_column": "owner_id", "bucket_params": { "owner_id": "u1" } });
+        let config = crate::bridge::parse_config(
+            &json!({ "client_id": "c1", "tables": { "todos": todos } }),
+        )
+        .unwrap();
+        SyncEngine::new(
+            LocalStore::open_in_memory().unwrap(),
+            config,
+            Arc::new(ScriptedRemote::new()),
+            EngineDeps::default(),
+        )
+    }
+
+    fn pinned_calls() -> Vec<Vec<(&'static str, Sent)>> {
+        let text = |text: &str| Sent::Text(text.to_string());
+        let written = |params: Value| Sent::Text(params.to_string());
+        let mut pinned: Vec<Vec<(&str, Sent)>> = METHODS
+            .iter()
+            .map(|method| {
+                let name = method.name;
+                vec![
+                    (name, text("")),
+                    (name, text("null")),
+                    (name, text("[]")),
+                    (name, Sent::Valid),
+                ]
+            })
+            .collect();
+        let apply = |pk: &str, now_ms: Value| {
+            written(json!({
+                "table": "todos",
+                "pk": pk,
+                "op": "insert",
+                "columns": { "n": u64::MAX, "low": i64::MIN, "big": 1e308, "z": "\u{0}", "long": "k".repeat(4096) },
+                "now_ms": now_ms,
+            }))
+        };
+        pinned.push(vec![
+            ("apply", apply("", json!(i64::MAX))),
+            ("apply", apply("p\u{0}", json!(i64::MIN))),
+            ("read", written(json!({ "table": "todos", "pk": "" }))),
+            ("dismiss_overwrite", written(json!({ "id": i64::MIN }))),
+        ]);
+        pinned.push(vec![("no_such_method", Sent::Valid)]);
+        pinned
+    }
+
+    #[test]
+    fn dispatch_answers_any_request_with_one_coded_envelope() {
+        for method in METHODS {
+            let answer = answered(
+                &todos_engine(),
+                method.name,
+                &params_text(method.name, Sent::Valid),
+            )
+            .unwrap();
+            assert_eq!(answer["ok"], json!(true), "{}: {answer}", method.name);
+        }
+        let calls = proptest::collection::vec(any_call(), 1..=4);
+        check_cases(256, pinned_calls(), &calls, check_calls);
+    }
 }

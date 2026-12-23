@@ -14,7 +14,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use crate::support::property::drive;
+use crate::support::property::{check_cases, drive};
 use crate::support::pull::{page, params};
 use kizunasync_db::Connection;
 use kizunasync_engine::error_catalog;
@@ -22,11 +22,13 @@ use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
     ScriptedRemote, SyncEngine, SyncMode, TableConfig,
 };
-use kizunasync_protocol::{Op, RowChange};
+use kizunasync_protocol::{Op, PullResponse, RowChange, Tombstone};
 use kizunasync_store::{LocalMutation, LocalStore};
 use proptest::prelude::*;
+use proptest::sample::Index;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -775,4 +777,131 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+// MARK: - Page splits
+
+/// One entry of a change stream: the key it changes, and whether it deletes it.
+/// Its place in the stream, counted from 1, is its seq and the value it writes.
+type Entry = (u8, bool);
+
+/// What an engine shows: each row's value by pk, the tombstoned keys, and the
+/// checkpoint.
+type Shown = (BTreeMap<String, String>, BTreeSet<String>, String);
+
+/// The page holding `stream[from..to]` as the server answers it: the newest
+/// entry of each key, and a cursor at the last entry read.
+fn page_of(stream: &[Entry], from: usize, to: usize, has_more: bool) -> PullResponse {
+    let newest: BTreeMap<u8, (usize, bool)> = stream
+        .iter()
+        .enumerate()
+        .take(to)
+        .skip(from)
+        .map(|(index, (key, deleted))| (*key, (index + 1, *deleted)))
+        .collect();
+    let mut answer = page(&to.to_string(), has_more, &[]);
+    for (key, (seq, deleted)) in newest {
+        let (table, pk, seq) = ("todos".to_string(), format!("k{key}"), seq.to_string());
+        if deleted {
+            answer.tombstones.push(Tombstone { table, pk, seq });
+        } else {
+            answer.rows.push(RowChange {
+                table,
+                pk,
+                columns: params(&[("owner_id", "u1"), ("v", &seq)]),
+                seq,
+                deleted: false,
+            });
+        }
+    }
+    answer
+}
+
+fn shown(engine: &SyncEngine) -> Shown {
+    let rows = engine
+        .read_local_rows("todos")
+        .expect("rows")
+        .into_iter()
+        .map(|row| {
+            let value = row.columns["v"].as_str().expect("value").to_string();
+            (row.pk, value)
+        })
+        .collect();
+    let tombstoned = (0..4)
+        .map(|key| format!("k{key}"))
+        .filter(|pk| engine.has_tombstone("todos", pk).expect("tombstone"))
+        .collect();
+    (rows, tombstoned, engine.get_checkpoint().expect("cursor"))
+}
+
+/// The state the last entry of each key leaves.
+fn last_entry_wins(stream: &[Entry]) -> Shown {
+    let mut rows = BTreeMap::new();
+    let mut tombstoned = BTreeSet::new();
+    for (index, (key, deleted)) in stream.iter().enumerate() {
+        let pk = format!("k{key}");
+        if *deleted {
+            rows.remove(&pk);
+            tombstoned.insert(pk);
+        } else {
+            tombstoned.remove(&pk);
+            rows.insert(pk, (index + 1).to_string());
+        }
+    }
+    (rows, tombstoned, stream.len().to_string())
+}
+
+fn check_page_split((stream, cuts): (Vec<Entry>, Vec<Index>)) -> TestCaseResult {
+    let mut ends: Vec<usize> = cuts.iter().map(|cut| cut.index(stream.len() + 1)).collect();
+    ends.sort_unstable();
+    check_pages(&stream, &ends)
+}
+
+/// Read `stream` as one page, and as the pages that end at each of `ends` and at
+/// the end of the stream.
+fn check_pages(stream: &[Entry], ends: &[usize]) -> TestCaseResult {
+    drive(async {
+        let remote = Arc::new(ScriptedRemote::new());
+        let whole = todos_engine("u1", &remote);
+        remote.enqueue_pull(page_of(stream, 0, stream.len(), false));
+        whole.pull_once().await.expect("one page");
+
+        let remote = Arc::new(ScriptedRemote::new());
+        let split = todos_engine("u1", &remote);
+        let untouched: Shown = (BTreeMap::new(), BTreeSet::new(), "0".into());
+        let mut from = 0;
+        for &to in ends {
+            remote.enqueue_pull(page_of(stream, from, to, true));
+            split.pull_once().await.expect("a page with more to come");
+            prop_assert_eq!(&shown(&split), &untouched);
+            from = to;
+        }
+        remote.enqueue_pull(page_of(stream, from, stream.len(), false));
+        split.pull_once().await.expect("the last page");
+
+        let expected = last_entry_wins(stream);
+        prop_assert_eq!(&shown(&whole), &expected);
+        prop_assert_eq!(&shown(&split), &expected);
+        Ok(())
+    })
+}
+
+#[test]
+fn any_page_split_of_one_stream_commits_the_same_state() {
+    // Keys rewritten, deleted and created again across page ends, with empty pages among them.
+    let stream = [
+        (0, false),
+        (1, false),
+        (0, true),
+        (1, false),
+        (0, false),
+        (1, true),
+    ];
+    check_pages(&stream, &[0, 1, 3, 3, 5, 6]).expect("pinned split");
+
+    let strategy = (
+        proptest::collection::vec((0..4_u8, any::<bool>()), 1..=24),
+        proptest::collection::vec(any::<Index>(), 0..=5),
+    );
+    check_cases(64, Vec::new(), &strategy, check_page_split);
 }

@@ -1650,48 +1650,14 @@ fn repairing_a_synced_row_resets_the_budget_instead_of_stopping_it() {
 
 // MARK: - Properties
 
+use crate::engine::tests::{check_cases, poll_to_end};
 use proptest::prelude::*;
-use proptest::test_runner::{TestCaseError, TestCaseResult, TestRunner};
+use proptest::test_runner::{TestCaseError, TestCaseResult};
 use std::collections::{BTreeMap as Sorted, BTreeSet};
 use std::path::{Component, Path};
-use std::task::{Context, Poll, Waker};
 
 #[cfg(unix)]
 mod vacuum;
-
-/// Check every `pinned` case, then `cases` drawn from `strategy`.
-fn check_cases<S>(
-    cases: u32,
-    pinned: Vec<S::Value>,
-    strategy: &S,
-    check: impl Fn(S::Value) -> TestCaseResult,
-) where
-    S: Strategy,
-    S::Value: Clone + std::fmt::Debug,
-{
-    for case in pinned {
-        if let Err(error) = check(case.clone()) {
-            panic!("pinned case {case:?}: {error}");
-        }
-    }
-    let mut runner = TestRunner::new(ProptestConfig::with_cases(cases));
-    if let Err(error) = runner.run(strategy, check) {
-        panic!("{error}");
-    }
-}
-
-/// Poll `future` to its end. The sources of this crate own no runtime, their
-/// tests included, and nothing a fake transfer awaits needs one.
-fn poll_to_end<T>(future: impl Future<Output = T>) -> T {
-    let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    (0..10_000)
-        .find_map(|_| match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => Some(output),
-            Poll::Pending => None,
-        })
-        .expect("the future never finishes")
-}
 
 // MARK: - Failure buckets
 
@@ -2427,4 +2393,141 @@ fn an_undeclared_size_is_confirmed_as_the_length_sent() {
         &(prop::collection::vec(any::<u8>(), 0..=4096), declared),
         |(payload, declared)| confirmed_as_sent(&payload, declared),
     );
+}
+
+// MARK: - Interrupted uploads
+
+const SESSIONS: [&str; 3] = [
+    "https://host/upload/resumable/a",
+    "https://host/upload/resumable/b",
+    "https://host/upload/resumable/c",
+];
+
+/// How one drive ends: the offset of its interrupt, and the session the host
+/// opens in that drive, if any.
+type Interrupt = (u64, Option<&'static str>);
+
+/// Ends every attempt of a drive with that drive's interrupt. To open a session
+/// it first drops the one it was handed.
+#[derive(Default)]
+struct InterruptingUpload {
+    drive: std::sync::Mutex<Interrupt>,
+    handed: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Transfer for InterruptingUpload {
+    fn supports_resumable(&self) -> bool {
+        true
+    }
+
+    fn single_shot_max_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn upload_single_shot(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed("never in one shot".into()))
+    }
+
+    async fn create_session(
+        &self,
+        _target: &UploadTarget,
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        let (offset, opens) = *self.drive.lock().expect("lock");
+        opens
+            .map(String::from)
+            .ok_or(TransferError::Interrupted { offset })
+    }
+
+    async fn upload_resumable(
+        &self,
+        _target: &UploadTarget,
+        _bytes: &[u8],
+        url: &str,
+        _held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        self.handed.lock().expect("lock").push(url.to_string());
+        let (offset, opens) = *self.drive.lock().expect("lock");
+        if opens.is_some_and(|opened| opened != url) {
+            return Err(TransferError::SessionExpired);
+        }
+        Err(TransferError::Interrupted { offset })
+    }
+
+    async fn confirm(
+        &self,
+        _target: &ObjectTarget,
+        _meta: &ConfirmMeta,
+        _table: &str,
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _target: &ObjectTarget,
+        _to_local_path: &str,
+        _sha256: Option<&str>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed("no download".into()))
+    }
+
+    async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
+        Ok(())
+    }
+}
+
+fn check_interrupts(drives: Vec<Interrupt>) -> TestCaseResult {
+    let transfer = Arc::new(InterruptingUpload::default());
+    let engine = engine_over(
+        LocalStore::open_in_memory().expect("store"),
+        transfer.clone(),
+    );
+    insert_photo_row(&engine, "u1/p1/up1.png");
+    engine.enqueue_upload(png_upload()).expect("enqueue");
+    let bytes = bytes_with("/sandbox/up1.png", b"png-bytes".to_vec());
+
+    let mut session: Option<&str> = None;
+    for (attempt, (offset, opens)) in (1..).zip(drives) {
+        *transfer.drive.lock().expect("lock") = (offset, opens);
+        transfer.handed.lock().expect("lock").clear();
+        poll_to_end(engine.drive_attachment_queue(bytes.clone(), 10)).expect("drive");
+
+        let handed = transfer.handed.lock().expect("lock").first().cloned();
+        prop_assert_eq!(handed.as_deref(), session.or(opens));
+        session = opens.or(session);
+        let row = engine
+            .get_attachment("u1/p1/up1.png")
+            .expect("get")
+            .expect("present");
+        let confirmed = i64::try_from(offset).unwrap_or(i64::MAX);
+        prop_assert_eq!((row.chunk_offset, row.progress), (confirmed, confirmed));
+        prop_assert_eq!(row.tus_url.as_deref(), session);
+        prop_assert!(!row.in_flight && !row.permanent);
+        prop_assert_eq!(row.attempts, attempt);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_row_keeps_the_last_session_and_offset_across_interrupts() {
+    let [a, b, _] = SESSIONS.map(Some);
+    let past_i64 = i64::MAX.unsigned_abs() + 1;
+    let pinned = vec![
+        vec![(0, None)],
+        vec![(1, a), (0, None)],
+        vec![(1, None), (u64::MAX, a), (past_i64, b), (1, None)],
+    ];
+    let offset = prop_oneof![
+        proptest::sample::select(vec![0, 1, i64::MAX.unsigned_abs() + 1, u64::MAX]),
+        any::<u64>(),
+    ];
+    let session = proptest::option::of(proptest::sample::select(SESSIONS.to_vec()));
+    let drives = proptest::collection::vec((offset, session), 1..=4);
+    check_cases(128, pinned, &drives, check_interrupts);
 }
