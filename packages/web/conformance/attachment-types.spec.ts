@@ -23,7 +23,7 @@ const PAGES = [
 /** Audio and video types an engine may not know as media, and then reads as a page. */
 const HOSTILE_MEDIA_TYPES = ['audio/foo', 'audio/opus', 'audio/x+xml', 'video/x-matroska', 'video/x+xml']
 
-const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWmQPAAAAABJRU5ErkJggg=='
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 /** Half a second of black VP8, 16 by 16. */
 const WEBM = 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAHREU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEiTbuMU6uEHFO7a1OsggG77AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiEB/QAAAAAAAFlSua9euAQAAAAAAAE7XgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhA7msoDgkLCBELqBEJqBAlWwhFW5gQFV7oEA7AEAAAAAAAACAAASVMNn0HNzzWPAi2PFiAAAAAAAAAABZ8iYRaOHRU5DT0RFUkSHi0xhdmMgbGlidnB4Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMC41MDAwMDAwMDAAH0O2db/ngQCjo4EAAIAQAgCdASoQABAAAEcIhYWIhYSIAgIADA1gAP7/q1CAo5WBAPoAsQEABRCsABgAGFgv9AAIAAAcU7trkbuPs4EAt4r3gQHxggF38IED'
@@ -50,6 +50,12 @@ function encodeSilentWav(): string {
 }
 
 // MARK: - Page helpers
+
+/** Pages that may freeze over one file before the test fails. */
+const PROBE_ATTEMPTS = 3
+
+/** Far above the three seconds a probe takes. */
+const PROBE_LIMIT_MS = 30_000
 
 type TStored = { path: string; base64: string; contentType?: string }
 
@@ -132,15 +138,35 @@ for (const contentType of [undefined, 'text/html']) {
   })
 }
 
+/**
+ * Whether a script in the stored bytes runs, asked on a page of its own. WebKit
+ * on Linux can freeze a page over bytes that are not the media their type names,
+ * so a page that stops answering is closed and the question asked again.
+ */
+async function runsStoredScript(page: Page, stored: TStored): Promise<boolean> {
+  for (let attempt = 1; attempt <= PROBE_ATTEMPTS; attempt += 1) {
+    const probe = await page.context().newPage()
+    const answer = await Promise.race([
+      storeAndLink(probe, stored).then((url) => runsScript(probe, url)),
+      new Promise<undefined>((resolve) => setTimeout(resolve, PROBE_LIMIT_MS)),
+    ])
+
+    await probe.close()
+
+    if (answer !== undefined) {
+      return answer
+    }
+  }
+  throw new Error(`no page answered for ${stored.path} as ${stored.contentType}`)
+}
+
 /** Stores each page and answers which of the declared types let its script run. */
 async function findRunningTypes(page: Page, contentTypes: string[]): Promise<string[]> {
   const running: string[] = []
 
   for (const { name, base64 } of PAGES) {
     for (const contentType of contentTypes) {
-      const url = await storeAndLink(page, { path: `spec/${name}`, base64, contentType })
-
-      if (await runsScript(page, url)) {
+      if (await runsStoredScript(page, { path: `spec/${name}`, base64, contentType })) {
         running.push(`${name} as ${contentType}`)
       }
     }
