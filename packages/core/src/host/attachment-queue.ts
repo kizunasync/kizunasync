@@ -24,6 +24,7 @@ import { ETransferError, type ITransfer, type IUploadHandle } from '../ports/tra
 import { noopLogger, type ILogger } from '../util/logger'
 import { extForMime } from '../util/mime'
 import { checkedVersionId } from '../util/attachment-version'
+import { UUID_PATTERN } from '../util/uuid'
 
 // MARK: - Durable queue rows
 
@@ -206,7 +207,7 @@ export interface IAttachmentQueue extends IAttachmentClient {
 }
 
 /** The upload id a synced repair must still match. A lost repair writes nothing. */
-export type TAttachmentRepair = {
+type TAttachmentRepair = {
   uploadId: string
 }
 
@@ -306,13 +307,6 @@ type TAttachmentQueueDeps = {
 }
 
 // MARK: - Helpers
-
-/**
- * A uuid in its hyphenated form: the only shape an import accepts for the owner
- * and primary key it builds `owner/pk/upload.ext` from, since any other text
- * could add path segments to the Storage key.
- */
-const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
@@ -573,6 +567,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs, ports: TLocalPo
       `${args.table}.${spec.ownerColumn} is not a string`,
     )
   }
+  // A uuid in its hyphenated form: the only shape an import accepts for the owner and primary key it builds `owner/pk/upload.ext` from, since any other text could add path segments to the Storage key.
   if (!UUID_PATTERN.test(owner) || !UUID_PATTERN.test(args.pk)) {
     throw new TEngineError(
       EEngineErrorCode.LOCAL_CONSTRAINT,

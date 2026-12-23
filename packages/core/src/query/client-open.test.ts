@@ -21,14 +21,15 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { byColumn, byOwner, defineConfig, type TKizunaSyncConfig } from '../config/config'
 import type { ISyncHealth } from '../host/sync-health'
 import { WAKE_DEBOUNCE_MS } from '../host/sync-scheduler'
+import { createRecordingLogger } from '../fakes/logger'
+import { createManualTimers } from '../fakes/manual-timers'
+import { createIdleRemote } from '../fakes/remotes'
 import { alwaysOnline, type IConnectivity } from '../ports/connectivity'
 import type { IEngineLeadership, TEngineTransportFactory } from '../ports/engine-transport'
 import type { IFileStore } from '../ports/file-store'
 import type { IForeground } from '../ports/foreground'
-import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { IStoreLocator } from '../ports/store-locator'
 import type { ITransfer } from '../ports/transfer'
-import type { ILogger } from '../util/logger'
 import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { createKizunaSync, type IKizunaSync, type IKizunaSyncOptions } from './kizunasync'
 
@@ -40,10 +41,7 @@ const MUTATION_ID = '00000000-0000-4000-8000-000000000009'
 const FAKE_FILE_STORE = {} as unknown as IFileStore
 const FAKE_TRANSFER = {} as unknown as ITransfer
 
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake transport never calls the remote')),
-  push: () => Promise.reject(new Error('the fake transport never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake transport never calls the remote')
 
 const CONFIG = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
@@ -163,9 +161,7 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
   const configs: string[] = []
   const calls: string[] = []
   const tokens: Array<string | null> = []
-  const armedDelays: number[] = []
-  const pending = new Map<number, () => void>()
-  let nextHandle = 0
+  const timers = createManualTimers()
   const engineTransport: TEngineTransportFactory = (configJson) => {
     configs.push(configJson)
 
@@ -190,16 +186,8 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
     inspector: false,
     now: () => NOW,
     pollIntervalMs: 0,
-    setTimer: (callback, delayMs) => {
-      armedDelays.push(delayMs)
-      nextHandle += 1
-      pending.set(nextHandle, callback)
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
     ...input.options,
   })
 
@@ -211,15 +199,9 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
     openedConfig: () => JSON.parse(configs.at(-1)!) as { tables: Record<string, Record<string, unknown>> },
     calls,
     tokens: () => tokens,
-    armedDelays,
+    armedDelays: timers.armedDelays,
     fire: async () => {
-      const due = [...pending.values()]
-
-      pending.clear()
-
-      for (const callback of due) {
-        callback()
-      }
+      timers.fireAll()
       await flush()
     },
   }
@@ -720,25 +702,6 @@ describe('createKizunaSync platform ports', () => {
 
 // MARK: - A port that throws at subscribe
 
-type TLogLine = { level: 'debug' | 'info' | 'warn' | 'error'; message: string; meta: unknown }
-
-const recordingLogger = (lines: TLogLine[]): ILogger => {
-  const at =
-    (level: TLogLine['level']) =>
-    (message: string, meta?: unknown): void => {
-      lines.push({ level, message, meta })
-    }
-  const logger: ILogger = {
-    debug: at('debug'),
-    info: at('info'),
-    warn: at('warn'),
-    error: at('error'),
-    child: () => logger,
-  }
-
-  return logger
-}
-
 /** Appears only in the thrown message, so a warning that quoted the message would leak a session. */
 const TOKEN_IN_MESSAGE = 'eyJhbGciOiJIUzI1NiJ9.session-jwt'
 
@@ -758,8 +721,8 @@ const THROWING_PORTS: Array<{ port: string; refusing: THarnessInput; otherTrigge
 
 describe('createKizunaSync platform port that throws at subscribe', () => {
   test.each(THROWING_PORTS)('a $port port is skipped with one warning naming it, the code and the error name, and the client reads, writes and syncs', async ({ port, refusing }) => {
-    const lines: TLogLine[] = []
-    const run = openHarness({ ...refusing, options: { ...refusing.options, logging: { logger: recordingLogger(lines) } } })
+    const { logger, lines } = createRecordingLogger()
+    const run = openHarness({ ...refusing, options: { ...refusing.options, logging: { logger } } })
     const read = await run.client.from('items').select()
     const write = await run.client.from('items').insert({ title: 'works on a plane' })
 
@@ -802,7 +765,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 
   test('a port that throws an error with no code is logged with a null code and the error name', async () => {
-    const lines: TLogLine[] = []
+    const { logger, lines } = createRecordingLogger()
     const run = openHarness({
       options: {
         foreground: {
@@ -810,7 +773,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
             throw new TypeError(`client.channel is not a function (${TOKEN_IN_MESSAGE})`)
           },
         },
-        logging: { logger: recordingLogger(lines) },
+        logging: { logger },
       },
     })
 
@@ -823,7 +786,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 
   test('a port that throws a value that is not an error is logged with a null code and a null name', async () => {
-    const lines: TLogLine[] = []
+    const { logger, lines } = createRecordingLogger()
     const run = openHarness({
       options: {
         foreground: {
@@ -831,7 +794,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
             throw `refused for ${TOKEN_IN_MESSAGE}`
           },
         },
-        logging: { logger: recordingLogger(lines) },
+        logging: { logger },
       },
     })
 

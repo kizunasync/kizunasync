@@ -51,8 +51,7 @@ dependencies {
 
 mavenPublishing {
     val releaseVersion = project.version.toString()
-    val artifact = if ("-turso." in releaseVersion) "kizunasync-turso" else "kizunasync"
-    coordinates("com.kizunasync", artifact, releaseVersion)
+    coordinates("com.kizunasync", "kizunasync", releaseVersion)
     configure(
         AndroidSingleVariantLibrary(
             variant = "release",

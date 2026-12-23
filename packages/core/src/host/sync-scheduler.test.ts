@@ -25,7 +25,9 @@
 import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { createSyncScheduler, MAX_BACKOFF_MS, STALLED_ATTEMPT_TICKS, WAKE_DEBOUNCE_MS, type ISyncSchedulerObserver, type ISyncSchedulerOptions } from './sync-scheduler'
-import { noopLogger, type ILogger } from '../util/logger'
+import { createRecordingLogger } from '../fakes/logger'
+import { createVirtualClock, type IVirtualClock } from '../fakes/virtual-clock'
+import { noopLogger } from '../util/logger'
 
 const INTERVAL_MS = 1_000
 
@@ -35,85 +37,15 @@ const INTERVAL_MS = 1_000
  */
 const NO_JITTER = (): number => 1
 
-// MARK: - Virtual clock
-
-type TVirtualClock = {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-
-  /**
-   * Fire every timer due within the window, in time order, letting callbacks
-   * re-arm as they go. Microtasks are drained after each one so a settled
-   * attempt's continuation runs before the next timer.
-   */
-  advance: (ms: number) => Promise<void>
-
-  now: () => number
-  armedCount: () => number
-}
-
 const flushMicrotasks = async (): Promise<void> => {
   await new Promise<void>((resolve) => setImmediate(resolve))
   await new Promise<void>((resolve) => setImmediate(resolve))
 }
 
-const createVirtualClock = (): TVirtualClock => {
-  const pending = new Map<number, { at: number; callback: () => void }>()
-  let nowMs = 0
-  let nextHandle = 0
-  const takeDue = (throughMs: number): (() => void) | null => {
-    let dueHandle: number | null = null
-    let dueAt = Number.POSITIVE_INFINITY
-
-    for (const [handle, entry] of pending) {
-      if (entry.at <= throughMs && entry.at < dueAt) {
-        dueHandle = handle
-        dueAt = entry.at
-      }
-    }
-    if (dueHandle === null) {
-      return null
-    }
-    const entry = pending.get(dueHandle)!
-
-    pending.delete(dueHandle)
-    nowMs = entry.at
-
-    return entry.callback
-  }
-  return {
-    setTimer: (callback, delayMs) => {
-      nextHandle += 1
-      pending.set(nextHandle, { at: nowMs + delayMs, callback })
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    advance: async (ms) => {
-      const target = nowMs + ms
-
-      for (;;) {
-        const callback = takeDue(target)
-
-        if (callback === null) {
-          break
-        }
-        callback()
-        await flushMicrotasks()
-      }
-      nowMs = target
-    },
-    now: () => nowMs,
-    armedCount: () => pending.size,
-  }
-}
-
 // MARK: - Harness
 
 type THarness = {
-  clock: TVirtualClock
+  clock: IVirtualClock
 
   /** Virtual timestamp of every attempt the loop started, in order. */
   attempts: number[]
@@ -161,7 +93,7 @@ const harness = (
 }
 
 type TGatedHarness = {
-  clock: TVirtualClock
+  clock: IVirtualClock
 
   /** How many times sync() has been entered. */
   started: () => number
@@ -227,19 +159,6 @@ const gatedHarness = (overrides: Partial<ISyncSchedulerOptions> = {}): TGatedHar
     },
     scheduler,
   }
-}
-
-const recordingLogger = (): { logger: ILogger; events: string[] } => {
-  const events: string[] = []
-  const sink: ILogger = {
-    debug: (message) => events.push(message),
-    info: (message) => events.push(message),
-    warn: (message) => events.push(message),
-    error: (message) => events.push(message),
-    child: () => sink,
-  }
-
-  return { logger: sink, events }
 }
 
 // MARK: - Tests
@@ -340,16 +259,16 @@ describe('sync scheduler: liveness', () => {
   })
 
   test('the stall is reported at STALLED_ATTEMPT_TICKS without freeing the slot', async () => {
-    const sink = recordingLogger()
+    const sink = createRecordingLogger()
     const run = harness((attempt) => (attempt === 1 ? 'hang' : 'ok'), { logger: sink.logger })
 
     // Tick 1 starts the hang, tick 2 skips it, tick 3 is the STALLED_ATTEMPT_TICKS'th tick to find it in flight and declares it wedged.
     await run.clock.advance(INTERVAL_MS * STALLED_ATTEMPT_TICKS)
-    expect(sink.events).toContain('sync.skipped')
-    expect(sink.events).not.toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.skipped')
+    expect(sink.lines.map((line) => line.message)).not.toContain('sync.stalled')
 
     await run.clock.advance(INTERVAL_MS)
-    expect(sink.events).toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.stalled')
     // Reported as unhealthy, but the request is still out there, so the slot stays taken and no second sync is started on top of it.
     expect(run.attempts).toHaveLength(1)
     run.scheduler.dispose()
@@ -679,7 +598,7 @@ describe('sync scheduler: automatic switch', () => {
 
 describe('sync scheduler: diagnostics', () => {
   test('every transition is reported: failure, recovery, stall and wake', async () => {
-    const sink = recordingLogger()
+    const sink = createRecordingLogger()
     let script: 'fail' | 'hang' | 'ok' = 'fail'
     const clock = createVirtualClock()
     const scheduler = createSyncScheduler({
@@ -697,21 +616,21 @@ describe('sync scheduler: diagnostics', () => {
     })
 
     await clock.advance(5_000)
-    expect(sink.events).toContain('sync.failed')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.failed')
 
     script = 'ok'
     await clock.advance(60_000)
-    expect(sink.events).toContain('sync.recovered')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.recovered')
 
     script = 'hang'
     await clock.advance(60_000)
-    expect(sink.events).toContain('sync.skipped')
-    expect(sink.events).toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.skipped')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.stalled')
 
     script = 'ok'
     scheduler.wake('connectivity')
     await clock.advance(WAKE_DEBOUNCE_MS)
-    expect(sink.events).toContain('sync.woken')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.woken')
     scheduler.dispose()
   })
 })

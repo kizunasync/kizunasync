@@ -191,7 +191,11 @@ function toEngineError(cause: unknown): unknown {
     const inner = cause.inner
 
     if (isJsonObject(inner) && typeof inner.code === 'string') {
-      return new TEngineError(inner.code as TEngineError['code'], typeof inner.msg === 'string' ? inner.msg : inner.code)
+      const code = asEngineErrorCode(inner.code)
+
+      if (code !== null) {
+        return new TEngineError(code, typeof inner.msg === 'string' ? inner.msg : code)
+      }
     }
     const expo = expoRejection(cause.cause) ?? expoRejection(cause)
 

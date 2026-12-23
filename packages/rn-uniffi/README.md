@@ -11,13 +11,13 @@ This package stays separate from `@kizunasync/expo` because ubrn names the ObjC/
 
 ## Status
 
-The generated module is committed and exports `KizunaSyncEngine`. `isUniffiNativeAvailable`, `tryLoadUniffiNativeEngine`, `loadUniffiNativeEngine`, and `requireUniffiNativeEngine` probe or require that constructor at runtime. A Bun process has no React Native Turbo Module, so the loader answers `not_linked` there. A registered Turbo Module whose generated module throws while it loads answers `install_failed`, with the thrown message as `cause`. Availability comes from an autolinked native build.
+The generated module is committed and exports `KizunaSyncEngine`. `isUniffiNativeAvailable`, `tryLoadUniffiNativeEngine`, and `requireUniffiNativeEngine` probe or require that constructor at runtime. A Bun process has no React Native Turbo Module, so the loader answers `not_linked` there. A registered Turbo Module whose generated module throws while it loads answers `install_failed`, with the thrown message as `cause`. Availability comes from an autolinked native build.
 
 A React Native host can supply this handle through `uniffiHandle` or a locator’s `loadNativeEngine`. The host needs a native build that links one of the [engine libraries](#engine-library). Expo SDK 58 uses its own `KizunaSyncExpo` module through Expo Modules API 2.0. Its drivers call `loadExpoNativeEngine`.
 
 For a custom Android locator, get the app’s private directory from `context.filesDir` and check that the parent directory exists before opening the database. Android may create that directory on first access. A hard-coded path can fail even on a fresh install. If a known replica goes missing, follow the [recovery guide](../../docs/operations/turso-migration.md) before opening another store. The Expo driver already resolves its directory through the native module.
 
-The `simulator-smoke` job in `.github/workflows/rust-ci.yml` launches `examples/todo-expo` on an iOS simulator and checks for `rust` in `Documents/kizunasync-engine.txt`. That check covers the Expo host. To test the separate Turbo Module in an app, run a native build with a locator that loads its handle. The unit tests in this workspace cover the loader and the availability probe.
+The `apple-expo` job in `.github/workflows/ci.yml` launches `examples/todo-expo` on an iOS simulator and checks for `rust` in `Documents/kizunasync-engine.txt`. That check covers the Expo host. To test the separate Turbo Module in an app, run a native build with a locator that loads its handle. The unit tests in this workspace cover the loader and the availability probe.
 
 ## Engine library
 
@@ -37,13 +37,12 @@ On Android, `android/build.gradle` packages `android/src/main/jniLibs/<abi>/libk
 
 ## Exports
 
-`src/index.ts` re-exports fourteen names from `src/spec.ts`. None is a stable public application API. Applications call `createKizunaSync`.
+`src/index.ts` re-exports thirteen names from `src/spec.ts`. None is a stable public application API. Applications call `createKizunaSync`.
 
 | Export | Kind | What it is |
 | --- | --- | --- |
 | `isUniffiNativeAvailable` | function | `true` when the generated module registers `KizunaSyncEngine` |
 | `tryLoadUniffiNativeEngine` | function | Loads the engine, or answers `not_linked`, `invalid_module`, or `install_failed` with its `cause` |
-| `loadUniffiNativeEngine` | function | Engine or `null` |
 | `requireUniffiNativeEngine` | function | Engine or a thrown `Error` carrying the `describeUniffiLoadFailure` message |
 | `describeUniffiLoadFailure` | function | The message for a failed load: the fix for `not_linked` and `invalid_module`, and the quoted `cause` of `install_failed` |
 | `isUniffiHandle` | function | Type guard for the six-method handle shape |

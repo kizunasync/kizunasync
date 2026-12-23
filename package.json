@@ -42,6 +42,7 @@
     "check": "bun run type-check && turbo run check --filter=kizunasync-cargo && turbo run format --filter=kizunasync-cargo -- --check && turbo run lint --ui stream && bun run lint:js",
     "lint": "turbo run lint --ui stream",
     "lint:js": "eslint .",
+    "test:lint-rules": "bun test ./eslint/rules/",
     "clean": "turbo run clean && rm -rf dist",
     "update-deps": "bun scripts/update-deps.ts",
     "db:start": "turbo run start --filter=@kizunasync/supabase-pack",
@@ -72,6 +73,7 @@
     "cargo:wasm-check": "cargo build -p kizunasync-wasm --target wasm32-unknown-unknown --profile release-size",
     "cargo:wasm-lint": "cargo clippy -p kizunasync-engine -p kizunasync-store -p kizunasync-transfer -p kizunasync-wasm --target wasm32-unknown-unknown --locked -- -D warnings",
     "release:npm:prepare": "bun scripts/prepare-npm-release.ts",
+    "set-version": "bun scripts/set-version.ts",
     "release:secrets": "bun scripts/sync-release-secrets.ts",
     "wasm:smoke": "bun scripts/wasm-smoke.ts"
   },

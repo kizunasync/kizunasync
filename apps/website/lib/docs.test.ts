@@ -1150,7 +1150,7 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     }
   })
 
-  test('rust-ci clippy flags match the Cargo task adapter', () => {
+  test('ci clippy flags match the Cargo task adapter', () => {
     const adapter = JSON.parse(readFileSync(join(REPO_ROOT, 'tools/cargo/package.json'), 'utf8')) as {
       scripts: { lint: string }
     }
@@ -1159,7 +1159,7 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     )
 
     assert.ok(command.length > 0, 'the adapter must declare its Clippy command')
-    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/rust-ci.yml'), 'utf8')
+    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
     const step = workflow.split('- name: cargo clippy')[1]?.split('- name:')[0] ?? ''
 
     for (const token of command) {
@@ -1167,23 +1167,37 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     }
   })
 
-  test('toolchain table matches packageManager, engines, and workflow BUN_VERSION', () => {
+  test('every CI job that installs the workspace uses the setup action, and no workflow names a Bun version', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       packageManager: string
       engines: { bun: string; node: string }
     }
-    const bunExact = pkg.packageManager.replace(/^bun@/, '')
     const page = readFileSync(join(REPO_ROOT, 'docs/operations/ci-cd.md'), 'utf8')
+    const setup = readFileSync(join(REPO_ROOT, '.github/actions/setup/action.yml'), 'utf8')
 
     assert.ok(page.includes(`\`${pkg.packageManager}\``), 'packageManager')
     assert.ok(page.includes(`\`${pkg.engines.bun}\``), 'engines.bun')
-    assert.ok(page.includes(`| Bun, workflows | \`${bunExact}\` |`), 'workflow bun')
+    assert.ok(setup.includes('bun-version-file: package.json'), 'setup reads packageManager')
 
-    for (const file of ['ci.yml', 'rust-ci.yml', 'release-npm.yml', 'release-swift.yml', 'release-kotlin.yml', 'deploy-demo.yml', 'deploy-website.yml']) {
+    const skipSetup = new Set(['changes', 'darwin-x64', 'ok'])
+    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
+    const jobs = workflow.split('\njobs:\n')[1] ?? ''
+    const jobNames = [...jobs.matchAll(/^  ([a-z0-9-]+):/gm)].map((match) => match[1])
+
+    for (const job of jobNames) {
+      if (skipSetup.has(job) || job === undefined) {
+        continue
+      }
+      const body = jobs.split(new RegExp(`^  ${job}:`, 'm'))[1]?.split(/^  [a-z0-9-]+:/m)[0] ?? ''
+
+      assert.ok(body.includes('./.github/actions/setup'), `${job} uses setup`)
+    }
+
+    for (const file of readdirSync(join(REPO_ROOT, '.github/workflows')).filter((name) => name.endsWith('.yml'))) {
       const text = readFileSync(join(REPO_ROOT, '.github/workflows', file), 'utf8')
-      const versions = [...text.matchAll(/^\s*BUN_VERSION:\s*([^\s#]+)/gm)].map((match) => match[1])
 
-      assert.deepEqual([...new Set(versions)], [bunExact], file)
+      assert.equal(text.includes('BUN_VERSION'), false, file)
+      assert.equal(/bun-version:\s*['"]?\d/.test(text), false, file)
     }
     const cargo = readFileSync(join(REPO_ROOT, 'Cargo.toml'), 'utf8')
     const msrv = cargo.match(/rust-version\s*=\s*"([^"]+)"/)?.[1]
@@ -1194,38 +1208,100 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
     assert.ok(contribute.includes(msrv ?? ''), 'contribute MSRV')
   })
 
-  test('SECRET_NAMES matches secrets referenced by release-*.yml', () => {
+  test('SECRET_NAMES matches secrets referenced by release.yml', () => {
     const script = readFileSync(join(REPO_ROOT, 'scripts/sync-release-secrets.ts'), 'utf8')
     const block = script.split('const SECRET_NAMES = [')[1]?.split(']')[0] ?? ''
     const names = [...block.matchAll(/'([A-Z0-9_]+)'/g)].map((match) => match[1]).sort()
-    const workflows = ['release-npm.yml', 'release-kotlin.yml', 'release-swift.yml', 'release.yml']
-      .flatMap((file) => {
-        const text = readFileSync(join(REPO_ROOT, '.github/workflows', file), 'utf8')
-
-        return [...text.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((match) => match[1])
-      })
+    const text = readFileSync(join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8')
+    const unique = [...new Set([...text.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((match) => match[1]))]
       .filter((name) => name !== 'GITHUB_TOKEN')
-    const unique = [...new Set(workflows)].sort()
+      .sort()
 
     assert.deepEqual(names, unique)
   })
 
-  test('ci.yml and rust-ci.yml trigger on develop, pull requests, a full workflow_call, and manual dispatch, matching ci-cd.md', () => {
-    for (const file of ['ci.yml', 'rust-ci.yml']) {
-      const workflow = readFileSync(join(REPO_ROOT, '.github/workflows', file), 'utf8')
+  test('ci.yml triggers on develop, pull requests, a full workflow_call, and manual dispatch, matching ci-cd.md', () => {
+    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
 
-      assert.match(workflow, /push:\n    branches: \[develop\]/, file)
-      assert.match(workflow, /\n {2}pull_request:\n/, file)
-      assert.match(workflow, /workflow_call:\n    inputs:\n {6}full:/, file)
-      assert.match(workflow, /\n {2}workflow_dispatch:\n/, file)
-    }
+    assert.match(workflow, /push: \{ branches: \[develop\] \}/)
+    assert.match(workflow, /\n {2}pull_request:\n/)
+    assert.match(workflow, /workflow_call: \{ inputs: \{ full:/)
+    assert.match(workflow, /\n {2}workflow_dispatch: \{ inputs: \{ full:/)
     const page = readFileSync(join(REPO_ROOT, 'docs/operations/ci-cd.md'), 'utf8')
 
-    assert.match(page, /rust-ci\.yml` \| Push to `develop`, pull request to any branch, reusable `workflow_call` from `release\.yml`, manual dispatch from `main`/)
+    assert.match(page, /`ci\.yml` \| Push to `develop`, pull request to any branch, reusable `workflow_call` from `release\.yml` with `full: true`, manual dispatch with a `full` boolean input/)
     const rustLead = page.split('## Rust workflow')[1]?.split('\n\n')[1] ?? ''
 
     assert.match(rustLead, /develop/)
     assert.match(rustLead, /pull request/)
+  })
+
+  test('ci.yml needs only jobs whose artifact or output it reads, ok needs every other job, and downloads match uploads', () => {
+    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
+    const jobsBlock = workflow.split('\njobs:\n')[1] ?? ''
+    const jobNames = [...jobsBlock.matchAll(/^  ([a-z0-9-]+):/gm)].map((match) => match[1] ?? '')
+    const bodies = new Map<string, string>()
+
+    for (const job of jobNames) {
+      bodies.set(job, jobsBlock.split(new RegExp(`^  ${job}:`, 'm'))[1]?.split(/^  [a-z0-9-]+:/m)[0] ?? '')
+    }
+
+    const artifactNames = (body: string, action: 'upload-artifact' | 'download-artifact'): string[] => {
+      const names: string[] = []
+
+      for (const chunk of body.split(action).slice(1)) {
+        const field = action === 'upload-artifact' ? /name:\s*([^,\n}]+)/ : /(?:name|pattern):\s*([^,\n}]+)/
+        const match = chunk.slice(0, 400).match(field)
+
+        if (match?.[1] !== undefined) {
+          names.push(match[1].trim())
+        }
+      }
+      return names
+    }
+    const artifactMatches = (downloaded: string, uploaded: string): boolean => {
+      if (downloaded === uploaded) {
+        return true
+      }
+      if (downloaded.endsWith('*') && uploaded.startsWith(downloaded.slice(0, -1))) {
+        return true
+      }
+      if (uploaded.includes('${{')) {
+        const prefix = uploaded.split('${{')[0] ?? ''
+
+        return prefix !== '' && downloaded.startsWith(prefix)
+      }
+      return false
+    }
+    const artifactUploads = [...bodies.values()].flatMap((body) => artifactNames(body, 'upload-artifact'))
+    const downloads = [...bodies.values()].flatMap((body) => artifactNames(body, 'download-artifact'))
+
+    for (const downloaded of downloads) {
+      assert.ok(artifactUploads.some((uploaded) => artifactMatches(downloaded, uploaded)), `download ${downloaded} has no upload`)
+    }
+
+    const okNeeds = [...(bodies.get('ok') ?? '').matchAll(/^\s+- ([a-z0-9-]+)$/gm)].map((match) => match[1] ?? '')
+    const others = jobNames.filter((name) => name !== 'ok')
+
+    assert.deepEqual([...okNeeds].sort(), [...others].sort())
+
+    for (const job of jobNames) {
+      if (job === 'ok') {
+        continue
+      }
+      const body = bodies.get(job) ?? ''
+      const needsLine = body.match(/needs: \[([^\]]+)\]/)?.[1] ?? body.match(/needs: ([a-z0-9-]+)/)?.[1] ?? ''
+      const needed = needsLine.split(',').map((item) => item.trim()).filter((item) => item !== '')
+      const jobDownloads = artifactNames(body, 'download-artifact')
+
+      for (const need of needed) {
+        const readsOutput = body.includes(`needs.${need}.outputs`)
+        const needUploads = artifactNames(bodies.get(need) ?? '', 'upload-artifact')
+        const downloadsNeed = jobDownloads.some((downloaded) => needUploads.some((uploaded) => artifactMatches(downloaded, uploaded)))
+
+        assert.ok(readsOutput || downloadsNeed, `${job} needs ${need} without reading its output or artifact`)
+      }
+    }
   })
 
   test('ci-cd.md names every workflow file and states their count', () => {

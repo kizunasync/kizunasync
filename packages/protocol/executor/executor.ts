@@ -14,6 +14,7 @@
  */
 
 import { canonicalize } from '../harness/canonical'
+import { asArray, asObject, asString, blockedEntry, errorText, type TJsonObject } from '../harness/json-guards'
 import { readCorpusFile } from '../harness/load'
 import type { TPullRequest, TPushRequest } from '../spec/wire-types'
 import type { THeldTxn, TScenario } from './scenarios'
@@ -43,19 +44,6 @@ export type TCaseResult =
       failures: TExecutionFailure[]
     }
   | { status: 'skipped-blocked'; case: string; blocked_on: string[]; reason: string }
-
-// MARK: - JSON guards
-
-type TJsonObject = Record<string, unknown>
-
-const isObject = (value: unknown): value is TJsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asObject = (value: unknown): TJsonObject | null => (isObject(value) ? value : null)
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
-
-const asString = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 // MARK: - Seed assembly
 
@@ -139,9 +127,6 @@ const invokeRpc = (server: IProtocolServer, rpc: 'pull' | 'push', request: unkno
     ? server.pull(request as TPullRequest) // I-2: the harness schema-validates every golden rpc payload
     : server.push(request as TPushRequest) // I-2: the harness schema-validates every golden rpc payload
 
-const errorText = (error: unknown): string =>
-  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-
 // MARK: - Step handlers
 
 /** The state one transcript run threads through its step handlers; `scenario` is already defaulted. */
@@ -197,7 +182,7 @@ function runRpcStep(ctx: TRunContext, { n, kind, raw }: TParsedStep): void {
       })
     }
   } catch (error) {
-    // A throw (incl. OpenDecisionError) at an rpc step is a failure.
+    // A throw at an rpc step is a failure.
     const detail = errorText(error)
 
     ctx.steps.push({ n, kind, ok: false, detail })
@@ -354,19 +339,14 @@ export const runCorpus = (root: string, makeServer: () => IProtocolServer): TCas
     if (entry === null) {
       continue
     }
-    const id = asString(entry.id)
+    const blocked = blockedEntry(entry)
 
-    if (entry.file === null) {
+    if (blocked !== null) {
       // A manifest entry with no transcript file is blocked on an open decision: record the skip, never fabricate a result.
-      results.push({
-        status: 'skipped-blocked',
-        case: id,
-        blocked_on: asArray(entry.blocked_on).map(asString).filter((gate) => gate !== ''),
-        reason: asArray(entry.notes).map(asString).filter((note) => note !== '').join(' · '),
-      })
+      results.push(blocked)
       continue
     }
-
+    const id = asString(entry.id)
     const scenario = SCENARIOS[id]
 
     if (typeof entry.file === 'string') {

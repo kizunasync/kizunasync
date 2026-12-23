@@ -13,10 +13,10 @@ import { describe, expect, test } from 'bun:test'
 import { createAttachmentQueue } from '../host/attachment-queue'
 import { createNapiAttachmentStore, type TEngineCall } from './napi-attachment-store'
 import { loadNapiAddon, type INapiEngine } from './napi-loader'
+import { createMemoryFileStore, createMemoryTransfer, objectKey } from '../fakes/attachments'
+import { accessTokenOf } from '../fakes/remotes'
 import { sha256Hex } from '../util/sha256'
 import type { IAttachmentStore } from '../host/attachment-queue'
-import type { IFileStore } from '../ports/file-store'
-import type { ITransfer } from '../ports/transfer'
 import type { TAttachmentInsert } from '../host/attachment-queue'
 import { EAttachmentState, type TEngineConfig } from '../wire/types'
 
@@ -69,13 +69,6 @@ type TBridge = {
   close: () => void
 }
 
-/** Unpadded base64url JSON, the encoding a JWT's header and claims take. */
-const base64url = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
-
-/** The access token Supabase Auth issues to `sub`. The engine reads the claim and never checks the signature. */
-const tokenOf = (sub: string): string =>
-  `${base64url({ alg: 'HS256', typ: 'JWT' })}.${base64url({ sub, role: 'authenticated' })}.c2lnbmF0dXJl`
-
 const openBridge = async (): Promise<TBridge> => {
   const addon = loadNapiAddon()
 
@@ -104,7 +97,7 @@ const openBridge = async (): Promise<TBridge> => {
   }
 
   // The store records the token's subject as its user, and only a ref under that user's segment is orphaned for the vacuum; a store that records no user evicts every ref and never asks Storage.
-  await call('set_access_token', { token: tokenOf('u1') })
+  await call('set_access_token', { token: accessTokenOf('u1') })
 
   return {
     call,
@@ -138,80 +131,11 @@ const upload = (ref: string, localPath: string): TAttachmentInsert => ({
 const SHARED_BYTES = new Uint8Array([1, 2, 3])
 const SHARED_PATH = `sandbox/${sha256Hex(SHARED_BYTES)}`
 
-const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
-  const buffer = new ArrayBuffer(bytes.byteLength)
+const makeFileStore = (): ReturnType<typeof createMemoryFileStore> =>
+  createMemoryFileStore({ files: new Map([[SHARED_PATH, SHARED_BYTES]]) })
 
-  new Uint8Array(buffer).set(bytes)
-
-  return buffer
-}
-
-const makeFileStore = (): { fileStore: IFileStore; files: Map<string, Uint8Array> } => {
-  const files = new Map<string, Uint8Array>([[SHARED_PATH, SHARED_BYTES]])
-  const fileStore: IFileStore = {
-    capabilities: { atomicRename: true, streams: true, quota: false, contentUris: true },
-    writeAtomic: async (path, data) => {
-      files.set(path, new Uint8Array(data))
-    },
-    read: async (path) => toArrayBuffer(files.get(path) ?? new Uint8Array()),
-    readRange: async (path, offset, length) =>
-      toArrayBuffer((files.get(path) ?? new Uint8Array()).subarray(offset, offset + length)),
-    exists: async (path) => files.has(path),
-    stat: async (path) => {
-      const bytes = files.get(path)
-
-      return bytes === undefined ? null : { size: bytes.length, modifiedAt: 0 }
-    },
-    delete: async (path) => {
-      files.delete(path)
-    },
-    list: async (prefix) => [...files.keys()].filter((key) => key.startsWith(prefix)),
-    sha256: async (path) => sha256Hex(files.get(path) ?? new Uint8Array()),
-    importFromUri: async () => ({
-      path: SHARED_PATH,
-      sha256: sha256Hex(SHARED_BYTES),
-      size: SHARED_BYTES.length,
-      contentType: 'image/png',
-    }),
-    toUri: async (path) => `mem://${path}`,
-  }
-
-  return { fileStore, files }
-}
-
-const objectKey = (bucket: string, path: string): string => `${bucket}/${path}`
-
-const makeTransfer = (
-  files: Map<string, Uint8Array>,
-): ITransfer & { objects: Map<string, Uint8Array>; removed: string[] } => {
-  const objects = new Map<string, Uint8Array>()
-  const removed: string[] = []
-
-  return {
-    objects,
-    removed,
-    createUpload: async (localPath, target) => {
-      objects.set(objectKey(target.bucket, target.path), files.get(localPath) ?? new Uint8Array())
-
-      return {
-        resumable: false,
-        fingerprint: '',
-        progress: (async function* () {
-          yield 100
-        })(),
-        done: Promise.resolve(),
-        abort: async () => undefined,
-      }
-    },
-    download: async () => undefined,
-    confirm: async () => undefined,
-    metadata: async () => null,
-    remove: async (target) => {
-      removed.push(objectKey(target.bucket, target.path))
-      objects.delete(objectKey(target.bucket, target.path))
-    },
-  }
-}
+const makeTransfer = (files: Map<string, Uint8Array>): ReturnType<typeof createMemoryTransfer> =>
+  createMemoryTransfer(files, { removedAs: 'key' })
 
 describe.skipIf(!hasAddon)('the Rust attachment store over NAPI', () => {
   // MARK: - Re-enqueue

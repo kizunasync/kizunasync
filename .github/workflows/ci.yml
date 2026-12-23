@@ -1,171 +1,170 @@
-# Kizuna Sync: Continuous Integration (CI) - main quality gate.
-#
-# For more on hosting/deployment, see docs/operations/ci-cd.md
-#
-# This workflow always runs the root Turbo tasks as designed in CONVENTIONS.md,
-# and doesn't repeat any tool commands.
-
 name: ci
-
 on:
-  push:
-    branches: [develop]
+  push: { branches: [develop] }
   pull_request:
-  workflow_call:
-    inputs:
-      full:
-        description: Run every job, including packaging and macOS/Windows lanes, ignoring path filters.
-        type: boolean
-        default: false
-  workflow_dispatch:
-
-# Cancel any still-running CI for a branch if a new push arrives, but let main run to completion.
+  workflow_call: { inputs: { full: { type: boolean, default: false } } }
+  workflow_dispatch: { inputs: { full: { type: boolean, default: false, description: Run every job and build every release artifact } } }
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-permissions:
-  contents: read
-
-env:
-  # Lock toolchain to the repo's packageManager version (bun@1.4.5, package.json).
-  BUN_VERSION: 1.4.5
-  # Disable Turbo's TUI in CI (local dev uses ui: tui per turbo.json).
-  TURBO_UI: false
-  # Vercel Remote Cache is auto-enabled if both secrets are set.
-  # When missing, turbo defaults to local cache (see CONTRIBUTING.md).
-  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
-  TURBO_TEAM: ${{ vars.TURBO_TEAM }}
-
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !inputs.full }}
+permissions: { contents: read, pull-requests: read }
+env: { CARGO_TERM_COLOR: always, KSYNC_REQUIRE_RUST: '1', KSYNC_SKIP_RUST: '1', TURBO_UI: 'false', TURBO_TOKEN: '${{ secrets.TURBO_TOKEN }}', TURBO_TEAM: '${{ vars.TURBO_TEAM }}' }
 jobs:
-  # Main quality gate: type checks, tests, and builds the monorepo.
-  # Note: @kizunasync/supabase-pack db-tests only self-skip here due to missing Postgres;
-  # full db tests run in db-tests below (docs/operations/ci-cd.md).
-  quality:
-    name: type-check · test · build
-    runs-on: ubuntu-22.04
-    # Allows plenty of time for cold cache setup (e.g., wasm-bindgen CLI);
-    # mostly completes much faster under steady state.
-    timeout-minutes: 40
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs: { rust: '${{ inputs.full || steps.filter.outputs.rust }}', pack: '${{ inputs.full || steps.filter.outputs.pack }}', db: '${{ inputs.full || steps.filter.outputs.db }}', browser: '${{ inputs.full || steps.filter.outputs.browser }}', engine: '${{ inputs.full || steps.filter.outputs.engine }}', expo: '${{ inputs.full || steps.filter.outputs.expo }}' }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { fetch-depth: 0 } } # v7
+      - id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
-          # Ensures turbo --affected can diff against the commit before this push; full history needed for the base commit.
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+          base: develop
+          filters: |
+            ci: &ci ['.github/**', 'rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock']
+            rust: [*ci, 'crates/**', 'packages/protocol/**', 'scripts/**', '.config/**', 'deny.toml']
+            pack: [*ci, 'packages/supabase-pack/**', 'crates/kizunasync-cli/**']
+            db: [*ci, 'crates/**', 'packages/{supabase-pack,core,supabase,web}/**', 'apps/demo/**']
+            browser: [*ci, 'crates/**', 'packages/{core,web,protocol}/**']
+            engine: [*ci, 'crates/kizunasync-{db,engine,ffi,napi,protocol,query,remote-http,store,transfer}/**', 'examples/todo-{ios,android}/**', 'scripts/**']
+            expo: [*ci, 'crates/kizunasync-ffi/**', 'packages/{expo,rn-uniffi}/**', 'examples/todo-expo/**', 'scripts/*.sh', 'scripts/swift-package/**']
+  js-engine: # The browser engine and the Linux addon, built once per content of crates/.
+    runs-on: ubuntu-22.04 # glibc 2.35, so the addon loads on every other Linux image
+    timeout-minutes: 30
+    steps:
+      - &checkout { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7
+      - id: built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      # Dependencies must match the lockfile perfectly; no resolutions.
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      # wasm-bindgen CLI is cached using the same key as rust-ci.yml's wasm-build;
-      # cache saves source builds where possible.
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          path: &js-engine-files |
+            packages/web/src/wasm/kizunasync_wasm.js
+            packages/web/src/wasm/kizunasync_wasm_bg.wasm
+            packages/web/src/wasm/snippets
+            target/debug/libkizunasync_napi.so
+          key: js-engine-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-wasm.ts', '.github/actions/**') }}
+      - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/setup, with: { rust: kizunasync-wasm } }
+      - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/wasm-toolchain }
+      - if: steps.built.outputs.cache-hit != 'true'
+        run: bun run cargo:wasm-lint && bun run cargo:wasm && bun run wasm:smoke && bun run check:wasm-glue && cargo build -p kizunasync-napi --target-dir target --locked
+      # Check the brotli-compressed wasm size is below budget; warn but don't fail.
+      - name: Brotli size of the browser engine
+        if: steps.built.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y --no-install-recommends brotli
+          size=$(brotli -q 11 -c packages/web/src/wasm/kizunasync_wasm_bg.wasm | wc -c)
+          budget=1572864
+          echo "kizunasync_wasm_bg.wasm: ${size} bytes brotli -q 11 (budget ${budget})"
+          if [ "$size" -gt "$budget" ]; then
+            echo "::warning::the browser engine is ${size} bytes brotli-compressed, over the ${budget} byte budget"
+            exit 1
+          fi
+          echo "::notice::the browser engine is ${size} bytes brotli-compressed, within the ${budget} byte budget"
+      - { uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: { name: js-engine, path: *js-engine-files, if-no-files-found: error, retention-days: 30 } } # v7
+  js:
+    needs: js-engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          shared-key: kizunasync-wasm
-          cache-on-failure: true
-
-      - uses: ./.github/actions/wasm-toolchain
-
-      # Linux keyring backend for Supabase CLI: installs dbus dependencies.
-      - name: Install libdbus (keyring's Linux backend)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
-
-      # apps/demo/web examples require generated wasm glue;
-      # ensure it's built before main turbo run.
-      - name: bun run cargo:wasm
-        run: bun run cargo:wasm
-
-      # Ensure the native addon is built and ready for tests,
-      # as napi-loader.ts requires the dynamic lib present.
-      - name: cargo build -p kizunasync-napi
-        run: cargo build -p kizunasync-napi --target-dir target
-
-      - name: type-check · test · build
-        env:
-          # A develop push with a real previous commit scopes to changed packages plus their
-          # dependents; a full release run, a pull request, a first push to the branch, or a
-          # manual dispatch runs the full workspace, so the fallback base is develop itself.
-          TURBO_SCM_BASE: >-
-            ${{ (inputs.full != true && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
-              && github.event.before || 'develop' }}
-        run: >
-          bun run turbo run type-check test build --ui stream
-          ${{ (inputs.full != true && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') && '--affected' || '' }}
-
-      - name: Check npm layout and React Native package resolution
-        run: bun test ./scripts/prepare-npm-release.test.ts
-
-      # Check that all generated artifacts are up-to-date and committed.
-      # Each generator's output must be consistent (wire types, decision index, etc.).
+          name: js-engine
+      - run: bun run turbo run type-check test build --ui stream --filter='!kizunasync-cargo'
+      - run: bun test ./scripts/
+      - run: bunx tsc -p tsconfig.scripts.json
+      - run: bun run lint:js
+      - run: bun run test:lint-rules
       # `bun run` takes one script and passes any further words to it as arguments, so each check gets its own invocation.
-      - name: generated-output freshness (gen · decisions · cites · gen-errors)
+      - name: generated-output freshness (gen · decisions · cites · gen-errors · gen-rust)
         run: >
           bun run --filter @kizunasync/protocol check:gen
           && bun run --filter @kizunasync/protocol check:decisions
           && bun run --filter @kizunasync/protocol check:cites
           && bun run --filter @kizunasync/core check:gen-errors
+          && bun run --filter @kizunasync/protocol check:gen-rust
+      - name: "engine probe: createKizunaSync selects the Rust engine (example workspaces)"
+        run: |
+          set -euo pipefail
+          # single quotes are intentional, this heredoc is JavaScript
+          # shellcheck disable=SC2016
+          probe='
+          import { createKizunaSync, defineConfig } from "kizunasync"
+          import { createTempDatabase } from "kizunasync/testing"
 
-      # Root scripts are outside any workspace, so turbo type-check misses them.
-      # Run TypeScript check for root scripts in their own step for complete coverage.
-      - name: type-check root scripts
-        run: bunx tsc -p tsconfig.scripts.json
-
-  # Full db/integration test lane for @kizunasync/supabase-pack with real Postgres.
-  # Covers migrations, schemas, the kizunasync.push RPC, etc.
-  db-tests:
-    name: supabase db-tests (@kizunasync/supabase-pack)
-    # rust-cache key is OS-specific to avoid incompatible cached wasm-bindgen binaries.
+          const config = defineConfig({
+            tables: { probe: { sync: "read-write" } },
+          })
+          const remote = {
+            pull: async () => ({ cursor: "0", has_more: false, rows: [], signal: null, tombstones: [] }),
+            push: async () => ({ verdicts: [] }),
+          }
+          const db = createTempDatabase()
+          const kizunasync = createKizunaSync(db.driver, remote, config, { pollIntervalMs: 0 })
+          if (kizunasync.engine !== "rust") {
+            console.error(`engine probe FAILED: expected rust, got ${kizunasync.engine}`)
+            process.exit(1)
+          }
+          console.log("engine probe OK: createKizunaSync selected the Rust engine")
+          kizunasync.dispose?.()
+          db.remove()
+          '
+          for dir in examples/todo-react examples/todo-vue examples/todo-expo; do
+            echo "-- $dir --"
+            (cd "$dir" && bun -e "$probe")
+          done
+  browser:
+    needs: [changes, js-engine]
+    if: needs.changes.outputs.browser == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: js-engine
+      - name: Browser storage recovery and durability
+        run: bun test ./crates/kizunasync-db/tests/browser-storage.test.mjs
+      - name: Install Chromium
+        working-directory: packages/web
+        run: bunx playwright install --with-deps chromium
+      - name: bun run --filter @kizunasync/web test:browser
+        run: bun run --filter @kizunasync/web test:browser
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: browser-conformance-report
+          path: |
+            packages/web/playwright-report
+            packages/web/test-results
+          retention-days: 7
+  db:
+    needs: [changes, js-engine]
+    if: needs.changes.outputs.db == 'true'
     runs-on: ubuntu-22.04
-    # Covers demo Playwright lane too; ample time for full stack plus browser tests.
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       # config.toml turns on the experimental supabase stack for local runs; this job keeps the classic stack.
       SUPABASE_EXPERIMENTAL_STACK: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      # Setup the Supabase CLI devDependency early, so supabase commands work throughout.
+      - *checkout
+      - uses: ./.github/actions/setup
+        with:
+          rust: ${{ needs.changes.outputs.pack == 'true' && 'kizunasync-pack' || '' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: js-engine
       - name: Setup Supabase CLI
         uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
         with:
-          version: 3.6.0
-
+          version: 3.7.0
       # supabase/setup-cli installs its own Bun into ~/.bun/bin, so the pinned Bun is set up after it.
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Bun is the pinned version
-        run: test "$(bun --version)" = "$BUN_VERSION"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      # Cache cargo for both CLI and demo browser lane runs.
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: kizunasync-wasm
-          cache-on-failure: true
-
-      - uses: ./.github/actions/wasm-toolchain
-
-      # Linux keyring dependencies for CLI tests.
-      - name: Install libdbus (keyring's Linux backend)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
-
-      # Start the Supabase stack: boots full migration/auth/realtime/db.
+      - uses: ./.github/actions/setup
       - name: Start Supabase stack
         run: bun run db:start
-
-      # Hard fail if Postgres doesn't come up; don't pass just because tests were skipped.
       - name: Verify Postgres is reachable
         env:
           PGPASSWORD: postgres
@@ -177,32 +176,25 @@ jobs:
             fi
             sleep 2
           done
-          echo "::error::Supabase Postgres never became reachable on :55322, so db-tests would have skipped silently. Failing instead."
+          echo "::error::Supabase Postgres never became reachable on :55322, so the db job would have skipped its tests silently. Failing instead."
           exit 1
-
-      # The postinstall build of the native addon is best-effort.
       - name: Verify the native addon is built
         run: |
           if [ ! -f target/debug/libkizunasync_napi.so ]; then
-            echo "::error::bun install did not build target/debug/libkizunasync_napi.so, so the client kill test would have skipped. Failing instead."
+            echo "::error::the js-engine artifact did not place target/debug/libkizunasync_napi.so, so the client kill test would have skipped. Failing instead."
             exit 1
           fi
-
-      # Set SUPABASE_DB_URL explicitly so all tests use the right tech stack instance.
       - name: Run @kizunasync/supabase-pack tests
         env:
           SUPABASE_DB_URL: postgresql://postgres:postgres@127.0.0.1:55322/postgres
         run: bun run turbo run test --ui stream --filter=@kizunasync/supabase-pack
-
-      # The 2,000,000-row seed and the 1,000,000-row write run only here, outside the default test script.
       - name: Run @kizunasync/supabase-pack scale tests
+        if: needs.changes.outputs.pack == 'true'
         env:
           SUPABASE_DB_URL: postgresql://postgres:postgres@127.0.0.1:55322/postgres
         run: bun run --filter @kizunasync/supabase-pack test:scale
-
-      # Run CLI DB-first commands against a real db; if anything is skipped,
-      # treat as an error—no false positives.
       - name: cargo test -p kizunasync-cli --test postgres
+        if: needs.changes.outputs.pack == 'true'
         env:
           SUPABASE_DB_URL: postgresql://postgres:postgres@127.0.0.1:55322/postgres
         run: |
@@ -212,19 +204,9 @@ jobs:
             echo "::error::The CLI Postgres lane skipped a test instead of running it against this job's stack."
             exit 1
           fi
-
-      # Demo Playwright tests: logs in, performs actions, syncs, and needs this stack.
-      # Browser conformance tests are elsewhere (rust-ci.yml).
-      - name: bun run cargo:wasm
-        run: bun run cargo:wasm
-
-      # Install Chromium browser (and any missing shared libs) for web tests.
       - name: Install Chromium
         working-directory: packages/web
         run: bunx playwright install --with-deps chromium
-
-      # Write the .env.local file for the demo by extracting API URL and key from the stack.
-      # These are not secrets, just local demo credentials.
       - name: Write the demo environment
         run: |
           set -euo pipefail
@@ -236,11 +218,8 @@ jobs:
             exit 1
           fi
           printf 'VITE_DEMO_SUPABASE_URL=%s\nVITE_DEMO_SUPABASE_PUBLISHABLE_KEY=%s\n' "$url" "$key" > .env.local
-
       - name: Run the demo browser lane
         run: bun run --filter @kizunasync/web test:browser:demo
-
-      # If browser tests fail, upload their reports for inspection.
       - name: Upload the Playwright report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -249,8 +228,519 @@ jobs:
           path: |
             packages/web/playwright-report
             packages/web/test-results
-
-      # Always stop the Supabase stack after the run, regardless of outcome.
       - name: Stop Supabase stack
         if: always()
         run: bun run db:stop
+  rust-lint:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-lint, tools: cargo-deny }
+      - run: cargo fmt --all -- --check
+      - run: cargo deny --locked check
+      - name: cargo clippy
+        run: >
+          cargo clippy --workspace --all-targets --locked --features kizunasync-ffi/http --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+      - name: cargo doc --workspace --no-deps (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-workspace, tools: cargo-nextest }
+      - name: cargo nextest run --workspace
+        run: cargo nextest run --workspace --features kizunasync-ffi/http --profile ci
+      - name: cargo test --doc --workspace
+        run: cargo test --doc --workspace
+      - run: cargo build --workspace --locked --features kizunasync-ffi/http --bins && target/debug/kizunasync-conformance
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false' }
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.90"
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: kizunasync-msrv
+          cache-on-failure: true
+      - name: cargo check --workspace --features kizunasync-ffi/http
+        env:
+          # rust-toolchain.toml pins `stable`, which outranks the default set above; this keeps the check on the declared rust-version.
+          RUSTUP_TOOLCHAIN: "1.90"
+        run: cargo check --workspace --locked --features kizunasync-ffi/http
+  bindings:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-ffi }
+      - name: Install JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: "9.9.4"
+      - run: cargo clippy -p kizunasync-ffi --all-targets --locked -- -D warnings
+      - run: cargo test -p kizunasync-ffi --locked
+      - run: bash scripts/cargo-bindgen.sh --check
+      - name: Build the scripted remote for Kotlin
+        run: |
+          test -f crates/kizunasync-ffi/bindings/kotlin/Generated/uniffi/kizunasync_ffi/kizunasync_ffi.kt
+          cargo build --locked -p kizunasync-ffi --no-default-features
+      - name: Run Kotlin scenarios with the scripted remote
+        working-directory: crates/kizunasync-ffi/bindings/kotlin
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test --no-daemon --console=plain
+      - name: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
+      - name: assert native artifacts exist
+        run: |
+          set -euo pipefail
+          test -f target/debug/libkizunasync_ffi.so
+      - name: gradle test
+        working-directory: crates/kizunasync-ffi/bindings/kotlin
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew test --no-daemon --console=plain
+      - name: Upload Kotlin test report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kotlin-binding-test-report
+          path: crates/kizunasync-ffi/bindings/kotlin/build/reports/tests/test
+          retention-days: 7
+      - name: Host tests
+        working-directory: examples/todo-android
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :app-core:test --no-daemon
+  android-engine:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true' || needs.changes.outputs.expo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: x86_64
+            target: x86_64-linux-android
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with:
+          bun: 'false'
+          rust: kizunasync-android-${{ matrix.abi }}
+          targets: ${{ matrix.target }}
+          tools: cargo-ndk@4.1.2
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r30
+          link-to-sdk: true
+      - env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ABI: ${{ matrix.abi }}
+        run: bash scripts/build-android-aar.sh --engine-only "$ABI"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-engine-${{ matrix.abi }}
+          path: crates/kizunasync-ffi/bindings/kotlin/engine/src/main/jniLibs
+          if-no-files-found: error
+          retention-days: 30
+  android:
+    needs: [changes, android-engine]
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+      - name: Install JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: "9.9.4"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: android-engine-*
+          path: dist/android
+          merge-multiple: true
+      - run: bash scripts/build-android-aar.sh --prebuilt dist/android
+      - run: |
+          cd crates/kizunasync-ffi/bindings/kotlin
+          ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
+      - run: bun scripts/check-maven.ts "$HOME/.m2/repository"
+      - name: Android host unit tests (Robolectric)
+        working-directory: crates/kizunasync-ffi/bindings/kotlin
+        run: ./gradlew :android:testDebugUnitTest --no-daemon
+      - name: assembleDebug
+        working-directory: examples/todo-android
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: aar
+          path: |
+            crates/kizunasync-ffi/bindings/kotlin/engine/build/outputs/aar/engine-release.aar
+            crates/kizunasync-ffi/bindings/kotlin/android/build/outputs/aar/android-release.aar
+          if-no-files-found: error
+          retention-days: 30
+  expo-android:
+    needs: [changes, js-engine, android-engine]
+    if: needs.changes.outputs.expo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: js-engine
+      - name: Install JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: "9.9.4"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: android-engine-*
+          path: dist/android
+          merge-multiple: true
+      - run: bash scripts/build-android-aar.sh --prebuilt dist/android
+      - run: |
+          cd crates/kizunasync-ffi/bindings/kotlin
+          ./gradlew :engine:publishToMavenLocal :android:publishToMavenLocal --no-daemon
+      - run: |
+          bun scripts/check-maven.ts "$HOME/.m2/repository"
+          echo "KIZUNASYNC_MAVEN_REPO=$HOME/.m2/repository" >> "$GITHUB_ENV"
+      - name: Prebuild the Expo app and compile the Modules API 2.0 host
+        working-directory: examples/todo-expo
+        env:
+          FULL: ${{ inputs.full }}
+        run: |
+          ABIS=arm64-v8a
+          if [ "$FULL" = "true" ]; then
+            ABIS=arm64-v8a,armeabi-v7a,x86_64
+          fi
+          bun x expo prebuild --platform android --no-install
+          cd android
+          ./gradlew :kizunasync-expo:testDebugUnitTest :app:assembleDebug --no-daemon -PreactNativeArchitectures="$ABIS"
+      - env:
+          FULL: ${{ inputs.full }}
+        run: |
+          ABIS=arm64-v8a
+          if [ "$FULL" = "true" ]; then
+            ABIS=arm64-v8a,armeabi-v7a,x86_64
+          fi
+          bun scripts/check-android-engine.ts examples/todo-expo/android/app/build/outputs/apk/debug/app-debug.apk --abis "$ABIS"
+  apple-host:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-ffi }
+      - name: Run Swift scenarios with the scripted remote
+        env:
+          KSYNC_TEST_SCRIPTED_REMOTE: "1"
+        run: |
+          test -f crates/kizunasync-ffi/bindings/swift/Generated/kizunasync_ffi.swift
+          test ! -d crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework
+          cargo build --locked -p kizunasync-ffi --no-default-features
+          swift test --package-path crates/kizunasync-ffi/bindings/swift
+      - name: cargo build -p kizunasync-ffi --features http
+        run: cargo build --locked -p kizunasync-ffi --features http
+      - name: assert native artifacts exist
+        run: |
+          set -euo pipefail
+          test -f target/debug/libkizunasync_ffi.dylib
+      # SwiftPM can reuse a test binary linked against the scripted library at the same path.
+      - name: swift test
+        run: swift test --package-path crates/kizunasync-ffi/bindings/swift --scratch-path "$RUNNER_TEMP/swift-http"
+      - run: swift test --package-path examples/todo-ios
+  apple-expo:
+    needs: [changes, js-engine]
+    if: needs.changes.outputs.expo == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      # The smoke checks only which engine the app selects, so placeholder Supabase values are enough and failing sync calls are expected.
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
+      EXPO_PUBLIC_TODO_EXPO_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_smoke_placeholder
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with:
+          rust: kizunasync-ios-sim
+          targets: aarch64-apple-ios-sim
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: js-engine
+      - run: bash scripts/build-xcframework.sh --sim-only
+      - name: Verify the framework and prepare the local typed Swift product
+        run: |
+          set -euo pipefail
+          framework="$PWD/crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework"
+          plutil -lint "$framework/Info.plist"
+          test -s "$framework/THIRD_PARTY_NOTICES.md"
+          mkdir -p "$RUNNER_TEMP/kizunasync-swift"
+          version=$(node -p "require('./packages/expo/package.json').version")
+          bash scripts/sync-swift-package.sh "$RUNNER_TEMP/kizunasync-swift" \
+            --version "$version" \
+            --local-xcframework "$framework"
+          echo "KIZUNASYNC_SWIFT_PACKAGE_PATH=$RUNNER_TEMP/kizunasync-swift" >> "$GITHUB_ENV"
+      - name: expo prebuild --platform ios
+        working-directory: examples/todo-expo
+        run: bunx expo prebuild --platform ios
+      - name: Select an available iPhone simulator
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | bun -e '
+          const data = JSON.parse(await Bun.stdin.text())
+          const device = Object.values(data.devices).flat().find((d) => d.name.startsWith("iPhone") && d.isAvailable)
+          if (!device) {
+            console.error("no available iPhone simulator found")
+            process.exit(1)
+          }
+          console.log(device.udid)
+          ')
+          test -n "$udid"
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+      - name: Boot the simulator in the background
+        run: |
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b &
+      - name: xcodebuild (Release, iphonesimulator)
+        working-directory: examples/todo-expo/ios
+        run: |
+          set -euo pipefail
+          workspace=$(find . -maxdepth 1 -name '*.xcworkspace' | head -1)
+          scheme="$(basename "$workspace" .xcworkspace)"
+          xcodebuild \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            build
+      - name: Boot simulator, install, launch, confirm it stays alive
+        working-directory: examples/todo-expo/ios
+        run: |
+          set -euo pipefail
+          app=$(find build/Build/Products/Release-iphonesimulator -maxdepth 1 -name "*.app" | head -1)
+          test -n "$app"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          udid="$SIM_UDID"
+          test -n "$udid"
+          xcrun simctl boot "$udid" || true
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch "$udid" "$bundle_id"
+          for _ in 1 2 3 4 5; do
+            xcrun simctl spawn "$udid" launchctl list | grep -F "$bundle_id" >/dev/null
+            sleep 2
+          done
+          container=$(xcrun simctl get_app_container "$udid" "$bundle_id" data)
+          probe=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if [[ -f "$container/Documents/kizunasync-engine.txt" ]]; then
+              probe=$(cat "$container/Documents/kizunasync-engine.txt")
+              break
+            fi
+            sleep 2
+          done
+          echo "engine probe file: ${probe:-<missing>}"
+          test "$probe" = "rust"
+          echo "simulator smoke OK: $bundle_id engine=$probe on $udid ($app)"
+      - name: Simulator log on failure
+        if: failure() && env.SIM_UDID != ''
+        run: xcrun simctl spawn "$SIM_UDID" log show --last 10m --style compact --predicate 'subsystem BEGINSWITH "com.facebook.react" OR eventMessage CONTAINS "Terminating app"' | tail -200
+  apple-xcframework:
+    if: inputs.full == true
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with:
+          rust: kizunasync-xcframework
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+      - run: bash scripts/build-xcframework.sh --zip dist/apple/KizunaSyncFfi.xcframework.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: xcframework
+          path: dist/apple
+          if-no-files-found: error
+          retention-days: 30
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: examples/todo-ios
+        run: xcodegen generate
+      - name: xcodebuild (Debug, iphonesimulator)
+        working-directory: examples/todo-ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project TodoIos.xcodeproj \
+            -scheme TodoIos \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Boot simulator, install, launch
+        working-directory: examples/todo-ios
+        run: |
+          set -euo pipefail
+          app=$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -1)
+          test -n "$app"
+          udid=$(xcrun simctl list devices available -j | bun -e '
+          const data = JSON.parse(await Bun.stdin.text())
+          const device = Object.values(data.devices).flat().find((d) => d.name.startsWith("iPhone") && d.isAvailable)
+          if (!device) {
+            console.error("no available iPhone simulator found")
+            process.exit(1)
+          }
+          console.log(device.udid)
+          ')
+          xcrun simctl boot "$udid" || true
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch "$udid" com.kizunasync.todo-ios
+          sleep 4
+          xcrun simctl spawn "$udid" launchctl list | grep -F com.kizunasync.todo-ios >/dev/null
+          echo "todo-ios simulator smoke OK"
+  binaries:
+    if: inputs.full == true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            triples: linux-x64-gnu=x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            triples: linux-arm64-gnu=aarch64-unknown-linux-gnu
+          - os: windows-latest
+            triples: win32-x64-msvc=x86_64-pc-windows-msvc
+          - os: macos-latest
+            triples: darwin-arm64=aarch64-apple-darwin darwin-x64=x86_64-apple-darwin
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-release }
+      - shell: bash
+        run: |
+          for pair in ${{ matrix.triples }}; do
+            target="${pair#*=}" out="dist/binaries/${pair%%=*}"
+            rustup target add "$target" && mkdir -p "$out"
+            cargo build --release --locked -p kizunasync-napi --target "$target"
+            cargo build --release --locked -p kizunasync-cli --target "$target"
+            find "target/$target/release" -maxdepth 1 \( -name 'libkizunasync_napi.dylib' -o -name 'libkizunasync_napi.so' -o -name 'kizunasync_napi.dll' -o -name 'kizunasync' -o -name 'kizunasync.exe' \) -exec cp {} "$out/" \;
+            [ "$(find "$out" -type f -size +100k | wc -l)" -eq 2 ]
+          done
+      - name: Native Turso migration, recovery, and engine contracts
+        run: cargo test -p kizunasync-db -p kizunasync-store -p kizunasync-engine --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binaries-${{ matrix.os }}
+          path: dist/binaries
+          if-no-files-found: error
+          retention-days: 30
+  darwin-x64:
+    needs: binaries
+    if: inputs.full == true
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: binaries-macos-latest
+          path: dist/binaries
+      - run: chmod +x dist/binaries/darwin-x64/kizunasync && dist/binaries/darwin-x64/kizunasync --version
+      - shell: bash
+        run: |
+          node -e 'process.dlopen({ exports: {} }, require("path").resolve("dist/binaries/darwin-x64/libkizunasync_napi.dylib"))'
+  ok:
+    needs:
+      - changes
+      - js-engine
+      - js
+      - browser
+      - db
+      - rust-lint
+      - rust-test
+      - msrv
+      - bindings
+      - android-engine
+      - android
+      - expo-android
+      - apple-host
+      - apple-expo
+      - apple-xcframework
+      - binaries
+      - darwin-x64
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then
+            exit 1
+          fi

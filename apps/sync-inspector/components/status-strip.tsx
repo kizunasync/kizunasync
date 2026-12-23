@@ -1,8 +1,7 @@
 'use client'
 
 import type { ReactNode } from 'react'
-import type { TIconName } from '@kizunasync/ui'
-import { Icon } from '@/components/icon'
+import { Icon, type TIconName } from '@kizunasync/ui'
 import { LiveRefresh } from '@/components/live-refresh'
 import { StatusPill } from '@/components/status-pill'
 import { formatCount, formatRelativeTime } from '@/lib/formatters'

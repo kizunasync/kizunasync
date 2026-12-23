@@ -36,7 +36,7 @@ The copy script prefers the release library and falls back to debug. CI produces
 
 ## Published platform packages
 
-On a `v*` tag, `release-npm.yml` builds `kizunasync-napi` for each triple in `scripts/prepare-npm-release.ts` and stages `@kizunasync/darwin-arm64`, `@kizunasync/darwin-x64`, `@kizunasync/linux-x64-gnu`, `@kizunasync/linux-arm64-gnu`, and `@kizunasync/win32-x64-msvc`. The published `kizunasync` package lists the five platform packages as optional dependencies. The registry has no version, so a local build staged here is what resolves.
+On a `v*` tag, the `binaries` job of `ci.yml` builds `kizunasync-napi` for each triple in `scripts/prepare-npm-release.ts`, and the `stage` job of `release.yml` stages `@kizunasync/darwin-arm64`, `@kizunasync/darwin-x64`, `@kizunasync/linux-x64-gnu`, `@kizunasync/linux-arm64-gnu`, and `@kizunasync/win32-x64-msvc`. The published `kizunasync` package lists the five platform packages as optional dependencies. The registry has no version, so a local build staged here is what resolves.
 
 ## Engine selection
 

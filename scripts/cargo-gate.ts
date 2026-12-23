@@ -18,11 +18,10 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { cargoToolsBin } from './lib/cargo-tools'
 import { cargoOnPath, isRustRequired, isRustSkipped } from './lib/rust-env'
-import { auditArgs } from './lib/turso-advisories'
 
 const root = resolve(import.meta.dir, '..')
 const skip = isRustSkipped()
-// Only force a missing-cargo failure when explicitly required (rust-ci sets this).
+// Only force a missing-cargo failure when explicitly required.
 const requireRust = isRustRequired()
 
 /** Cargo subcommands installed by `cargo install --root .cargo-tools` live here. */
@@ -81,7 +80,7 @@ const testGate = (): TGate => {
 const denyGate = (): TGate => {
   const deny = resolveCargoSubcommand('deny')
 
-  if (deny !== null) return { cmd: deny.cmd, args: [...deny.args, ...auditArgs(root)] }
+  if (deny !== null) return { cmd: deny.cmd, args: [...deny.args, '--locked', 'check'] }
   // Reached only once cargo itself is confirmed on PATH (see the check below), so a missing cargo-deny is always a real gap, never the "no Rust here" skip.
   console.error(
     '[cargo-gate] cargo-deny not found on PATH or in .cargo-tools/bin, install with `cargo install cargo-deny --root .cargo-tools`',

@@ -24,10 +24,11 @@ import { createRustEngine } from './rust-engine'
 import type { IAppClientEngine } from './select-engine'
 import { createTempDatabase } from '../testing/temp-database'
 import { noopLogger } from '../util/logger'
+import { createIdleRemote, EMPTY_PULL } from '../fakes/remotes'
 import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
-import { EEngineErrorCode, EVerdictKind, TEngineError, type TEngineConfig, type TEngineDeps, type TPullResponse, type TQueryPlan } from '../wire/types'
+import { EEngineErrorCode, EVerdictKind, TEngineError, type TEngineConfig, type TEngineDeps, type TQueryPlan } from '../wire/types'
 
 const NOW = '2024-01-01T00:00:00.000Z'
 
@@ -37,10 +38,7 @@ const EMPTY_QUERY_PLAN: TQueryPlan = { filters: [], orders: [], cardinality: 'ma
 /** How long a test waits for an answer before it fails instead of hanging. */
 const STUCK_AFTER_MS = 500
 
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake addon never calls the remote')),
-  push: () => Promise.reject(new Error('the fake addon never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake addon never calls the remote')
 
 const ownerConfig = (): TEngineConfig => ({
   tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
@@ -449,8 +447,6 @@ const addon = loadNapiAddon()
 
 /** What a local call may take while a sync awaits the remote. */
 const LOCAL_CALL_BUDGET_MS = 50
-
-const EMPTY_PULL: TPullResponse = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
 const appConfig = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },

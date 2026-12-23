@@ -42,7 +42,7 @@ bun run cargo:bindgen:check
 
 Generated files are committed, and hand-editing one is never the fix: change the definition and regenerate.
 
-You should now see `cargo:bindgen:check` finish without reporting drift. That is the same gate `rust-ci.yml` runs as its `bindings shape check` step, so a changed FFI surface cannot land without its Swift and Kotlin mirror.
+You should now see `cargo:bindgen:check` finish without reporting drift. That is the same gate `ci.yml` runs as its `bindings` job, so a changed FFI surface cannot land without its Swift and Kotlin mirror.
 
 ## 2. Run the host tests
 
@@ -113,21 +113,17 @@ Pushing a `v<X.Y.Z>` tag drives all three release lanes. Rehearse each one local
 
 ### Swift package release
 
-`release-swift.yml` builds the XCFramework, attaches `KizunaSyncFfi.xcframework.zip` and its checksum to the GitHub Release, renders `kizunasync/kizunasync-swift` with `scripts/sync-swift-package.sh`, and tags that repository `<X.Y.Z>`. The renderer fills `scripts/swift-package/Package.swift.tmpl` and `scripts/swift-package/README.md.tmpl` with the version and checksum, and it copies the repository's `LICENSE` and third-party notices alongside them. The two template files in this checkout are therefore never the ones an app installs. The rendered package exports three products: `KizunaSync`, the app client; `KizunaSyncFfi`, the typed bindings used by the Expo host; and `KizunaSyncEngine`, the XCFramework's binary target alone, which the separate React Native Turbo Module links.
+`release.yml` builds the XCFramework, attaches `KizunaSyncFfi.xcframework.zip` and its checksum to the GitHub Release, renders `kizunasync/kizunasync-swift` with `scripts/sync-swift-package.sh`, and tags that repository `<X.Y.Z>`. The renderer fills `scripts/swift-package/Package.swift.tmpl` and `scripts/swift-package/README.md.tmpl` with the version and checksum, and it copies the repository's `LICENSE` and third-party notices alongside them. The two template files in this checkout are therefore never the ones an app installs. The rendered package exports three products: `KizunaSync`, the app client; `KizunaSyncFfi`, the typed bindings used by the Expo host; and `KizunaSyncEngine`, the XCFramework's binary target alone, which the separate React Native Turbo Module links.
 
 Render the tree locally with `bun run cargo:swift-package <dir> --version <X.Y.Z> --checksum <sha256>`, or pass `--local-xcframework crates/kizunasync-ffi/bindings/swift/KizunaSyncFfi.xcframework` to check a local build instead of a release artifact.
 
 ### Kotlin release
 
-The earlier `0.2.7-turso.N` pilot uses `com.kizunasync:kizunasync-turso` and `com.kizunasync:kizunasync-engine-turso`. When upgrading to `0.3.0-alpha.1`, switch both dependencies to the regular coordinates above. Kotlin imports stay the same. Keep a single client and engine pair on the classpath. The [Turso release workflow](../operations/ci-cd.md#turso-prereleases) verifies these coordinates in a local Maven repository before publishing.
-
-The regular channel uses the following names.
-
-`release-kotlin.yml` builds two AARs. `com.kizunasync:kizunasync-engine:<X.Y.Z>` carries only the native library for the same three ABIs, and `com.kizunasync:kizunasync:<X.Y.Z>` carries the Kotlin client and depends on it. The workflow publishes both to Maven Central and attaches `kizunasync-engine-<X.Y.Z>.aar` and `kizunasync-<X.Y.Z>.aar` to the GitHub Release. Check them locally with `crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin :engine:publishToMavenLocal :android:publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>`.
+`release.yml` builds two AARs. `com.kizunasync:kizunasync-engine:<X.Y.Z>` carries only the native library for the same three ABIs, and `com.kizunasync:kizunasync:<X.Y.Z>` carries the Kotlin client and depends on it. The workflow publishes both to Maven Central and attaches `kizunasync-engine-<X.Y.Z>.aar` and `kizunasync-<X.Y.Z>.aar` to the GitHub Release. Check them locally with `crates/kizunasync-ffi/bindings/kotlin/gradlew -p crates/kizunasync-ffi/bindings/kotlin :engine:publishToMavenLocal :android:publishToMavenLocal -PkizunasyncVersion=<X.Y.Z>`.
 
 ### npm release
 
-`release.yml` starts `release-npm.yml` after the matching Swift and [Android artifacts](#kotlin-release) are available. The Expo host links the typed bindings, and the separate React Native Turbo Module links the engine library directly. `release-npm.yml` builds the [N-API](https://nodejs.org/api/n-api.html) library and the `kizunasync` binary for five platform triples, then builds the browser glue with `bun run cargo:wasm`. It stages the six packages with `bun scripts/prepare-npm-release.ts <X.Y.Z> --binaries dist/binaries`, publishes the five platform packages and then `kizunasync`, in the order given by `dist/npm/publish-order.txt`, and attaches the `kizunasync-<X.Y.Z>-<triple>` binaries to the GitHub Release. The publish step installs npm 11.20.0 and authenticates with GitHub OIDC.
+`release.yml` starts the npm publish after the matching Swift and [Android artifacts](#kotlin-release) are available. The Expo host links the typed bindings, and the separate React Native Turbo Module links the engine library directly. `release.yml` builds the [N-API](https://nodejs.org/api/n-api.html) library and the `kizunasync` binary for five platform triples, then builds the browser glue with `bun run cargo:wasm`. It stages the six packages with `bun scripts/prepare-npm-release.ts <X.Y.Z> --binaries dist/binaries`, publishes the five platform packages and then `kizunasync`, in the order given by `dist/npm/publish-order.txt`, and attaches the `kizunasync-<X.Y.Z>-<triple>` binaries to the GitHub Release. The publish step installs npm 11.20.0 and authenticates with GitHub OIDC.
 
 Staging turns each triple into one `@kizunasync/<triple>` package that carries the `kizunasync` binary under `bin/` and the N-API library at the package root, with `os` and `cpu` set. It assembles `kizunasync` from `packages/kizunasync` and the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, so the package holds the CLI shim, the SQL pack, one entry point per subpath, the React Native module, and the browser engine under `dist/web/wasm/`. Staging also checks that the generated glue imports the same `browser-storage.js` as the engine source.
 

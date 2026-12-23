@@ -8,7 +8,7 @@ const FIRST_OFFLINE_MS = 4200
 const ONLINE_MS = 5800
 const OFFLINE_MS = 9200
 
-export type TSceneStyle = CSSProperties & {
+type TSceneStyle = CSSProperties & {
   '--scene-local-color': string
   '--scene-remote-color': string
 }

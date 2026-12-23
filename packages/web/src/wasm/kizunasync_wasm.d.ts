@@ -268,8 +268,8 @@ export interface InitOutput {
     readonly commit_GenerateSeriesVTabModule: (a: number) => number;
     readonly destroy_GenerateSeriesVTabModule: (a: number) => number;
     readonly rollback_GenerateSeriesVTabModule: (a: number) => number;
-    readonly __wasm_bindgen_func_elem_10145: (a: number, b: number, c: number, d: any) => void;
-    readonly __wasm_bindgen_func_elem_10162: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_10172: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_10189: (a: number, b: number, c: any, d: any) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number, b: number, c: number) => void;

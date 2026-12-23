@@ -22,7 +22,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "kizunasync-kotlin"
 
-// The Android library needs an SDK. Host `gradle test` (bindings-kotlin CI) stays
+// The Android library needs an SDK. Host `gradle test` (the bindings job of ci.yml) stays
 // JVM-only when ANDROID_HOME / ANDROID_SDK_ROOT are unset.
 val androidSdk =
     providers.environmentVariable("ANDROID_HOME").orElse(

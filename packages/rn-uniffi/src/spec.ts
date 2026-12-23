@@ -169,12 +169,6 @@ export function tryLoadUniffiNativeEngine(): TUniffiLoadResult {
   return { ok: true, engine }
 }
 
-export function loadUniffiNativeEngine(): TKizunaSyncNativeEngine | null {
-  const result = tryLoadUniffiNativeEngine()
-
-  return result.ok ? result.engine : null
-}
-
 const LOAD_FAILURE_MESSAGE: Record<Exclude<TUniffiLoadFailureReason, 'install_failed'>, string> = {
   not_linked:
     "Kizuna's native engine is not in this binary: Expo Go and any build without the kizunasync React Native module cannot load it. " +

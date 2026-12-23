@@ -15,23 +15,18 @@
  * the owner role keeps no CREATE on the schema. Skips when no DB.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
 const { db, reachable } = await connectOrSkip('rpc-privilege-lockdown')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const claims = (sub: string, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ sub, role: 'authenticated', ...extra })
@@ -46,20 +41,14 @@ async function asAuthenticated(
   conn: SQL,
   body: (tx: SQL, uid: string) => Promise<void>,
 ): Promise<void> {
-  try {
-    await conn.begin(async (tx) => {
-      const [user] =
-        await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+  await inRolledBackTxn(conn, async (tx) => {
+    const [user] =
+      await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-      await body(tx as unknown as SQL, user.id as string)
+    await body(tx, user.id as string)
 
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
+    return true
+  })
 }
 
 const isDenied = (error: unknown): boolean => {
@@ -653,7 +642,7 @@ const MAINTENANCE = ['reap_tombstones', 'compact_changelog', 'prune_clients', '_
 /** Calls `kizunasync.<name>()` under a JWT whose role claim is `claimRole`, as `role` when one is named, in a rolled-back transaction: 'returned', or the error message. */
 async function callMaintenanceAs(name: string, role: string | null, claimRole: string): Promise<string> {
   try {
-    await db!.begin(async (tx) => {
+    await inRolledBackTxn(db!, async (tx) => {
       const jwt = JSON.stringify({ sub: crypto.randomUUID(), role: claimRole })
 
       await tx`select set_config('request.jwt.claims', ${jwt}, true)`
@@ -663,14 +652,11 @@ async function callMaintenanceAs(name: string, role: string | null, claimRole: s
       }
       await tx.unsafe(`select kizunasync.${name}()`)
 
-      throw new Rollback()
+      return true
     })
 
     return 'returned'
   } catch (error) {
-    if (error instanceof Rollback) {
-      return 'returned'
-    }
     return error instanceof Error ? error.message : String(error)
   }
 }

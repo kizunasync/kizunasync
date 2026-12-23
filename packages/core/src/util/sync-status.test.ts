@@ -10,19 +10,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import { createSyncStatusSession, type ISyncStatusSessionOptions, type ISyncStatusState } from './sync-status'
+import { IDLE_HEALTH } from '../fakes/health-client'
 import { ESyncPhase, type ISyncHealth } from '../host/sync-health'
 import { EConflictMode, EEngineEventType, ERejectReason, INITIAL_CHECKPOINT_STATE, type TCheckpointState, type TEngineEvent } from '../wire/types'
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
-const IDLE: ISyncHealth = {
-  phase: ESyncPhase.idle,
-  consecutiveFailures: 0,
-  nextAttemptAt: 15_000,
-  attemptStartedAt: null,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
 
 const CHECKPOINT: TCheckpointState = { ...INITIAL_CHECKPOINT_STATE, softBlocked: true }
 
@@ -54,7 +46,7 @@ const makeClient = (sync: () => Promise<void> = () => Promise.resolve()): IFakeC
 
         return sync()
       },
-      getSyncHealth: () => IDLE,
+      getSyncHealth: () => IDLE_HEALTH,
       onSyncHealth: (listener) => {
         healthListeners.add(listener)
 
@@ -134,7 +126,7 @@ describe('createSyncStatusSession verdicts', () => {
     const session = createSyncStatusSession({ client: fake.client, onChange })
 
     fake.publish({
-      ...IDLE,
+      ...IDLE_HEALTH,
       phase: ESyncPhase.backoff,
       consecutiveFailures: 2,
       lastError: { code: 'AUTH_SESSION_TIMEOUT', message: 'the session timed out', at: 20_000 },
@@ -188,7 +180,7 @@ describe('createSyncStatusSession snapshot', () => {
       checkpoint: INITIAL_CHECKPOINT_STATE,
       isSyncing: false,
       lastError: null,
-      health: IDLE,
+      health: IDLE_HEALTH,
     })
     expect(seen).toEqual([])
     session.dispose()

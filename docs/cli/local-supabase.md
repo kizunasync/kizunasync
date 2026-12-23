@@ -58,7 +58,7 @@ On Linux arm64 that start takes about 13 seconds, runs no container, and applies
 SUPABASE_EXPERIMENTAL_STACK=0 bun run db:start
 ```
 
-Set the variable on `db:status`, `db:migrate`, `db:reset`, and `db:stop` as well while you work on the classic stack, because a command without it reads the file again. A local project the stack commands started keeps its data apart from one started without the setting, so the two never share rows. The `db-tests` job in [CI and CD](../operations/ci-cd.md#live-supabase-database-job) sets the variable to `0` and runs the classic stack.
+Set the variable on `db:status`, `db:migrate`, `db:reset`, and `db:stop` as well while you work on the classic stack, because a command without it reads the file again. A local project the stack commands started keeps its data apart from one started without the setting, so the two never share rows. The `db` job in [CI and CD](../operations/ci-cd.md#live-supabase-database-job) sets the variable to `0` and runs the classic stack.
 
 ## 2. Apply pending local migrations
 

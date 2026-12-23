@@ -20,9 +20,10 @@
  * writes. Skips loudly when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, sqlstateOf, type IVerdict } from './support/transaction'
 
 const HIDDEN_COLUMN = 'likes'
 const BUCKET_COLUMN = 'user_id'
@@ -32,9 +33,6 @@ const PAGE_LIMIT = 500
 const { db, reachable } = await connectOrSkip('rpc-column-privileges')
 
 // MARK: - Types
-
-/** Rollback sentinel: aborts db.begin() so each case's grant edits never commit. */
-class Rollback extends Error {}
 
 type TPrivilege = 'select' | 'insert' | 'update'
 
@@ -91,18 +89,7 @@ interface IDeleteAttempt {
   surviving: string
 }
 
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: Record<string, unknown> | null
-}
-
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Committed fixture
 
@@ -147,16 +134,6 @@ const dropFixture = async (fx: IFixture): Promise<void> => {
 
 // MARK: - Helpers
 
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`; `code` is its own transport tag. */
-const sqlstateOf = (error: unknown): string | null => {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  const { errno } = error
-
-  return typeof errno === 'string' ? errno : null
-}
-
 /**
  * One committed fixture, one rolled-back transaction around `body`, then the
  * fixture is removed. The grant edits `body` makes never commit, so a concurrent
@@ -168,33 +145,12 @@ async function inFixtureTxn<T>(
   const fixture = await createFixture()
 
   try {
-    let out: T | undefined
+    const value = await inRolledBackTxn(db!, (tx) => body(tx, fixture))
 
-    try {
-      await db!.begin(async (tx) => {
-        out = await body(tx as unknown as SQL, fixture)
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
-    if (out === undefined) {
-      throw new Error('rpc-column-privileges: no result captured from the transaction')
-    }
-    return { fixture, value: out }
+    return { fixture, value }
   } finally {
     await dropFixture(fixture)
   }
-}
-
-const becomeOwner = async (tx: SQL, ownerId: string): Promise<void> => {
-  const claims = JSON.stringify({ sub: ownerId, role: 'authenticated' })
-
-  await tx`select set_config('request.jwt.claims', ${claims}, true)`
-  await tx`set local role authenticated`
 }
 
 /**
@@ -283,7 +239,7 @@ describe.skipIf(!reachable)('pull renders only the columns the role may select',
   test('a delivered row omits an unreadable column and keeps the rest', async () => {
     const { fixture, value: page } = await inFixtureTxn(async (tx, fx) => {
       await restrictColumns(tx, { hidden: [HIDDEN_COLUMN], privileges: ['select'] })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pullPage(tx, { cursor: fx.cursor, params: {} })
     })
@@ -297,7 +253,7 @@ describe.skipIf(!reachable)('pull renders only the columns the role may select',
 
   test('full table grants deliver every column and apply an update', async () => {
     const { fixture, value: captured } = await inFixtureTxn(async (tx, fx) => {
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
       const page = await pullPage(tx, { cursor: fx.cursor, params: {} })
       const verdict = await pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
@@ -326,7 +282,7 @@ describe.skipIf(!reachable)('push refuses a mutation writing a denied column', (
         hidden: [HIDDEN_COLUMN],
         privileges: ['select', 'insert', 'update'],
       })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
@@ -347,7 +303,7 @@ describe.skipIf(!reachable)('push refuses a mutation writing a denied column', (
         hidden: [HIDDEN_COLUMN],
         privileges: ['select', 'insert', 'update'],
       })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
@@ -372,7 +328,7 @@ describe.skipIf(!reachable)('push refuses a mutation writing a denied column', (
         hidden: [HIDDEN_COLUMN],
         privileges: ['select', 'insert', 'update'],
       })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
       const verdict = await pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
         table: 'todos',
@@ -400,7 +356,7 @@ describe.skipIf(!reachable)('pull refuses a table whose key columns are unreadab
   test('an unreadable id raises KZL02 naming the table and the column', async () => {
     const { value: refusal } = await inFixtureTxn(async (tx, fx) => {
       await restrictColumns(tx, { hidden: ['id'], privileges: ['select'] })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pullRefusal(tx, { cursor: fx.cursor, params: {} })
     })
@@ -415,7 +371,7 @@ describe.skipIf(!reachable)('pull refuses a table whose key columns are unreadab
     const { value: refusal } = await inFixtureTxn(async (tx, fx) => {
       await tx`update kizunasync._config set bucket_column = ${BUCKET_COLUMN} where table_name = 'todos'`
       await restrictColumns(tx, { hidden: [BUCKET_COLUMN], privileges: ['select'] })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pullRefusal(tx, { cursor: fx.cursor, params: { [BUCKET_COLUMN]: fx.ownerId } })
     })
@@ -432,7 +388,7 @@ describe.skipIf(!reachable)('conflicts never name a column the page withheld', (
   test('a journal entry for a readable column rides the delivered page', async () => {
     const { fixture, value: page } = await inFixtureTxn(async (tx, fx) => {
       await seedJournalEntry(tx, fx, HIDDEN_COLUMN)
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pullPage(tx, { cursor: fx.cursor, params: {} })
     })
@@ -444,7 +400,7 @@ describe.skipIf(!reachable)('conflicts never name a column the page withheld', (
     const { fixture, value: page } = await inFixtureTxn(async (tx, fx) => {
       await seedJournalEntry(tx, fx, HIDDEN_COLUMN)
       await restrictColumns(tx, { hidden: [HIDDEN_COLUMN], privileges: ['select'] })
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pullPage(tx, { cursor: fx.cursor, params: {} })
     })
@@ -462,7 +418,7 @@ describe.skipIf(!reachable)('conflicts never name a column the page withheld', (
  */
 describe.skipIf(!reachable)('delete needs the table-level DELETE privilege', () => {
   const deleteFixtureRow = async (tx: SQL, fx: IFixture): Promise<IDeleteAttempt> => {
-    await becomeOwner(tx, fx.ownerId)
+    await actAs(tx, fx.ownerId)
     const verdict = await pushMutation(tx, {
       mutation_id: crypto.randomUUID(),
       table: 'todos',
@@ -516,7 +472,7 @@ describe.skipIf(!reachable)('a generated column is not writable', () => {
   test('an update naming a generated column is COLUMN_DENIED with the rendered row', async () => {
     const { value: verdict } = await inFixtureTxn(async (tx, fx) => {
       await addGeneratedColumn(tx)
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
 
       return pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
@@ -537,7 +493,7 @@ describe.skipIf(!reachable)('a generated column is not writable', () => {
     const newPk = crypto.randomUUID()
     const { value: captured } = await inFixtureTxn(async (tx, fx) => {
       await addGeneratedColumn(tx)
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
       const verdict = await pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
         table: 'todos',
@@ -560,7 +516,7 @@ describe.skipIf(!reachable)('a generated column is not writable', () => {
   test('an update of the other columns applies and Postgres recomputes the generated one', async () => {
     const { value: captured } = await inFixtureTxn(async (tx, fx) => {
       await addGeneratedColumn(tx)
-      await becomeOwner(tx, fx.ownerId)
+      await actAs(tx, fx.ownerId)
       const verdict = await pushMutation(tx, {
         mutation_id: crypto.randomUUID(),
         table: 'todos',

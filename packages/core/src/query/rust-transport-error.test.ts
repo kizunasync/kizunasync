@@ -12,55 +12,30 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
-import { noopLogger } from '../util/logger'
-import type { INapiAddon, INapiEngine } from './napi-loader'
+import { openScriptedEngine } from '../fakes/scripted-engine'
+import type { IAppClientEngine } from './select-engine'
 import type { IProtocolRemote } from '../ports/protocol-remote'
-import { EEngineErrorCode, TEngineError, type TEngineConfig } from '../wire/types'
-
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
-
-const NOW = '2024-01-01T00:00:00.000Z'
+import { EEngineErrorCode, TEngineError } from '../wire/types'
 
 /** A pull request as the engine sends it, so the bridge hands it to the remote. */
 const PULL_REQUEST = JSON.stringify({ buckets: [{ table: 'todos', params: { owner_id: 'user-a' } }], cursor: '0', schema_version: 1 })
 
-type TCapturedAddon = {
-  addon: INapiAddon
+type TCapturedEngine = {
+  engine: IAppClientEngine
 
   /** The outbound bridge Rust would call to run a pull. */
-  pull: () => (requestJson: string) => Promise<string>
+  pull: (requestJson: string) => Promise<string>
 }
 
 /**
  * Fails every engine call with the envelope Rust produces for a remote error,
  * and hands back the pull bridge it was constructed with.
  */
-const fakeAddon = (envelope: unknown): TCapturedAddon => {
-  let captured: ((requestJson: string) => Promise<string>) | null = null
-  const KizunaSyncEngine = function KizunaSyncEngine(
-    this: INapiEngine,
-    _configJson: string,
-    _databasePath: string | null,
-    pull: (requestJson: string) => Promise<string>,
-  ): void {
-    captured = pull
-    this.call = () => JSON.stringify(envelope)
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
+const openAnsweringEngine = (envelope: unknown, remote: IProtocolRemote): TCapturedEngine => {
+  const answer = (): string => JSON.stringify(envelope)
+  const opened = openScriptedEngine({ answer, remote })
 
-  return {
-    addon: { ping: () => 'pong', KizunaSyncEngine },
-    pull: () => {
-      if (captured === null) {
-        throw new Error('the engine was never constructed')
-      }
-      return captured
-    },
-  }
+  return { engine: opened.engine, pull: opened.pull }
 }
 
 /**
@@ -77,47 +52,32 @@ type TArrival = { method: string; params: Record<string, unknown> }
  * engine's command channel first. Here the first call settles late and every
  * later one settles at once, and `arrivals` records the order the engine sees.
  */
-const reorderingAddon = (): { addon: INapiAddon; arrivals: TArrival[] } => {
+const openReorderingEngine = (remote: IProtocolRemote): { engine: IAppClientEngine; arrivals: TArrival[] } => {
   const arrivals: TArrival[] = []
   let taken = false
-  const KizunaSyncEngine = function KizunaSyncEngine(this: INapiEngine): void {
-    this.call = (method: string, paramsJson: string): Promise<string> => {
-      // The checkpoint read the adapter makes as it opens is not one of the calls whose order is under test.
-      if (method === 'checkpoint') {
-        return Promise.resolve(JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } }))
-      }
-      const late = !taken
-
-      taken = true
-
-      return new Promise<string>((resolve) => {
-        setTimeout(
-          () => {
-            arrivals.push({ method, params: JSON.parse(paramsJson) as Record<string, unknown> })
-            resolve(JSON.stringify({ ok: true, value: null }))
-          },
-          late ? REORDER_DELAY_MS : 0,
-        )
-      })
+  const answer = (method: string, paramsJson: string): Promise<string> => {
+    // The checkpoint read the adapter makes as it opens is not one of the calls whose order is under test.
+    if (method === 'checkpoint') {
+      return Promise.resolve(JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } }))
     }
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
+    const late = !taken
 
-  return { addon: { ping: () => 'pong', KizunaSyncEngine }, arrivals }
+    taken = true
+
+    return new Promise<string>((resolve) => {
+      setTimeout(
+        () => {
+          arrivals.push({ method, params: JSON.parse(paramsJson) as Record<string, unknown> })
+          resolve(JSON.stringify({ ok: true, value: null }))
+        },
+        late ? REORDER_DELAY_MS : 0,
+      )
+    })
+  }
+  const opened = openScriptedEngine({ answer, remote })
+
+  return { engine: opened.engine, arrivals }
 }
-
-const engineOver = (addon: INapiAddon, remote: IProtocolRemote): ReturnType<typeof createRustEngine> =>
-  createRustEngine({
-    addon,
-    databasePath: null,
-    remote,
-    config: CONFIG,
-    clientId: 'transport-error-test',
-    now: () => NOW,
-    uuid: () => 'mutation-1',
-    logger: noopLogger,
-    deps: { pollIntervalMs: 0 },
-  })
 
 const rejectingRemote = (failure: unknown): IProtocolRemote => ({
   pull: () => Promise.reject(failure),
@@ -135,9 +95,9 @@ const codedFailure = (): Error => {
 
 describe('rust bridge: the outbound direction', () => {
   test('a remote failure carries its code and retryable flag to Rust', async () => {
-    const fake = fakeAddon({ ok: true, value: null })
-    const engine = engineOver(fake.addon, rejectingRemote(codedFailure()))
-    const answer = JSON.parse(await fake.pull()(PULL_REQUEST)) as {
+    const fake = openAnsweringEngine({ ok: true, value: null }, rejectingRemote(codedFailure()))
+    const engine = fake.engine
+    const answer = JSON.parse(await fake.pull(PULL_REQUEST)) as {
       ok: boolean
       message: string
       retryable: boolean
@@ -154,9 +114,9 @@ describe('rust bridge: the outbound direction', () => {
   })
 
   test('a failure without a code omits the field rather than sending null', async () => {
-    const fake = fakeAddon({ ok: true, value: null })
-    const engine = engineOver(fake.addon, rejectingRemote(new Error('network unreachable')))
-    const answer = JSON.parse(await fake.pull()(PULL_REQUEST)) as Record<string, unknown>
+    const fake = openAnsweringEngine({ ok: true, value: null }, rejectingRemote(new Error('network unreachable')))
+    const engine = fake.engine
+    const answer = JSON.parse(await fake.pull(PULL_REQUEST)) as Record<string, unknown>
 
     expect(answer).toEqual({ ok: false, message: 'network unreachable', retryable: true })
     engine.dispose?.()
@@ -165,7 +125,7 @@ describe('rust bridge: the outbound direction', () => {
 
 describe('rust bridge: the return direction', () => {
   test('a remote envelope rebuilds an Error keeping code and retryable', async () => {
-    const fake = fakeAddon({
+    const fake = openAnsweringEngine({
       ok: false,
       error: {
         kind: 'remote',
@@ -173,8 +133,8 @@ describe('rust bridge: the return direction', () => {
         code: 'AUTH_SESSION_TIMEOUT',
         retryable: true,
       },
-    })
-    const engine = engineOver(fake.addon, rejectingRemote(codedFailure()))
+    }, rejectingRemote(codedFailure()))
+    const engine = fake.engine
     const caught = (await engine.sync().then(
       () => null,
       (error: unknown) => error,
@@ -187,11 +147,11 @@ describe('rust bridge: the return direction', () => {
   })
 
   test('an envelope without a code leaves the rebuilt Error without one', async () => {
-    const fake = fakeAddon({
+    const fake = openAnsweringEngine({
       ok: false,
       error: { kind: 'remote', message: 'network unreachable', retryable: true },
-    })
-    const engine = engineOver(fake.addon, rejectingRemote(new Error('network unreachable')))
+    }, rejectingRemote(new Error('network unreachable')))
+    const engine = fake.engine
     const caught = (await engine.sync().then(
       () => null,
       (error: unknown) => error,
@@ -204,7 +164,7 @@ describe('rust bridge: the return direction', () => {
 
   // The wasm bridge answers a call made before create() with this envelope, and the browser worker reaches that path.
   test('an engine_unavailable envelope rebuilds the typed ENGINE_UNAVAILABLE error', async () => {
-    const fake = fakeAddon({
+    const fake = openAnsweringEngine({
       ok: false,
       error: {
         kind: 'engine_unavailable',
@@ -212,8 +172,8 @@ describe('rust bridge: the return direction', () => {
         message: 'create() has not been called on this engine',
         retryable: false,
       },
-    })
-    const engine = engineOver(fake.addon, rejectingRemote(new Error('unused')))
+    }, rejectingRemote(new Error('unused')))
+    const engine = fake.engine
     const caught = (await engine.sync().then(
       () => null,
       (error: unknown) => error,
@@ -229,8 +189,8 @@ describe('rust bridge: the return direction', () => {
 describe('rust bridge call ordering', () => {
   // `setBucket` is synchronous in the app client, so the wrapper is the only place its call can be ordered ahead of the sync that follows it.
   test('a sync cannot overtake the set_bucket issued before it', async () => {
-    const fake = reorderingAddon()
-    const engine = engineOver(fake.addon, rejectingRemote(new Error('unused')))
+    const fake = openReorderingEngine(rejectingRemote(new Error('unused')))
+    const engine = fake.engine
 
     engine.setBucket({ owner_id: 'user-b' })
     await engine.sync()
@@ -242,8 +202,8 @@ describe('rust bridge call ordering', () => {
 
   // Two calls issued in the same tick: the second one must wait for the same settlement as the first, or it reaches the bridge while the fire-and-forget `set_bucket` is still in flight.
   test('neither of two calls issued in one tick overtakes the set_bucket before them', async () => {
-    const fake = reorderingAddon()
-    const engine = engineOver(fake.addon, rejectingRemote(new Error('unused')))
+    const fake = openReorderingEngine(rejectingRemote(new Error('unused')))
+    const engine = fake.engine
 
     engine.setBucket({ owner_id: 'user-b' })
     await Promise.all([engine.pullOnce(), engine.pushOnce()])

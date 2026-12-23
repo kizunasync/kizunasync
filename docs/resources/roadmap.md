@@ -38,7 +38,7 @@ Direct Swift and Kotlin hosts opt in to attachment bytes with `attachmentRoot` o
 - `kizunasync/web` runs the Rust engine in a dedicated worker. [Turso](../operations/turso-migration.md#existing-browser-databases) stores each replica in OPFS or IndexedDB. One tab leads each database and the others send it requests over a [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API).
 - Generated Swift and Kotlin bindings expose typed `KizunaSyncClient` app clients, with fluent select and write builders, `inspect()`/`dispose()`, and a host `KizunaSyncScheduler` that publishes `health()`/`onHealth`.
 - Native iOS and Android example projects build against those bindings.
-- CI defines jobs for the Rust workspace, the wasm build with a 1.5 MiB [Brotli](https://grokipedia.com/page/Brotli) budget, the browser conformance lane, the generated Swift and Kotlin binding tests, the core-on-rust lane, and N-API prebuilds. It also builds the XCFramework and the Android AAR artifacts, and it runs simulator smoke, an iOS simulator launch, the Android host tests, and Android APK assembly. The Android wrapper is at [Gradle](https://gradle.org) 8.7 and AGP 8.6.1.
+- CI defines jobs for the Rust workspace, the wasm build with a 1.5 MiB [Brotli](https://grokipedia.com/page/Brotli) budget, the browser conformance lane, the generated Swift and Kotlin binding tests, the `js` lane, and N-API prebuilds. It also builds the XCFramework and the Android AAR artifacts, and it runs simulator smoke, an iOS simulator launch, the Android host tests, and Android APK assembly. The Android wrapper is at [Gradle](https://gradle.org) 8.7 and AGP 8.6.1.
 
 Physical-device release evidence remains future work.
 
@@ -70,7 +70,7 @@ Physical-device release evidence remains future work.
 
 ### Distribution
 
-A `v*` tag on `main` publishes the regular packages below. The [Turso prerelease channel](../operations/ci-cd.md#turso-prereleases) uses the npm tag `turso`, the Swift `turso` branch and [separate Maven coordinates](./native-packaging.md#kotlin-release).
+A `v*` tag on `main` publishes the packages below.
 
 - npm publishes `kizunasync` and the five per-platform `@kizunasync/<platform>` packages through the lane described in [npm release](./native-packaging.md#npm-release).
 - The Swift package `kizunasync/kizunasync-swift` ships with the `KizunaSyncFfi` [XCFramework](./native-packaging.md#xcframework) attached to a GitHub Release and pinned by checksum, and exports the `KizunaSync`, `KizunaSyncFfi` and `KizunaSyncEngine` products.

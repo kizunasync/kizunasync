@@ -11,6 +11,7 @@
     "./executor/scenarios": "./executor/scenarios.ts",
     "./executor/server-contract": "./executor/server-contract.ts",
     "./harness/canonical": "./harness/canonical.ts",
+    "./harness/json-guards": "./harness/json-guards.ts",
     "./harness/load": "./harness/load.ts",
     "./heading-slug": "./tools/heading-slug.ts",
     "./package.json": "./package.json"

@@ -1,5 +1,34 @@
 import { ETransferError } from '../ports/transfer'
 
+// MARK: - Timer pair and transfer deadlines
+
+export interface ITimerPair {
+  /**
+   * Injectable timer pair (testability): defaults to the platform
+   * setTimeout/clearTimeout.
+   */
+  setTimer?: (callback: () => void, delayMs: number) => unknown
+
+  clearTimer?: (handle: unknown) => void
+}
+
+export interface ITransferDeadlineOptions extends ITimerPair {
+  /**
+   * Deadline for short control requests (session lookup, TUS create/offset
+   * probe, createSignedUrl, confirm, vacuum, remove, metadata). `<= 0`
+   * disables the deadline. Defaults to
+   * {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS}.
+   */
+  controlTimeoutMs?: number
+
+  /**
+   * Deadline for requests that carry bytes (single-shot upload, each TUS
+   * chunk, download). `<= 0` disables the deadline. Defaults to
+   * {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}.
+   */
+  bytesTimeoutMs?: number
+}
+
 // MARK: - withDeadline
 
 /**
@@ -13,7 +42,7 @@ import { ETransferError } from '../ports/transfer'
  * rejection. For `getSession`/`refreshSession` a late completion only updates
  * auth storage and is harmless to drop.
  */
-export interface IDeadlineOptions {
+export interface IDeadlineOptions extends ITimerPair {
   /**
    * Milliseconds `run()` may take before the deadline wins. `<= 0` disables
    * the deadline entirely: no timer is armed and `run()` is returned as is,
@@ -26,14 +55,6 @@ export interface IDeadlineOptions {
    * when the timer fires, so a caller can attach fresh context.
    */
   onTimeout: () => Error
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 }
 
 export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions): Promise<T> => {
@@ -82,7 +103,7 @@ export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions
 
 // MARK: - createRequestSignal
 
-export interface ICreateRequestSignalOptions {
+export interface ICreateRequestSignalOptions extends ITimerPair {
   /**
    * Milliseconds before the deadline aborts the returned signal. `<= 0` or
    * omitted arms no timer.
@@ -94,14 +115,6 @@ export interface ICreateRequestSignalOptions {
    * the returned signal. Aborting the parent is NEVER reported as a timeout.
    */
   parentSignal?: AbortSignal
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 }
 
 export interface IRequestSignal {

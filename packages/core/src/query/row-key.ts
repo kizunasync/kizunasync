@@ -7,6 +7,7 @@
  * the key columns it wrote.
  */
 
+import { UUID_PATTERN } from '../util/uuid'
 import type { TColumnValues, TQueryFilter } from '../wire/types'
 
 /** The column a table is keyed by when its config names no key. */
@@ -18,9 +19,6 @@ export const DEFAULT_KEY: readonly string[] = [DEFAULT_KEY_COLUMN]
 export function isDefaultKey(key: readonly string[]): boolean {
   return key.length === 1 && key[0] === DEFAULT_KEY_COLUMN
 }
-
-/** 8-4-4-4-12 hex digits joined by hyphens, in any case: the uuid grammar, which the kernel lowercases in a key. */
-const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
 /** A minted key in the form the kernel stores it: a uuid lowercased, anything else as it is. */
 export function toStoredKey(minted: string): string {

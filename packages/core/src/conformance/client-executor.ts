@@ -23,6 +23,7 @@
  */
 
 import { canonicalize } from '@kizunasync/protocol/harness/canonical'
+import { asArray, asObject, asString, blockedEntry, errorText, type TJsonObject } from '@kizunasync/protocol/harness/json-guards'
 import { readCorpusFile } from '@kizunasync/protocol/harness/load'
 import { EFencing } from '@kizunasync/protocol/executor/server-contract'
 import type { TFencing } from '@kizunasync/protocol/executor/server-contract'
@@ -53,22 +54,6 @@ export type TClientResult =
       failures: TClientFailure[]
     }
   | { status: 'skipped-blocked'; case: string; blocked_on: string[]; reason: string }
-
-// MARK: - JSON guards
-
-type TJsonObject = Record<string, unknown>
-
-const isObject = (value: unknown): value is TJsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asObject = (value: unknown): TJsonObject | null => (isObject(value) ? value : null)
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
-
-const asString = (value: unknown): string => (typeof value === 'string' ? value : '')
-
-const errorText = (error: unknown): string =>
-  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
 
 // MARK: - Engine config from transcript context
 
@@ -805,20 +790,10 @@ export const runCorpusClient = async (
     if (entry === null) {
       continue
     }
-    const id = asString(entry.id)
+    const blocked = blockedEntry(entry)
 
-    if (entry.file === null) {
-      results.push({
-        status: 'skipped-blocked',
-        case: id,
-        blocked_on: asArray(entry.blocked_on)
-          .map(asString)
-          .filter((gate) => gate !== ''),
-        reason: asArray(entry.notes)
-          .map(asString)
-          .filter((note) => note !== '')
-          .join(' · '),
-      })
+    if (blocked !== null) {
+      results.push(blocked)
       continue
     }
 

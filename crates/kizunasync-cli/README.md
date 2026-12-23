@@ -5,7 +5,7 @@
 
 Canonical Rust implementation of the `kizunasync` command. Private workspace member (`publish = false`); no crates.io package.
 
-`.github/workflows/release-npm.yml` builds this binary once per target (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) and packs each build into the one platform package `@kizunasync/<triple>`, which carries both native binaries: this CLI under `bin/` and the N-API engine library at the package root.
+The `binaries` job of `.github/workflows/ci.yml` builds this binary once per target (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`). The `stage` job of `.github/workflows/release.yml` packs each build into the one platform package `@kizunasync/<triple>`, which carries both native binaries: this CLI under `bin/` and the N-API engine library at the package root.
 
 The npm `kizunasync` package under `packages/kizunasync` is a thin Node shim. It resolves this binary; it does not implement the CLI.
 

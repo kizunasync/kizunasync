@@ -3849,6 +3849,8 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3786ce9ed03037eb79100e9927779b6dd004c26193ea4a6e075845f95a68191f"
 dependencies = [
  "aegis",
  "aes",
@@ -3914,7 +3916,6 @@ dependencies = [
  "twox-hash",
  "uncased",
  "uuid",
- "web-time",
  "windows-sys 0.61.2",
 ]
 

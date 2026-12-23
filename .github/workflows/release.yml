@@ -1,127 +1,160 @@
-# Both channels run full CI before their publishers. Only main deploys sites.
 name: release
-
 on:
-  push:
-    tags: ['v*']
-
-permissions:
-  contents: read
-
+  push: { tags: ['v*'] }
+  workflow_dispatch: # Finishes a release from the artifacts of the run that built them.
+    inputs:
+      tag: { type: string, required: true, description: Existing tag such as v1.0.0 }
+      run_id: { type: string, required: true, description: Release run whose build jobs passed }
+concurrency: { group: 'release-${{ inputs.tag || github.ref_name }}', cancel-in-progress: false }
+permissions: { contents: read }
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  KSYNC_SKIP_RUST: '1'
 jobs:
   guard:
-    name: guard · verify release channel and commit
-    permissions:
-      contents: read
-      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      turso: ${{ steps.version.outputs.turso }}
+      version: ${{ steps.guard.outputs.version }}
+      npm_tag: ${{ steps.guard.outputs.npm_tag }}
+      prerelease: ${{ steps.guard.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.TAG }}
           fetch-depth: 0
-
-      - name: Verify the tag, branch and version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-guard.sh guard
-
+      - id: guard
+        run: bash scripts/release-guard.sh "$TAG"
   ci:
-    name: ci · full
     needs: guard
+    if: inputs.run_id == ''
+    permissions: { contents: read, pull-requests: read }
     uses: ./.github/workflows/ci.yml
     with:
       full: true
     secrets: inherit
-
-  rust-ci:
-    name: rust-ci · full
-    needs: guard
-    # A called workflow cannot ask for more than its caller grants, and rust-ci's change filter reads pull requests.
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: ./.github/workflows/rust-ci.yml
-    with:
-      full: true
-    secrets: inherit
-
-  ready:
-    name: recheck the release tip after CI
-    needs: [guard, ci, rust-ci]
+  stage: # Everything that can fail without publishing fails here.
+    needs: [guard, ci]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && (needs.ci.result == 'success' || inputs.run_id != '') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      pull-requests: read
+    timeout-minutes: 20
+    permissions: { contents: write, actions: read }
+    env: { VERSION: '${{ needs.guard.outputs.version }}', GH_TOKEN: '${{ github.token }}' }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-guard.sh guard
-      - name: Prepare one prerelease for all Turso assets
-        if: needs.guard.outputs.turso == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - &tag { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ env.TAG }}' } } # v7
+      - if: inputs.run_id != ''
+        env: { RUN_ID: '${{ inputs.run_id }}' }
         run: |
-          set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            test "$(gh release view "$GITHUB_REF_NAME" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')" = true
-          else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
-              --title "$GITHUB_REF_NAME" --generate-notes
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .head_sha)" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::run $RUN_ID is not the tag commit"
+            exit 1
           fi
-
-  release-npm:
-    name: release-npm
-    needs: [guard, ci, rust-ci, ready, release-swift, release-kotlin]
-    permissions:
-      contents: write
-      id-token: write
-    uses: ./.github/workflows/release-npm.yml
-    with:
-      version: ${{ needs.guard.outputs.version }}
-      turso: ${{ needs.guard.outputs.turso == 'true' }}
-    secrets: inherit
-
-  release-swift:
-    name: release-swift
-    needs: [guard, ci, rust-ci, ready]
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release-swift.yml
-    with:
-      version: ${{ needs.guard.outputs.version }}
-      turso: ${{ needs.guard.outputs.turso == 'true' }}
-    secrets: inherit
-
-  release-kotlin:
-    name: release-kotlin
-    needs: [guard, ci, rust-ci, ready]
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release-kotlin.yml
-    with:
-      version: ${{ needs.guard.outputs.version }}
-      turso: ${{ needs.guard.outputs.turso == 'true' }}
-    secrets: inherit
-
-  deploy-demo:
-    name: deploy-demo
-    needs: [guard, release-npm, release-swift, release-kotlin]
-    if: needs.guard.outputs.turso == 'false'
+          ok_conclusion="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "ci / ok") | .conclusion')"
+          if ! grep -qx success <<< "$ok_conclusion"; then
+            echo "::error::ci / ok of run $RUN_ID did not succeed"
+            exit 1
+          fi
+      - uses: ./.github/actions/setup
+      - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { path: dist/run, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
+      - run: |
+          cp -R dist/run/js-engine/. . && mkdir -p dist/binaries && cp -R dist/run/binaries-*/. dist/binaries/
+          bun run turbo run build --filter=kizunasync... && bun scripts/prepare-npm-release.ts "$VERSION" --binaries dist/binaries --smoke
+          mkdir -p dist/release
+          for file in dist/binaries/*/kizunasync dist/binaries/*/kizunasync.exe; do
+            triple="$(basename "$(dirname "$file")")" name="$(basename "$file")"
+            cp "$file" "dist/release/kizunasync-$VERSION-$triple${name#kizunasync}"
+          done
+          cp dist/run/xcframework/* dist/release/
+          cp dist/run/aar/engine/build/outputs/aar/engine-release.aar "dist/release/kizunasync-engine-$VERSION.aar"
+          cp dist/run/aar/android/build/outputs/aar/android-release.aar "dist/release/kizunasync-$VERSION.aar"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" dist/release/* --verify-tag --title "$TAG" --generate-notes --prerelease=${{ needs.guard.outputs.prerelease }}
+          gh release download "$TAG" --dir dist/published && diff -r dist/release dist/published
+          tar -cf dist/npm.tar --exclude=./smoke -C dist/npm . # an artifact drops the CLI executable bit, a tar keeps it
+      - { uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: { name: npm-staged, path: dist/npm.tar, if-no-files-found: error, retention-days: 30, overwrite: true } } # v7
+  swift:
+    needs: [guard, stage]
+    if: ${{ !cancelled() && needs.stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env: { VERSION: '${{ needs.guard.outputs.version }}', GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - *tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: kizunasync/kizunasync-swift, ref: main, fetch-depth: 0, path: dist/kizunasync-swift, ssh-key: '${{ secrets.KSYNC_SWIFT_DEPLOY_KEY }}' }
+      - run: |
+          gh release download "$TAG" --pattern '*.checksum' --dir dist
+          checksum="$(cat dist/KizunaSyncFfi.xcframework.zip.checksum)"
+          cd dist/kizunasync-swift
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            [[ "$(git show "$VERSION:Package.swift")" == *"$checksum"* ]] && exit 0
+            echo "::error::$VERSION is already tagged with another checksum" && exit 1
+          fi
+          (cd ../.. && bash scripts/sync-swift-package.sh dist/kizunasync-swift --version "$VERSION" --checksum "$checksum")
+          git config user.name kizunasync-release && git config user.email kizunasync@smartsquad.io
+          git add -A && { git diff --cached --quiet || git commit -s -m "chore: release $VERSION"; }
+          git tag -a "$VERSION" -m "Release $VERSION" && git push --atomic origin HEAD:refs/heads/main "refs/tags/$VERSION"
+  kotlin:
+    needs: [guard, stage]
+    if: ${{ !cancelled() && needs.stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions: { contents: read, actions: read }
+    env: { VERSION: '${{ needs.guard.outputs.version }}' }
+    steps:
+      - id: central
+        run: |
+          tasks=""
+          for module in engine:kizunasync-engine android:kizunasync; do
+            name="${module#*:}"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/com/kizunasync/$name/$VERSION/$name-$VERSION.pom")"
+            case "$code" in 200) echo "$name $VERSION is published" ;; 404) tasks+=" :${module%%:*}:publishAndReleaseToMavenCentral" ;; *) echo "::error::Maven Central answered $code" && exit 1 ;; esac
+          done
+          echo "tasks=$tasks" >> "$GITHUB_OUTPUT"
+      - { if: steps.central.outputs.tasks != '', uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ env.TAG }}' } } # v7
+      - if: steps.central.outputs.tasks != ''
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - if: steps.central.outputs.tasks != ''
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: "9.9.4"
+      - if: steps.central.outputs.tasks != ''
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+      - { if: steps.central.outputs.tasks != '', uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { pattern: android-engine-*, path: dist/android, merge-multiple: true, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
+      - if: steps.central.outputs.tasks != ''
+        env: { ORG_GRADLE_PROJECT_mavenCentralUsername: '${{ secrets.MAVEN_CENTRAL_USERNAME }}', ORG_GRADLE_PROJECT_mavenCentralPassword: '${{ secrets.MAVEN_CENTRAL_PASSWORD }}', ORG_GRADLE_PROJECT_signingInMemoryKey: '${{ secrets.MAVEN_SIGNING_KEY }}', ORG_GRADLE_PROJECT_signingInMemoryKeyId: '${{ secrets.MAVEN_SIGNING_KEY_ID }}', ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: '${{ secrets.MAVEN_SIGNING_PASSWORD }}' }
+        run: |
+          bash scripts/build-android-aar.sh --prebuilt dist/android
+          cd crates/kizunasync-ffi/bindings/kotlin
+          ./gradlew ${{ steps.central.outputs.tasks }} --no-daemon --no-configuration-cache -PkizunasyncVersion="$VERSION"
+  npm:
+    needs: [guard, swift, kotlin]
+    if: ${{ !cancelled() && needs.swift.result == 'success' && needs.kotlin.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: { contents: read, actions: read, id-token: write }
+    env: { VERSION: '${{ needs.guard.outputs.version }}', NPM_TAG: '${{ needs.guard.outputs.npm_tag }}' }
+    steps:
+      - { uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce, with: { node-version: 22, registry-url: 'https://registry.npmjs.org', package-manager-cache: false } } # v7
+      - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { name: npm-staged } } # v8
+      - run: npm install -g npm@11.20.0 && mkdir -p dist/npm && tar -xf npm.tar -C dist/npm
+      - working-directory: dist/npm
+        run: |
+          while read -r dir; do
+            [ -n "$dir" ] || continue
+            name="$(node -p "require('./$dir/package.json').name")"
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then echo "$name@$VERSION is published"; continue; fi
+            npm publish "./$dir" --access public --tag "$NPM_TAG"
+          done < publish-order.txt
+  demo:
+    needs: npm
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
     uses: ./.github/workflows/deploy-demo.yml
     secrets: inherit
-
-  deploy-website:
-    name: deploy-website
-    needs: [guard, release-npm, release-swift, release-kotlin]
-    if: needs.guard.outputs.turso == 'false'
+  website:
+    needs: npm
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
     uses: ./.github/workflows/deploy-website.yml
     secrets: inherit

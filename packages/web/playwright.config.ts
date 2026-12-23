@@ -4,10 +4,10 @@
  * Parallel workers would measure the runner, not the engine.
  *
  * Two projects, not interchangeable. `conformance` is hermetic: a browser and the
- * wasm glue on disk (`bun run cargo:wasm`). That is why `browser-conformance` in
- * rust-ci.yml can run it. `demo` drives `apps/demo`, whose boot signs in against
+ * wasm glue on disk (`bun run cargo:wasm`). That is why `browser` in
+ * ci.yml can run it. `demo` drives `apps/demo`, whose boot signs in against
  * a live Supabase stack before it renders anything. Locally that is
- * `test:browser:demo`, which sets `KSYNC_DEMO_LANE=1`. In CI it is the `db-tests`
+ * `test:browser:demo`, which sets `KSYNC_DEMO_LANE=1`. In CI it is the `db`
  * job of ci.yml, which starts the stack and writes the demo keys into the
  * repo-root `.env.local` before the same script.
  *
