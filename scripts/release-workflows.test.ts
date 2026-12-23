@@ -9,6 +9,7 @@ import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { afterAll, describe, expect, test } from 'bun:test'
+import { parseWorkflow, type IWorkflowJob } from './lib/workflows'
 
 const ROOT = resolve(import.meta.dir, '..')
 const WORKFLOWS = join(ROOT, '.github/workflows')
@@ -18,31 +19,9 @@ const RETRY_OPTIONS = ['-Dorg.gradle.internal.network.retry.max.attempts=8', '-D
 const GRADLE_STEP = /gradlew|setup-gradle|build-android-aar\.sh --prebuilt|test-(expo-)?android-device\.sh/
 const VERCEL_BIN = '"$GITHUB_WORKSPACE"/node_modules/.bin/vercel'
 
-interface IStep {
-  uses?: string
-  run?: string
-  if?: string
-  with?: Record<string, unknown>
-  env?: Record<string, string>
-}
-
-interface IJob {
-  env?: Record<string, string>
-  environment?: unknown
-  outputs?: Record<string, string>
-  steps?: IStep[]
-}
-
-interface IWorkflow {
-  env?: Record<string, string>
-  jobs: Record<string, IJob>
-}
-
 const readText = (file: string): string => readFileSync(join(WORKFLOWS, file), 'utf8')
 
-const parseWorkflow = (file: string): IWorkflow => Bun.YAML.parse(readText(file)) as IWorkflow
-
-const readJob = (file: string, name: string): IJob => {
+const readJob = (file: string, name: string): IWorkflowJob => {
   const job = parseWorkflow(file).jobs[name]
 
   if (job === undefined) {
@@ -52,7 +31,7 @@ const readJob = (file: string, name: string): IJob => {
   return job
 }
 
-const listCheckoutRefs = (job: IJob): unknown[] => {
+const listCheckoutRefs = (job: IWorkflowJob): unknown[] => {
   const checkouts = (job.steps ?? []).filter((step) => step.uses?.startsWith('actions/checkout@') === true && step.with?.repository === undefined)
 
   return checkouts.map((step) => step.with?.ref)

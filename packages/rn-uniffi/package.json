@@ -25,6 +25,7 @@
     "RnUniffi.podspec",
     "ubrn.config.yaml",
     "README.md",
+    "!android/.cxx",
     "!android/build",
     "!android/src/main/jniLibs",
     "!ios/build",

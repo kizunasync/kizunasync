@@ -28,6 +28,7 @@ jobs:
     # Same image as the other kizunasync-wasm consumers. The cache key ignores
     # the Ubuntu version, and a glibc from 24.04 will not run on 22.04.
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     environment:
       name: demo
       url: https://demo.kizunasync.com

@@ -33,7 +33,11 @@
     "ios",
     "android",
     "expo-module.config.json",
-    "KizunaSyncExpo.podspec"
+    "KizunaSyncExpo.podspec",
+    "!android/.cxx",
+    "!android/build",
+    "!android/src/main/jniLibs",
+    "!ios/build"
   ],
   "scripts": {
     "test": "bun test",

@@ -714,7 +714,7 @@ interface IBinaryIssues {
   tooSmall: Array<{ path: string; size: number }>
 }
 
-function collectBinaryIssues(binariesDir: string): IBinaryIssues {
+export function collectBinaryIssues(binariesDir: string): IBinaryIssues {
   const missing: string[] = []
   const tooSmall: Array<{ path: string; size: number }> = []
 

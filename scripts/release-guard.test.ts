@@ -4,10 +4,11 @@
  * version matches Cargo.toml, package.json and a dated CHANGELOG section.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { listWorkflowJobs, type IWorkflowJob, type IWorkflowStep } from './lib/workflows'
 
 const GUARD = resolve(import.meta.dir, 'release-guard.sh')
 const TEMP_ROOTS: string[] = []
@@ -128,28 +129,6 @@ describe('release guard', () => {
     expect(run.output).toBe('')
   })
 
-  test('a tag whose version is not in Cargo.toml is refused and writes no output', () => {
-    const repo = stageRepo('1.0.0')
-
-    writeReleaseTree(repo, '1.0.1', '# Changelog\n\n## [1.0.0] - 2026-12-23\n')
-    const run = runGuard(repo, 'v1.0.0')
-
-    expect(run.status).toBe(1)
-    expect(run.stderr).toContain('Cargo.toml does not carry 1.0.0')
-    expect(run.output).toBe('')
-  })
-
-  test('a tag whose version is not in package.json is refused and writes no output', () => {
-    const repo = stageRepo('1.0.0')
-
-    writeFileSync(join(repo, 'package.json'), '{"version":"1.0.1"}\n')
-    const run = runGuard(repo, 'v1.0.0')
-
-    expect(run.status).toBe(1)
-    expect(run.stderr).toContain('package.json does not carry 1.0.0')
-    expect(run.output).toBe('')
-  })
-
   test('a checkout that is not at the tag is refused and writes no output', () => {
     const repo = stageRepo('1.0.0')
 
@@ -205,4 +184,122 @@ describe('release guard', () => {
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('usage: release-guard.sh')
   })
+})
+
+// MARK: - One version
+
+const VERSIONS = ['0.3.0-alpha.1', '0.3.0-alpha.2', '0.3.0']
+
+interface IVersionCase {
+  requested: string
+  cargo: string
+  manifest: string
+}
+
+/** One commit that carries an annotated tag and a dated CHANGELOG section for every version, on origin/main. */
+const stageEveryTag = (): string => {
+  const repo = tempRoot()
+  const changelog = VERSIONS.map((version) => `## [${version}] - 2026-12-23\n`).join('')
+
+  git(repo, ['init', '-q'])
+  git(repo, ['config', 'user.name', 'Guard test'])
+  git(repo, ['config', 'user.email', 'test@example.invalid'])
+  git(repo, ['config', 'commit.gpgsign', 'false'])
+  git(repo, ['config', 'tag.gpgsign', 'false'])
+  writeFileSync(join(repo, 'CHANGELOG.md'), changelog)
+  git(repo, ['add', 'CHANGELOG.md'])
+  git(repo, ['commit', '-qm', 'release'])
+  git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+
+  for (const version of VERSIONS) {
+    git(repo, ['tag', '-a', `v${version}`, '-m', 'release'])
+  }
+
+  return repo
+}
+
+/** Runs the guard for one tag over manifests in their own folder of `repo`. */
+const runVersionCase = async (repo: string, index: number, { requested, cargo, manifest }: IVersionCase): Promise<IGuardRun> => {
+  const folder = join(repo, `case-${index}`)
+  const outputPath = join(folder, 'github-output')
+
+  mkdirSync(folder)
+  writeReleaseTree(folder, cargo, readFileSync(join(repo, 'CHANGELOG.md'), 'utf8'))
+  writeFileSync(join(folder, 'package.json'), `{"version":"${manifest}"}\n`)
+  writeFileSync(outputPath, '')
+
+  const child = Bun.spawn(['bash', GUARD, `v${requested}`], { cwd: folder, env: { ...process.env, GITHUB_OUTPUT: outputPath }, stdout: 'ignore', stderr: 'pipe' })
+  const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+
+  return { status, stderr, output: readFileSync(outputPath, 'utf8') }
+}
+
+const isExpectedRun = ({ requested, cargo, manifest }: IVersionCase, { status, stderr, output }: IGuardRun): boolean => {
+  if (cargo === requested && manifest === requested) {
+    return status === 0 && output.startsWith(`version=${requested}\n`)
+  }
+  const differing = [...(cargo === requested ? [] : ['Cargo.toml']), ...(manifest === requested ? [] : ['package.json'])]
+
+  return status === 1 && output === '' && differing.some((name) => stderr.includes(`${name} does not carry ${requested}`))
+}
+
+// MARK: - Publishing jobs
+
+const PUBLISH_COMMANDS = /\bnpm publish\b|\bgh release (upload|create)\b|publish\w*ToMavenCentral|gradlew[^\n]*[\s:]publish(?![\w:])/
+
+const runsGuard = (step: IWorkflowStep): boolean => /\brelease-guard\.sh\b/.test(step.run ?? '')
+
+const findPublishStep = (job: IWorkflowJob): number => {
+  const steps = job.steps ?? []
+  const checksOutSwift = steps.some((step) => String(step.with?.repository ?? '').endsWith('/kizunasync-swift'))
+
+  return steps.findIndex((step) => PUBLISH_COMMANDS.test(step.run ?? '') || (checksOutSwift && /\bgit\b[^\n]*\bpush\b/.test(step.run ?? '')))
+}
+
+/** The needed jobs that must have succeeded before `job` starts: every one, unless its `if` brings a status function. */
+const listRequiredNeeds = ({ needs, if: condition = '' }: IWorkflowJob): string[] => {
+  if (!/\b(success|always|failure|cancelled)\(\)/.test(condition)) {
+    return [needs ?? []].flat()
+  }
+  let topLevel = condition.replaceAll(/\$\{\{|\}\}/g, '')
+
+  while (/\([^()]*\)/.test(topLevel)) {
+    topLevel = topLevel.replaceAll(/\([^()]*\)/g, '_')
+  }
+
+  return topLevel.includes('||') ? [] : topLevel.split('&&').flatMap((term) => /^\s*needs\.([\w-]+)\.result == 'success'\s*$/.exec(term)?.[1] ?? [])
+}
+
+const isBehindGuard = (job: IWorkflowJob, siblings: Record<string, IWorkflowJob>): boolean =>
+  listRequiredNeeds(job).some((name) => {
+    const needed = siblings[name]
+
+    return needed !== undefined && (needed.steps?.some(runsGuard) === true || isBehindGuard(needed, siblings))
+  })
+
+const listPublishingJobs = (): Array<{ name: string; guarded: boolean }> =>
+  listWorkflowJobs().flatMap(({ file, name, job, siblings }) => {
+    const publish = findPublishStep(job)
+    const guardedHere = (job.steps ?? []).slice(0, Math.max(publish, 0)).some(runsGuard)
+
+    return publish < 0 ? [] : [{ name: `${file} ${name}`, guarded: guardedHere || isBehindGuard(job, siblings) }]
+  })
+
+test('a release needs one version in the tag and both manifests', async () => {
+  const repo = stageEveryTag()
+  const cases = VERSIONS.flatMap((requested) => VERSIONS.flatMap((cargo) => VERSIONS.map((manifest) => ({ requested, cargo, manifest }))))
+  const runs = await Promise.all(cases.map((versions, index) => runVersionCase(repo, index, versions)))
+  const wrong = cases.flatMap((versions, index) => {
+    const run = runs[index]
+
+    return run !== undefined && isExpectedRun(versions, run) ? [] : [{ ...versions, ...run }]
+  })
+
+  expect(cases).toHaveLength(27)
+  expect(wrong).toEqual([])
+
+  const publishers = listPublishingJobs()
+
+  expect(publishers.map(({ name }) => name)).toEqual(expect.arrayContaining(['release.yml stage', 'release.yml swift', 'release.yml kotlin', 'release.yml npm']))
+  expect(publishers.filter(({ guarded }) => !guarded).map(({ name }) => `${name} publishes without the release guard`)).toEqual([])
 })

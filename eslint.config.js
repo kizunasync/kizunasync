@@ -122,6 +122,7 @@ function babelLanguageOptions(isTSX) {
 
 export default [
   { ignores: IGNORES },
+  { linterOptions: { reportUnusedDisableDirectives: 'error' } },
   {
     files: ['**/*.{ts,mts,cts}'],
     languageOptions: babelLanguageOptions(false),

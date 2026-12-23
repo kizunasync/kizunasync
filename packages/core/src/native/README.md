@@ -32,7 +32,7 @@ bun run cargo:napi
 bun run cargo:napi:prebuild
 ```
 
-The copy script prefers the release library and falls back to debug. CI produces linux-x64, linux-arm64, darwin-arm64, and win32-x64 in this layout. `darwin-x64` is understood by the loader but sits outside that matrix.
+The copy script prefers the release library and falls back to debug. CI produces linux-x64, linux-arm64, darwin-arm64, darwin-x64, and win32-x64 in this layout.
 
 ## Published platform packages
 
