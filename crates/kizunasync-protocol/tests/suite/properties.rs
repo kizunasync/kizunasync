@@ -69,6 +69,92 @@ proptest! {
     }
 }
 
+// MARK: - Every short string
+
+const ALPHABET: [char; 8] = ['0', '1', '9', ':', '~', '.', '+', ' '];
+const LARGEST_SEQ: &str = "18446744073709551615";
+
+/// `left < right` for two canonical decimal strings: the shorter is smaller, and equal lengths compare as text.
+fn is_below(left: &str, right: &str) -> bool {
+    (left.len(), left) < (right.len(), right)
+}
+
+/// Takes one canonical decimal off the front of `rest`, refusing a value past the 64 bits a seq has.
+fn take_decimal<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (digits, tail) = rest.split_at(end);
+    let canonical = digits == "0" || digits.starts_with(|c| ('1'..='9').contains(&c));
+    if !canonical || is_below(LARGEST_SEQ, digits) {
+        return None;
+    }
+    *rest = tail;
+    Some(digits)
+}
+
+/// The `cursor` pattern of `common.schema.json`, with every hole above the one before it and below the mark.
+fn read_cursor(text: &str) -> Option<()> {
+    let mut rest = text;
+    let mut mark = take_decimal(&mut rest)?;
+    if let Some(tail) = rest.strip_prefix(':') {
+        rest = tail;
+        mark = take_decimal(&mut rest)?;
+    }
+    if let Some(tail) = rest.strip_prefix('~') {
+        rest = tail;
+        let mut previous = "0";
+        loop {
+            let hole = take_decimal(&mut rest)?;
+            if !(is_below(previous, hole) && is_below(hole, mark)) {
+                return None;
+            }
+            previous = hole;
+            let Some(tail) = rest.strip_prefix('.') else {
+                break;
+            };
+            rest = tail;
+        }
+    }
+    rest.is_empty().then_some(())
+}
+
+fn judge(text: &str) {
+    let parsed = CursorToken::parse(text);
+    assert_eq!(parsed.is_ok(), read_cursor(text).is_some(), "{text:?}");
+    if let Ok(token) = parsed {
+        assert_eq!(token.encode(), text);
+    }
+}
+
+#[test]
+fn every_short_string_is_judged_by_the_grammar_alone() {
+    let mut judged = 0_usize;
+    let mut text = String::new();
+    for length in 0..=6_u32 {
+        for index in 0..ALPHABET.len().pow(length) {
+            text.clear();
+            text.extend((0..length).map(|place| ALPHABET[(index >> (3 * place)) & 7]));
+            judge(&text);
+            judged += 1;
+        }
+    }
+    assert_eq!(judged, 299_593);
+
+    for edge in [LARGEST_SEQ, "18446744073709551616", "99999999999999999999"] {
+        for text in [
+            edge.to_string(),
+            format!("{edge}:9"),
+            format!("1:{edge}"),
+            format!("{edge}~1"),
+            format!("9~{edge}"),
+            format!("{LARGEST_SEQ}~{edge}"),
+        ] {
+            judge(&text);
+        }
+    }
+}
+
 // MARK: - Wire messages
 
 fn text() -> impl Strategy<Value = String> {

@@ -21,5 +21,9 @@ kizunasync-protocol = { path = "../kizunasync-protocol" }
 kizunasync-store = { path = "../kizunasync-store" }
 kizunasync-engine = { path = "../kizunasync-engine" }
 
+[dev-dependencies]
+# Request comparison and transcript names are checked as properties.
+proptest.workspace = true
+
 [lints]
 workspace = true

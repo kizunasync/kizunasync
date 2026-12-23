@@ -112,11 +112,8 @@ fn parse_object(raw: &str) -> Result<Map<String, Value>, KizunaSyncFfiError> {
 }
 
 fn parse_optional_object(raw: &str) -> Result<Option<Map<String, Value>>, KizunaSyncFfiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
-        return Ok(None);
-    }
-    Ok(Some(parse_object(trimmed)?))
+    let map = parse_object(raw)?;
+    Ok((!map.is_empty()).then_some(map))
 }
 
 /// The options the typed `apply_where` takes as one JSON object, so an option

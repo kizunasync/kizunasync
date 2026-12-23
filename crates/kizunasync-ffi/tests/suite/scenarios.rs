@@ -12,6 +12,7 @@ use kizunasync_ffi::{KizunaSyncEngine, KizunaSyncFfiError};
 use serde_json::Value;
 #[cfg(not(feature = "http"))]
 use serde_json::{Map, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Guards against a silent shrink of the shared oracle.
@@ -541,4 +542,83 @@ fn apply_before_create_returns_typed_error() {
         .apply(r#"{"table":"items","pk":"p1","op":"insert"}"#.into())
         .expect_err("apply without create must fail");
     assert!(matches!(err, KizunaSyncFfiError::Engine { .. }));
+}
+
+// MARK: - Binding documents
+
+fn read_from_crate(relative: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The `op` column of the operations table in the scenarios README.
+fn documented_operations() -> BTreeSet<String> {
+    let readme = read_from_crate("../kizunasync-scenarios/README.md");
+    let (_, rows) = readme
+        .split_once("| --- | --- | --- |\n")
+        .expect("the operations table");
+    rows.lines()
+        .map_while(|row| row.strip_prefix('|'))
+        .filter_map(|row| row.trim_start().strip_prefix('`')?.split_once('`'))
+        .map(|(operation, _)| operation.to_string())
+        .collect()
+}
+
+/// The methods the `KizunaSyncEngine` interface of the udl declares.
+fn udl_methods() -> BTreeSet<String> {
+    let udl = read_from_crate("src/kizunasync.udl");
+    let (interface, _) = udl
+        .split_once("interface KizunaSyncEngine {")
+        .and_then(|(_, rest)| rest.split_once("\n};"))
+        .expect("the engine interface");
+    let statements: Vec<&str> = interface
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    statements
+        .join(" ")
+        .split(';')
+        .filter_map(|statement| statement.split_once('(')?.0.split_whitespace().last())
+        .filter(|name| *name != "constructor")
+        .map(str::to_string)
+        .collect()
+}
+
+/// The engine methods the generated Swift checks the library for.
+fn generated_methods() -> BTreeSet<String> {
+    let swift = read_from_crate("bindings/swift/Generated/kizunasync_ffi.swift");
+    swift
+        .split("checksum_method_kizunasyncengine_")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_binding_documents_list_every_scenario_operation_and_engine_method() {
+    let file = load_scenarios();
+    let used: BTreeSet<String> = file["scenarios"]
+        .as_array()
+        .expect("scenarios array")
+        .iter()
+        .flat_map(|scenario| scenario["steps"].as_array().expect("steps"))
+        .map(|step| step["op"].as_str().expect("op").to_string())
+        .collect();
+    assert!(!used.is_empty(), "no operation read from the scenarios");
+    assert_eq!(documented_operations(), used);
+
+    let generated = generated_methods();
+    assert!(!generated.is_empty(), "no method read from the Swift file");
+    assert_eq!(udl_methods(), generated);
+
+    let readme = read_from_crate("bindings/README.md");
+    let count = readme
+        .split_once("the same ")
+        .and_then(|(_, rest)| rest.split_once(" methods"))
+        .and_then(|(count, _)| count.parse::<usize>().ok());
+    assert_eq!(count, Some(generated.len()), "bindings README count");
 }

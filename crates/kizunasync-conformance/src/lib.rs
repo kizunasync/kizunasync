@@ -1129,6 +1129,8 @@ pub async fn run_all_non_blocked(repo_root: &Path) -> Result<CorpusSummary, Stri
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
 
     /// Every transcript declares one bucket, so the corpus never exercises the
     /// sort. Two buckets in opposite orders must canonicalize to the same value,
@@ -1151,23 +1153,6 @@ mod tests {
             .filter_map(|bucket| bucket["table"].as_str())
             .collect();
         assert_eq!(tables, vec!["notes", "todos"]);
-    }
-
-    /// The set rule covers order only: a bucket the engine never emitted is still
-    /// a divergence.
-    #[test]
-    fn a_different_bucket_still_fails() {
-        let one = json!({ "buckets": [{ "table": "todos", "params": {} }] });
-        let other = json!({ "buckets": [{ "table": "notes", "params": {} }] });
-        compare_request("pull", &one, &other).expect_err("a different table is a mismatch");
-    }
-
-    #[tokio::test]
-    async fn push_001_insert_applied() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/protocol/transcripts/push/001-insert-applied.json");
-        let skipped = run_transcript_file(&path).await.expect("push/001");
-        assert_eq!(skipped, 0, "every pull step in push/001 is replayed");
     }
 
     fn transcript_with(steps: &Value) -> Transcript {
@@ -1211,16 +1196,6 @@ mod tests {
         let config = engine_config(&t);
         assert_eq!(config.tables["seats"].key, ["hall", "seat"]);
         assert_eq!(config.tables["todos"].key, ["id"]);
-    }
-
-    #[tokio::test]
-    async fn unknown_step_kind_fails_loud() {
-        let t = transcript_with(&json!([{ "kind": "teleport" }]));
-        let err = run_transcript(&t).await.expect_err("must reject");
-        assert!(
-            matches!(err, ConformanceError::UnknownStepKind { ref kind } if kind == "teleport"),
-            "{err}"
-        );
     }
 
     #[tokio::test]
@@ -1296,18 +1271,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unknown_check_fails_loud() {
-        let t = transcript_with(&json!([
-            { "kind": "assert", "checks": [{ "check": "vibes" }] }
-        ]));
-        let err = run_transcript(&t).await.expect_err("must reject");
-        assert!(
-            matches!(err, ConformanceError::UnknownCheck { ref check } if check == "vibes"),
-            "{err}"
-        );
-    }
-
     /// A page that commits while `has_more` is open is the divergence the check
     /// names, so the harness must report it instead of passing.
     #[tokio::test]
@@ -1343,47 +1306,334 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn event_check_fails_when_never_emitted() {
-        let t = transcript_with(&json!([
-            { "kind": "assert", "checks": [{ "check": "event", "event": "RESET_REQUIRED" }] }
-        ]));
-        let err = run_transcript(&t).await.expect_err("must reject");
-        assert!(
-            matches!(err, ConformanceError::CheckFailed { check: "event", .. }),
-            "{err}"
-        );
+    // MARK: - Request equality
+
+    /// One change at one node of a request.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Change {
+        Add,
+        Remove,
+        Rename,
+        /// 1 becomes 1.0.
+        Float,
+        /// 1 becomes "1".
+        Text,
+        /// A null member goes absent, and a null element turns false.
+        Unset,
+        Scalar,
+        Shorten,
+        Reorder,
     }
 
-    #[tokio::test]
-    async fn event_check_passes_once_emitted() {
-        let t = transcript_with(&json!([
-            {
-                "kind": "local",
-                "table": "todos",
-                "pk": "p1",
-                "op": "insert",
-                "mutation_id": "m1",
-                "columns": { "title": "hi", "owner_id": "u1" }
+    const CHANGES: [Change; 9] = [
+        Change::Add,
+        Change::Remove,
+        Change::Rename,
+        Change::Float,
+        Change::Text,
+        Change::Unset,
+        Change::Scalar,
+        Change::Shorten,
+        Change::Reorder,
+    ];
+
+    fn any_key() -> impl Strategy<Value = String> {
+        prop::sample::select(vec!["a", "b", "c"]).prop_map(str::to_string)
+    }
+
+    fn any_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            (0..3_i64).prop_map(Value::from),
+            prop::sample::select(vec!["", "1", "a"]).prop_map(Value::from),
+        ];
+        leaf.prop_recursive(3, 16, 3, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..3).prop_map(Value::Array),
+                any_fields(inner).prop_map(Value::Object),
+            ]
+        })
+    }
+
+    fn any_fields(
+        value: impl Strategy<Value = Value>,
+    ) -> impl Strategy<Value = Map<String, Value>> {
+        prop::collection::btree_map(any_key(), value, 0..4)
+            .prop_map(|fields| fields.into_iter().collect())
+    }
+
+    /// A request object with up to four buckets drawn from at most two, so a bucket often repeats.
+    fn any_request() -> impl Strategy<Value = Value> {
+        let pool = prop::collection::vec(any_fields(any_json()).prop_map(Value::Object), 1..=2);
+        let picks = prop::collection::vec(any::<prop::sample::Index>(), 0..=4);
+        (any_fields(any_json()), pool, picks).prop_map(|(mut fields, pool, picks)| {
+            let buckets = picks.iter().map(|pick| pick.get(&pool).clone()).collect();
+            fields.insert("buckets".into(), Value::Array(buckets));
+            Value::Object(fields)
+        })
+    }
+
+    /// Every `(JSON pointer, change)` that alters what `value` says.
+    fn change_sites(value: &Value, pointer: &str, sites: &mut Vec<(String, Change)>) {
+        match value {
+            Value::Object(fields) => {
+                sites.push((pointer.to_string(), Change::Add));
+                for (key, child) in fields {
+                    let child_pointer = format!("{pointer}/{key}");
+                    sites.push((child_pointer.clone(), Change::Remove));
+                    sites.push((child_pointer.clone(), Change::Rename));
+                    change_sites(child, &child_pointer, sites);
+                }
+            }
+            Value::Array(items) => {
+                if !items.is_empty() {
+                    sites.push((pointer.to_string(), Change::Shorten));
+                }
+                let uneven = items.windows(2).any(|pair| pair[0] != pair[1]);
+                if pointer != "/buckets" && uneven {
+                    sites.push((pointer.to_string(), Change::Reorder));
+                }
+                for (index, child) in items.iter().enumerate() {
+                    change_sites(child, &format!("{pointer}/{index}"), sites);
+                }
+            }
+            Value::Number(_) => {
+                sites.push((pointer.to_string(), Change::Float));
+                sites.push((pointer.to_string(), Change::Text));
+            }
+            Value::Null => sites.push((pointer.to_string(), Change::Unset)),
+            _ => sites.push((pointer.to_string(), Change::Scalar)),
+        }
+    }
+
+    fn apply_change(
+        original: &Value,
+        pointer: &str,
+        change: Change,
+        pick: prop::sample::Index,
+    ) -> Value {
+        let mut value = original.clone();
+        if let Change::Remove | Change::Rename | Change::Unset = change {
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            match value.pointer_mut(parent).unwrap() {
+                Value::Object(fields) => {
+                    let child = fields.remove(key).unwrap();
+                    if change == Change::Rename {
+                        fields.insert(format!("{key}_"), child);
+                    }
+                }
+                items => items[key.parse::<usize>().unwrap()] = json!(false),
+            }
+            return value;
+        }
+
+        let node = value.pointer_mut(pointer).unwrap();
+        match change {
+            Change::Add => {
+                node.as_object_mut().unwrap().insert("z".into(), json!(1));
+            }
+            Change::Shorten => {
+                let items = node.as_array_mut().unwrap();
+                items.remove(pick.index(items.len()));
+            }
+            Change::Reorder => node.as_array_mut().unwrap().rotate_left(1),
+            Change::Float => *node = json!(node.as_f64()),
+            Change::Text => *node = json!(node.to_string()),
+            _ => match node.clone() {
+                Value::Bool(flag) => *node = json!(!flag),
+                text => *node = json!(format!("{}x", text.as_str().unwrap())),
             },
-            { "kind": "assert", "checks": [{ "check": "event", "event": "LOCAL_CHANGED" }] }
-        ]));
-        let skipped = run_transcript(&t).await.expect("local change is observed");
-        assert_eq!(skipped, 0, "the transcript carries no pull step to skip");
+        }
+        value
     }
 
-    /// Each check kind with a required field left out or given another type fails and names that field; the well-formed one passes.
-    #[test]
-    fn a_check_with_a_missing_or_mistyped_field_fails_and_names_it() {
-        type Takes = fn(&Value) -> bool;
+    /// A request, its partner, and whether the two say the same.
+    fn request_pair() -> impl Strategy<Value = (Value, Value, bool)> {
+        any_request().prop_flat_map(|original| {
+            let buckets = original["buckets"].as_array().cloned().unwrap_or_default();
+            let base = original.clone();
+            let shuffled = Just(buckets).prop_shuffle().prop_map(move |order| {
+                let mut partner = base.clone();
+                partner["buckets"] = Value::Array(order);
+                (partner, true)
+            });
 
-        let engine = SyncEngine::new(
+            let mut sites = Vec::new();
+            change_sites(&original, "", &mut sites);
+            let kinds: Vec<Change> = CHANGES
+                .into_iter()
+                .filter(|kind| sites.iter().any(|(_, change)| change == kind))
+                .collect();
+            let base = original.clone();
+            let changed = (
+                prop::sample::select(kinds),
+                any::<prop::sample::Index>(),
+                any::<prop::sample::Index>(),
+            )
+                .prop_map(move |(kind, site, pick)| {
+                    let of_kind: Vec<&String> = sites
+                        .iter()
+                        .filter(|(_, change)| *change == kind)
+                        .map(|(pointer, _)| pointer)
+                        .collect();
+                    (apply_change(&base, site.get(&of_kind), kind, pick), false)
+                });
+
+            (Just(original), prop_oneof![shuffled, changed])
+                .prop_map(|(original, (partner, same))| (original, partner, same))
+        })
+    }
+
+    /// Equality with the top-level bucket list counted as a multiset.
+    fn same_up_to_bucket_order(one: &Value, other: &Value) -> bool {
+        let split = |value: &Value| {
+            let mut rest = value.as_object().cloned().unwrap_or_default();
+            let buckets = rest.remove("buckets");
+            (rest, buckets.and_then(|list| list.as_array().cloned()))
+        };
+        let (one_rest, one_buckets) = split(one);
+        let (other_rest, other_buckets) = split(other);
+        let count = |list: &[Value], item: &Value| list.iter().filter(|have| *have == item).count();
+        let buckets_match = match (one_buckets, other_buckets) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len() && a.iter().all(|item| count(&a, item) == count(&b, item))
+            }
+            (a, b) => a == b,
+        };
+        one_rest == other_rest && buckets_match
+    }
+
+    /// Whether `path`, as `.key` and `[index]` steps, leads somewhere in `value`. A bucket index may
+    /// name any bucket, because a mismatch is reported against the list in its compared order.
+    fn leads_somewhere(value: &Value, steps: &[&str], in_buckets: bool) -> bool {
+        let Some((step, rest)) = steps.split_first() else {
+            return true;
+        };
+        let Some(index) = step.strip_prefix('[') else {
+            return value
+                .get(*step)
+                .is_some_and(|child| leads_somewhere(child, rest, *step == "buckets"));
+        };
+
+        let index: usize = index.trim_end_matches(']').parse().unwrap();
+        let Some(items) = value.as_array().filter(|items| index < items.len()) else {
+            return false;
+        };
+        if in_buckets {
+            items.iter().any(|item| leads_somewhere(item, rest, false))
+        } else {
+            leads_somewhere(&items[index], rest, false)
+        }
+    }
+
+    fn check_pair(expected: &Value, emitted: &Value, same: bool) -> Result<(), TestCaseError> {
+        prop_assert_eq!(same_up_to_bucket_order(expected, emitted), same);
+        match compare_request("pull", expected, emitted) {
+            Ok(()) => prop_assert!(same, "{} passed for {}", emitted, expected),
+            Err(ConformanceError::RequestMismatch { detail, .. }) => {
+                prop_assert!(!same, "{}", detail);
+                let named = detail
+                    .strip_prefix("request pull")
+                    .and_then(|rest| rest.split_once(": "));
+                let Some((path, _)) = named else {
+                    return Err(TestCaseError::fail(format!("no path in {detail}")));
+                };
+                let path = path.replace('[', ".[");
+                let steps: Vec<&str> = path.split('.').filter(|step| !step.is_empty()).collect();
+                prop_assert!(
+                    leads_somewhere(expected, &steps, false)
+                        || leads_somewhere(emitted, &steps, false),
+                    "{}: no such path",
+                    detail
+                );
+            }
+            Err(other) => return Err(TestCaseError::fail(other.to_string())),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_matches_only_itself_up_to_bucket_order() {
+        let todos = json!({"table": "todos", "params": {}});
+        let notes = json!({"table": "notes", "params": {}});
+        let pinned = [
+            (
+                json!({"buckets": [todos.clone(), notes.clone()]}),
+                json!({"buckets": [notes.clone(), todos.clone()]}),
+                true,
+            ),
+            (
+                json!({"buckets": [todos.clone()]}),
+                json!({"buckets": [notes]}),
+                false,
+            ),
+            (
+                json!({"buckets": [todos.clone(), todos.clone()]}),
+                json!({"buckets": [todos]}),
+                false,
+            ),
+            (json!({"a": 1}), json!({"a": 1.0}), false),
+            (json!({"a": 1}), json!({"a": "1"}), false),
+            (json!({"a": null}), json!({}), false),
+        ];
+        for (expected, emitted, same) in pinned {
+            check_pair(&expected, &emitted, same).expect("pinned pair");
+        }
+
+        TestRunner::new(ProptestConfig::with_cases(512))
+            .run(&request_pair(), |(original, partner, same)| {
+                check_pair(&original, &partner, same)
+            })
+            .unwrap();
+    }
+
+    // MARK: - Assert checks
+
+    type Takes = fn(&Value) -> bool;
+
+    /// The engine a check runs on, its well-formed form, and each field with the values it takes.
+    type CheckCase<'a> = (&'a SyncEngine, Value, &'a [(&'a str, Takes)]);
+
+    /// A fresh engine over the one `todos` table of [`transcript_with`].
+    fn todos_engine() -> SyncEngine {
+        SyncEngine::new(
             LocalStore::open_in_memory().unwrap(),
             engine_config(&transcript_with(&json!([]))),
             Arc::new(kizunasync_engine::ScriptedRemote::new()),
             EngineDeps::default(),
-        );
-        engine
+        )
+    }
+
+    fn local_insert(n: usize) -> Value {
+        json!({"kind": "local", "table": "todos", "pk": format!("p{n}"), "op": "insert",
+            "mutation_id": format!("m{n}"), "columns": {"title": "hi", "owner_id": "u1"}})
+    }
+
+    fn field_values() -> [Value; 10] {
+        [
+            json!(null),
+            json!(true),
+            json!(1.5),
+            json!(-1),
+            json!(1),
+            json!(""),
+            json!("x"),
+            json!("0"),
+            json!([]),
+            json!({}),
+        ]
+    }
+
+    /// Each check of `$defs.check` in `transcript.schema.json`: with each required field removed, and with every value the field does not take.
+    #[tokio::test]
+    async fn a_check_with_a_missing_or_mistyped_field_fails() {
+        let count: Takes = Value::is_u64;
+        let text: Takes = Value::is_string;
+        let row: Takes = |value| value.is_object() || value.is_null();
+        let fresh = todos_engine();
+        let seeded = todos_engine();
+        seeded
             .apply(LocalMutation {
                 table: "todos".into(),
                 pk: "p1".into(),
@@ -1396,42 +1646,53 @@ mod tests {
                 mutation_id: Some("m1".into()),
             })
             .unwrap();
-        let values = [
-            json!(null),
-            json!(true),
-            json!(-1),
-            json!(1.5),
-            json!(1),
-            json!("0"),
-            json!([]),
-            json!({}),
-        ];
-        let count: Takes = |value| value.is_u64();
-        let text: Takes = |value| value.is_string();
-        let row: Takes = |value| value.is_object() || value.is_null();
-        let checks: [(Value, &[(&str, Takes)]); 6] = [
+        let checks: [CheckCase; 9] = [
             (
+                &fresh,
+                json!({"check": "outbox-depth", "value": 0}),
+                &[("value", count)],
+            ),
+            (
+                &seeded,
                 json!({"check": "outbox-depth", "value": 1}),
                 &[("value", count)],
             ),
-            (json!({"check": "cursor", "value": "0"}), &[("value", text)]),
             (
+                &fresh,
+                json!({"check": "cursor", "value": "0"}),
+                &[("value", text)],
+            ),
+            (
+                &seeded,
                 json!({"check": "local-row", "table": "todos", "pk": "p1", "row": {"owner_id": "u1"}}),
                 &[("table", text), ("pk", text), ("row", row)],
             ),
             (
+                &fresh,
                 json!({"check": "local-row", "table": "todos", "pk": "gone", "row": null}),
                 &[("table", text), ("pk", text), ("row", row)],
             ),
             (
+                &seeded,
+                json!({"check": "local-row", "table": "todos", "pk": "gone", "row": null}),
+                &[("table", text), ("pk", text), ("row", row)],
+            ),
+            (
+                &seeded,
+                json!({"check": "event", "event": "LOCAL_CHANGED"}),
+                &[("event", text)],
+            ),
+            (
+                &seeded,
                 json!({"check": "event", "value": "LOCAL_CHANGED"}),
                 &[("value", text)],
             ),
-            (json!({"check": "no-intermediate-commit"}), &[]),
+            (&fresh, json!({"check": "no-intermediate-commit"}), &[]),
         ];
+        let values = field_values();
 
-        for (well_formed, fields) in checks {
-            apply_check(&engine, &well_formed, Some("0"))
+        for (engine, well_formed, fields) in checks {
+            apply_check(engine, &well_formed, Some("0"))
                 .unwrap_or_else(|error| panic!("{well_formed}: {error}"));
             for (field, takes) in fields {
                 let mut missing = well_formed.clone();
@@ -1442,7 +1703,7 @@ mod tests {
                     check
                 });
                 for check in std::iter::once(missing).chain(mistyped) {
-                    let error = apply_check(&engine, &check, Some("0"))
+                    let error = apply_check(engine, &check, Some("0"))
                         .expect_err(&format!("{check} must fail"));
                     assert!(
                         matches!(error, ConformanceError::CheckFailed { .. })
@@ -1452,5 +1713,214 @@ mod tests {
                 }
             }
         }
+
+        assert_an_event_check_passes_from_one_emission_up().await;
+    }
+
+    /// An event check passes however many times its event was emitted, as long as it was.
+    async fn assert_an_event_check_passes_from_one_emission_up() {
+        for (event, writes) in [
+            ("LOCAL_CHANGED", 0),
+            ("LOCAL_CHANGED", 1),
+            ("LOCAL_CHANGED", 3),
+            ("RESET_REQUIRED", 0),
+        ] {
+            let mut steps: Vec<Value> = (0..writes).map(local_insert).collect();
+            steps.push(json!({"kind": "assert", "checks": [{"check": "event", "event": event}]}));
+            let outcome = run_transcript(&transcript_with(&Value::Array(steps))).await;
+            if writes == 0 {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(ConformanceError::CheckFailed { check: "event", .. })
+                    ),
+                    "{event}: {outcome:?}"
+                );
+            } else {
+                assert_eq!(outcome.expect("emitted"), 0, "{writes} emissions");
+            }
+        }
+    }
+
+    // MARK: - Names outside the schema
+
+    /// Where a transcript names something: a step's `kind`, or a `check`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Place {
+        StepKind,
+        CheckInStep,
+        CheckInPostconditions,
+    }
+
+    const PLACES: [Place; 3] = [
+        Place::StepKind,
+        Place::CheckInStep,
+        Place::CheckInPostconditions,
+    ];
+
+    /// The `const` names `$defs.<list>` of the transcript schema allows for `field`.
+    fn schema_names(list: &str, field: &str) -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/protocol/schemas/transcript.schema.json");
+        let schema: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        schema["$defs"][list]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arm| {
+                arm["properties"][field]["const"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The valid steps, or checks, that stand around the named one.
+    fn filler(place: Place, count: usize) -> Vec<Value> {
+        let check = json!({"check": "cursor", "value": "0"});
+        (0..count)
+            .map(|n| match (place, n % 3) {
+                (Place::StepKind | Place::CheckInStep, 0) => local_insert(n),
+                (Place::StepKind | Place::CheckInStep, 1) => {
+                    json!({"kind": "server", "op": "insert"})
+                }
+                (Place::StepKind | Place::CheckInStep, _) => {
+                    json!({"kind": "assert", "checks": [check]})
+                }
+                (Place::CheckInPostconditions, _) => check.clone(),
+            })
+            .collect()
+    }
+
+    /// A transcript naming `name` (no key at all for `None`) at `place`, after `before` of `count` fillers.
+    fn transcript_naming(
+        place: Place,
+        name: Option<&str>,
+        count: usize,
+        before: usize,
+    ) -> Transcript {
+        let key = if place == Place::StepKind {
+            "kind"
+        } else {
+            "check"
+        };
+        let mut named = Map::new();
+        if let Some(name) = name {
+            named.insert(key.into(), json!(name));
+        }
+        let mut named = Value::Object(named);
+        if place == Place::CheckInStep {
+            named = json!({"kind": "assert", "checks": [named]});
+        }
+
+        let mut list = filler(place, count);
+        list.insert(before.min(count), named);
+        if place == Place::CheckInPostconditions {
+            let mut transcript = transcript_with(&json!([]));
+            transcript.postconditions = list;
+            transcript
+        } else {
+            transcript_with(&Value::Array(list))
+        }
+    }
+
+    /// Text up to 12 characters, a known name with one edit, or no key.
+    fn any_name() -> impl Strategy<Value = Option<String>> {
+        let known = [schema_names("step", "kind"), schema_names("check", "check")].concat();
+        let edited = (
+            prop::sample::select(known),
+            any::<prop::sample::Index>(),
+            0..4_u8,
+        )
+            .prop_map(|(name, at, edit)| {
+                let mut letters: Vec<char> = name.chars().collect();
+                let at = at.index(letters.len());
+                match edit {
+                    0 => letters[at] = letters[at].to_ascii_uppercase(),
+                    1 => letters.insert(at, ' '),
+                    2 => letters.push('s'),
+                    _ => {
+                        letters.remove(at);
+                    }
+                }
+                Some(letters.into_iter().collect())
+            });
+        prop_oneof![
+            3 => prop::collection::vec(any::<char>(), 0..=12)
+                .prop_map(|letters| Some(String::from_iter(letters))),
+            5 => edited,
+            1 => Just(Some(String::new())),
+            1 => Just(None),
+        ]
+    }
+
+    #[test]
+    fn a_name_outside_the_transcript_schema_never_passes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let kinds = schema_names("step", "kind");
+        let checks = schema_names("check", "check");
+        let judge = |place: Place, name: Option<&str>, count: usize, before: usize| {
+            let outcome = runtime.block_on(run_transcript(&transcript_naming(
+                place, name, count, before,
+            )));
+            let named = name.unwrap_or_default();
+            let known = if place == Place::StepKind {
+                &kinds
+            } else {
+                &checks
+            };
+            let refused_as_unknown = match &outcome {
+                Err(ConformanceError::UnknownStepKind { kind }) => Some((true, kind)),
+                Err(ConformanceError::UnknownCheck { check }) => Some((false, check)),
+                _ => None,
+            };
+            if known.iter().any(|have| have == named) {
+                prop_assert!(
+                    refused_as_unknown.is_none(),
+                    "{:?} {:?}: {:?}",
+                    place,
+                    name,
+                    outcome
+                );
+            } else {
+                let expected = named.to_string();
+                prop_assert_eq!(
+                    refused_as_unknown,
+                    Some((place == Place::StepKind, &expected)),
+                    "{:?} {:?}: {:?}",
+                    place,
+                    name,
+                    outcome
+                );
+            }
+            Ok(())
+        };
+
+        let pinned = [
+            "Local",
+            "asserts",
+            "outbox_depth",
+            "cursor ",
+            "teleport",
+            "vibes",
+            "",
+        ];
+        let listed = kinds.iter().chain(&checks).map(String::as_str);
+        for name in pinned.into_iter().chain(listed).map(Some).chain([None]) {
+            for place in PLACES {
+                judge(place, name, 0, 0).expect("pinned name");
+            }
+        }
+
+        let around = (0..=3_usize, 0..=3_usize);
+        let placed = (prop::sample::select(PLACES.to_vec()), any_name(), around);
+        TestRunner::new(ProptestConfig::with_cases(256))
+            .run(&placed, |(place, name, (count, before))| {
+                judge(place, name.as_deref(), count, before)
+            })
+            .unwrap();
     }
 }
