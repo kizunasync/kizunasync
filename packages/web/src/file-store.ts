@@ -11,8 +11,10 @@
  * repository does not run a forced-browser-termination test for it. Paths are
  * opaque keys ('/'-nested into OPFS dirs). importFromUri reads an
  * externally-picked file (a blob:/http object URL) via fetch, the
- * platform-specific read kept behind the port. Object URLs handed out by toUri
- * are cached per path and revoked on delete.
+ * platform-specific read kept behind the port. A blob URL has the origin of the
+ * app and the bytes may be another user's, so toUri types each URL from a fixed
+ * list of inert types. Object URLs are cached per path and type, and revoked on
+ * delete or rewrite.
  */
 
 // MARK: - @kizunasync/web file store
@@ -29,6 +31,41 @@ const ESCAPING_SEGMENT = /^\.{1,2}$/
 /** A backslash or a percent escape, either of which could stand for an escaping segment. */
 const ESCAPING_CHARACTER = /[\\%]/
 
+/** Types a browser shows or plays without running anything in them. */
+export const INERT_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'image/heic',
+  'image/heif',
+  'image/x-icon',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/webm',
+  'audio/ogg',
+  'audio/flac',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/3gpp',
+  'video/mpeg',
+  'application/pdf',
+])
+
+/** The type a URL is served with: the declared one when it is inert, else plain text. Never octet-stream, under which WebKit runs HTML. */
+const chooseInertType = (contentType: string | null | undefined): string => {
+  const type = (contentType ?? '').split(';', 1).join('').trim().toLowerCase()
+
+  return INERT_TYPES.has(type) ? type : 'text/plain'
+}
+
 const splitPath = (path: string): { dirs: string[]; name: string } => {
   if (ESCAPING_CHARACTER.test(path) || path.split('/').some((segment) => ESCAPING_SEGMENT.test(segment))) {
     throw new Error(`kizunasync/web file store: path leaves the attachment root: ${path}`)
@@ -42,10 +79,10 @@ const splitPath = (path: string): { dirs: string[]; name: string } => {
   return { dirs: parts, name }
 }
 
-/** What every operation below reads: the attachment subtree and the object URLs handed out, by path. */
+/** What every operation below reads: the attachment subtree and the object URLs handed out, by path and then by type. */
 interface IWebFileStoreState {
   root: FileSystemDirectoryHandle
-  uriCache: Map<string, string>
+  uriCache: Map<string, Map<string, string>>
 }
 
 export function createWebFileStore(): IFileStore {
@@ -73,7 +110,7 @@ export function createWebFileStore(): IFileStore {
     list: async (prefix) => listPrefix(await open(), prefix),
     sha256: async (path) => hashFile(await open(), path),
     importFromUri: async (uri, replicaHash) => importFromUri(await open(), uri, replicaHash),
-    toUri: async (path) => toUri(await open(), path),
+    toUri: async (path, contentType) => toUri(await open(), { path, contentType }),
   }
 }
 
@@ -159,12 +196,10 @@ async function getFile(state: IWebFileStoreState, path: string): Promise<File> {
 }
 
 function revoke(state: IWebFileStoreState, path: string): void {
-  const uri = state.uriCache.get(path)
-
-  if (uri !== undefined) {
+  for (const uri of state.uriCache.get(path)?.values() ?? []) {
     URL.revokeObjectURL(uri)
-    state.uriCache.delete(path)
   }
+  state.uriCache.delete(path)
 }
 
 // MARK: - Operations
@@ -295,16 +330,25 @@ async function importFromUri(state: IWebFileStoreState, uri: string, replicaHash
   return { path, sha256: sha, size: buffer.byteLength, contentType }
 }
 
-async function toUri(state: IWebFileStoreState, path: string): Promise<string> {
-  const cached = state.uriCache.get(path)
+type TLink = {
+  path: string
+  contentType: string | null | undefined
+}
+
+async function toUri(state: IWebFileStoreState, link: TLink): Promise<string> {
+  const type = chooseInertType(link.contentType)
+  const cached = state.uriCache.get(link.path)?.get(type)
 
   if (cached !== undefined) {
     return cached
   }
-  const file = await getFile(state, path)
-  const uri = URL.createObjectURL(file)
+  const file = await getFile(state, link.path)
+  // Another call may have made this URL while the file was opening, and a second one would never be revoked.
+  const typed = state.uriCache.get(link.path) ?? new Map<string, string>()
+  const uri = typed.get(type) ?? URL.createObjectURL(file.slice(0, file.size, type))
 
-  state.uriCache.set(path, uri)
+  typed.set(type, uri)
+  state.uriCache.set(link.path, typed)
 
   return uri
 }

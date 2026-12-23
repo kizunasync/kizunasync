@@ -610,3 +610,112 @@ describe('toUri', () => {
     await expect(store.toUri('img/a.png')).rejects.toThrow(missingPath('img/a.png'))
   })
 })
+
+// MARK: - Content types
+
+/** Stubs the object-URL pair and records the type of every blob a URL was made from. */
+const recordObjectUrls = (): { types: string[]; revoked: string[] } => {
+  const types: string[] = []
+  const revoked: string[] = []
+
+  URL.createObjectURL = (blob: Blob): string => {
+    types.push(blob.type)
+
+    return `blob:fake/${types.length}`
+  }
+  URL.revokeObjectURL = (uri: string): void => {
+    revoked.push(uri)
+  }
+
+  return { types, revoked }
+}
+
+describe('toUri content types', () => {
+  test.each([
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'image/avif',
+    'image/bmp',
+    'image/heic',
+    'image/heif',
+    'image/x-icon',
+    'audio/mpeg',
+    'audio/mp4',
+    'audio/x-m4a',
+    'audio/aac',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/webm',
+    'audio/ogg',
+    'audio/flac',
+    'video/mp4',
+    'video/webm',
+    'video/quicktime',
+    'video/3gpp',
+    'video/mpeg',
+    'application/pdf',
+  ])('keeps %s', async (type) => {
+    const { store } = await openStore()
+    const minted = recordObjectUrls()
+
+    await store.writeAtomic('img/a', bytesOf('bytes'))
+    await store.toUri('img/a', type)
+    await store.toUri('img/a', ` ${type.toUpperCase()} ; charset=utf-8`)
+
+    expect(minted.types).toEqual([type])
+  })
+
+  test.each([
+    undefined,
+    null,
+    '',
+    'text/html',
+    'TEXT/HTML; charset=utf-8',
+    'image/svg+xml',
+    'application/xhtml+xml',
+    'text/xml',
+    'application/xml',
+    'application/octet-stream',
+    'audio/',
+    'video/mp4,text/html',
+    'audio/mpeg, text/html',
+    'multipart/x-mixed-replace',
+    'audio/foo',
+    'audio/opus',
+    'audio/x+xml',
+    'video/x-matroska',
+    'video/x+xml',
+  ])('opens %p as plain text', async (type) => {
+    const { store } = await openStore()
+    const minted = recordObjectUrls()
+
+    await store.writeAtomic('img/a', bytesOf('<script></script>'))
+    await store.toUri('img/a', type)
+
+    expect(minted.types).toEqual(['text/plain'])
+  })
+
+  test('one path holds a URL per type, and a rewrite or a delete revokes them all', async () => {
+    const { store } = await openStore()
+    const minted = recordObjectUrls()
+
+    await store.writeAtomic('img/a', bytesOf('first'))
+    const png = await store.toUri('img/a', 'image/png')
+    const pdf = await store.toUri('img/a', 'application/pdf')
+
+    expect(pdf).not.toBe(png)
+    expect(await store.toUri('img/a', 'image/png')).toBe(png)
+
+    await store.writeAtomic('img/a', bytesOf('second'))
+
+    expect(minted.revoked).toEqual([png, pdf])
+    const next = await store.toUri('img/a', 'image/png')
+    const plain = await store.toUri('img/a')
+
+    await store.delete('img/a')
+
+    expect(minted.revoked).toEqual([png, pdf, next, plain])
+  })
+})

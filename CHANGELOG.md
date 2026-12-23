@@ -117,6 +117,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Withheld overwritten values from readers who never wrote the row.
 - Stopped one idle client from holding back changelog compaction.
 - Limited a row key to 2,600 bytes.
+- Asked the server before deleting an attachment's Storage object.
+- Opened downloaded files with an inert type in the browser.
 
 ## [0.3.0-alpha.1] - 2026-12-16
 

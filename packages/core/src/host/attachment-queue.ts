@@ -10,8 +10,9 @@
  * enqueues an upload, and writes the ref onto the row. `drive` runs after
  * `pushOnce` drains the outbox (the ref has already reached the server), then
  * uploads and confirms. `resolveDownload`
- * fetches and verifies a peer's bytes on first use. `vacuum` removes orphaned
- * objects from Storage and deletes the cached bytes of evicted ones. Per-ref
+ * fetches and verifies a peer's bytes on first use. `vacuum` removes the
+ * orphaned objects the server says may go and deletes the cached bytes of
+ * evicted ones. Per-ref
  * watch feeds `useAttachment`; a global engine event would re-render every
  * query per tick.
  */
@@ -22,7 +23,7 @@ import type { IFileStore } from '../ports/file-store'
 import { isSha256, sha256Hex } from '../util/sha256'
 import { ETransferError, type ITransfer, type IUploadHandle } from '../ports/transfer'
 import { noopLogger, type ILogger } from '../util/logger'
-import { extForMime } from '../util/mime'
+import { extForMime, mimeForExt } from '../util/mime'
 import { checkedVersionId } from '../util/attachment-version'
 import { UUID_PATTERN } from '../util/uuid'
 
@@ -599,7 +600,7 @@ async function fromFile(state: TQueueState, args: TFromFileArgs, ports: TLocalPo
   })
   state.initialUploads()?.add(ref)
   await writeReference({ ...ports, now, logger }, { args, ref })
-  const localUri = await fileStore.toUri(imported.path)
+  const localUri = await fileStore.toUri(imported.path, contentType)
 
   notify(state, ref)
 
@@ -942,6 +943,18 @@ async function claimDownload(state: TQueueState, entry: TAttachmentEntry): Promi
 type TDownloadedFile = {
   sandboxPath: string
   sha256: string
+  mediaType: string | null | undefined
+}
+
+/** Where a committed download lives, and the content type its row records. */
+type TCommittedDownload = {
+  localPath: string
+  contentType: string | null
+}
+
+/** The type the server records, else the one the row holds, else the one the reference's extension names. */
+function resolveContentType(entry: TAttachmentEntry, mediaType: string | null | undefined): string | null {
+  return mediaType || entry.contentType || mimeForExt(entry.ref.slice(entry.ref.lastIndexOf('.') + 1).toLowerCase())
 }
 
 async function commitDownload(
@@ -949,7 +962,9 @@ async function commitDownload(
   entry: TAttachmentEntry,
   generation: TStorageGeneration,
   file: TDownloadedFile,
-): Promise<string | null> {
+): Promise<TCommittedDownload | null> {
+  const contentType = resolveContentType(entry, file.mediaType)
+
   if (!(await mayContinue(state, { entry, operation: 'bytes', generation }))) return null
   await state.store.updateAttachment(
     entry.ref,
@@ -957,6 +972,7 @@ async function commitDownload(
       state: 'synced',
       localPath: file.sandboxPath,
       sha256: file.sha256,
+      contentType,
       inFlight: false,
       error: null,
       errorCode: null,
@@ -972,16 +988,17 @@ async function commitDownload(
   state.logger.debug('download ok', { ref: entry.ref, path: file.sandboxPath })
   notify(state, entry.ref)
 
-  return file.sandboxPath
+  return { localPath: file.sandboxPath, contentType }
 }
 
 async function fetchDownload(
   state: TQueueState,
   entry: TAttachmentEntry,
   generation: TStorageGeneration,
-): Promise<string | null> {
+): Promise<TCommittedDownload | null> {
   const target = { bucket: entry.bucket, path: entry.ref }
-  const receipt = downloadReceipt(entry, await state.transfer.metadata(target))
+  const metadata = await state.transfer.metadata(target)
+  const receipt = downloadReceipt(entry, metadata)
   const expectedSha = receipt.sha256
   const sandboxPath = 'downloads/' + (state.fileScope ? state.fileScope + '-' : '') + expectedSha
 
@@ -998,11 +1015,11 @@ async function fetchDownload(
       const stored = await inspectBytes(state.fileStore, { localPath: sandboxPath, sha256: expectedSha })
 
       if (stored instanceof TEngineError) throw stored
-      const path = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha })
+      const committed = await commitDownload(state, entry, generation, { sandboxPath, sha256: expectedSha, mediaType: metadata?.mediaType })
 
-      published = path !== null
+      published = committed !== null
 
-      return path
+      return committed
     })
   } finally {
     if (written && !published) await releaseDetached(state, sandboxPath)
@@ -1040,7 +1057,7 @@ async function driveDownload(
   state: TQueueState,
   entry: TAttachmentEntry,
   generation: TStorageGeneration,
-): Promise<string | null> {
+): Promise<TCommittedDownload | null> {
   const claimed = await claimDownload(state, entry)
 
   if (claimed === null) {
@@ -1082,11 +1099,11 @@ async function inspectBytes(fileStore: IFileStore, file: TStoredBytes): Promise<
   return { localPath, sha256 }
 }
 
-async function verifiedUri(fileStore: IFileStore, file: TStoredBytes): Promise<string | null> {
+async function verifiedUri(fileStore: IFileStore, file: TStoredBytes & Pick<TAttachmentEntry, 'contentType'>): Promise<string | null> {
   if (file.localPath === null) return null
   const stored = await inspectBytes(fileStore, file)
 
-  return stored instanceof TEngineError ? null : fileStore.toUri(stored.localPath)
+  return stored instanceof TEngineError ? null : fileStore.toUri(stored.localPath, file.contentType)
 }
 
 function resolveDownload(state: TQueueState, ref: string): Promise<string | null> {
@@ -1160,11 +1177,11 @@ async function downloadUri(
   entry: TAttachmentEntry,
   generation: TStorageGeneration,
 ): Promise<string | null> {
-  const path = await driveDownload(state, entry, generation)
+  const committed = await driveDownload(state, entry, generation)
 
-  if (path === null || !sessionStillOwns(state, generation)) return null
+  if (committed === null || !sessionStillOwns(state, generation)) return null
 
-  return authorizeUri(state, await state.fileStore.toUri(path), generation)
+  return authorizeUri(state, await state.fileStore.toUri(committed.localPath, committed.contentType), generation)
 }
 
 async function authorizeUri(state: TQueueState, uri: string | null, generation: TStorageGeneration): Promise<string | null> {
@@ -1195,6 +1212,7 @@ async function resolveOnce(state: TQueueState, ref: string, generation: TStorage
 
 async function vacuum(state: TQueueState): Promise<void> {
   await state.pendingWrite
+  const answers = new Set<Awaited<ReturnType<typeof vacuumOrphan>>>()
 
   for (const path of [...state.failedDeletions]) await releaseDetached(state, path)
 
@@ -1204,48 +1222,121 @@ async function vacuum(state: TQueueState): Promise<void> {
         await evictLocally(state, entry)
         continue
       }
-      if (!(await state.canTransfer('remove'))) return
-      const current = await state.store.getAttachment(entry.ref)
+      if (!(await state.canTransfer('remove'))) break
+      const current = await currentOrphan(state, entry)
 
-      if (current?.state === EAttachmentState.orphaned && current.uploadId === entry.uploadId) {
-        await vacuumOrphan(state, current)
-      }
+      if (current !== null) answers.add(await vacuumOrphan(state, current))
     } catch (error) {
       // The unchanged row is the retry record. A blocked sandbox or older worker must not stop the pull.
       state.logger.error('attachment vacuum deferred', { code: failureCode(error) })
     }
   }
+  if (answers.has('unknown')) state.logger.info('attachment objects left in place: this project cannot say whether they are removable')
 }
 
 /**
- * Removes an orphan's Storage object, then its sandbox bytes and its row. A
- * removal Storage refuses with 401 or 403, or one still failing once the
- * attachment budget is spent, ends as a local eviction. Any other failure is
- * recorded for the next vacuum: purging now would leak the remote object with
- * no way to retry.
+ * The row of `entry` as the store holds it, `null` when it is not that upload's
+ * orphan. It is read from the orphan list, which leaves out a reference a local
+ * row or a queued write names: a local write does not change the queue row.
  */
-async function vacuumOrphan(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
-  const { store, transfer, now } = state
+async function currentOrphan(state: TQueueState, entry: TAttachmentEntry): Promise<TAttachmentEntry | null> {
+  const orphans = await state.store.orphanedAttachments()
 
+  return orphans.find(({ ref, state: held, uploadId }) => ref === entry.ref && held === EAttachmentState.orphaned && uploadId === entry.uploadId) ?? null
+}
+
+/** Whether the session and the row still allow the removal of this orphan. */
+async function stillOrphaned(state: TQueueState, entry: TAttachmentEntry): Promise<boolean> {
+  return (await state.canTransfer('remove')) && (await currentOrphan(state, entry)) !== null
+}
+
+/** A row rewritten while the removal was out may have dropped its cached file, which no later vacuum would find. */
+async function releaseDroppedPath(state: TQueueState, entry: TAttachmentEntry): Promise<void> {
+  if (entry.localPath === null) return
+  const held = await state.store.getAttachment(entry.ref)
+
+  if (held?.localPath !== entry.localPath) await releasePath(state, entry.localPath)
+}
+
+/** What the question about one object came back with: an answer, or the error that stopped it. */
+type TRemovalAnswer = { removal: 'allowed' | 'kept' | 'unknown' } | { error: unknown }
+
+async function askRemovable(transfer: ITransfer, target: Parameters<ITransfer['remove']>[0]): Promise<TRemovalAnswer> {
   try {
-    await transfer.remove({ bucket: entry.bucket, path: entry.ref })
+    return { removal: transfer.removable === undefined ? 'allowed' : await transfer.removable(target) }
   } catch (error) {
-    if (givesUpOnRemoval(state, entry, error)) {
-      await evictLocally(state, entry)
+    return { error }
+  }
+}
 
-      return
-    }
-    await store.updateAttachment(
-      entry.ref,
-      { attempts: entry.attempts + 1, error: errorMessage(error), errorCode: failureCode(error) },
-      now(),
-      entry,
-    )
+/** The error that stopped one removal, `null` when Storage answered it. */
+async function tryRemove(transfer: ITransfer, target: Parameters<ITransfer['remove']>[0]): Promise<{ error: unknown } | null> {
+  try {
+    await transfer.remove(target)
 
-    return
+    return null
+  } catch (error) {
+    return { error }
+  }
+}
+
+/**
+ * Asks whether an orphan's object may be deleted and carries the answer out. An
+ * allowed object is removed from Storage, then its sandbox bytes and its row. A
+ * kept one ends as a local eviction, and an unknown answer leaves the row as it
+ * is. A question or a removal refused with 401 or 403, or one still failing once
+ * the attachment budget is spent, ends as a local eviction. Any other failure is
+ * recorded for the next vacuum: purging now would leak the remote object with
+ * no way to retry. Answers what was learned, `null` when nothing was.
+ */
+async function vacuumOrphan(state: TQueueState, entry: TAttachmentEntry): Promise<'allowed' | 'kept' | 'unknown' | null> {
+  const { store, transfer } = state
+  const target = { bucket: entry.bucket, path: entry.ref }
+  const answer = await askRemovable(transfer, target)
+
+  // Local writes and session changes can race both remote calls, whether they answer or fail.
+  if (!(await stillOrphaned(state, entry))) return null
+
+  if ('error' in answer) {
+    await recordRemovalFailure(state, entry, answer.error)
+
+    return null
+  }
+  if (answer.removal === 'kept') await evictLocally(state, entry)
+
+  if (answer.removal !== 'allowed') return answer.removal
+
+  const failure = await tryRemove(transfer, target)
+
+  if (!(await stillOrphaned(state, entry))) {
+    await releaseDroppedPath(state, entry)
+
+    return null
+  }
+
+  if (failure !== null) {
+    await recordRemovalFailure(state, entry, failure.error)
+
+    return null
   }
   if (entry.localPath !== null) await releasePath(state, entry.localPath)
   await store.purgeAttachment(entry.ref, entry)
+
+  return 'allowed'
+}
+
+async function recordRemovalFailure(state: TQueueState, entry: TAttachmentEntry, error: unknown): Promise<void> {
+  if (givesUpOnRemoval(state, entry, error)) {
+    await evictLocally(state, entry)
+
+    return
+  }
+  await state.store.updateAttachment(
+    entry.ref,
+    { attempts: entry.attempts + 1, error: errorMessage(error), errorCode: failureCode(error) },
+    state.now(),
+    entry,
+  )
 }
 
 /** Whether a failed removal ends here: Storage refused this session or its access, or the attempt just made spent the budget. */

@@ -20,7 +20,7 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation};
 use kizunasync_transfer::{
-    ConfirmMeta, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
+    ConfirmMeta, ObjectMetadata, ObjectTarget, Transfer, TransferError, UploadTarget, sha256_hex,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestCaseResult};
@@ -121,10 +121,16 @@ impl Transfer for ScriptedFailures {
         Ok(())
     }
 
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
-        Ok(Some(sha256_hex(PAYLOAD)))
+        Ok(Some(ObjectMetadata {
+            sha256: sha256_hex(PAYLOAD),
+            media_type: None,
+        }))
     }
 
     async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {

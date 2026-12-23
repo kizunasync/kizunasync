@@ -948,3 +948,61 @@ describe('createSupabaseTransfer: the status Storage means', () => {
     expect((await failureOf(removal.remove({ bucket: 'todos', path: 'p' }))).status).toBe(403)
   })
 })
+
+// MARK: - Asking before a removal
+
+describe('createSupabaseTransfer: removable', () => {
+  const target = { bucket: 'todos', path: 'u1/1.jpg' }
+  const askedWith = (rpcResult: { data: unknown; error: unknown; status?: number }) => {
+    const rpcCalls: Array<{ fn: string; args: unknown }> = []
+    const transfer = createSupabaseTransfer({
+      client: makeClient({ uploadCalls: [], rpcResult, rpcCalls }),
+      fileStore: createMemoryFileStore().fileStore,
+    })
+
+    return { rpcCalls, pending: transfer.removable!(target) }
+  }
+
+  test('the question is the attachment_removable RPC, and its boolean is the answer', async () => {
+    for (const [data, expected] of [[true, 'allowed'], [false, 'kept']] as const) {
+      const { rpcCalls, pending } = askedWith({ data, error: null })
+
+      expect(await pending).toBe(expected)
+      expect(rpcCalls).toEqual([{ fn: 'attachment_removable', args: { p_bucket: 'todos', p_path: 'u1/1.jpg' } }])
+    }
+  })
+
+  test('a project without the function answers unknown', async () => {
+    for (const code of ['PGRST202', '42883']) {
+      const { pending } = askedWith({ data: null, error: { message: 'no such function', code }, status: 404 })
+
+      expect(await pending).toBe('unknown')
+    }
+  })
+
+  test('any other refusal rejects with the status, and so does an answer that is no boolean', async () => {
+    const refused = askedWith({ data: null, error: { message: 'permission denied', code: '42501' }, status: 403 })
+
+    expect(await failureOf(refused.pending)).toMatchObject({ message: expect.stringContaining('permission denied'), status: 403 })
+
+    for (const data of [null, 'true', [true]]) {
+      expect(await failureOf(askedWith({ data, error: null }).pending)).toMatchObject({
+        message: expect.stringContaining('attachment_removable'),
+      })
+    }
+  })
+})
+
+describe('createSupabaseTransfer: media type', () => {
+  test('metadata carries the recorded media type when the server names one', async () => {
+    const metadataOf = (data: unknown) =>
+      createSupabaseTransfer({
+        client: makeClient({ uploadCalls: [], rpcResult: { data, error: null } }),
+        fileStore: createMemoryFileStore().fileStore,
+      }).metadata({ bucket: 'todos', path: 'u1/1.pdf' })
+
+    expect(await metadataOf({ sha256: 'abc', media_type: 'application/pdf' })).toEqual({ sha256: 'abc', mediaType: 'application/pdf' })
+    expect(await metadataOf({ sha256: 'abc', media_type: null })).toEqual({ sha256: 'abc' })
+    expect(await metadataOf({ sha256: 'abc', media_type: '' })).toEqual({ sha256: 'abc' })
+  })
+})

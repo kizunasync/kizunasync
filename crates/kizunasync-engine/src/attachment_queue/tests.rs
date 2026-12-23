@@ -6,7 +6,7 @@ use crate::{
 use kizunasync_protocol::Op;
 use kizunasync_store::{AttachmentEntry, LocalMutation, LocalStore};
 use kizunasync_transfer::{
-    ConfirmMeta, FakeTransfer, ObjectTarget, Transfer, TransferError, UploadTarget,
+    ConfirmMeta, FakeTransfer, ObjectMetadata, ObjectTarget, Transfer, TransferError, UploadTarget,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -1145,8 +1145,14 @@ impl Transfer for SessionRefused {
         Ok(())
     }
 
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
-        Ok(Some(kizunasync_transfer::sha256_hex(b"peer-bytes")))
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
+        Ok(Some(ObjectMetadata {
+            sha256: kizunasync_transfer::sha256_hex(b"peer-bytes"),
+            media_type: None,
+        }))
     }
 
     async fn download(
@@ -1312,8 +1318,14 @@ impl Transfer for ScriptedUpload {
         })
     }
 
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
-        Ok(Some(kizunasync_transfer::sha256_hex(b"peer-bytes")))
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
+        Ok(Some(ObjectMetadata {
+            sha256: kizunasync_transfer::sha256_hex(b"peer-bytes"),
+            media_type: None,
+        }))
     }
 
     async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {

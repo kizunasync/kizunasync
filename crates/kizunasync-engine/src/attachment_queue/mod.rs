@@ -147,6 +147,22 @@ fn ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
+/// The media type a reference's extension names, `None` for one outside the
+/// list: the reverse of [`ext_for_mime`].
+#[cfg(not(target_arch = "wasm32"))]
+fn mime_for_ext(reference: &str) -> Option<&'static str> {
+    let (_, ext) = reference.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "heic" => Some("image/heic"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn sandbox_content_path(root: &Path, sha256: &str) -> PathBuf {
     root.join("content").join(sha256)
@@ -792,12 +808,17 @@ impl SyncEngine {
     }
 
     /// The rows the vacuum works on, oldest first: every orphaned row, and
-    /// every evicted row that still caches its bytes, each with its state.
+    /// every evicted row that still caches its bytes, each with its state. A
+    /// row whose reference a local row or a queued write names is left out.
     ///
     /// # Errors
-    /// [`EngineError::Store`] when the rows cannot be read.
+    /// [`EngineError::Store`] when the rows or the queued writes cannot be
+    /// read.
     pub fn orphaned_attachments(&self) -> Result<Vec<AttachmentEntry>, EngineError> {
-        Ok(self.store.list_orphaned_attachments()?)
+        let named = self.named_attachments()?;
+        let mut orphans = self.store.list_orphaned_attachments()?;
+        orphans.retain(|entry| !named.contains(&entry.reference));
+        Ok(orphans)
     }
 
     /// Crash recovery, run once by an embedder's queue opening an existing

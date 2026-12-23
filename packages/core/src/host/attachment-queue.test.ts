@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs'
 import * as fc from 'fast-check'
 import { createAttachmentQueue, DEFAULT_ATTACHMENT_ATTEMPTS, type IAttachmentClient, type IAttachmentQueue } from './attachment-queue'
 import { createMemoryFileStore, createMemoryTransfer, type IMemoryTransfer } from '../fakes/attachments'
+import { noopLogger as silentLogger } from '../util/logger'
 import { sha256Hex } from '../util/sha256'
 import { createSignedUrlDownload } from '../util/signed-url-download'
 import { ETransferError, type ITransfer } from '../ports/transfer'
@@ -2723,5 +2724,255 @@ describe('attachment queue over a reordering bridge', () => {
       { seed: 61002, numRuns: 300 },
     )
     expect(Math.min(seen.announcedThenFailed, interruptedThenDriven)).toBeGreaterThanOrEqual(10)
+  })
+})
+
+// MARK: - Asking before a removal
+
+type TAnswer = Awaited<ReturnType<NonNullable<ITransfer['removable']>>>
+
+/** An own uploaded and orphaned object, with a transfer that answers the removability question through `answer`. */
+const askedAbout = async (answer: () => Promise<TAnswer>, gate?: Parameters<typeof queueOver>[3]) => {
+  const { store, fs, files, transfer } = freshPorts({ 'pick://a': PNG })
+  const asked: string[] = []
+
+  transfer.removable = async (target) => {
+    asked.push(target.path)
+
+    return answer()
+  }
+  const queue = queueOver(store, transfer, fs, gate)
+  const ref = await enqueueApplied(store, queue)
+
+  await queue.drive()
+  await store.markAttachmentOrphaned(ref, 'T')
+
+  return { store, fs, files, transfer, queue, ref, asked }
+}
+
+describe('attachment vacuum asks before it removes', () => {
+  test('an allowed removal deletes the object and the row', async () => {
+    const { store, transfer, queue, ref, asked } = await askedAbout(async () => 'allowed')
+
+    await queue.vacuum()
+
+    expect(asked).toEqual([ref])
+    expect(transfer.removed).toEqual([ref])
+    expect(await store.getAttachment(ref)).toBeNull()
+  })
+
+  test('an object the server keeps, as for a copied reference that was cleared, is evicted without a Storage call', async () => {
+    const { store, files, transfer, queue, ref } = await askedAbout(async () => 'kept')
+
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(transfer.objects.has(`todos/${ref}`)).toBe(true)
+    expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.evicted, attempts: 0, localPath: null })
+    expect(files.size).toBe(0)
+  })
+
+  test('an unknown answer leaves every orphan uncounted, is logged once per vacuum, and is asked about again', async () => {
+    const { store, fs, transfer } = freshPorts({ 'pick://a': PNG })
+    const logged: string[] = []
+    let answer: TAnswer = 'unknown'
+    let imports = 0
+
+    transfer.removable = async () => answer
+    const queue = createAttachmentQueue({
+      store,
+      config: CONFIG,
+      fileStore: fs,
+      transfer,
+      apply: writeRowsOf(store),
+      now: () => 'T',
+      uuid: () => `up-${++imports}`,
+      logger: { ...silentLogger, info: (message) => logged.push(message) },
+    })
+    const refs = [await enqueueApplied(store, queue), await enqueueApplied(store, queue)]
+
+    await queue.drive()
+
+    for (const ref of refs) await store.markAttachmentOrphaned(ref, 'T')
+
+    await queue.vacuum()
+
+    expect(logged).toHaveLength(1)
+    await queue.vacuum()
+    expect(logged).toHaveLength(2)
+    expect(transfer.removed).toEqual([])
+
+    for (const ref of refs) {
+      expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.orphaned, attempts: 0, errorCode: null })
+    }
+
+    answer = 'allowed'
+    await queue.vacuum()
+
+    expect([...transfer.removed].sort()).toEqual([...refs].sort())
+  })
+
+  test('a failed question counts an attempt, and a refused one ends in a local eviction', async () => {
+    const failing = await askedAbout(async () => {
+      throw answered(503)
+    })
+
+    await failing.queue.vacuum()
+
+    expect(failing.transfer.removed).toEqual([])
+    expect(await failing.store.getAttachment(failing.ref)).toMatchObject({
+      state: EAttachmentState.orphaned,
+      attempts: 1,
+      errorCode: EEngineErrorCode.TRANSFER,
+    })
+    const refused = await askedAbout(async () => {
+      throw answered(403)
+    })
+
+    await refused.queue.vacuum()
+
+    expect(refused.transfer.removed).toEqual([])
+    expect(await refused.store.getAttachment(refused.ref)).toMatchObject({ state: EAttachmentState.evicted, localPath: null })
+  })
+
+  test('a pull that queues the reference again while the question is out stops the removal', async () => {
+    let readd = async (): Promise<void> => undefined
+    const { store, transfer, queue, ref } = await askedAbout(async () => {
+      await readd()
+
+      return 'allowed'
+    })
+
+    readd = () => store.updateAttachment(ref, { state: EAttachmentState.queued, direction: 'download' }, 'T')
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect((await store.getAttachment(ref))?.state).toBe(EAttachmentState.queued)
+  })
+
+  test('a question refused after the session ended leaves the orphan uncounted', async () => {
+    let signedIn = true
+    const { store, transfer, queue, ref } = await askedAbout(
+      async () => {
+        signedIn = false
+
+        throw answered(401)
+      },
+      { canTransfer: async (operation) => operation !== 'remove' || signedIn },
+    )
+
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.orphaned, attempts: 0, errorCode: null })
+  })
+
+  test('a kept object whose cached file cannot be deleted counts no failed removal', async () => {
+    const { store, fs, transfer, queue, ref } = await askedAbout(async () => 'kept')
+
+    fs.delete = async () => {
+      throw new Error('locked')
+    }
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.orphaned, attempts: 0, errorCode: null })
+  })
+
+  test('a session that ends while the question is out stops the removal', async () => {
+    let signedIn = true
+    const { store, transfer, queue, ref } = await askedAbout(
+      async () => {
+        signedIn = false
+
+        return 'allowed'
+      },
+      { canTransfer: async (operation) => operation !== 'remove' || signedIn },
+    )
+
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect((await store.getAttachment(ref))?.state).toBe(EAttachmentState.orphaned)
+  })
+
+  test('a removal refused after the session ended leaves the orphan uncounted', async () => {
+    let signedIn = true
+    const { store, transfer, queue, ref } = await askedAbout(async () => 'allowed', {
+      canTransfer: async (operation) => operation !== 'remove' || signedIn,
+    })
+
+    transfer.remove = async () => {
+      signedIn = false
+
+      throw answered(401)
+    }
+    await queue.vacuum()
+
+    expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.orphaned, attempts: 0, errorCode: null })
+  })
+
+  test('a question that resolves without an answer removes nothing', async () => {
+    const { store, transfer, queue, ref } = await askedAbout(async () => undefined as unknown as TAnswer)
+
+    await queue.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(await store.getAttachment(ref)).toMatchObject({ state: EAttachmentState.orphaned, attempts: 0, errorCode: null })
+  })
+})
+
+// MARK: - Content types
+
+/** A file store that records the content type every URI was asked with. */
+const typeRecording = (fs: IFileStore): { fs: IFileStore; types: Array<string | null | undefined> } => {
+  const types: Array<string | null | undefined> = []
+
+  return {
+    types,
+    fs: {
+      ...fs,
+      toUri: async (path, contentType) => {
+        types.push(contentType)
+
+        return fs.toUri(path)
+      },
+    },
+  }
+}
+
+describe('attachment URIs carry the content type the row records', () => {
+  test('an import and every later resolution of it pass its declared type', async () => {
+    const { store, fs, transfer } = freshPorts({ 'pick://a': PNG })
+    const recorded = typeRecording(fs)
+    const queue = queueOver(store, transfer, recorded.fs)
+    const ref = await enqueueApplied(store, queue)
+
+    await queue.resolveDownload(ref)
+    await queue.getStatus(ref)
+
+    expect(recorded.types).toEqual(['image/png', 'image/png', 'image/png'])
+  })
+
+  test.each([
+    ['owner-2/p9/a.png', 'application/pdf', 'application/pdf'],
+    ['owner-2/p9/a.png', undefined, 'image/png'],
+    ['owner-2/p9/a.JPEG', '', 'image/jpeg'],
+    ['owner-2/p9/a.pdf', null, 'application/pdf'],
+    ['owner-2/p9/a.bin', undefined, null],
+    ['owner-2/p9/a', undefined, null],
+    ['owner-2/p9/a.constructor', undefined, null],
+  ])('a download of %s whose server type is %p records %p', async (ref, mediaType, expected) => {
+    const { store, fs, transfer } = freshPorts()
+    const recorded = typeRecording(fs)
+    const queue = queueOver(store, transfer, recorded.fs)
+    const sha = await seedQueuedDownload(store, transfer, ref)
+
+    transfer.metadata = async () => ({ sha256: sha, ...(mediaType === undefined ? {} : { mediaType }) })
+    await queue.resolveDownload(ref)
+    await queue.resolveDownload(ref)
+
+    expect((await store.getAttachment(ref))?.contentType).toBe(expected)
+    expect(recorded.types).toEqual([expected, expected])
   })
 })

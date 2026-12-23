@@ -901,9 +901,15 @@ async fn metadata_reads_the_attachment_metadata_rpc() {
         transport.clone(),
     );
 
-    let sha = transfer.metadata(&object_target()).await.expect("metadata");
+    let metadata = transfer.metadata(&object_target()).await.expect("metadata");
 
-    assert_eq!(sha.as_deref(), Some("abc"));
+    assert_eq!(
+        metadata,
+        Some(ObjectMetadata {
+            sha256: "abc".into(),
+            media_type: Some("image/png".into()),
+        })
+    );
     let request = &transport.requests()[0];
     assert_eq!(request.method, HttpMethod::Post);
     assert_eq!(
@@ -929,6 +935,83 @@ async fn metadata_answers_none_when_the_rpc_returns_no_row() {
         transfer.metadata(&object_target()).await.expect("metadata"),
         None
     );
+}
+
+#[tokio::test]
+async fn removable_reads_the_answer_of_the_attachment_removable_rpc() {
+    for (answer, expected) in [("true", Removal::Allowed), ("false", Removal::Kept)] {
+        let transport = Arc::new(FakeTransport::new(move |_| Ok(json_response(200, answer))));
+        let transfer = TusTransfer::with_transport(
+            config().with_publishable_key("pub-key-1"),
+            transport.clone(),
+        );
+
+        let removal = transfer
+            .removable(&object_target())
+            .await
+            .expect("removable");
+
+        assert_eq!(removal, expected, "{answer}");
+        let request = &transport.requests()[0];
+        assert_eq!(request.method, HttpMethod::Post);
+        assert_eq!(
+            request.url,
+            "https://abc.supabase.co/rest/v1/rpc/attachment_removable"
+        );
+        assert_eq!(request.header("Authorization"), Some("Bearer tok"));
+        assert_eq!(request.header("apikey"), Some("pub-key-1"));
+        assert_eq!(request.header("Content-Profile"), Some("kizunasync"));
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "p_bucket": "media", "p_path": "u1/p1.bin" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_project_without_the_removable_function_answers_unknown() {
+    for (status, code) in [(404, "PGRST202"), (404, "42883")] {
+        let transport = Arc::new(FakeTransport::new(move |_| {
+            Ok(json_response(status, &format!(r#"{{"code":"{code}"}}"#)))
+        }));
+        let transfer = TusTransfer::with_transport(config(), transport);
+
+        assert_eq!(
+            transfer.removable(&object_target()).await,
+            Ok(Removal::Unknown),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_unreadable_removable_answer_is_an_error() {
+    for (status, body) in [
+        (401, r#"{"code":"PGRST301"}"#),
+        (403, r#"{"code":"42501"}"#),
+        (404, "not json"),
+        (503, ""),
+    ] {
+        let transport = Arc::new(FakeTransport::new(move |_| Ok(json_response(status, body))));
+        let transfer = TusTransfer::with_transport(config(), transport);
+
+        let error = transfer.removable(&object_target()).await.expect_err(body);
+
+        assert_eq!(error.status(), Some(status), "{body}");
+    }
+    for body in ["null", "\"true\"", "[true]"] {
+        let transport = Arc::new(FakeTransport::new(move |_| Ok(json_response(200, body))));
+        let transfer = TusTransfer::with_transport(config(), transport);
+
+        assert!(
+            matches!(
+                transfer.removable(&object_target()).await,
+                Err(TransferError::Protocol { .. })
+            ),
+            "{body}"
+        );
+    }
 }
 
 #[tokio::test]

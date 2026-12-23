@@ -10,8 +10,8 @@
 
 use async_trait::async_trait;
 use kizunasync_transfer::{
-    ConfirmMeta, DEFAULT_SINGLE_SHOT_MAX_BYTES, ObjectTarget, TUS_CHUNK_SIZE, Transfer,
-    TransferError, UploadTarget, atomic_write, sha256_hex,
+    ConfirmMeta, DEFAULT_SINGLE_SHOT_MAX_BYTES, ObjectMetadata, ObjectTarget, Removal,
+    TUS_CHUNK_SIZE, Transfer, TransferError, UploadTarget, atomic_write, sha256_hex,
 };
 use serde::Deserialize;
 use std::fmt;
@@ -541,6 +541,17 @@ fn storage_status(response: &HttpResponse) -> u16 {
     }
 }
 
+/// Whether `PostgREST` (`PGRST202`) or Postgres (`42883`) refused an RPC because
+/// the project has no such function.
+fn lacks_function(response: &HttpResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|body| {
+        matches!(
+            body.get("code").and_then(serde_json::Value::as_str),
+            Some("PGRST202" | "42883")
+        )
+    })
+}
+
 /// Bounds-checked slice: an out-of-range offset is a caller bug we must not panic on.
 fn slice(bytes: &[u8], from: u64, to: u64) -> Result<&[u8], TransferError> {
     let from =
@@ -724,7 +735,10 @@ impl Transfer for TusTransfer {
     /// Reads `kizunasync.attachment_metadata`, not the table: the table is
     /// owner-only under RLS, while the definer RPC also answers a peer for an
     /// object a synced row it can read carries.
-    async fn metadata(&self, target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         let response = self
             .rpc_json(
                 "attachment_metadata",
@@ -740,11 +754,47 @@ impl Transfer for TusTransfer {
                 detail: format!("attachment_metadata refused: {}", response.text()),
             });
         }
-        let rows: Vec<AttachmentShaRow> =
+        let rows: Vec<AttachmentMetadataRow> =
             serde_json::from_slice(&response.body).map_err(|e| TransferError::Protocol {
                 detail: format!("attachment metadata json: {e}"),
             })?;
-        Ok(rows.into_iter().next().and_then(|row| row.sha256))
+        Ok(rows.into_iter().next().and_then(|row| {
+            let media_type = row.media_type;
+            row.sha256
+                .map(|sha256| ObjectMetadata { sha256, media_type })
+        }))
+    }
+
+    /// Calls `kizunasync.attachment_removable`. A project that does not have the
+    /// function answers [`Removal::Unknown`].
+    async fn removable(&self, target: &ObjectTarget) -> Result<Removal, TransferError> {
+        let response = self
+            .rpc_json(
+                "attachment_removable",
+                serde_json::json!({
+                    "p_bucket": target.bucket,
+                    "p_path": target.path,
+                }),
+            )
+            .await?;
+        if !response.is_success() {
+            if lacks_function(&response) {
+                return Ok(Removal::Unknown);
+            }
+            return Err(TransferError::Http {
+                status: response.status,
+                detail: format!("attachment_removable refused: {}", response.text()),
+            });
+        }
+        let removable: bool =
+            serde_json::from_slice(&response.body).map_err(|e| TransferError::Protocol {
+                detail: format!("attachment_removable json: {e}"),
+            })?;
+        Ok(if removable {
+            Removal::Allowed
+        } else {
+            Removal::Kept
+        })
     }
 
     async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
@@ -789,8 +839,9 @@ impl Transfer for TusTransfer {
 }
 
 #[derive(Debug, Deserialize)]
-struct AttachmentShaRow {
+struct AttachmentMetadataRow {
     sha256: Option<String>,
+    media_type: Option<String>,
 }
 
 /// Storage's answer to a sign request. The signed URL is a bearer capability,
