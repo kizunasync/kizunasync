@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/react",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "description": "Kizuna React bindings: a context Provider plus hooks (useKizunaSync, useQuery, useMutation, useSyncStatus, useAttachment, useRejections, useOverwrites) over the @kizunasync/core local-first client. Hybrid: Provider for ergonomics, an explicit { client } override on every hook.",
   "license": "Apache-2.0",

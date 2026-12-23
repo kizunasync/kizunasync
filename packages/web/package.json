@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/web",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna web driver: the Rust sync engine (kizunasync-wasm) in a dedicated worker over OPFS, with an IndexedDB fallback; no SharedArrayBuffer, COOP or COEP required.",

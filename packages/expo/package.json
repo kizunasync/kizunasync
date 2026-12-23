@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/expo",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Expo Modules API 2.0 host for the shared Turso engine, browser worker integration and native platform ports.",

@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-bindgen"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "kizunasync-engine",
  "serde_json",
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-cli"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "base64",
  "clap",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-conformance"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "kizunasync-engine",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-db"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "hex",
  "js-sys",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-engine"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "js-sys",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-ffi"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "kizunasync-engine",
  "kizunasync-protocol",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-napi"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "kizunasync-engine",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-protocol"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "proptest",
  "serde",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-query"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "proptest",
  "regex",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-remote-http"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "kizunasync-db",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-store"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "kizunasync-db",
  "kizunasync-protocol",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-transfer"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "kizunasync-wasm"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",

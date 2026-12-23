@@ -18,19 +18,19 @@ If your app links the React Native Turbo Module without Expo, the same package p
 
 :::tabs{group=pm}
 ```bash tab=npm
-npm install kizunasync@0.3.0-alpha.1 --save-exact
+npm install kizunasync@1.0.0-rc.1 --save-exact
 ```
 
 ```bash tab=pnpm
-pnpm add kizunasync@0.3.0-alpha.1 --exact
+pnpm add kizunasync@1.0.0-rc.1 --exact
 ```
 
 ```bash tab=yarn
-yarn add kizunasync@0.3.0-alpha.1 --exact
+yarn add kizunasync@1.0.0-rc.1 --exact
 ```
 
 ```bash tab=bun
-bun add kizunasync@0.3.0-alpha.1 --exact
+bun add kizunasync@1.0.0-rc.1 --exact
 ```
 :::
 

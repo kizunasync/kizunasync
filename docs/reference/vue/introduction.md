@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync/vue` `0.3.0-alpha.1`. npm package `kizunasync`, import path `kizunasync/vue`; Vue `^3.5.13` optional peer. See [Installing](./installing.md).
+`kizunasync/vue` `1.0.0-rc.1`. npm package `kizunasync`, import path `kizunasync/vue`; Vue `^3.5.13` optional peer. See [Installing](./installing.md).
 
 ## What this reference covers
 

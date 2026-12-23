@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/example-todo-vue",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna Vue 3 example: normal todo CRUD uses Kizuna over browser SQLite; explicit edge-case probes may call Supabase directly. Visual and behavioral twin of the React example, using kizunasync/vue.",

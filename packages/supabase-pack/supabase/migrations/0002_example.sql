@@ -502,10 +502,10 @@ create trigger kizunasync_track_truncate
 -- Ledger the per-project provisioning so a future deprovision is exact.
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.todos',                        md5('todos:read-write:'),       '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'),            '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'),            '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'),        '0.3.0-alpha.1')
+  ('config',  'public.todos',                        md5('todos:read-write:'),       '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'),            '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'),            '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'),        '1.0.0-rc.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- Todos written before the triggers above existed have no changelog entry, so

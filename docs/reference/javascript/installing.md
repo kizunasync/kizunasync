@@ -16,19 +16,19 @@ The single npm package `kizunasync` holds the app client, the config helpers, th
 
 :::tabs{group=pm}
 ```bash tab=npm
-npm install kizunasync@0.3.0-alpha.1 --save-exact @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 ```bash tab=pnpm
-pnpm add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+pnpm add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=yarn
-yarn add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+yarn add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=bun
-bun add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+bun add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 :::
 

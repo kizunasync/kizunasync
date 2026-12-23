@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/vue",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "description": "Kizuna Vue 3 bindings: a provide/inject Provider for ergonomics plus an optional explicit { client } override on every composable (the TanStack-Query hybrid). Reactivity rides kizunasync.on; reads come from the local store.",
   "license": "Apache-2.0",

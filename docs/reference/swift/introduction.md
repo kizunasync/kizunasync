@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.3.0-alpha.1`. Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
+`kizunasync-ffi` `1.0.0-rc.1`. Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

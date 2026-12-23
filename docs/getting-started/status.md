@@ -12,7 +12,7 @@ Kizuna Sync is stable. Its public API follows Semantic Versioning, and [Versions
 
 The repository contains the client engine, drivers, a SQL pack, a native [CLI](../cli/cli.md), native bindings, tests, and the five examples in [Playground](./playground.md). Apps install one npm package, `kizunasync`, which holds the CLI, the SQL pack, every JavaScript entry point as a subpath, and the React Native module. npm also installs the one `@kizunasync/<platform>` package that matches the machine, which carries the CLI binary and the N-API engine. The release workflows publish the five platform packages and then `kizunasync` on a `v*` tag matching the workspace version. The workspaces behind the subpaths and `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private, and Rust crates carry `publish = false`.
 
-The native CLI's user-facing `VERSION` constant and the SQL pack's `_provisions.pack_version` both read `0.3.0-alpha.1` from Cargo, matching the client packages; [`kizunasync --version`](../cli/cli.md#global-options) prints that value.
+The native CLI's user-facing `VERSION` constant and the SQL pack's `_provisions.pack_version` both read `1.0.0-rc.1` from Cargo, matching the client packages; [`kizunasync --version`](../cli/cli.md#global-options) prints that value.
 
 The local store is [Turso](https://github.com/tursodatabase/turso) on native clients and in browsers. An app that already has data on its users' devices keeps it: [Upgrade and recover local data](../operations/turso-migration.md) describes what the first open after an update does.
 

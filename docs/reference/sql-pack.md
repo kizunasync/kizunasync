@@ -69,7 +69,7 @@ Ledger used for [idempotency](https://grokipedia.com/page/Idempotence) and teard
 | `object_kind` | `text` | No | Kind discriminator. The pack and the CLI write `function`, `policy`, `cron`, `role`, `trigger`, `config`, and `pack-file`. |
 | `object_name` | `text` | No | Fully qualified object name. |
 | `content_hash` | `text` | No | Pack identity key. Meaning depends on `object_kind`: object rows (function, policy, cron, role, trigger) store the md5 of the object's base name, not the body, so editing a function body does not change the hash; `config` rows store the md5 of the `table:sync_mode:bucket_column` triple; `pack-file` rows store the md5 of the file's full SQL, which is what [`kizunasync upgrade`](../cli/cli.md#kizunasync-upgrade) reconciles. |
-| `pack_version` | `text` | No | Fixed-group version token. The base migration seeds `0.3.0-alpha.1` on every row, the version every workspace package shares. |
+| `pack_version` | `text` | No | Fixed-group version token. The base migration seeds `1.0.0-rc.1` on every row, the version every workspace package shares. |
 | `created_at` | `timestamptz` | No | Default `now()`. |
 | `object_args` | `text` | Yes | For `object_kind = 'function'`, the identity argument signature, so a teardown drops the exact overload. `NULL` for every other kind. |
 

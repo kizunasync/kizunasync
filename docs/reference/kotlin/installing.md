@@ -19,7 +19,7 @@ In the module `build.gradle.kts`:
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.kizunasync:kizunasync:0.3.0-alpha.1")
+    implementation("com.kizunasync:kizunasync:1.0.0-rc.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation(platform("io.github.jan-tennert.supabase:bom:3.8.0"))
     implementation("io.github.jan-tennert.supabase:auth-kt")

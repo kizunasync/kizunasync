@@ -5,7 +5,7 @@
 
 Shared Sumi & Vermilion theme tokens and cross-app React components. Apps import the theme instead of duplicating tokens.
 
-An internal package of this monorepo, at version `0.3.0-alpha.1`. No app installs it.
+An internal package of this monorepo, at version `1.0.0-rc.1`. No app installs it.
 
 ## What this is
 

@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync/expo` `0.3.0-alpha.1`. npm package `kizunasync`, import path `kizunasync/expo`; Expo SDK and React Native optional peers. See [Installing](./installing.md).
+`kizunasync/expo` `1.0.0-rc.1`. npm package `kizunasync`, import path `kizunasync/expo`; Expo SDK and React Native optional peers. See [Installing](./installing.md).
 
 ## What this reference covers
 

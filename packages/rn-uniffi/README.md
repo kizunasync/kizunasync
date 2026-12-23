@@ -5,7 +5,7 @@
 
 A [UniFFI](https://mozilla.github.io/uniffi-rs/) Turbo Module for `crates/kizunasync-ffi`. `uniffi-bindgen-react-native` 0.31.0-8 generates it against UniFFI 0.31.2.
 
-This workspace is private at version `0.3.0-alpha.1`. Its module ships inside the `kizunasync` npm package and autolinks in Expo and React Native apps, so an app installs `kizunasync` and never imports it. Its loader API and generated bridge are not a stable public application API.
+This workspace is private at version `1.0.0-rc.1`. Its module ships inside the `kizunasync` npm package and autolinks in Expo and React Native apps, so an app installs `kizunasync` and never imports it. Its loader API and generated bridge are not a stable public application API.
 
 This package stays separate from `@kizunasync/expo` because ubrn names the ObjC/Java module from the npm package suffix. Hosting it under `@kizunasync/expo` produced `Expo.mm` and collided with the Expo SDK.
 

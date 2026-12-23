@@ -12,7 +12,7 @@ Native-side adapters for Kizuna on Expo and bare React Native. The package point
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/expo`, `kizunasync/expo/file-store`, `kizunasync/expo/transfer`, and `kizunasync/expo/op-sqlite`.
 
 ```bash
-npm install kizunasync@0.3.0-alpha.1 --save-exact
+npm install kizunasync@1.0.0-rc.1 --save-exact
 npx expo install expo-modules-core expo-file-system @react-native-community/netinfo @supabase/supabase-js
 ```
 

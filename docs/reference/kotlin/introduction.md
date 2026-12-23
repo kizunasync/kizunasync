@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.3.0-alpha.1`. Maven Central `com.kizunasync:kizunasync`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
+`kizunasync-ffi` `1.0.0-rc.1`. Maven Central `com.kizunasync:kizunasync`, Kotlin package `com.kizunasync.kizunasync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

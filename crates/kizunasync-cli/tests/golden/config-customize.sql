@@ -42,10 +42,10 @@ select kizunasync._seed_changelog('notes');
 -- ledger the per-app provisioning so deprovision is exact
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.notes', md5('notes:pull-only:'), '0.3.0-alpha.1'),
-  ('trigger', 'public.notes.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
-  ('trigger', 'public.notes.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1'),
-  ('trigger', 'public.notes.kizunasync_track_truncate', md5('track_truncate'), '0.3.0-alpha.1')
+  ('config',  'public.notes', md5('notes:pull-only:'), '1.0.0-rc.1'),
+  ('trigger', 'public.notes.kizunasync_track_change', md5('track_change'), '1.0.0-rc.1'),
+  ('trigger', 'public.notes.kizunasync_track_delete', md5('track_delete'), '1.0.0-rc.1'),
+  ('trigger', 'public.notes.kizunasync_track_truncate', md5('track_truncate'), '1.0.0-rc.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- todos: config row + change-capture triggers
@@ -87,10 +87,10 @@ select kizunasync._seed_changelog('todos');
 -- ledger the per-app provisioning so deprovision is exact
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.todos', md5('todos:read-write:user_id'), '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'), '0.3.0-alpha.1')
+  ('config',  'public.todos', md5('todos:read-write:user_id'), '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'), '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'), '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'), '1.0.0-rc.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- project settings (kizunasync._settings, single row): only what this run declared

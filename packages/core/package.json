@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/core",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "description": "Kizuna sync engine: the createKizunaSync app client over the Rust core, with the wire contracts, ports and host pieces it runs on. Conforms to the @kizunasync/protocol golden corpus; zero hard-coded domain tables.",
   "license": "Apache-2.0",
