@@ -1,7 +1,7 @@
 ---
 title: Repository layout
 description: Where the Rust kernel, language bridges, app clients, CLI, SQL pack, and examples live in the monorepo.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -10,7 +10,7 @@ audience: app-developer
 
 The monorepo has three product layers: the Rust kernel, the language bridges, and the app clients. [Architecture](./architecture.md) covers what those layers do while an application runs.
 
-The client packages and examples use `0.3.0-alpha.1`. The two private Cargo task adapters keep `0.0.0` because they only run workspace commands. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
+The client packages and examples use `1.0.0-rc.1`. The two private Cargo task adapters keep `0.0.0` because they only run workspace commands. Apps install one npm package, `kizunasync`, and `packages/kizunasync` is that published package. Six npm packages exist in total: `kizunasync` and the five per-platform `@kizunasync/<platform>` packages that npm installs as its optional dependencies. `scripts/prepare-npm-release.ts` assembles `kizunasync` from the private workspaces `core`, `supabase`, `web`, `react`, `vue`, `expo`, and `rn-uniffi`, which apps reach only as `kizunasync` subpaths. `@kizunasync/utilities`, `@kizunasync/ui`, `@kizunasync/protocol`, and `@kizunasync/supabase-pack` stay private too, and Rust crates carry `publish = false`. [Project status](../getting-started/status.md#surface-matrix) records the state surface by surface.
 
 ## Three layers
 
@@ -84,12 +84,13 @@ examples/               five reference apps (React, Vue, Expo, iOS, Android)
 
 ## Crates
 
-The workspace builds twelve crates.
+The workspace builds thirteen crates.
 
 | Crate | Role |
 |---|---|
 | [`kizunasync-protocol`](../../crates/kizunasync-protocol/README.md) | Wire types and cursor codec |
 | [`kizunasync-query`](../../crates/kizunasync-query/README.md) | Local query filter evaluation |
+| [`kizunasync-db`](../../crates/kizunasync-db) | Shared Turso database connection and persistence for every engine host |
 | [`kizunasync-store`](../../crates/kizunasync-store/README.md) | SQLite local store (`_kizunasync_*`) |
 | [`kizunasync-transfer`](../../crates/kizunasync-transfer/README.md) | Attachment transfer (single-shot and [TUS](https://tus.io/protocols/resumable-upload)) |
 | [`kizunasync-engine`](../../crates/kizunasync-engine/README.md) | Kernel |

@@ -1,7 +1,7 @@
 ---
 title: Inspector
 description: Read one coherent snapshot of the local command queue, plus a ring of recent verdicts.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: guide

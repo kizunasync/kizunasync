@@ -1,7 +1,7 @@
 ---
 title: "Sync rules & buckets"
 description: Control which rows reach which device by declaring buckets in your client config.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -189,7 +189,7 @@ Start every table at `pull-only`, confirm the local reads work, then move user-o
 
 A synced table syncs by its own primary key: the primary-key columns in index order, one column or several, each of type `uuid`, `text`, `character varying`, `smallint`, `integer`, or `bigint`. `kizunasync init` and `kizunasync sync` refuse a table without a primary key, and a table whose key has a column of any other type, such as `numeric`, a timestamp, `boolean`, or an array, because the text form of such a value is not guaranteed to be identical on the device and on the server. A table with an attachment column keeps a single `uuid` key named `id`, because every object path it uploads embeds that value.
 
-The device and the server each derive the same string from a row's key columns: the value itself for a one-column key, and a JSON array of the values as text for a composite one, so the pair `(1, 3456)` becomes `["1", "3456"]`. That string is the `pk` a mutation, a pulled row, and a tombstone carry. A key value shaped like a uuid is stored and pushed in lowercase, whatever case the app passes, and a composite `pk` handed to the low-level `apply` is spelled again in canonical form. An `eq`, `neq`, or `in` filter on a key column lowercases a uuid-shaped value the same way, so a row reads back by its uuid in any case, while a filter on any other column compares the value as written.
+The device and the server each derive the same string from a row's key columns: the value itself for a one-column key, and a JSON array of the values as text for a composite one, so the pair `(1, 3456)` becomes `["1", "3456"]`. That string is the `pk` a mutation, a pulled row, and a tombstone carry. A key value shaped like a uuid is stored and pushed in lowercase, whatever case the app passes, and a composite `pk` handed to the low-level `apply` is spelled again in canonical form. A text key the server stores in uppercase is matched as the server wrote it. An `eq`, `neq`, or `in` filter on a key column matches a uuid-shaped value both as written and in lowercase, so a row reads back by its uuid in any case, while a filter on any other column compares the value as written.
 
 The key is `id` unless the table config names other columns with `key`. A child table such as `todo_tags`, keyed by `(todo_id, tag)`, declares both columns in key order:
 
@@ -270,11 +270,11 @@ Both modes sit under the [delete-wins](./conflict-resolution.md#deletes) invaria
 
 Pass `kizunasync sync --conflict-journal`, or answer the wizard's journal question, to record overwritten column values in [`kizunasync._conflict_journal`](../reference/sql-pack.md#kizunasync_conflict_journal). The switch is the `conflict_journal` column of [`kizunasync._config`](../cli/configuration.md#kizunasync_config), and it defaults to `false`.
 
-The journal keeps the replaced values the caller's policies let that caller see. Pull attaches the matching journal rows as an optional `conflicts` array, omitted when empty. The engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN`. Authenticated clients have no `SELECT` on the journal, and `service_role` can read the audit rows. Increment and array transforms are never journaled. [Restore an overwritten assign](./collaborative-fields.md#4-restore-an-overwritten-assign-from-the-journal) shows the client side of the journal.
+The journal keeps the replaced values the caller's policies let that caller see. Pull attaches the matching journal rows as an optional `conflicts` array, omitted when empty, for a user whose own write to the row was accepted. The engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN`. Authenticated clients have no `SELECT` on the journal, and `service_role` can read the audit rows. Increment and array transforms are never journaled. [Restore an overwritten assign](./collaborative-fields.md#4-restore-an-overwritten-assign-from-the-journal) shows the client side of the journal.
 
 ### Soft delete
 
-A hard delete on a bucketed table leaves a [tombstone](../resources/glossary.md#tombstone) that reaches only a caller who already pulled a live row of the bucket it left, and that receipt is never revoked for age alone: a caller later removed from the bucket keeps receiving that bucket's deletions, and every member who shares the bucket receives the deleted primary key even for a row their own policies never let them read. Prefer `softDelete` over a hard delete on a table whose Row Level Security is finer than its bucket column, so a removal travels as an ordinary row update decided by your own policies instead.
+A hard delete on a bucketed table leaves a [tombstone](../resources/glossary.md#tombstone) that reaches only a caller who pulled a live row of the bucket it left, or whose insert of a row of that bucket the server accepted while the caller could read it, and that grant is never revoked for age alone: a caller later removed from the bucket keeps receiving that bucket's deletions, and every member who shares the bucket receives the deleted primary key even for a row their own policies never let them read. Prefer `softDelete` over a hard delete on a table whose Row Level Security is finer than its bucket column, so a removal travels as an ordinary row update decided by your own policies instead.
 
 Set `softDelete` to the column name that marks a row as deleted at the application level:
 

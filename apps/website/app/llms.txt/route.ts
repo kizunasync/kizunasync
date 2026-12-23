@@ -9,10 +9,11 @@ export function GET(): Response {
 
 > ${DESCRIPTION}
 
-Status: Alpha.
+Status: stable. The public API follows Semantic Versioning. [Versions and compatibility](${SITE_URL}/docs/compatibility)
+names the releases that sync with each other and the supported runtimes.
 
 Kizuna uses Turso for local storage on native clients and in browsers. Before upgrading,
-keep the original database path or browser origin and name. Follow [Turso migration and recovery](${SITE_URL}/docs/turso-migration)
+keep the original database path or browser origin and name. Follow [Upgrade and recover local data](${SITE_URL}/docs/turso-migration)
 to protect unsynced edits and rebuild native clients.
 
 Kizuna (絆, "bond"; pronounced kee-zoo-nah) is a library giving Supabase apps
@@ -30,7 +31,7 @@ The product CLI is \`kizunasync\`. Invoke it with \`npx kizunasync\`, \`pnpm dlx
 
 Install: npm \`kizunasync\` (CLI, JavaScript entry points, React Native module), Swift package \`https://github.com/kizunasync/kizunasync-swift\` (product \`KizunaSync\`), Maven \`com.kizunasync:kizunasync\`.
 
-The SQL pack provisions triggers, private bookkeeping, five authenticated RPCs, guarded
+The SQL pack provisions triggers, private bookkeeping, six authenticated RPCs, guarded
 retention jobs, and a Realtime wake-up into the customer's Supabase project. No
 Kizuna-operated service sits in the sync data path. Availability still depends on the
 customer's Supabase project, network, client, local driver, and configured retention.

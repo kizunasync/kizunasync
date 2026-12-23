@@ -1,7 +1,7 @@
 ---
 title: Cancel an attachment
 description: Stop one transfer at the app's request without spending the retry budget.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method
@@ -10,7 +10,7 @@ audience: app-developer
 
 # Kotlin: Cancel an attachment
 
-`attachmentCancel(reference)` stops one attachment's transfer at the app's request. The row lands `failed` but not `permanent`, so the next drive may take it again; canceling is not a budget charge.
+`attachmentCancel(reference)` stops one attachment's transfer at the app's request. The row lands `failed` and keeps its `permanent` flag, so the next drive may take a retryable row again, and a stopped one (`permanent`) stays stopped until [`retry`](./attachment-retry.md); canceling is not a budget charge. A reference that is `synced`, `orphaned` or `evicted` has no transfer to stop and stays as it is.
 
 ## Examples
 

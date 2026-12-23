@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Swift bindings</span>
 </h1>
 
-Source of the `KizunaSync` Swift package. `release-swift.yml` attaches `KizunaSyncFfi.xcframework.zip` to the GitHub Release and renders `https://github.com/kizunasync/kizunasync-swift` from this tree. App developers add that package URL, not this path.
+Source of the `KizunaSync` Swift package. `release.yml` attaches `KizunaSyncFfi.xcframework.zip` to the GitHub Release and renders `https://github.com/kizunasync/kizunasync-swift` from this tree. App developers add that package URL, not this path.
 
 ## Products
 
@@ -65,6 +65,8 @@ KSYNC_TEST_SCRIPTED_REMOTE=1 swift test --package-path crates/kizunasync-ffi/bin
 
 Rebuild with `--features http` before testing a networked client. The test flag controls only the configuration that XCTest sends to the native binding.
 
+The same tests run in an iOS simulator against the XCFramework. Build it with `bun run cargo:xcframework`, pick a device name from `xcrun simctl list devices available`, and run `xcodebuild test -scheme KizunaSync-Package -destination 'platform=iOS Simulator,name=<device>' CODE_SIGNING_ALLOWED=NO` from this directory.
+
 | Target | Backend | Coverage |
 | --- | --- | --- |
 | `KizunaSyncFfiTests` | Generated `KizunaSyncFfi` linked to `libkizunasync_ffi` | Shared scenarios, builders, inspector, scheduler, typed error mapping |
@@ -76,7 +78,7 @@ Both consume `crates/kizunasync-scenarios/scenarios.json`. A UniFFI checksum fai
 
 `KizunaSyncClient` is the typed async wrapper over the generated engine. Every blocking FFI call runs on a dedicated concurrent `DispatchQueue`, bridged to `async` through checked continuations, so `sync()` does not run on the caller's actor and never waits behind the cooperative thread pool. A remote requires `kizunasync-ffi` built with the Rust `http` feature, which the host-test build above enables.
 
-On macOS, `bun run cargo:xcframework` builds three slices with `http` and writes `KizunaSyncFfi.xcframework` beside `Package.swift`. That directory is gitignored. CI defines framework and iOS simulator-example jobs; no current gate proves execution on a physical device.
+On macOS, `bun run cargo:xcframework` builds three slices with `http` and writes `KizunaSyncFfi.xcframework` beside `Package.swift`. That directory is gitignored. CI builds the framework, runs these tests in an iOS simulator against it, and launches the simulator example; no current gate proves execution on a physical device.
 
 ## Related
 

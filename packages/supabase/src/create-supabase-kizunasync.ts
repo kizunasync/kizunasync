@@ -1,9 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createKizunaSync, createLogger, withDeadline, type IForeground, type IKizunaSync, type IKizunaSyncOptions, type ILogger, type IProtocolRemote, type IStoreLocator, type ITransfer, type IWakeup, type TKizunaSyncConfig, type TPullRequest, type TPushRequest } from '@kizunasync/core'
+import { createKizunaSync, createLogger, readTokenSubject, withDeadline, type IForeground, type IKizunaSync, type IKizunaSyncOptions, type ILogger, type IProtocolRemote, type IRemoteContext, type IStoreLocator, type ITimerPair, type ITransfer, type IWakeup, type TKizunaSyncConfig, type TPullRequest, type TPushRequest } from '@kizunasync/core'
 import { createRpcRemote, type IRpcRemoteOptions } from './rpc-remote'
 import { createRealtimeWakeup, type IRealtimeWakeupOptions } from './realtime-wakeup'
 import { createSupabaseTransfer } from './transfer-supabase'
-import { AUTH_SESSION_MISSING, AUTH_SESSION_TIMEOUT, DEFAULT_SESSION_TIMEOUT_MS, sessionMissingError, sessionTimeoutError } from './session-errors'
+import { DEFAULT_SESSION_TIMEOUT_MS, sessionMissingError, sessionOwnerError, sessionTimeoutError } from './session-errors'
 import { recoverAnonymousSession, type IRecoverAnonymousSessionOptions } from './recover-anonymous-session'
 
 // MARK: - createSupabaseKizunaSync
@@ -201,7 +201,7 @@ const documentForeground = (): IForeground | undefined => {
   return createDocumentForeground(document)
 }
 
-interface IGatedRemoteOptions {
+interface IGatedRemoteOptions extends ITimerPair {
   /**
    * Must be a closure over the live `auth` object (e.g. `() => auth.getSession()`),
    * never the bare unbound method (`auth.getSession`): supabase-js's
@@ -213,8 +213,6 @@ interface IGatedRemoteOptions {
 
   applySession: (token: string | undefined) => void
   sessionTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** Runs when the read finds no session, before one more read; absent ⇒ a missing session fails at once. */
   recoverSession?: () => Promise<void>
@@ -269,23 +267,36 @@ async function withSessionDeadline<T>(read: TSessionRead, run: () => Promise<T>)
   })
 }
 
-const gatedRemote = (inner: IProtocolRemote, options: IGatedRemoteOptions): IProtocolRemote => {
-  const ensureSession = async (): Promise<void> => {
-    options.applySession(await readSessionToken(options))
-  }
-  return {
-    pull: async (request: TPullRequest) => {
-      await ensureSession()
+/**
+ * The session one request goes out under. A store with an owner sends only
+ * under that user's token: another user's token is handed to the engine, which
+ * soft-blocks the store, and the request fails. The hand-over is never awaited
+ * here, because it queues behind a `reset()` that waits for this request. A
+ * missing token fails without the recovery, whose new identity would not be the
+ * owner; the gate before the engine's check is where the recovery runs.
+ */
+async function bindSession(options: IGatedRemoteOptions, owner: string | null): Promise<IRemoteContext> {
+  const read = owner === null ? options : { ...options, recoverSession: undefined }
+  const token = await readSessionToken(read)
+  const subject = readTokenSubject(token)
 
-      return inner.pull(request)
-    },
-    push: async (request: TPushRequest) => {
-      await ensureSession()
+  options.applySession(token)
 
-      return inner.push(request)
-    },
+  if (owner === null || subject === null) {
+    return { owner }
   }
+  if (subject !== owner) {
+    throw sessionOwnerError()
+  }
+  return { owner, accessToken: token }
 }
+
+const gatedRemote = (inner: IProtocolRemote, options: IGatedRemoteOptions): IProtocolRemote => ({
+  pull: async (request: TPullRequest, context?: IRemoteContext) =>
+    inner.pull(request, await bindSession(options, context?.owner ?? null)),
+  push: async (request: TPushRequest, context?: IRemoteContext) =>
+    inner.push(request, await bindSession(options, context?.owner ?? null)),
+})
 
 export const createSupabaseKizunaSync = (options: ISupabaseKizunaSyncOptions): IKizunaSync => {
   const {
@@ -392,7 +403,7 @@ function readNativeHttpRemote(supabase: SupabaseClient): IKizunaSyncOptions['nat
 // MARK: - Session
 
 /** What the gated remote, the session gate, the foreground refresh, and the auth listener share. */
-interface ISessionContext {
+interface ISessionContext extends ITimerPair {
   auth: TAuthSlice | undefined
   logger: ILogger
 
@@ -400,8 +411,6 @@ interface ISessionContext {
   setAccessToken: (token: string | null) => Promise<void>
 
   sessionTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** The anonymous sign-in the session gate runs on a missing session; absent without `anonymousSignIn`. */
   recoverSession?: () => Promise<void>

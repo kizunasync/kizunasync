@@ -1,7 +1,7 @@
 ---
 title: Bot / AI agent setup
 description: Ordered, machine-oriented setup for coding agents. No Kizuna account exists.
-status: alpha
+status: stable
 docType: tutorial
 audience: coding-agent
 ---
@@ -14,9 +14,9 @@ Kizuna has no product account, API token, dashboard signup, or hosted sync endpo
 
 ## Before you begin
 
-- The repository is Alpha. Every JavaScript workspace and Rust crate is version `0.3.0-alpha.1`.
-- The CLI reports the workspace version `0.3.0-alpha.1` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
-- For this release, use the exact `kizunasync@0.3.0-alpha.1` package. Keep the existing database path, account and origin. Read [Turso migration and recovery](../operations/turso-migration.md) before upgrading.
+- Every JavaScript workspace and Rust crate is version `1.0.0-rc.1`.
+- The CLI reports the workspace version `1.0.0-rc.1` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
+- For this release, use the exact `kizunasync@1.0.0-rc.1` package. Keep the existing database path, account and origin. Read [Upgrade and recover local data](../operations/turso-migration.md) before upgrading.
 - Invoke the product [CLI](../cli/cli.md) through the user's package manager: `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`. Do not tell the user to run a Cargo debug binary.
 - The CLI implementation is the Rust binary in `crates/kizunasync-cli`; `packages/kizunasync` is the published npm package, with a resolver shim for that binary.
 - Product topology: Rust kernel (`kizunasync-engine`), [UniFFI](https://mozilla.github.io/uniffi-rs/)/[N-API](https://nodejs.org/api/n-api.html)/[WebAssembly](https://grokipedia.com/page/WebAssembly) bridges, peer app clients (`createKizunaSync`, Swift/Kotlin `KizunaSyncClient`). Do not put `selectEngine` at the root. There is no public Rust app SDK. Read [Repository layout](../resources/repository-layout.md).
@@ -39,7 +39,7 @@ Read `CONVENTIONS.md` before changing code or documentation. No root `AGENTS.md`
 
 ## 2. Check tools
 
-The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.4.5`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
+The JavaScript workspace pins [Bun](https://bun.sh/docs/installation) `1.5.0`. [Cargo](https://www.rust-lang.org/tools/install) is required for the CLI, N-API engine, UniFFI bindings, and Rust conformance. [Docker](https://docs.docker.com/get-started/get-docker/) is required only for [local Supabase](https://supabase.com/docs/guides/local-development) and live SQL tests.
 
 ```bash
 git --version
@@ -163,12 +163,12 @@ Do not claim live SQL coverage from a test run that skipped because Postgres was
 A green Rust conformance run reports:
 
 ```text
-corpus: passed=49 failed=0 skipped_steps=1
+corpus: passed=50 failed=0 skipped_steps=1
 ```
 
-Those counts come from the 50-entry corpus manifest that [Protocol evidence](./status.md#protocol-evidence) breaks down. 49 cases execute. 1 case is skipped, because the wakeup-payload decision is open. `skipped_steps` counts pull steps rather than cases. 1 of those steps sits inside one executed case, where the recorded request is not this client's own identity pull.
+Those counts come from the 51-entry corpus manifest that [Protocol evidence](./status.md#protocol-evidence) breaks down. 50 cases execute. 1 case is skipped, because the wakeup-payload decision is open. `skipped_steps` counts pull steps rather than cases. 1 of those steps sits inside one executed case, where the recorded request is not this client's own identity pull.
 
-The live SQL replay counts a different unit, the transcript family. It pins 46 families. 45 of them replay as `PASS-SEMANTIC`, zero diverge, and 1 is `UNSUPPORTED`. That one is the held-transaction fencing race, which [Fencing and horizons](../sync/fencing-and-horizons.md) explains.
+The live SQL replay counts a different unit, the transcript family. It pins 47 families. 46 of them replay as `PASS-SEMANTIC`, zero diverge, and 1 is `UNSUPPORTED`. That one is the held-transaction fencing race, which [Fencing and horizons](../sync/fencing-and-horizons.md) explains.
 
 ## 8. Validate an example
 
@@ -193,7 +193,7 @@ In your completion report:
 - Say whether Cargo and Docker were available.
 - Say which engine lane ran.
 - Say whether the database suites ran or skipped.
-- Record any remaining Alpha or distribution limitation.
+- Name every [`experimental`](../reference/status-taxonomy.md#maturity-labels) surface the app uses.
 
 Do not say "Kizuna is installed" when only dependencies were installed. Say whether the source checkout, SQL pack, target project, native binding, or example app was prepared.
 

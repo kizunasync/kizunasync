@@ -1,6 +1,7 @@
-use crate::{Error, Result};
-use std::marker::PhantomData;
-use turso::Value;
+//! A result row lent by the statement that produced it, and the decoding of its columns.
+
+use crate::{Error, Result, Value};
+use turso_core::Numeric;
 
 /// A SQL result value decoded without implicit text/numeric coercion.
 pub trait FromValue: Sized {
@@ -8,62 +9,65 @@ pub trait FromValue: Sized {
     ///
     /// # Errors
     /// Returns a type or range error.
-    fn from_value(value: Value) -> Result<Self>;
+    fn from_value(value: &turso_core::Value) -> Result<Self>;
 }
 fn wrong_type() -> Error {
     Error::Value("result column has the wrong type".into())
 }
+fn text_of(value: &turso_core::Value) -> Result<&str> {
+    if let turso_core::Value::Text(text) = value {
+        Ok(text.as_str())
+    } else {
+        Err(wrong_type())
+    }
+}
 impl FromValue for Value {
-    fn from_value(value: Value) -> Result<Self> {
-        Ok(value)
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
+        Ok(value.into())
     }
 }
 impl FromValue for String {
-    fn from_value(value: Value) -> Result<Self> {
-        if let Value::Text(value) = value {
-            Ok(value)
-        } else {
-            Err(wrong_type())
-        }
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
+        text_of(value).map(str::to_owned)
     }
 }
 impl FromValue for Vec<u8> {
-    fn from_value(value: Value) -> Result<Self> {
-        if let Value::Blob(value) = value {
-            Ok(value)
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
+        if let turso_core::Value::Blob(bytes) = value {
+            Ok(bytes.as_slice().to_vec())
         } else {
             Err(wrong_type())
         }
     }
 }
 impl FromValue for i64 {
-    fn from_value(value: Value) -> Result<Self> {
-        if let Value::Integer(value) = value {
-            Ok(value)
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
+        if let turso_core::Value::Numeric(Numeric::Integer(value)) = value {
+            Ok(*value)
         } else {
             Err(wrong_type())
         }
     }
 }
 impl FromValue for bool {
-    fn from_value(value: Value) -> Result<Self> {
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
         Ok(i64::from_value(value)? != 0)
     }
 }
 // SQLite's numeric read contract permits conversion from INTEGER to REAL.
 #[allow(clippy::cast_precision_loss)]
 impl FromValue for f64 {
-    fn from_value(value: Value) -> Result<Self> {
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
         match value {
-            Value::Real(value) => Ok(value),
-            Value::Integer(value) => Ok(value as Self),
+            turso_core::Value::Numeric(Numeric::Float(value)) => Ok(Self::from(*value)),
+            turso_core::Value::Numeric(Numeric::Integer(value)) => Ok(*value as Self),
             _ => Err(wrong_type()),
         }
     }
 }
 impl<T: FromValue> FromValue for Option<T> {
-    fn from_value(value: Value) -> Result<Self> {
-        if value == Value::Null {
+    fn from_value(value: &turso_core::Value) -> Result<Self> {
+        if matches!(value, turso_core::Value::Null) {
             Ok(None)
         } else {
             T::from_value(value).map(Some)
@@ -72,7 +76,7 @@ impl<T: FromValue> FromValue for Option<T> {
 }
 macro_rules! integers {
     ($($ty:ty),*) => {$(impl FromValue for $ty {
-        fn from_value(value: Value) -> Result<Self> { Self::try_from(i64::from_value(value)?).map_err(|_| Error::Value("result integer is out of range".into())) }
+        fn from_value(value: &turso_core::Value) -> Result<Self> { Self::try_from(i64::from_value(value)?).map_err(|_| Error::Value("result integer is out of range".into())) }
     })*};
 }
 integers!(i8, i16, i32, isize, u8, u16, u32, u64, usize);
@@ -96,24 +100,42 @@ impl RowIndex for i32 {
     }
 }
 
-/// A row owned by a result cursor.
-pub struct Row<'a> {
-    row: turso::Row,
-    marker: PhantomData<&'a ()>,
-}
-impl Row<'_> {
-    pub(crate) fn new(row: turso::Row) -> Self {
-        Self {
-            row,
-            marker: PhantomData,
+/// A row lent by a result cursor until the cursor advances.
+pub struct Row<'statement>(&'statement turso_core::Row);
+
+impl<'statement> Row<'statement> {
+    pub(crate) fn new(row: &'statement turso_core::Row) -> Self {
+        Self(row)
+    }
+
+    fn value(&self, index: usize) -> Result<&'statement turso_core::Value> {
+        // The engine reads a column through a pointer and checks no bound: this check keeps a wrong index from reading foreign memory.
+        if index < self.0.len() {
+            Ok(self.0.get_value(index))
+        } else {
+            Err(Error::Value(format!("result has no column {index}")))
         }
     }
+
     /// Decode one result column.
     ///
     /// # Errors
     /// Returns an invalid-index, type or range error.
     pub fn get<I: RowIndex, T: FromValue>(&self, index: I) -> Result<T> {
-        T::from_value(self.row.get_value(index.index()?)?)
+        T::from_value(self.value(index.index()?)?)
+    }
+
+    /// The text of a column, without copying it.
+    ///
+    /// # Errors
+    /// Returns an invalid-index error, or a type error for a column that holds no text.
+    pub fn text<I: RowIndex>(&self, index: I) -> Result<&str> {
+        text_of(self.value(index.index()?)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &'statement turso_core::Value> {
+        self.0.get_values()
     }
 }
 macro_rules! tuple {

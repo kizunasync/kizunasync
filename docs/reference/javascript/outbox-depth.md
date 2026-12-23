@@ -1,7 +1,7 @@
 ---
 title: Outbox depth
 description: Count the mutations waiting for a verdict.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

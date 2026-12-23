@@ -1,7 +1,10 @@
 /// <reference types="bun" />
 import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ReactNode } from 'react'
+import { listRepositoryFiles, REPO_ROOT } from '@/lib/doc-code-blocks'
 
 // next/font and next/script only work inside a Next build; the stand-ins keep what the layout passes them visible.
 mock.module('geist/font/sans', () => ({ GeistSans: { variable: 'font-geist-sans' } }))
@@ -69,4 +72,35 @@ describe('root layout tag manager', () => {
   test('the server render leaves the consent banner to the browser', () => {
     expect(renderLayout(GTM_ID)).not.toContain('role="region"')
   })
+})
+
+// MARK: - Skip link
+
+const MAIN_TAG = /<main[\s>][^>]*>?/g
+
+function readSource(file: string): string {
+  return readFileSync(join(REPO_ROOT, file), 'utf8')
+}
+
+/** WCAG 2.4.1. The app has no app/not-found.tsx, so Next's default 404 page has no target for the link; adding the file puts it in this walk. */
+test('the first link skips to the main landmark that every page has', () => {
+  const markup = renderLayout(undefined)
+  const body = markup.slice(markup.indexOf('<body'))
+
+  expect(body.match(/<a\s[^>]*?href="([^"]*)"/)?.[1]).toBe('#main-content')
+  expect(body.indexOf('<a ')).toBeLessThan(body.indexOf('<p>Page</p>'))
+
+  const sources = listRepositoryFiles(['apps/website/app', 'apps/website/components', 'packages/ui/src'])
+    .filter((file) => file.endsWith('.tsx') && !file.includes('.test.'))
+  const pages = sources.filter((file) => /^apps\/website\/app\/(?:.*\/)?(?:page|not-found)\.tsx$/.test(file))
+  const wrong = pages.filter((file) => {
+    const mains = readSource(file).match(MAIN_TAG) ?? []
+
+    return mains.length !== 1 || !mains[0]?.includes('id="main-content"')
+  })
+  const extra = sources.filter((file) => !pages.includes(file) && readSource(file).match(MAIN_TAG) !== null)
+
+  expect(pages.length).toBeGreaterThan(0)
+  expect(wrong, 'pages without exactly one <main id="main-content">').toEqual([])
+  expect(extra, 'layouts and components that hold a <main>').toEqual([])
 })

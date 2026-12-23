@@ -1,32 +1,47 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import mermaid from 'mermaid'
 
 // MARK: - Mermaid diagram
 
+type TMermaid = typeof import('mermaid').default
+
+let mermaidPromise: Promise<TMermaid> | null = null
+
+function loadMermaid(): Promise<TMermaid> {
+  mermaidPromise ??= import('mermaid').then(
+    ({ default: mermaid }) => {
+      mermaid.initialize({ startOnLoad: false, theme: 'classic-dark', securityLevel: 'strict' })
+
+      return mermaid
+    },
+    (cause: unknown) => {
+      // A failed download is not remembered, so the next diagram asks again.
+      mermaidPromise = null
+
+      throw cause
+    },
+  )
+
+  return mermaidPromise
+}
+
 /**
  * Renders a ```mermaid fenced block as SVG in the browser. mermaid runs only
- * client-side (it touches the DOM), so this is a client component embedded by
+ * client-side (the diagram is drawn after hydration), so this is a client component embedded by
  * the server-rendered DocMarkdown. securityLevel 'strict' disables script/click
- * directives; on a parse error we fall back to the raw source so the page never
- * breaks on a malformed diagram.
+ * directives; on a parse error or a failed download we fall back to the raw source
+ * so the page never breaks.
  */
-let initialized = false
-
 export function MermaidDiagram({ chart }: { chart: string }) {
   const [svg, setSvg] = useState<string | null>(null)
   const idRef = useRef(`mermaid-${Math.random().toString(36).slice(2)}`)
 
   useEffect(() => {
-    if (!initialized) {
-      mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
-      initialized = true
-    }
     let active = true
 
-    mermaid
-      .render(idRef.current, chart)
+    loadMermaid()
+      .then((mermaid) => mermaid.render(idRef.current, chart))
       .then((result) => {
         if (active) {
           setSvg(result.svg)

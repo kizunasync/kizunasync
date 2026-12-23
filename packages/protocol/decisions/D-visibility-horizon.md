@@ -13,7 +13,7 @@ How does pull avoid skipping a row whose sequence was allocated before a still-o
 
 ## Decision
 
-Fencing is the Postgres visibility horizon: the largest commit-ordered sequence number visible in the pull's snapshot. The SQL pack assigns every change's sequence number when the writing transaction commits. `kizunasync.track_change` and `kizunasync.track_delete` queue the change in `kizunasync._change_pending`, and a deferred constraint trigger, `kizunasync._stamp_transaction`, numbers every change the transaction queued at commit while it holds one transaction-scoped advisory lock.
+Fencing is the Postgres visibility horizon: the largest commit-ordered sequence number visible in the pull's snapshot. The SQL pack assigns every change's sequence number when the writing transaction commits. `kizunasync.track_change`, `kizunasync.track_delete`, and `kizunasync.track_truncate` queue the change in `kizunasync._change_pending`, and a deferred constraint trigger, `kizunasync._stamp_transaction`, numbers every change the transaction queued at commit while it holds one transaction-scoped advisory lock.
 
 Only `kizunasync._stamp_transaction` and the provisioning seed `kizunasync._seed_changelog` draw from `kizunasync._change_seq`, and only while they hold that lock, which lasts until their transaction ends. Postgres makes a committing transaction visible before it releases the transaction's locks, so a transaction draws a number only after every earlier drawer is visible or aborted. The numbers any snapshot sees therefore form a gapless prefix, apart from numbers an aborted commit consumed.
 

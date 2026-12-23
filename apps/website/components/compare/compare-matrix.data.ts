@@ -628,7 +628,7 @@ export const COMPARE_GROUPS: ICompareGroup[] = [
         label: 'Generally available',
         definition: 'The vendor describes the product as generally available, not alpha or beta.',
         cells: {
-          kizuna: { value: 'no', detail: 'Kizuna is in Alpha.', sourceUrl: '/docs/status' },
+          kizuna: { value: 'yes', detail: 'The public API is stable and follows Semantic Versioning.', caveat: 'Custom drivers, the op-sqlite driver, and reading saved attachment versions are experimental.', sourceUrl: '/docs/status-taxonomy' },
           powersync: { value: 'yes', detail: 'The vendor defines GA as production-ready for all main use cases, and Postgres, Open Edition, Sync Streams, and the main client SDKs are GA.', caveat: 'Attachment helpers are Alpha, the CLI is Beta, and some connectors and SDKs remain Alpha or Beta.', sourceUrl: 'https://docs.powersync.com/resources/feature-status' },
           electric: { value: 'yes', detail: 'Electric 1.0 (March 2025) is GA with stable APIs.', sourceUrl: 'https://electric-sql.com/blog/2025/03/17/electricsql-1.0-released' },
           zero: { value: 'yes', detail: 'The project status page says Zero has been generally available and fully supported since March 2026.', caveat: 'That same page still lists getting Cloud Zero to full public availability as 2026 work.', sourceUrl: 'https://zero.rocicorp.dev/docs/status' },

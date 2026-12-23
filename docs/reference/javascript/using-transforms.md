@@ -1,7 +1,7 @@
 ---
 title: Using transforms
 description: Increment a number and add or remove array members without reading the row first.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: guide

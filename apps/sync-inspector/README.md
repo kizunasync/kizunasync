@@ -53,6 +53,8 @@ bun run --filter @kizunasync/sync-inspector dev
 
 Open `http://127.0.0.1:3001` (port 3001 so it does not collide with the example app). `dev` and `start` pass `-H 127.0.0.1` rather than Next's default `0.0.0.0`, because the server-side snapshot holds a service-role key that bypasses RLS: nothing else on the same network should be able to reach the port. With no `INSPECTOR_SUPABASE_SERVICE_ROLE_KEY`, the page renders setup instructions instead of the panels.
 
+`proxy.ts` answers 403 to every request whose `Host` header is not `127.0.0.1:3001` or `localhost:3001`, so a web page that points its own domain at this machine reads nothing.
+
 ## Why the service role
 
 The inspector uses the local [service role](https://supabase.com/docs/guides/getting-started/api-keys#secret-keys-and-elevated-access) so one server-side snapshot can read private bookkeeping tables and rows hidden by application RLS. The key has no `NEXT_PUBLIC_` prefix, and `lib/supabase-inspector.ts` reads it only from the server environment with no in-code fallback. The browser-side live-refresh component uses the publishable key and an anonymous session instead.

@@ -99,7 +99,7 @@
           ],
           "kizunaNote": "Optional origin HLC. Arrival-mode tables do not use it for ordering; hlc-mode tables use it for per-column origin-order resolution. conflict/003 exercises the field and SUPERSEDED outcome. Wire grammar: RFC3339 UTC with millisecond precision and a Z suffix, a decimal logical counter, a node id, joined by '|'.",
           "kizunaStatus": "normative",
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\|\\d+\\|.+$",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\|\\d{1,18}\\|.+$",
           "type": "string"
         },
         "mutation_id": {
@@ -126,6 +126,7 @@
           "kizunaCites": [
             "P:mutations-and-column-masked-conflict-resolution"
           ],
+          "kizunaNote": "The key of the row the write targets, at most 2600 bytes of UTF-8 (D-row-key). A longer pk refuses the whole batch.",
           "kizunaStatus": "normative"
         },
         "precondition": {

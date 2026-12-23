@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, isSha256, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITransfer, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
+import { createRequestSignal, createSignedUrlDownload, createTransferTimeoutError, DEFAULT_TRANSFER_BYTES_TIMEOUT_MS, DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS, EEngineErrorCode, isSha256, noopLogger, sha256Hex, storageErrorStatus, TEngineError, withDeadline, type ICreateSignedUrlDownloadOptions, type IFileStore, type ILogger, type ITimerPair, type ITransfer, type ITransferDeadlineOptions, type IUploadHandle, type IUploadTarget } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 import { sessionTimeoutError } from './session-errors'
 import { versionPage, versionQuery, type ISupabaseTransfer } from './storage-versions'
@@ -10,7 +10,8 @@ import { SINGLE_SHOT_MAX_BYTES, tusEndpointFromSupabaseUrl, tusUpload, type TTus
 /**
  * Uploads/downloads attachment bytes via Supabase Storage and records integrity
  * metadata via the kizunasync.attachment_confirm / _vacuum RPCs. Peers VERIFY a
- * download against the server-recorded sha256.
+ * download against the server-recorded sha256. `attachment_removable` says
+ * whether an object may be deleted.
  *
  * Upload policy (matches the Supabase Storage docs):
  * - `≤ 6 MiB`: storage-js single-shot (or direct ArrayBuffer upload)
@@ -24,7 +25,7 @@ import { SINGLE_SHOT_MAX_BYTES, tusEndpointFromSupabaseUrl, tusUpload, type TTus
  * Every network wait below is bounded by one of two deadlines. A hung
  * request must not hold the sync scheduler's in-flight slot forever. Control
  * requests (session lookup, TUS create/offset probe, createSignedUrl, confirm,
- * vacuum, remove, metadata) use {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS};
+ * vacuum, removable, remove, metadata) use {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS};
  * requests that carry bytes (single-shot upload, each TUS chunk, download) use
  * {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}. A blown deadline rejects with
  * `ETransferError.timedOut` (or `AUTH_SESSION_TIMEOUT` for the session lookup)
@@ -75,10 +76,8 @@ const clientInternals = (client: SupabaseClient): TClientInternals =>
  * Injectable timer pair, forwarded from {@link createSupabaseTransfer} into
  * `resolveAccessToken`'s own deadline.
  */
-type TAccessTokenDeadline = {
+type TAccessTokenDeadline = ITimerPair & {
   timeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 }
 
 const resolveAccessToken = async (client: SupabaseClient, deadline: TAccessTokenDeadline): Promise<string> => {
@@ -132,30 +131,7 @@ export function createSupabaseTransfer(options: {
 
   /** Override TUS endpoint (tests). */
   tusEndpoint?: string
-
-  /**
-   * Deadline for short control requests (session lookup, TUS create/offset
-   * probe, createSignedUrl, confirm, vacuum, remove, metadata). `<= 0`
-   * disables the deadline. Defaults to
-   * {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS}.
-   */
-  controlTimeoutMs?: number
-
-  /**
-   * Deadline for requests that carry bytes (single-shot upload, each TUS
-   * chunk, download). `<= 0` disables the deadline. Defaults to
-   * {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}.
-   */
-  bytesTimeoutMs?: number
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout. Threaded into every deadline this adapter arms.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
-}): ISupabaseTransfer {
+} & ITransferDeadlineOptions): ISupabaseTransfer {
   const {
     client,
     fileStore,
@@ -195,6 +171,7 @@ export function createSupabaseTransfer(options: {
     }),
     confirm: (target, meta, table) => confirmUpload(context, { target, meta, table }),
     metadata: (target) => readMetadata(context, target),
+    removable: (target) => askRemovable(context, target),
     listVersions: (target, options) => listVersions(context, target, options),
     remove: (target) => removeObject(context, target),
   }
@@ -209,7 +186,7 @@ function openKizunaSyncSchema(client: SupabaseClient) {
 }
 
 /** The adapter's resolved options, read by every operation below. */
-interface ITransferContext {
+interface ITransferContext extends ITimerPair {
   client: SupabaseClient
   kizunasync: ReturnType<typeof openKizunaSyncSchema>
   fileStore: IFileStore
@@ -217,8 +194,6 @@ interface ITransferContext {
   singleShotMaxBytes: number
   controlTimeoutMs: number
   bytesTimeoutMs: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 
   /** The endpoint override, read each time a TUS upload starts rather than once at construction. */
   tusEndpoint: () => string | undefined
@@ -535,7 +510,7 @@ async function confirmUpload(context: ITransferContext, confirmation: TConfirmat
  * answers only for an object the caller owns or whose owning row the caller
  * can read through RLS.
  */
-async function readMetadata(context: ITransferContext, target: TObjectTarget): Promise<{ sha256: string } | null> {
+async function readMetadata(context: ITransferContext, target: TObjectTarget): Promise<{ sha256: string; mediaType?: string } | null> {
   const result = await underControlDeadline(context, {
     operation: 'metadata lookup',
     run: (signal) =>
@@ -556,9 +531,44 @@ async function readMetadata(context: ITransferContext, target: TObjectTarget): P
   if (data === null) {
     return null
   }
-  const sha = (data as { sha256: string | null }).sha256
+  const { sha256, media_type: mediaType } = data as { sha256: string | null; media_type?: string | null }
 
-  return sha === null ? null : { sha256: sha }
+  if (sha256 === null) {
+    return null
+  }
+
+  return mediaType ? { sha256, mediaType } : { sha256 }
+}
+
+/** `PostgREST` and Postgres refusing an RPC because the project has no such function. */
+const MISSING_FUNCTION_CODES: ReadonlySet<string> = new Set(['PGRST202', '42883'])
+
+/** The server's own answer, read through `kizunasync.attachment_removable`, on whether an object may be deleted. */
+async function askRemovable(context: ITransferContext, target: TObjectTarget): ReturnType<NonNullable<ITransfer['removable']>> {
+  const result = await underControlDeadline(context, {
+    operation: 'removable lookup',
+    run: (signal) =>
+      context.kizunasync
+        .rpc('attachment_removable', {
+          p_bucket: target.bucket,
+          p_path: target.path,
+        })
+        .abortSignal(signal),
+  })
+  const data: unknown = result.data
+  const error: { message: string; code?: string } | null = result.error
+
+  if (error !== null) {
+    if (MISSING_FUNCTION_CODES.has(error.code ?? '')) {
+      return 'unknown'
+    }
+    throw refusal(`attachment_removable failed: ${error.message}`, result.status)
+  }
+  if (typeof data !== 'boolean') {
+    throw refusal('attachment_removable answered no boolean', undefined)
+  }
+
+  return data ? 'allowed' : 'kept'
 }
 
 async function listVersions(context: ITransferContext, target: TObjectTarget, options: Parameters<ISupabaseTransfer['listVersions']>[1]) {

@@ -24,8 +24,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
+import { createSyncHealthTracker } from './sync-health'
 import { createSyncScheduler, MAX_BACKOFF_MS, STALLED_ATTEMPT_TICKS, WAKE_DEBOUNCE_MS, type ISyncSchedulerObserver, type ISyncSchedulerOptions } from './sync-scheduler'
-import { noopLogger, type ILogger } from '../util/logger'
+import { createRecordingLogger } from '../fakes/logger'
+import { createVirtualClock, type IVirtualClock } from '../fakes/virtual-clock'
+import { noopLogger } from '../util/logger'
 
 const INTERVAL_MS = 1_000
 
@@ -35,91 +38,18 @@ const INTERVAL_MS = 1_000
  */
 const NO_JITTER = (): number => 1
 
-// MARK: - Virtual clock
-
-type TVirtualClock = {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-
-  /**
-   * Fire every timer due within the window, in time order, letting callbacks
-   * re-arm as they go. Microtasks are drained after each one so a settled
-   * attempt's continuation runs before the next timer.
-   */
-  advance: (ms: number) => Promise<void>
-
-  now: () => number
-  armedCount: () => number
-}
-
 const flushMicrotasks = async (): Promise<void> => {
   await new Promise<void>((resolve) => setImmediate(resolve))
   await new Promise<void>((resolve) => setImmediate(resolve))
 }
 
-const createVirtualClock = (): TVirtualClock => {
-  const pending = new Map<number, { at: number; callback: () => void }>()
-  let nowMs = 0
-  let nextHandle = 0
-  const takeDue = (throughMs: number): (() => void) | null => {
-    let dueHandle: number | null = null
-    let dueAt = Number.POSITIVE_INFINITY
-
-    for (const [handle, entry] of pending) {
-      if (entry.at <= throughMs && entry.at < dueAt) {
-        dueHandle = handle
-        dueAt = entry.at
-      }
-    }
-    if (dueHandle === null) {
-      return null
-    }
-    const entry = pending.get(dueHandle)!
-
-    pending.delete(dueHandle)
-    nowMs = entry.at
-
-    return entry.callback
-  }
-  return {
-    setTimer: (callback, delayMs) => {
-      nextHandle += 1
-      pending.set(nextHandle, { at: nowMs + delayMs, callback })
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    advance: async (ms) => {
-      const target = nowMs + ms
-
-      for (;;) {
-        const callback = takeDue(target)
-
-        if (callback === null) {
-          break
-        }
-        callback()
-        await flushMicrotasks()
-      }
-      nowMs = target
-    },
-    now: () => nowMs,
-    armedCount: () => pending.size,
-  }
-}
-
 // MARK: - Harness
 
 type THarness = {
-  clock: TVirtualClock
+  clock: IVirtualClock
 
   /** Virtual timestamp of every attempt the loop started, in order. */
   attempts: number[]
-
-  /** Gaps between consecutive attempts, the observable backoff. */
-  gaps: () => number[]
 
   scheduler: ReturnType<typeof createSyncScheduler>
 }
@@ -155,19 +85,15 @@ const harness = (
   return {
     clock,
     attempts,
-    gaps: () => attempts.slice(1).map((at, index) => at - attempts[index]!),
     scheduler,
   }
 }
 
 type TGatedHarness = {
-  clock: TVirtualClock
+  clock: IVirtualClock
 
   /** How many times sync() has been entered. */
   started: () => number
-
-  /** Most sync() bodies unsettled at the same instant, the overlap detector. */
-  peakConcurrency: () => number
 
   /** sync() calls still waiting to be released. */
   outstanding: () => number
@@ -187,18 +113,12 @@ const gatedHarness = (overrides: Partial<ISyncSchedulerOptions> = {}): TGatedHar
   const clock = createVirtualClock()
   const pending: Array<(outcome: 'ok' | 'fail') => void> = []
   let started = 0
-  let live = 0
-  let peak = 0
   const scheduler = createSyncScheduler({
     sync: () => {
       started += 1
-      live += 1
-      peak = Math.max(peak, live)
 
       return new Promise<void>((resolve, reject) => {
         pending.push((outcome) => {
-          live -= 1
-
           if (outcome === 'ok') {
             resolve()
           } else {
@@ -218,7 +138,6 @@ const gatedHarness = (overrides: Partial<ISyncSchedulerOptions> = {}): TGatedHar
   return {
     clock,
     started: () => started,
-    peakConcurrency: () => peak,
     outstanding: () => pending.length,
     release: (outcome) => {
       const settle = pending.shift()
@@ -229,43 +148,9 @@ const gatedHarness = (overrides: Partial<ISyncSchedulerOptions> = {}): TGatedHar
   }
 }
 
-const recordingLogger = (): { logger: ILogger; events: string[] } => {
-  const events: string[] = []
-  const sink: ILogger = {
-    debug: (message) => events.push(message),
-    info: (message) => events.push(message),
-    warn: (message) => events.push(message),
-    error: (message) => events.push(message),
-    child: () => sink,
-  }
-
-  return { logger: sink, events }
-}
-
 // MARK: - Tests
 
 describe('sync scheduler: mutual exclusion', () => {
-  test('sync is never re-entered before the previous call settles', async () => {
-    // The engine's sync() reads the outbox and pushes it, so two overlapping runs would race on the same rows and send the same batch twice.
-    const run = gatedHarness()
-
-    await run.clock.advance(INTERVAL_MS)
-    expect(run.started()).toBe(1)
-
-    // Ten minutes of ticks, far past the stall threshold, against a request that has not answered: not one of them may start a second run.
-    await run.clock.advance(10 * 60_000)
-    expect(run.started()).toBe(1)
-    expect(run.peakConcurrency()).toBe(1)
-
-    // Catch-up starts only after the wedged call has settled. No overlap at that seam either.
-    run.release('fail')
-    await flushMicrotasks()
-    await run.clock.advance(10 * 60_000)
-    expect(run.started()).toBeGreaterThan(1)
-    expect(run.peakConcurrency()).toBe(1)
-    run.scheduler.dispose()
-  })
-
   test('a stale settle releases exactly one coalesced run, not the skipped backlog', async () => {
     const run = gatedHarness()
 
@@ -277,24 +162,6 @@ describe('sync scheduler: mutual exclusion', () => {
     await flushMicrotasks()
     expect(run.started()).toBe(2)
     expect(run.outstanding()).toBe(1)
-    run.scheduler.dispose()
-  })
-
-  test('a wake during a run is honoured after it, still without overlapping', async () => {
-    const run = gatedHarness()
-
-    await run.clock.advance(INTERVAL_MS)
-    expect(run.started()).toBe(1)
-
-    // A doorbell that arrives mid-run refers to a change the running sync may have already passed, so it earns a follow-up run after that one settles, never a parallel one.
-    run.scheduler.wake('wakeup')
-    await run.clock.advance(WAKE_DEBOUNCE_MS)
-    expect(run.started()).toBe(1)
-
-    run.release('ok')
-    await flushMicrotasks()
-    expect(run.started()).toBe(2)
-    expect(run.peakConcurrency()).toBe(1)
     run.scheduler.dispose()
   })
 
@@ -315,41 +182,17 @@ describe('sync scheduler: mutual exclusion', () => {
 })
 
 describe('sync scheduler: liveness', () => {
-  test('a rejected attempt still leaves the next tick armed', async () => {
-    const run = harness(() => 'fail')
-
-    await run.clock.advance(10 * 60_000)
-    expect(run.attempts.length).toBeGreaterThan(10)
-    expect(run.clock.armedCount()).toBe(1)
-    run.scheduler.dispose()
-  })
-
-  test('an attempt that never settles keeps the loop armed instead of unarming it', async () => {
-    // The loop must keep ticking while an attempt hangs. It must NOT keep running syncs: only a request that can be cancelled could free the slot, and Promise.race cannot cancel one, so the honest guarantee is "armed and observant".
-    await fc.assert(
-      fc.asyncProperty(fc.integer({ min: 2, max: 600 }), async (ticks) => {
-        const run = harness((attempt) => (attempt === 1 ? 'hang' : 'ok'))
-
-        await run.clock.advance(INTERVAL_MS * ticks)
-        expect(run.attempts).toHaveLength(1)
-        expect(run.clock.armedCount()).toBe(1)
-        run.scheduler.dispose()
-      }),
-      { numRuns: 32, examples: [[60]] },
-    )
-  })
-
   test('the stall is reported at STALLED_ATTEMPT_TICKS without freeing the slot', async () => {
-    const sink = recordingLogger()
+    const sink = createRecordingLogger()
     const run = harness((attempt) => (attempt === 1 ? 'hang' : 'ok'), { logger: sink.logger })
 
     // Tick 1 starts the hang, tick 2 skips it, tick 3 is the STALLED_ATTEMPT_TICKS'th tick to find it in flight and declares it wedged.
     await run.clock.advance(INTERVAL_MS * STALLED_ATTEMPT_TICKS)
-    expect(sink.events).toContain('sync.skipped')
-    expect(sink.events).not.toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.skipped')
+    expect(sink.lines.map((line) => line.message)).not.toContain('sync.stalled')
 
     await run.clock.advance(INTERVAL_MS)
-    expect(sink.events).toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.stalled')
     // Reported as unhealthy, but the request is still out there, so the slot stays taken and no second sync is started on top of it.
     expect(run.attempts).toHaveLength(1)
     run.scheduler.dispose()
@@ -376,88 +219,9 @@ describe('sync scheduler: liveness', () => {
     expect(run.started()).toBe(beforeIdle + 1)
     run.scheduler.dispose()
   })
-
-  test('dispose stops the loop and releases the pending timer', async () => {
-    const run = harness(() => 'ok')
-
-    await run.clock.advance(INTERVAL_MS * 3)
-    const seen = run.attempts.length
-
-    run.scheduler.dispose()
-    expect(run.clock.armedCount()).toBe(0)
-    await run.clock.advance(10 * 60_000)
-    expect(run.attempts).toHaveLength(seen)
-  })
-})
-
-describe('sync scheduler: backoff', () => {
-  test('consecutive failures double the interval and cap at MAX_BACKOFF_MS', async () => {
-    const run = harness(() => 'fail')
-
-    await run.clock.advance(300_000)
-    expect(run.gaps().slice(0, 5)).toEqual([2_000, 4_000, 8_000, 16_000, MAX_BACKOFF_MS])
-    expect(Math.max(...run.gaps())).toBe(MAX_BACKOFF_MS)
-    run.scheduler.dispose()
-  })
-
-  test('no gap in a long outage ever exceeds the cap', async () => {
-    const run = harness(() => 'fail')
-
-    await run.clock.advance(6 * 60 * 60_000)
-
-    for (const gap of run.gaps()) {
-      expect(gap).toBeLessThanOrEqual(MAX_BACKOFF_MS)
-    }
-    run.scheduler.dispose()
-  })
-
-  test('the first success resets the loop to its configured interval', async () => {
-    const failuresBeforeRecovery = 6
-    const run = harness((attempt) => (attempt <= failuresBeforeRecovery ? 'fail' : 'ok'))
-
-    await run.clock.advance(300_000)
-    const gaps = run.gaps()
-
-    expect(Math.max(...gaps)).toBe(MAX_BACKOFF_MS)
-    // Once healthy the cadence is the plain configured interval again.
-    expect(gaps.slice(-5)).toEqual([INTERVAL_MS, INTERVAL_MS, INTERVAL_MS, INTERVAL_MS, INTERVAL_MS])
-    run.scheduler.dispose()
-  })
-
-  test('backoff never shortens a deliberately slow poll', async () => {
-    const slowMs = MAX_BACKOFF_MS * 4
-    const run = harness(() => 'fail', { intervalMs: slowMs })
-
-    await run.clock.advance(slowMs * 10)
-
-    for (const gap of run.gaps()) {
-      expect(gap).toBe(slowMs)
-    }
-    run.scheduler.dispose()
-  })
 })
 
 describe('sync scheduler: wake', () => {
-  test('wake clears the failure streak and attempts within the debounce window', async () => {
-    let healthy = false
-    const run = harness(() => (healthy ? 'ok' : 'fail'))
-
-    await run.clock.advance(300_000)
-    // Deep in the capped backoff: without a wake the next attempt is 30s out.
-    expect(run.gaps()[run.gaps().length - 1]).toBe(MAX_BACKOFF_MS)
-
-    healthy = true
-    const beforeWake = run.attempts.length
-
-    run.scheduler.wake('connectivity')
-    await run.clock.advance(WAKE_DEBOUNCE_MS)
-    expect(run.attempts).toHaveLength(beforeWake + 1)
-    // The failure streak is cleared, so the loop is back on its base interval.
-    await run.clock.advance(INTERVAL_MS * 3)
-    expect(run.gaps().slice(-2)).toEqual([INTERVAL_MS, INTERVAL_MS])
-    run.scheduler.dispose()
-  })
-
   test('a burst of wake signals coalesces into one attempt', async () => {
     const run = harness(() => 'ok')
     const beforeBurst = run.attempts.length
@@ -483,22 +247,6 @@ describe('sync scheduler: wake', () => {
     run.scheduler.dispose()
   })
 
-  test('a non-positive interval arms no timer and stays purely wake-driven', async () => {
-    const run = harness(() => 'ok', { intervalMs: 0 })
-
-    expect(run.clock.armedCount()).toBe(0)
-    await run.clock.advance(10 * 60_000)
-    expect(run.attempts).toHaveLength(0)
-
-    run.scheduler.wake('wakeup')
-    await run.clock.advance(WAKE_DEBOUNCE_MS)
-    expect(run.attempts).toHaveLength(1)
-    // Wake-driven only: no periodic follow-up was armed.
-    await run.clock.advance(10 * 60_000)
-    expect(run.attempts).toHaveLength(1)
-    run.scheduler.dispose()
-  })
-
   test('wake after dispose does nothing', async () => {
     const run = harness(() => 'ok')
 
@@ -519,18 +267,6 @@ describe('sync scheduler: wake', () => {
  * caller adds no gate of its own.
  */
 describe('sync scheduler: queue wake', () => {
-  test('a local write leads to exactly one attempt after the debounce', async () => {
-    const run = harness(() => 'ok', { intervalMs: 0 })
-
-    run.scheduler.wake('queue')
-    await run.clock.advance(WAKE_DEBOUNCE_MS - 1)
-    expect(run.attempts).toHaveLength(0)
-
-    await run.clock.advance(1)
-    expect(run.attempts).toHaveLength(1)
-    run.scheduler.dispose()
-  })
-
   test('a burst of local writes inside the debounce window leads to one attempt', async () => {
     const run = harness(() => 'ok', { intervalMs: 0 })
 
@@ -555,20 +291,6 @@ describe('sync scheduler: queue wake', () => {
 
     await run.clock.advance(10 * 60_000)
     expect(run.attempts).toHaveLength(1)
-    run.scheduler.dispose()
-  })
-
-  test('a rejected attempt under a poll leaves the retry to the backoff', async () => {
-    const run = harness(() => 'fail')
-    const beforeWake = run.attempts.length
-
-    run.scheduler.wake('queue')
-    await run.clock.advance(WAKE_DEBOUNCE_MS)
-    expect(run.attempts).toHaveLength(beforeWake + 1)
-
-    // The next attempt is the backed-off tick, not an immediate second try.
-    await run.clock.advance(INTERVAL_MS - 1)
-    expect(run.attempts).toHaveLength(beforeWake + 1)
     run.scheduler.dispose()
   })
 })
@@ -679,7 +401,7 @@ describe('sync scheduler: automatic switch', () => {
 
 describe('sync scheduler: diagnostics', () => {
   test('every transition is reported: failure, recovery, stall and wake', async () => {
-    const sink = recordingLogger()
+    const sink = createRecordingLogger()
     let script: 'fail' | 'hang' | 'ok' = 'fail'
     const clock = createVirtualClock()
     const scheduler = createSyncScheduler({
@@ -697,21 +419,21 @@ describe('sync scheduler: diagnostics', () => {
     })
 
     await clock.advance(5_000)
-    expect(sink.events).toContain('sync.failed')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.failed')
 
     script = 'ok'
     await clock.advance(60_000)
-    expect(sink.events).toContain('sync.recovered')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.recovered')
 
     script = 'hang'
     await clock.advance(60_000)
-    expect(sink.events).toContain('sync.skipped')
-    expect(sink.events).toContain('sync.stalled')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.skipped')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.stalled')
 
     script = 'ok'
     scheduler.wake('connectivity')
     await clock.advance(WAKE_DEBOUNCE_MS)
-    expect(sink.events).toContain('sync.woken')
+    expect(sink.lines.map((line) => line.message)).toContain('sync.woken')
     scheduler.dispose()
   })
 })
@@ -880,138 +602,244 @@ describe('sync scheduler: observer', () => {
   })
 })
 
-describe('sync scheduler: soak', () => {
-  test('1000+ attempts across a flapping network: the loop never stops and always recovers', async () => {
-    // Six-minute outages alternating with six-minute healthy windows, long enough to drive well over a thousand attempts. Under test: the loop is armed at every instant, no retry gap exceeds the cap, and each healthy window is entered within one capped retry of it opening.
-    const WINDOW_MS = 6 * 60_000
-    const clock = createVirtualClock()
-    const attempts: Array<{ at: number; healthy: boolean }> = []
-    const isHealthy = (atMs: number): boolean => Math.floor(atMs / WINDOW_MS) % 2 === 1
-    const scheduler = createSyncScheduler({
-      sync: () => {
-        const healthy = isHealthy(clock.now())
+// MARK: - Loop properties
 
-        attempts.push({ at: clock.now(), healthy })
+type TLoopStep = { kind: 'wake' } | { kind: 'settle'; outcome: 'ok' | 'fail' } | { kind: 'advance'; ms: number }
 
-        return healthy ? Promise.resolve() : Promise.reject(new Error('remote unreachable'))
-      },
-      intervalMs: INTERVAL_MS,
-      setTimer: clock.setTimer,
-      clearTimer: clock.clearTimer,
-      logger: noopLogger,
-      random: NO_JITTER,
-    })
+type TLoopCase = {
+  intervalMs: number
+  draws: number[]
+  steps: TLoopStep[]
+}
 
-    const windows = 24
+const LOOP_INTERVALS = [0, 1, 100, 1_000, 15_000, 30_000, 45_000, 300_000, 2_147_483_647]
+const LOOP_DELAYS = [0, 1, 100, 249, 250, 251, 500, 1_000, 7_500, 15_000, 30_000, 60_000]
+const LOOP_SEED = 15
+const TRACKER_SEED = 16
 
-    for (let window = 0; window < windows; window += 1) {
-      await clock.advance(WINDOW_MS)
-      // Armed-count is checked on every window. A final check would miss a gap in the middle of the run.
-      expect(clock.armedCount()).toBe(1)
-    }
+const WAKE: TLoopStep = { kind: 'wake' }
+const OK: TLoopStep = { kind: 'settle', outcome: 'ok' }
+const FAIL: TLoopStep = { kind: 'settle', outcome: 'fail' }
+const advanceBy = (ms: number): TLoopStep => ({ kind: 'advance', ms })
 
-    expect(attempts.length).toBeGreaterThan(1_000)
+const PINNED_LOOPS: Array<[TLoopCase]> = [
+  [{ intervalMs: 1_000, draws: [0.9999], steps: [advanceBy(1_000), advanceBy(3_000), WAKE, OK, WAKE, advanceBy(250), OK] }],
+  [{ intervalMs: 1_000, draws: [1], steps: [advanceBy(1_000), WAKE, advanceBy(250), WAKE, FAIL, advanceBy(251)] }],
+  [{ intervalMs: 1_000, draws: [1], steps: [advanceBy(1_000), WAKE, advanceBy(250)] }],
+  [{ intervalMs: 0, draws: [0], steps: [WAKE, advanceBy(250), WAKE, OK, advanceBy(250)] }],
+  [{ intervalMs: 0, draws: [0], steps: [WAKE, advanceBy(250), WAKE, advanceBy(250), WAKE, OK, advanceBy(250)] }],
+  [{ intervalMs: 0, draws: [0], steps: [WAKE, advanceBy(250), WAKE, OK, WAKE, advanceBy(250)] }],
+]
 
-    const gaps = attempts.slice(1).map((entry, index) => entry.at - attempts[index]!.at)
-
-    expect(Math.max(...gaps)).toBeLessThanOrEqual(MAX_BACKOFF_MS)
-
-    // Every healthy window was used, so the client resumes syncing on its own each time the network comes back, with no call from the app.
-    const healthyWindows = new Set(
-      attempts.filter((entry) => entry.healthy).map((entry) => Math.floor(entry.at / WINDOW_MS)),
-    )
-
-    expect(healthyWindows.size).toBe(windows / 2)
-
-    // Recovery latency is bounded: the first successful attempt of a window lands within one capped retry of the window opening.
-    for (const window of healthyWindows) {
-      const first = attempts.find((entry) => entry.healthy && Math.floor(entry.at / WINDOW_MS) === window)!
-
-      expect(first.at - window * WINDOW_MS).toBeLessThanOrEqual(MAX_BACKOFF_MS)
-    }
-    scheduler.dispose()
-  })
+const loopCase = fc.record({
+  intervalMs: fc.constantFrom(...LOOP_INTERVALS),
+  draws: fc.array(fc.constantFrom(0, 0.5, 0.999, 0.9999), { minLength: 1, maxLength: 8 }),
+  steps: fc.array(
+    fc.oneof(
+      fc.constant(WAKE),
+      fc.constantFrom(OK, FAIL),
+      fc.record({ kind: fc.constant<'advance'>('advance'), ms: fc.oneof(fc.constantFrom(...LOOP_DELAYS), fc.integer({ min: 0, max: 70_000 })) }),
+    ),
+    { minLength: 1, maxLength: 60 },
+  ),
 })
 
-// MARK: - Generated sequences
+const playLoop = async (input: TLoopCase, checkTracker: boolean): Promise<void> => {
+  const clock = createVirtualClock({ settle: () => Promise.resolve() })
+  const tracker = createSyncHealthTracker({ now: clock.now, isOnline: () => true })
+  const pending: Array<(outcome: 'ok' | 'fail') => void> = []
+  const starts: number[] = []
+  const ends: Array<number | null> = []
+  const wakes: Array<{ at: number; served: boolean }> = []
+  const delays: number[] = []
+  let live = 0
+  let peak = 0
+  let draw = 0
+  const windowHi = Math.max(input.intervalMs, MAX_BACKOFF_MS)
+  const assertDelay = (delay: number): void => {
+    const wakeDelay = delay === WAKE_DEBOUNCE_MS
+    const pollOk = input.intervalMs > 0 && delay >= input.intervalMs / 2 && delay <= windowHi
 
-describe('sync scheduler: generated sequences', () => {
-  const reasons = ['start', 'connectivity', 'wakeup', 'foreground', 'queue', 'promotion'] as const
-  const wake = fc.constantFrom(...reasons)
-  const failures = fc.integer({ min: 1, max: 9 })
-  const gap = (index: number) => Math.min(MAX_BACKOFF_MS, INTERVAL_MS * 2 ** (index + 1))
-  const options = { numRuns: 64 }
+    expect(wakeDelay || pollOk).toBe(true)
 
-  test('backoff doubles up to the cap and returns to the interval on recovery', async () => {
-    await fc.assert(
-      fc.asyncProperty(failures, fc.integer({ min: 1, max: 5 }), async (count, recovered) => {
-        const run = harness((attempt) => (attempt <= count ? 'fail' : 'ok'))
-        const gaps = Array.from({ length: count + recovered }, (_, i) => (i < count ? gap(i) : INTERVAL_MS))
+    if (checkTracker && !wakeDelay && input.intervalMs > 0) {
+      const streak = tracker.snapshot().consecutiveFailures
+      const backoff = Math.min(input.intervalMs * 2 ** streak, windowHi)
 
-        await run.clock.advance(INTERVAL_MS + gaps.reduce((a, b) => a + b, 0))
-        expect(run.gaps()).toEqual(gaps)
-        run.scheduler.dispose()
-      }),
-      options,
-    )
+      expect(delay).toBeGreaterThanOrEqual(backoff / 2)
+      expect(delay).toBeLessThanOrEqual(backoff)
+    }
+  }
+  const assertArmed = (): void => {
+    const armed = clock.armedCount()
+
+    expect(live).toBeLessThanOrEqual(1)
+    expect(peak).toBeLessThanOrEqual(1)
+
+    if (input.intervalMs > 0) {
+      expect(armed).toBe(1)
+    } else {
+      expect(armed).toBeLessThanOrEqual(1)
+    }
+    if (input.intervalMs === 0 && !wakes.some((wake) => !wake.served)) {
+      expect(clock.armedCount()).toBe(0)
+    }
+    const latest = delays.at(-1)
+
+    if (checkTracker && latest !== undefined && latest !== WAKE_DEBOUNCE_MS && input.intervalMs > 0) {
+      assertDelay(latest)
+    }
+    const open = wakes.find((wake) => !wake.served)
+
+    if (open !== undefined && live === 0) {
+      expect(clock.now() - open.at).toBeLessThanOrEqual(WAKE_DEBOUNCE_MS)
+    }
+  }
+  const scheduler = createSyncScheduler({
+    sync: () => {
+      const id = tracker.attemptStarted()
+
+      starts.push(clock.now())
+      ends.push(null)
+      live += 1
+      peak = Math.max(peak, live)
+
+      for (const wake of wakes) {
+        if (!wake.served) {
+          wake.served = true
+        }
+      }
+      return new Promise<void>((resolve, reject) => {
+        pending.push((outcome) => {
+          live -= 1
+          ends[ends.length - 1] = clock.now()
+
+          if (outcome === 'ok') {
+            tracker.attemptSettled(id, null)
+            resolve()
+          } else {
+            const error = new Error('remote unreachable')
+
+            tracker.attemptSettled(id, error)
+            reject(error)
+          }
+        })
+      })
+    },
+    intervalMs: input.intervalMs,
+    setTimer: (callback, delayMs) => {
+      delays.push(delayMs)
+      assertDelay(delayMs)
+
+      return clock.setTimer(() => {
+        callback()
+        assertArmed()
+      }, delayMs)
+    },
+    clearTimer: clock.clearTimer,
+    logger: noopLogger,
+    random: () => input.draws[draw++ % input.draws.length]!,
+    observer: tracker,
+    now: clock.now,
   })
 
-  test('a burst of wakes during backoff coalesces and resets the failure count', async () => {
-    const burst = fc.array(wake, { minLength: 2, maxLength: 6 })
+  assertArmed()
 
+  for (const step of input.steps) {
+    if (step.kind === 'wake') {
+      scheduler.wake('wakeup')
+      wakes.push({ at: clock.now(), served: false })
+    } else if (step.kind === 'settle') {
+      pending.shift()?.(step.outcome)
+      await flushMicrotasks()
+    } else {
+      await clock.advance(step.ms)
+    }
+    assertArmed()
+  }
+  await clock.advance(WAKE_DEBOUNCE_MS)
+
+  while (pending.length > 0) {
+    pending.shift()?.('ok')
+    await flushMicrotasks()
+  }
+  for (const wake of wakes) {
+    const start = starts.find((at) => at >= wake.at)
+    const running = starts.findIndex((at, index) => at <= wake.at + WAKE_DEBOUNCE_MS && (ends[index] === null || ends[index]! >= wake.at + WAKE_DEBOUNCE_MS))
+    const settledAt = running >= 0 ? (ends[running] ?? clock.now()) : wake.at
+    const bound = Math.max(wake.at + WAKE_DEBOUNCE_MS, settledAt)
+
+    expect(start).toBeDefined()
+    expect(start!).toBeGreaterThanOrEqual(wake.at)
+    expect(start!).toBeLessThanOrEqual(bound)
+  }
+  if (pending.length === 0) {
+    scheduler.wake('wakeup')
+    await clock.advance(WAKE_DEBOUNCE_MS)
+    await flushMicrotasks()
+  }
+  const seen = starts.length
+  const outcome = input.steps.find((step) => step.kind === 'settle')
+
+  scheduler.dispose()
+  scheduler.wake('wakeup')
+  pending.shift()?.(outcome?.kind === 'settle' ? outcome.outcome : 'ok')
+  await flushMicrotasks()
+  await clock.advance(10_000)
+  expect(starts).toHaveLength(seen)
+  expect(clock.armedCount()).toBe(0)
+}
+
+describe('sync scheduler: loop properties', () => {
+  test('any order of wakes, ticks and answers keeps the loop exclusive, armed and prompt', async () => {
     await fc.assert(
-      fc.asyncProperty(failures, burst, async (count, events) => {
-        const run = harness(() => 'fail')
-
-        await run.clock.advance(INTERVAL_MS)
-
-        for (let i = 0; i < count - 1; i += 1) {
-          await run.clock.advance(gap(i))
-        }
-        expect(run.attempts).toHaveLength(count)
-
-        for (const reason of events) {
-          run.scheduler.wake(reason)
-          await run.clock.advance(1)
-        }
-        await run.clock.advance(WAKE_DEBOUNCE_MS - events.length - 1)
-        expect(run.attempts).toHaveLength(count)
-        await run.clock.advance(1 + gap(0))
-        expect(run.gaps().slice(count - 1)).toEqual([WAKE_DEBOUNCE_MS, gap(0)])
-        run.scheduler.dispose()
+      fc.asyncProperty(loopCase, async (input) => {
+        await playLoop(input, false)
       }),
-      options,
+      { seed: LOOP_SEED, numRuns: 2_000, examples: PINNED_LOOPS },
     )
+  }, { timeout: 180_000 })
+
+  test('a wake-only catch-up answers the pending wake and starts no second run', async () => {
+    const run = gatedHarness({ intervalMs: 0 })
+
+    run.scheduler.wake('wakeup')
+    await run.clock.advance(WAKE_DEBOUNCE_MS)
+    run.scheduler.wake('wakeup')
+    await run.clock.advance(WAKE_DEBOUNCE_MS)
+    run.scheduler.wake('wakeup')
+    run.release('ok')
+    await flushMicrotasks()
+    run.release('ok')
+    await flushMicrotasks()
+    await run.clock.advance(WAKE_DEBOUNCE_MS)
+    expect(run.started()).toBe(2)
+    run.scheduler.dispose()
   })
 
   test('disposal prevents any later attempt when pending work settles', async () => {
-    const steps = fc.array(fc.tuple(wake, fc.integer({ min: 0, max: 8_000 })), { minLength: 1, maxLength: 5 })
+    const run = gatedHarness()
 
-    await fc.assert(
-      fc.asyncProperty(steps, steps, async (before, after) => {
-        for (const outcome of ['ok', 'fail'] as const) {
-          const run = gatedHarness()
-          const play = async (sequence: typeof before) => {
-            for (const [reason, delay] of sequence) {
-              run.scheduler.wake(reason)
-              await run.clock.advance(delay)
-            }
-          }
-
-          await run.clock.advance(INTERVAL_MS)
-          await play(before)
-          expect(run.outstanding()).toBe(1)
-          run.scheduler.dispose()
-          expect(run.clock.armedCount()).toBe(0)
-          run.release(outcome)
-          await flushMicrotasks()
-          await play(after)
-          await run.clock.advance(10 * 60_000)
-          expect(run.started()).toBe(1)
-          expect(run.clock.armedCount()).toBe(0)
-        }
-      }),
-      options,
-    )
+    await run.clock.advance(INTERVAL_MS)
+    run.scheduler.wake('wakeup')
+    await run.clock.advance(WAKE_DEBOUNCE_MS)
+    expect(run.outstanding()).toBe(1)
+    run.scheduler.dispose()
+    run.scheduler.wake('wakeup')
+    run.release('ok')
+    await flushMicrotasks()
+    await run.clock.advance(10_000)
+    expect(run.started()).toBe(1)
+    expect(run.clock.armedCount()).toBe(0)
+    run.scheduler.dispose()
   })
+
+  test('a health tracker observing the loop reports the streak that armed the next tick', async () => {
+    await fc.assert(
+      fc.asyncProperty(loopCase, async (input) => {
+        await playLoop(input, true)
+      }),
+      { seed: TRACKER_SEED, numRuns: 200 },
+    )
+  }, { timeout: 60_000 })
 })

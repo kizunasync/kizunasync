@@ -135,6 +135,7 @@ fn a_reopened_journal_keeps_the_draft_separate_from_the_server_row_until_dismiss
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     let first = KizunaSyncEngine::new();
     first.create_over(&config, remote).unwrap();
@@ -856,4 +857,83 @@ fn apply_where_options_cap_return_rows_and_name_the_terminal() {
     assert_eq!(rows[1]["title"], "B");
     let keys = write(json!({})).expect("keys");
     assert_eq!(keys, vec!["p1", "p2"]);
+}
+
+/// The code a door refused a mutation with, `None` when it took it, and how many writes it queued.
+type DoorAnswer = (Option<String>, u32);
+
+fn created() -> KizunaSyncEngine {
+    let engine = KizunaSyncEngine::new();
+    engine.create(base_config().to_string()).expect("create");
+    engine
+}
+
+fn apply_typed(mutation: &Value) -> DoorAnswer {
+    let engine = created();
+    let refusal = engine
+        .apply(mutation.to_string())
+        .err()
+        .map(|KizunaSyncFfiError::Engine { code, .. }| code);
+    (refusal, engine.outbox_depth().expect("depth"))
+}
+
+fn apply_through_call(mutation: &Value) -> DoorAnswer {
+    let engine = created();
+    let raw = engine
+        .call("apply".into(), mutation.to_string())
+        .expect("an envelope");
+    let envelope: Value = serde_json::from_str(&raw).expect("json");
+    let refusal = envelope["error"]["code"].as_str().map(str::to_string);
+    (refusal, engine.outbox_depth().expect("depth"))
+}
+
+/// Every member of a mutation times every JSON type: the typed `apply` and `call("apply")` take or refuse the same ones.
+#[test]
+fn a_member_of_the_wrong_type_is_refused_on_both_doors() {
+    // The members, the JSON type each one takes, and whether a mutation can leave it out.
+    let members = [
+        ("table", "string", false),
+        ("pk", "string", false),
+        ("columns", "object", false),
+        ("transforms", "object", true),
+        ("precondition", "object", true),
+        ("batch_id", "string", true),
+        ("hlc", "string", true),
+        ("mutation_id", "string", true),
+    ];
+    let values = [
+        ("null", json!(null)),
+        ("boolean", json!(true)),
+        ("number", json!(7)),
+        ("string", json!("p1")),
+        ("array", json!([])),
+        ("object", json!({})),
+    ];
+    let base = json!({"table": "items", "pk": "p1", "op": "update", "columns": {"title": "B"}});
+
+    for (member, takes, optional) in members {
+        for (kind, value) in &values {
+            let cell = format!("{member} as {kind}");
+            let mut mutation = base.clone();
+            mutation[member] = value.clone();
+            let typed = apply_typed(&mutation);
+            let raw = apply_through_call(&mutation);
+
+            if *kind == "null" && !optional {
+                // The typed door reads a null member as absent; `call` requires these three.
+                let mut absent = base.clone();
+                absent.as_object_mut().expect("object").remove(member);
+                assert_eq!(typed, apply_typed(&absent), "{cell}");
+                assert_eq!(raw, (Some("JSON".to_string()), 0), "{cell}");
+            } else {
+                assert_eq!(typed, raw, "{cell}");
+            }
+            if *kind != "null" && *kind != takes {
+                assert_eq!(typed, (Some("JSON".to_string()), 0), "{cell}");
+            }
+            if typed.0.is_some() {
+                assert_eq!(typed.1, 0, "{cell} queued a refused write");
+            }
+        }
+    }
 }

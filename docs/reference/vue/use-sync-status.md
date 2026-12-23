@@ -1,7 +1,7 @@
 ---
 title: useSyncStatus
 description: Read the outbox depth, the checkpoint, connectivity, and the automatic loop's health as refs.
-status: alpha
+status: stable
 docType: reference
 library: vue
 pageKind: method
@@ -10,7 +10,7 @@ audience: app-developer
 
 # Vue: useSyncStatus
 
-`useSyncStatus` reports what the engine is doing: how many writes wait in the outbox, where the durable pull cursor stands, whether the device is online, and what the automatic sync loop is up to. It re-reads on every engine event and returns one action, `syncNow`, for a button.
+`useSyncStatus` reports what the engine is doing: how many writes wait in the outbox, where the durable pull cursor stands, whether the device is online, and what the automatic sync loop is up to. It re-reads on every engine event and after every successful sync, and returns one action, `syncNow`, for a button.
 
 ## Examples
 
@@ -77,7 +77,7 @@ const banner = computed(() => {
 | `isOnline` | `Ref<boolean>` | — | The current reading of the connectivity port, updated on every transition it emits. The port is the app client's `connectivity` unless `opts.connectivity` replaces it. |
 | `health` | `Ref<ISyncHealth>` | — | The automatic loop's own snapshot, from `getSyncHealth()` and refreshed through `onSyncHealth`. Documented on [Sync health](../javascript/sync-health.md). |
 | `health.value.phase` | `'idle' \| 'syncing' \| 'backoff' \| 'stalled' \| 'offline'` | — | What the loop is doing right now. Derived on every read, because connectivity changes without telling the tracker its new value. |
-| `health.value.consecutiveFailures` | `number` | — | Failed attempts since the last success. Reset to `0` by a settled success. |
+| `health.value.consecutiveFailures` | `number` | — | Failures since the last success or wake signal. A failed attempt counts one, and an attempt that stalls counts one more. Reset to `0` by a success and by any wake signal. |
 | `health.value.nextAttemptAt` | `number \| null` | — | Epoch milliseconds of the next armed automatic attempt. `null` when none is armed, which is the case with the poll off or the client disposed. |
 | `health.value.attemptStartedAt` | `number \| null` | — | Epoch milliseconds when the attempt now in flight reached the wire. `null` while idle. |
 | `health.value.lastSuccessAt` | `number \| null` | — | Epoch milliseconds of the last attempt that settled successfully. `null` before the first one. |
@@ -95,7 +95,7 @@ const banner = computed(() => {
 
 A composable that runs outside the provide scope and passes no `{ client }` override throws from [useKizunaSync](./use-kizunasync.md) instead.
 
-`MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER` also reach `lastError`, worded by the shared verdict mapping: `Write rejected`, `Batch aborted`, and `Sync gave up`. The durable record of the same events is the journal that [useRejections](./use-rejections.md) reads, and `lastError` holds only the most recent one.
+`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, and `ROW_UNREADABLE` also reach `lastError`, worded by the shared verdict mapping: `Write rejected`, `Batch aborted`, `Sync gave up`, and `Row unreadable`. The journal that [useRejections](./use-rejections.md) reads is the durable record of the first three, and `lastError` holds only the most recent one.
 
 ## Notes
 

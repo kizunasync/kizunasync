@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting
 description: Diagnose implemented engine, attachment, browser-storage, authorization, and local-device failures without relying on unverified guarantees.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -57,9 +57,15 @@ Creating the client opens nothing. The tab joins the election and the worker sta
 
 Call [`kizunasync.dispose()`](../reference/javascript/initializing.md) during an intentional teardown: it stops the scheduler, closes the engine, and terminates the worker. The driver itself has no `close()`.
 
-The [browser driver](../reference/javascript/create-web-worker-driver.md) coordinates tabs through Web Locks. The repository's [Bun](https://bun.sh) tests cover the transport protocol against a scripted worker. They also cover the leader election and the handover to a follower tab. The [Playwright](https://playwright.dev) suite in `packages/web/conformance` runs the real browser round trip. Treat crash durability as unverified for the browsers you ship to. OPFS reports `full` durability and the IndexedDB fallback reports `relaxed`. No test here kills a browser process and resumes it, so neither claim carries that evidence. Clearing site storage destroys local state, so keep it as a last recovery step that the person using the app has approved.
+The [browser driver](../reference/javascript/create-web-worker-driver.md) coordinates tabs through Web Locks. The repository's [Bun](https://bun.sh) tests cover the transport protocol against a scripted worker. They also cover the leader election and the handover to a follower tab. The [Playwright](https://playwright.dev) suite in `packages/web/conformance` runs the real browser round trip in Chromium, Firefox and WebKit. It also kills each browser in the middle of a run of writes, opens the same profile again, and finds every write whose call had returned. That evidence covers a killed process on OPFS, which reports `full` durability. It does not cover a power cut, nor the IndexedDB fallback, which reports `relaxed`. Clearing site storage destroys local state, so keep it as a last recovery step that the person using the app has approved.
 
 You should now see one client per app context, with no open-failure line in the console.
+
+## Local native database is held by another process
+
+One process at a time holds a native database file, on Node.js, Bun, React Native, Swift and Kotlin. A second process that opens the same file gets `STORE_BUSY`, which is retryable.
+
+Give each process its own `databasePath`. When the file moves from one process to another, dispose the first client before the second one opens. A JavaScript client keeps a failed open for its lifetime, so create a new client to try again.
 
 ## `BUCKET_UNSET`
 
@@ -289,7 +295,7 @@ Confirm device-to-machine connectivity separately. You should now see a sync sta
 
 The automatic loop arms its next tick before each attempt runs. No outcome of an attempt decides whether there is a next one. The loop runs its first attempt as soon as the app client is first used, then polls every 15 seconds by default, at a random point between half the interval and the full interval, and keeps at most one attempt in flight. It grows the retry delay with the failure streak, up to a 30 second ceiling. It wakes at once on a local write, a return of connectivity, a return to the foreground, or a [Realtime](https://supabase.com/docs/guides/realtime) signal. [`sync()`](../reference/javascript/sync.md) is the same run performed on demand. An attempt that never answers therefore slows the loop down without stopping it.
 
-Read the current state with [`getSyncHealth()`](../reference/javascript/sync-health.md#returns), or with [`useSyncStatus`](../reference/react/use-sync-status.md) in [React](https://react.dev) and [`useSyncStatus`](../reference/vue/use-sync-status.md) in [Vue](https://vuejs.org). `stalled` means the request in flight has not settled for two poll ticks and the loop is waiting for it rather than starting a second one. `backoff` means the last attempt failed and the next is delayed by the failure streak. `offline` means the connectivity port reports no network, so no attempt is made at all. `nextAttemptAt` carries the epoch milliseconds of the next automatic attempt, and the two hooks expose the same value as `nextRetryAt`.
+Read the current state with [`getSyncHealth()`](../reference/javascript/sync-health.md#returns), or with [`useSyncStatus`](../reference/react/use-sync-status.md) in [React](https://react.dev) and [`useSyncStatus`](../reference/vue/use-sync-status.md) in [Vue](https://vuejs.org). `stalled` means the request in flight has not settled for two poll ticks and the loop is waiting for it rather than starting a second one. `backoff` means the last attempt failed, whether the loop or a manual `sync()` ran it. The failures of the loop's own attempts delay its next one. `offline` means the connectivity port reports no network, so no attempt is made at all. `nextAttemptAt` carries the epoch milliseconds of the next automatic attempt, and the two hooks expose the same value as `nextRetryAt`.
 
 Every request carries a deadline, and each expiry is retryable rather than fatal: 30 seconds for an engine RPC on [`createRpcRemote`](../reference/javascript/create-rpc-remote.md), 10 seconds for `auth.getSession()` and the foreground refresh (`AUTH_SESSION_TIMEOUT`, the `sessionTimeoutMs` option in [Initializing](../reference/javascript/initializing.md#parameters)), 30 seconds for an attachment control request, and 120 seconds for its bytes (`ATTACHMENT_TRANSFER_TIMEOUT`, both configurable on [`createSupabaseTransfer`](../reference/javascript/create-supabase-transfer.md)). A blown deadline surfaces as a failure the loop retries.
 
@@ -427,7 +433,7 @@ You should now see `kizunasync doctor` pass `change-stamp`, and the next pull de
 | `LOCAL_UNSUPPORTED` | a query builder call has no local implementation | use a [supported filter](../reference/javascript/using-filters.md#unsupported-operators) or read the row and decide the operation yourself |
 | [`ATTACHMENT_PORTS_MISSING`](#attachment_ports_missing) | attachment config lacks ports, or an attachment call on a client built without them (JS); `attachmentRoot` unset (native) | pass matching file store and transfer, or set `attachmentRoot` on [`KizunaSyncClient.create`](../getting-started/native-clients.md#3-create-the-app-client) |
 | `CONFIG_INVALID`: attachment needs `ownerColumn` | no explicit owner and no [`byOwner`](../sync/sync-rules-and-buckets.md#byownercolumn) inference | set `ownerColumn` in the [attachment field](../attachments/media-and-attachments.md#1-declare-the-attachment-column-in-your-config) |
-| `AUTH_SESSION_MISSING` | pull/push without a user JWT | refresh the [session](https://supabase.com/docs/guides/auth/sessions#what-is-a-session); never send only the publishable key as Bearer |
+| `AUTH_SESSION_MISSING` | pull/push without a user JWT, or with the JWT of a user other than the owner of the local store | refresh the [session](https://supabase.com/docs/guides/auth/sessions#what-is-a-session); never send only the publishable key as Bearer |
 | [`MUTATION_REJECTED` / `RLS_DENIED`](#a-local-write-is-rejected-and-compensated) | application-table policy rejected the mutation (HTTP 200 [verdict](../reference/status-taxonomy.md#wire-status-values)) | JWT, mutation columns, and [the policy for that operation](https://supabase.com/docs/guides/database/postgres/row-level-security#write-a-policy-for-each-operation). Not a transport `42501` |
 | [`RESET_REQUIRED` (`identity_changed`)](#sync-soft-blocks-after-switching-accounts) | a token named a different user than the one the local store belongs to | call [`reset()`](../reference/javascript/reset.md) and re-hydrate under the new identity |
 | SQLSTATE `42501` on pull/push | [GRANT EXECUTE](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) / role `anon` / missing JWT | retryable; refresh the session. Other `42xxx` stay permanent |

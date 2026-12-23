@@ -1,6 +1,6 @@
 {
   "name": "kizunasync",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "description": "The kizunasync command line for Supabase projects: provisions the Kizuna Sync SQL pack and runs the native kizunasync binary.",
   "license": "Apache-2.0",
   "repository": {
@@ -36,7 +36,7 @@
     "README.md"
   ],
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": ">=22.12.0"
   },
   "publishConfig": {
     "access": "public",
@@ -102,9 +102,9 @@
     "@kizunasync/web": "workspace:*"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.5",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   }
 }

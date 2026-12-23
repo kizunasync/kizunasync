@@ -14,8 +14,8 @@
  * `accepted` and `leader-ready` exist because a channel buffers nothing. A call
  * posted while no tab is listening (the window between one leader closing and the
  * next registering) would stall until it timed out. A new leader announces
- * itself, and a follower re-posts only the calls no leader ever took. A call that
- * was accepted is never executed twice.
+ * itself, and a follower re-posts only the calls no leader ever took. The leader
+ * refuses an id it was already given, so a call is never executed twice.
  *
  * `leader-closed` makes the `accepted` flag trustworthy. A tab is promoted by a
  * Web Locks grant, a different task source from this channel, with no ordering
@@ -38,7 +38,7 @@
  */
 
 /** The lock and the channel are named after the database, in one namespace. */
-export const SCOPE_PREFIX = 'kizunasync:'
+const SCOPE_PREFIX = 'kizunasync:'
 
 export type TDatabaseScope = string | { name: string; backend: 'opfs' | 'indexeddb' }
 

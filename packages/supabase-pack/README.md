@@ -10,14 +10,14 @@ Private monorepo workspace for Kizuna's SQL pack and local Supabase project. No 
 `pack.manifest.json` classifies migrations:
 
 - `0001_kizuna_init.sql`: the only installable pack file
-- Object-ledger rows use `pack_version = '0.3.0-alpha.1'`, matching this workspace's private pre-release version
+- Object-ledger rows use `pack_version = '1.0.0-rc.1'`, matching this workspace's private pre-release version
 - `0002_example.sql`: the local demo fixture
 
 The base pack creates the `kizunasync` schema, its bookkeeping tables and sequence, and the `kizunasync_rls` role. It also creates trigger functions, sync and attachment RPCs, least-privilege grants, Realtime policies, and guarded `pg_cron` jobs. Bookkeeping includes the opt-in server-side `_conflict_journal`. Pull may attach matching journal rows as an optional `conflicts` array (D-conflict-journal-visibility), omitted when empty. Authenticated clients have no `SELECT` on that table. The Rust `kizunasync` CLI generates per-project `_config` rows and application-table triggers separately.
 
 Retention is driven by `kizunasync._settings`: push policy (`max_batch_size`, 500 on a fresh install, and `require_atomic`), the pull scan cap `max_pull_scan` (5000 candidates per page), three job schedules (defaults `16 3 * * *`, `47 3 * * *`, `31 3 * * *`), and retention knobs `client_ttl_days` (90), `hlc_max_skew_ms` (5000), `tombstone_ttl_days` (30). `kizunasync._schedule_jobs()` is the only writer of the three `pg_cron` jobs, so re-applying the pack reinstates the operator's schedules instead of overwriting them. `pg_cron` is shared infrastructure: not ledgered, and `kizunasync deprovision` never drops it.
 
-Authenticated clients can execute five functions: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, and `attachment_vacuum`. `pull` and `push` are postgres-owned `SECURITY DEFINER` wrappers. Application-row operations run through helpers owned by `kizunasync_rls` (`NOBYPASSRLS`, inherits `authenticated`), so application-table RLS remains the authorization boundary. Bucket parameters narrow a pull; they do not replace RLS.
+Authenticated clients can execute six functions: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, `attachment_removable`, and `attachment_vacuum`. `pull` and `push` are postgres-owned `SECURITY DEFINER` wrappers. Application-row operations run through helpers owned by `kizunasync_rls` (`NOBYPASSRLS`, inherits `authenticated`), so application-table RLS remains the authorization boundary. Bucket parameters narrow a pull; they do not replace RLS.
 
 `service_role` is the operator surface: execute on the retention and schedule functions and `jobs_status()`, plus read-only `select` on every bookkeeping table except the `_change_pending` queue, and on `kizunasync.attachments`. `anon` holds none of those, and `authenticated` holds only `select` on `kizunasync.attachments`, under its owner policies. The five operator functions accept a `service_role` JWT and refuse every other claim set, so an operator can call them over the Data API; `jobs_status()` exists because PostgREST does not expose the `cron` schema.
 

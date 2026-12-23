@@ -13,16 +13,20 @@
  * undo the arming or a later change, a stamp fired early with `set
  * constraints`, a key deleted, recreated, and deleted again in one
  * transaction, a marker a disabled stamp trigger left committed, a 50,000-row
- * commit that stays linear while `_change_pending` is analyzed as empty, and
- * the triggers and function settings the pack wires. The fixture is one bucketed
+ * commit that stays linear while `_change_pending` is analyzed as empty, the
+ * triggers and function settings the pack wires, and generated scripts that
+ * count the stamp runs of one transaction. The fixture is one bucketed
  * table, dropped with every bookkeeping row it produced. Skips loudly when
  * Postgres is unreachable.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { commitWithin } from './commit-watchdog'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { createSessionPool, purgeBookkeeping, sequenceTop, withSession } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
+import { attachCaptureTriggers } from './support/triggers'
 
 const PROBE = '_stamp_probe'
 const OWNER = crypto.randomUUID()
@@ -30,24 +34,17 @@ const COMMIT_BUDGET_MS = 20_000
 
 const { db, reachable } = await connectOrSkip('stamp-transaction')
 
-// MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
-
 // MARK: - Fixture
 
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 let nextId = 1
 
 async function provision(): Promise<void> {
   await db!.unsafe(`
     drop table if exists public.${PROBE} cascade;
-    create table public.${PROBE} (id bigint primary key, owner_id uuid not null, title text not null);
-    create trigger kizunasync_track_change after insert or update on public.${PROBE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${PROBE}
-      for each row execute function kizunasync.track_delete();
+    create table public.${PROBE} (id bigint primary key, owner_id text not null, title text not null);
   `)
+  await attachCaptureTriggers(db!, PROBE)
   await db!`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
     values (${PROBE}, 'read-write', 'owner_id', '{id}', 1, false)`
@@ -56,9 +53,8 @@ async function provision(): Promise<void> {
 async function cleanup(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${PROBE} cascade`)
 
-  for (const ledger of ['_changelog', '_tombstones', '_change_pending', '_config']) {
-    await db!.unsafe(`delete from kizunasync.${ledger} where table_name = $1`, [PROBE])
-  }
+  await db!`delete from kizunasync._change_pending where table_name = ${PROBE}`
+  await purgeBookkeeping(db!, [PROBE])
 }
 
 beforeAll(async () => {
@@ -68,33 +64,11 @@ beforeAll(async () => {
   }
 })
 
-afterEach(async () => {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
-  }
-})
+afterEach(closeAll)
 
-afterAll(async () => {
-  if (db !== null) {
-    if (reachable) {
-      await cleanup()
-    }
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
-
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
 
 /** Fresh ids, so no case reads another case's rows. */
 const ids = (count: number): number[] => Array.from({ length: count }, () => nextId++)
@@ -148,19 +122,6 @@ describe.skipIf(!reachable)('the stamp runs once per transaction', () => {
     expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
   })
 
-  test('changes are numbered in the order they were queued, whatever their keys', async () => {
-    const conn = await connect()
-    const [low, middle, high] = ids(3)
-
-    await conn`begin`
-    await insertOn(conn, high!)
-    await insertOn(conn, low!)
-    await insertOn(conn, middle!)
-    await conn`commit`
-
-    expect(increasing(await seqsOf([high!, low!, middle!]))).toBe(true)
-  })
-
   test('a savepoint rollback that undoes the arming statement lets the next change arm the stamp again', async () => {
     const conn = await connect()
     const [undone, kept] = ids(2)
@@ -178,25 +139,6 @@ describe.skipIf(!reachable)('the stamp runs once per transaction', () => {
 
     expect(afterRollback).toEqual({ markers: 0, armed: '' })
     expect(await seqsOf([undone!, kept!])).toEqual([null, expect.any(String)])
-    expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
-  })
-
-  test('a savepoint rollback after the arming keeps the stamp armed for the changes around it', async () => {
-    const conn = await connect()
-    const [first, undone, last] = ids(3)
-
-    await conn`begin`
-    await insertOn(conn, first!)
-    await conn`savepoint middle`
-    await insertOn(conn, undone!)
-    await conn`rollback to savepoint middle`
-    await insertOn(conn, last!)
-    await conn`commit`
-
-    const [firstSeq, undoneSeq, lastSeq] = await seqsOf([first!, undone!, last!])
-
-    expect(undoneSeq).toBeNull()
-    expect(increasing([firstSeq ?? null, lastSeq ?? null])).toBe(true)
     expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
   })
 
@@ -220,30 +162,6 @@ describe.skipIf(!reachable)('the stamp runs once per transaction', () => {
     expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
   })
 
-  test('a key deleted, recreated, and deleted again in one transaction keeps one tombstone, at its newest seq', async () => {
-    const [id] = ids(1)
-    const setup = await connect()
-
-    await setup`begin`
-    await insertOn(setup, id!)
-    await setup`commit`
-    const conn = await connect()
-
-    await conn`begin`
-    await conn.unsafe(`delete from public.${PROBE} where id = $1`, [id])
-    await insertOn(conn, id!)
-    await conn.unsafe(`delete from public.${PROBE} where id = $1`, [id])
-    await conn`commit`
-
-    const tombstones = await db!`
-      select seq::text as seq from kizunasync._tombstones where table_name = ${PROBE} and pk = ${String(id)}`
-    const [changes] = await db!`
-      select max(seq)::text as newest_upsert from kizunasync._changelog where table_name = ${PROBE} and pk = ${String(id)}`
-
-    expect(tombstones).toHaveLength(1)
-    expect(BigInt(tombstones[0]!.seq as string) > BigInt(changes.newest_upsert as string)).toBe(true)
-    expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
-  })
 })
 
 describe.skipIf(!reachable)('the stamp clears what a disabled stamp trigger left behind', () => {
@@ -325,5 +243,441 @@ describe.skipIf(!reachable)('the pack wires the stamp once per transaction', () 
       { table_name: '_stamp_marker', trigger_name: 'kizunasync_stamp_transaction', function_name: '_stamp_transaction', per_row: true, deferrable: true, initially_deferred: true },
     ])
     expect(retired.gone).toBe(true)
+  })
+})
+
+// MARK: - Stamp property
+
+const STAMP_SEED = 90421
+const STAMP_KEYS = ['1', '2', '3', '4'] as const
+const STAMP_BUCKETS = ['A', 'B', ''] as const
+
+type TStampOp =
+  | { kind: 'insert'; id: string; bucket: string }
+  | { kind: 'update'; id: string; title: string }
+  | { kind: 'move'; id: string; bucket: string }
+  | { kind: 'delete'; id: string }
+  | { kind: 'reinsert'; id: string; bucket: string }
+  | { kind: 'savepoint'; name: string; ops: TStampOp[] }
+  | { kind: 'immediate' }
+  | { kind: 'deferred' }
+
+type TLedgerChange = { kind: 'upsert' | 'delete'; pk: string; bucket: string }
+
+type TLiveRow = { bucket: string; title: string }
+
+function cloneLive(live: Map<string, TLiveRow>): Map<string, TLiveRow> {
+  return new Map([...live.entries()].map(([pk, row]) => [pk, { ...row }]))
+}
+
+function applyStampOp(live: Map<string, TLiveRow>, op: TStampOp, changes: TLedgerChange[]): void {
+  if (op.kind === 'insert' || op.kind === 'reinsert') {
+    if (!live.has(op.id)) {
+      live.set(op.id, { bucket: op.bucket, title: 'probe' })
+      changes.push({ kind: 'upsert', pk: op.id, bucket: op.bucket })
+    }
+
+    return
+  }
+  if (op.kind === 'update') {
+    const row = live.get(op.id)
+
+    if (row !== undefined && row.title !== op.title) {
+      row.title = op.title
+      changes.push({ kind: 'upsert', pk: op.id, bucket: row.bucket })
+    }
+
+    return
+  }
+  if (op.kind === 'move') {
+    const row = live.get(op.id)
+
+    if (row !== undefined && row.bucket !== op.bucket) {
+      changes.push({ kind: 'delete', pk: op.id, bucket: row.bucket })
+      row.bucket = op.bucket
+      changes.push({ kind: 'upsert', pk: op.id, bucket: op.bucket })
+    }
+
+    return
+  }
+  if (op.kind === 'delete') {
+    const row = live.get(op.id)
+
+    if (row !== undefined) {
+      changes.push({ kind: 'delete', pk: op.id, bucket: row.bucket })
+      live.delete(op.id)
+    }
+  }
+}
+
+function expandStampOps(ops: TStampOp[], live: Map<string, TLiveRow>): TLedgerChange[] {
+  const changes: TLedgerChange[] = []
+  const frames: Array<{ live: Map<string, TLiveRow>; changes: TLedgerChange[] }> = []
+
+  const walk = (list: TStampOp[]): void => {
+    for (const op of list) {
+      if (op.kind === 'savepoint') {
+        frames.push({ live: cloneLive(live), changes: [...changes] })
+        walk(op.ops)
+        const frame = frames.pop()
+
+        if (frame !== undefined) {
+          live.clear()
+
+          for (const [pk, row] of frame.live) {
+            live.set(pk, row)
+          }
+          changes.length = 0
+          changes.push(...frame.changes)
+        }
+        continue
+      }
+      if (op.kind === 'immediate' || op.kind === 'deferred') {
+        continue
+      }
+      applyStampOp(live, op, changes)
+    }
+  }
+
+  walk(ops)
+
+  const kept: TLedgerChange[] = []
+  const newestDelete = new Map<string, number>()
+
+  for (const [index, change] of changes.entries()) {
+    if (change.kind === 'delete') {
+      newestDelete.set(`${change.pk}\0${change.bucket}`, index)
+    }
+  }
+  for (const [index, change] of changes.entries()) {
+    if (change.kind === 'delete' && newestDelete.get(`${change.pk}\0${change.bucket}`) !== index) {
+      continue
+    }
+    kept.push(change)
+  }
+
+  return kept
+}
+
+async function runStampOp(conn: TConn, op: TStampOp): Promise<void> {
+  if (op.kind === 'insert' || op.kind === 'reinsert') {
+    await conn.unsafe(`insert into public.${PROBE} (id, owner_id, title) values ($1, $2, 'probe') on conflict (id) do nothing`, [op.id, op.bucket])
+
+    return
+  }
+  if (op.kind === 'update') {
+    await conn.unsafe(`update public.${PROBE} set title = $2 where id = $1`, [op.id, op.title])
+
+    return
+  }
+  if (op.kind === 'move') {
+    await conn.unsafe(`update public.${PROBE} set owner_id = $2 where id = $1`, [op.id, op.bucket])
+
+    return
+  }
+  if (op.kind === 'delete') {
+    await conn.unsafe(`delete from public.${PROBE} where id = $1`, [op.id])
+
+    return
+  }
+  if (op.kind === 'immediate') {
+    await conn`set constraints all immediate`
+
+    return
+  }
+  if (op.kind === 'deferred') {
+    await conn`set constraints all deferred`
+
+    return
+  }
+  await conn.unsafe(`savepoint ${op.name}`)
+
+  for (const inner of op.ops) {
+    await runStampOp(conn, inner)
+  }
+  await conn.unsafe(`rollback to savepoint ${op.name}`)
+}
+
+const stampLeaf = fc.oneof(
+  fc.record({ kind: fc.constant('insert' as const), id: fc.constantFrom(...STAMP_KEYS), bucket: fc.constantFrom(...STAMP_BUCKETS) }),
+  fc.record({ kind: fc.constant('update' as const), id: fc.constantFrom(...STAMP_KEYS), title: fc.constantFrom('a', 'b') }),
+  fc.record({ kind: fc.constant('move' as const), id: fc.constantFrom(...STAMP_KEYS), bucket: fc.constantFrom(...STAMP_BUCKETS) }),
+  fc.record({ kind: fc.constant('delete' as const), id: fc.constantFrom(...STAMP_KEYS) }),
+  fc.record({ kind: fc.constant('reinsert' as const), id: fc.constantFrom(...STAMP_KEYS), bucket: fc.constantFrom(...STAMP_BUCKETS) }),
+  fc.constant({ kind: 'immediate' as const }),
+  fc.constant({ kind: 'deferred' as const }),
+)
+
+const stampHistory = fc.array(
+  fc.oneof(
+    stampLeaf,
+    fc.record({
+      kind: fc.constant('savepoint' as const),
+      name: fc.constantFrom('s1', 's2'),
+      ops: fc.array(stampLeaf, { minLength: 1, maxLength: 3 }),
+    }),
+  ),
+  { minLength: 1, maxLength: 12 },
+)
+
+const requiredStampHistories: TStampOp[][] = [
+  [
+    { kind: 'insert', id: '1', bucket: 'A' },
+    { kind: 'delete', id: '1' },
+    { kind: 'reinsert', id: '1', bucket: 'A' },
+    { kind: 'delete', id: '1' },
+  ],
+  [
+    { kind: 'insert', id: '2', bucket: 'A' },
+    { kind: 'move', id: '2', bucket: 'B' },
+    { kind: 'update', id: '2', title: 'moved' },
+  ],
+  [{ kind: 'savepoint', name: 's1', ops: [{ kind: 'delete', id: '3' }] }],
+  [
+    { kind: 'move', id: '4', bucket: '' },
+    { kind: 'savepoint', name: 's2', ops: [{ kind: 'delete', id: '1' }, { kind: 'immediate' }] },
+    { kind: 'update', id: '2', title: 'after' },
+  ],
+]
+
+async function checkStampHistory(history: TStampOp[]): Promise<void> {
+  await db!.unsafe(`delete from public.${PROBE}`)
+  await db!`delete from kizunasync._changelog where table_name = ${PROBE}`
+  await db!`delete from kizunasync._tombstones where table_name = ${PROBE}`
+  const live = new Map<string, TLiveRow>()
+
+  await withSession(async (conn) => {
+    await conn`begin`
+
+    for (const id of STAMP_KEYS) {
+      await conn.unsafe(`insert into public.${PROBE} (id, owner_id, title) values ($1, 'A', 'seed')`, [id])
+      live.set(id, { bucket: 'A', title: 'seed' })
+    }
+    await conn`commit`
+  })
+
+  const base = BigInt(await sequenceTop(db!))
+
+  await withSession(async (conn) => {
+    await conn`begin`
+
+    for (const op of history) {
+      await runStampOp(conn, op)
+    }
+    await conn`commit`
+  })
+
+  const expected = expandStampOps(history, live)
+  const added = await db!`
+    select s.pk, s.kind, s.bucket
+      from (
+        select seq, pk, 'upsert' as kind, coalesce(bucket_value, '') as bucket
+          from kizunasync._changelog
+         where table_name = ${PROBE} and seq > ${base.toString()}
+        union all
+        select seq, pk, 'delete' as kind, bucket_value as bucket
+          from kizunasync._tombstones
+         where table_name = ${PROBE} and seq > ${base.toString()}
+      ) s
+     order by s.seq`
+  const actual = (added as Array<{ kind: string; pk: string; bucket: string }>).map((row) => ({
+    kind: row.kind,
+    pk: row.pk,
+    bucket: row.bucket,
+  }))
+
+  expect(actual).toEqual(expected)
+  expect(await leftovers()).toEqual({ markers: 0, pending: 0 })
+}
+
+describe.skipIf(!reachable)('every transaction leaves the ledger its queue describes, whatever it rolled back or stamped early', () => {
+  test('every transaction leaves the ledger its queue describes, whatever it rolled back or stamped early', async () => {
+    for (const history of requiredStampHistories) {
+      await checkStampHistory(history)
+    }
+    await fc.assert(
+      fc.asyncProperty(stampHistory, async (history) => {
+        await checkStampHistory(history)
+      }),
+      { seed: STAMP_SEED, numRuns: 120 },
+    )
+  }, 120_000)
+})
+
+// MARK: - One stamp per transaction
+
+type TStep =
+  | { kind: 'insert'; count: number }
+  | { kind: 'update' | 'delete' | 're-create' | 'rollback' | 'release'; pick: number }
+  | { kind: 'savepoint' }
+
+interface IQueued {
+  pk: string
+  kind: 'upsert' | 'delete'
+
+  /** The script statement that queued it: the rows of one statement may be numbered in any order. */
+  statement: number
+}
+
+interface ISavepoint {
+  name: string
+  queued: number
+  live: Set<string>
+  deleted: Set<string>
+}
+
+interface IScript {
+  sql: string[]
+  queued: IQueued[]
+}
+
+const pick = fc.nat(29)
+
+const step: fc.Arbitrary<TStep> = fc.oneof(
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant('insert' as const), count: fc.integer({ min: 1, max: 20 }) }) },
+  { weight: 4, arbitrary: fc.record({ kind: fc.constantFrom('update' as const, 'delete' as const, 're-create' as const), pick }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant('savepoint' as const) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constantFrom('rollback' as const, 'release' as const), pick }) },
+)
+
+const script = fc.array(step, { minLength: 1, maxLength: 30, size: 'max' })
+
+/** A rollback past the arming statement; a script that leaves nothing; a multi-row insert; one key deleted twice; an insert, an undone one and another. */
+const PINNED_SCRIPTS: [TStep[]][] = [
+  [[{ kind: 'savepoint' }, { kind: 'insert', count: 1 }, { kind: 'rollback', pick: 0 }, { kind: 'insert', count: 1 }]],
+  [[{ kind: 'savepoint' }, { kind: 'delete', pick: 0 }, { kind: 'insert', count: 3 }, { kind: 'rollback', pick: 0 }, { kind: 'release', pick: 0 }]],
+  [[{ kind: 'insert', count: 20 }]],
+  [[{ kind: 'delete', pick: 0 }, { kind: 're-create', pick: 0 }, { kind: 'delete', pick: 1 }]],
+  [[{ kind: 'insert', count: 1 }, { kind: 'savepoint' }, { kind: 'insert', count: 1 }, { kind: 'rollback', pick: 0 }, { kind: 'insert', count: 1 }]],
+]
+
+const insertRows = (pks: string[]): string => `insert into public.${PROBE} (id, owner_id, title) values ${pks.map((pk) => `(${pk}, '${OWNER}', 'probe')`).join(', ')}`
+
+/** Turns the steps into statements and the changes they leave queued, over a stack of savepoints. A step with no row or savepoint to act on is skipped. */
+function writeScript(steps: TStep[], seeded: string[]): IScript {
+  const written: IScript = { sql: [], queued: [] }
+  const savepoints: ISavepoint[] = []
+  let live = new Set(seeded)
+  let deleted = new Set<string>()
+
+  for (const [statement, planned] of steps.entries()) {
+    const queue = (pk: string, kind: IQueued['kind']): number => written.queued.push({ pk, kind, statement })
+
+    if (planned.kind === 'insert') {
+      const pks = ids(planned.count).map(String)
+
+      written.sql.push(insertRows(pks))
+
+      for (const pk of pks) {
+        live.add(pk)
+        queue(pk, 'upsert')
+      }
+    } else if (planned.kind === 'savepoint') {
+      const name = `step_${statement}`
+
+      savepoints.push({ name, queued: written.queued.length, live: new Set(live), deleted: new Set(deleted) })
+      written.sql.push(`savepoint ${name}`)
+    } else if (planned.kind === 'rollback' || planned.kind === 'release') {
+      const at = planned.pick % Math.max(savepoints.length, 1)
+      const target = savepoints[at]
+
+      if (target === undefined) {
+        continue
+      }
+      if (planned.kind === 'release') {
+        savepoints.length = at
+        written.sql.push(`release savepoint ${target.name}`)
+        continue
+      }
+      savepoints.length = at + 1
+      written.queued.length = target.queued
+      live = new Set(target.live)
+      deleted = new Set(target.deleted)
+      written.sql.push(`rollback to savepoint ${target.name}`)
+    } else {
+      const candidates = [...(planned.kind === 're-create' ? deleted : live)]
+      const pk = candidates[planned.pick % Math.max(candidates.length, 1)]
+
+      if (pk === undefined) {
+        continue
+      }
+      if (planned.kind === 'update') {
+        written.sql.push(`update public.${PROBE} set title = 'step ${statement}' where id = ${pk}`)
+        queue(pk, 'upsert')
+      } else if (planned.kind === 'delete') {
+        written.sql.push(`delete from public.${PROBE} where id = ${pk}`)
+        live.delete(pk)
+        deleted.add(pk)
+        queue(pk, 'delete')
+      } else {
+        written.sql.push(insertRows([pk]))
+        deleted.delete(pk)
+        live.add(pk)
+        queue(pk, 'upsert')
+      }
+    }
+  }
+
+  return written
+}
+
+const byStatement = (entries: { pk: string; kind: string; statement: number }[]): string[] => entries.map((entry) => `${entry.statement} ${entry.pk} ${entry.kind}`).sort()
+
+/** Runs one script in a rolled-back transaction, with a test-only trigger counting the deletes the stamp makes on its marker table. */
+async function checkScript(conn: TConn, steps: TStep[], seeded: string[]): Promise<void> {
+  const { sql, queued } = writeScript(steps, seeded)
+
+  await conn`begin`
+
+  try {
+    await conn.unsafe(`
+      create function public._stamp_probe_count() returns trigger language plpgsql as $$
+      begin
+        perform set_config('stamp_probe.runs', (coalesce(nullif(current_setting('stamp_probe.runs', true), ''), '0')::int + 1)::text, true);
+        return null;
+      end $$;
+      create trigger stamp_probe_count after delete on kizunasync._stamp_marker for each statement execute function public._stamp_probe_count();
+    `)
+
+    if (sql.length > 0) {
+      await conn.unsafe(sql.join(';\n'))
+    }
+    // Nothing draws a number before the stamp, so the first change it numbers takes the next one.
+    const [sequence] = await conn`select (case when is_called then last_value else last_value - 1 end)::text as last from kizunasync._change_seq`
+
+    await conn`set constraints kizunasync.kizunasync_stamp_transaction immediate`
+    const [after] = await conn`
+      select coalesce(nullif(current_setting('stamp_probe.runs', true), ''), '0')::int as runs,
+        (select count(*) from kizunasync._change_pending)::int as pending,
+        (select count(*) from kizunasync._stamp_marker)::int as markers`
+    const ledger = await conn`
+      select seq::text as seq, pk, 'upsert' as kind from kizunasync._changelog where table_name = ${PROBE} and seq > ${sequence.last}::bigint
+      union all
+      select seq::text, pk, 'delete' from kizunasync._tombstones where table_name = ${PROBE} and seq > ${sequence.last}::bigint
+      order by 1`
+    const numbered = queued.map((change, index) => ({ ...change, seq: BigInt(sequence.last as string) + BigInt(index + 1) }))
+    const newestDelete = new Map(numbered.filter((change) => change.kind === 'delete').map((change) => [change.pk, change.seq]))
+    const surviving = numbered.filter((change) => change.kind === 'upsert' || newestDelete.get(change.pk) === change.seq)
+    const statementOf = new Map(numbered.map((change) => [String(change.seq), change.statement]))
+    const rows = [...ledger] as { seq: string; pk: string; kind: string }[]
+
+    expect(after).toEqual({ runs: queued.length > 0 ? 1 : 0, pending: 0, markers: 0 })
+    expect(rows.map((row) => BigInt(row.seq)).sort((a, b) => Number(a - b))).toEqual(surviving.map((change) => change.seq))
+    expect(byStatement(rows.map((row) => ({ ...row, statement: statementOf.get(row.seq) ?? -1 })))).toEqual(byStatement(surviving))
+  } finally {
+    await conn`rollback`
+  }
+}
+
+describe.skipIf(!reachable)('a transaction stamps once whatever it rolled back', () => {
+  test('one stamp per transaction numbers exactly the surviving changes, in order', async () => {
+    const seeded = ids(2).map(String)
+    const conn = await connect()
+
+    await conn.unsafe(insertRows(seeded))
+    await fc.assert(
+      fc.asyncProperty(script, (steps) => checkScript(conn, steps, seeded)),
+      { examples: PINNED_SCRIPTS, numRuns: 40, seed: 7105 },
+    )
   })
 })

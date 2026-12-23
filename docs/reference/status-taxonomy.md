@@ -1,30 +1,36 @@
 ---
 title: Status taxonomy
 description: Every status vocabulary Kizuna uses, from the maturity labels on a page to the sync phases, attachment states, rejection kinds, and decision-register words.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
 
 # Status taxonomy
 
-Kizuna carries several independent status vocabularies. Some describe how mature a surface is, some describe what a running client is doing right now, and some describe how settled a protocol choice is. They do not translate into each other: a shipped surface can be Alpha, a decided wire encoding can lack production-qualified platform evidence, and a green protocol case promotes no driver.
+Kizuna carries several independent status vocabularies. Some describe how mature a surface is, some describe what a running client is doing right now, and some describe how settled a protocol choice is. They do not translate into each other: a stable API can work next to a protocol decision that is still open, a decided wire encoding can lack a run on a physical phone, and a green protocol case promotes no driver.
 
-Each label describes one named surface. A page marked Alpha does not make every package it links Alpha.
+Each label describes one named surface. A `stable` page can mention an `experimental` API, and it names the API when it does.
 
 ## Maturity labels
 
-These three words qualify a surface in prose and in the `status` field of a page's front matter. Every page in the published registry carries `alpha`.
+Two words qualify a surface in prose and in the `status` field of a page's front matter. The sidebar marks the `experimental` pages; every other page is `stable`.
 
 | Label | Definition |
 |---|---|
-| Alpha | The surface exists and can be evaluated, but behavior, API, migration path, or platform coverage may change. Known gaps are stated where they matter. |
-| Beta | The intended API and behavior are substantially stable and covered by the relevant automated tests. Remaining qualification gaps and supported environments are documented explicitly. |
-| Production | The surface has a documented compatibility and support policy, migration expectations, and evidence for every environment included in the claim. Protocol, integration, and physical platform evidence are distinguished rather than summarized as one conformance result. |
+| `stable` | The public API follows [Semantic Versioning](https://semver.org), so a change that breaks an app waits for the next major version. Automated tests cover the behavior on the platforms the page names. Where they stop short, as with physical phones, the page says so. |
+| `experimental` | The surface works and has tests, and a minor release can still change or remove it. The changelog names each such change. |
 
-[Project status](../getting-started/status.md) applies these labels surface by surface and separates what exists in the repository from what has been verified and what has been published.
+Four surfaces are `experimental`:
 
-One further label sits beside these three. A documented feature that does not exist carries an explicit `Status: planned` line, and the detail belongs on [Roadmap](../resources/roadmap.md) rather than on the page that mentions it. `planned` says nothing about maturity: it says the surface is not there.
+- custom drivers written against [`IStoreLocator`](./drivers-and-tck.md)
+- the [op-sqlite driver](./expo/open-op-sqlite-driver.md)
+- reading [saved versions of an attachment](./javascript/create-supabase-transfer.md#read-a-saved-version), which builds on a Supabase Storage feature in public alpha
+- the channel name and payload of a Realtime [wake-up](../resources/glossary.md#wake-up)
+
+[Versions and compatibility](../resources/compatibility.md) lists what a major version keeps stable, and [Project status](../getting-started/status.md) goes through the surfaces one by one.
+
+One further label sits beside these two. A documented feature that does not exist carries an explicit `Status: planned` line, and the detail belongs on [Roadmap](../resources/roadmap.md) rather than on the page that mentions it. `planned` says nothing about maturity: it says the surface is not there.
 
 ## Decision register status
 
@@ -51,7 +57,7 @@ An `open` record still says what is already safe to rely on. A case that cannot 
 | `proposed` | The case pins a shape that is written down but not ratified. | Yes, when it carries bytes |
 | `open-decision` | The case names the decision blocking it and carries no transcript bytes. | No, skipped with the gate named |
 
-No case carries `proposed`. One is `open-decision`, which is why 49 of the 50 manifest entries run. [Conformance inventory](./protocol.md#conformance-inventory) lists the groups and names the one skip.
+No case carries `proposed`. One is `open-decision`, which is why 50 of the 51 manifest entries run. [Conformance inventory](./protocol.md#conformance-inventory) lists the groups and names the one skip.
 
 The JSON Schemas carry a parallel `kizunaStatus` annotation on individual nodes, using `normative`, `decided`, `proposed`, and `open-decision` with the same meanings. It qualifies one field or union, not a whole case.
 
@@ -64,10 +70,10 @@ The JSON Schemas carry a parallel `kizunaStatus` annotation on individual nodes,
 | `offline` | The connectivity port reports no network. This wins over every other condition, so an attempt already in flight when the network drops reports `offline` regardless. |
 | `syncing` | An attempt is in flight and has not been called wedged. |
 | `stalled` | An attempt is in flight and has occupied the slot for two scheduler ticks without settling. The slot is not freed, because the request has not returned. |
-| `backoff` | No attempt is in flight and the consecutive-failure count is above zero. The interval grows with the streak, capped at 30 seconds or at the configured poll interval when that is longer. |
+| `backoff` | No attempt is in flight and the consecutive-failure count is above zero. The interval grows with the failures of the loop's own attempts, capped at 30 seconds or at the configured poll interval when that is longer. |
 | `idle` | No attempt is in flight and the failure streak is zero, which is also the state before the first attempt. |
 
-The snapshot beside the phase carries `consecutiveFailures`, a count that resets on the next success, three epoch-millisecond fields that are null when they do not apply (`nextAttemptAt`, `attemptStartedAt`, and `lastSuccessAt`), and `lastError`, which is null or an object carrying `code`, `message`, and the epoch milliseconds it was recorded at. The [React](https://react.dev) and [Vue](https://vuejs.org) `useSyncStatus` bindings surface the same value under the name `nextRetryAt`, so the phase is the stable field to branch on. [Sync health](./javascript/sync-health.md) documents the type and the subscription.
+The snapshot beside the phase carries `consecutiveFailures`, a count that resets on the next success or wake signal, three epoch-millisecond fields that are null when they do not apply (`nextAttemptAt`, `attemptStartedAt`, and `lastSuccessAt`), and `lastError`, which is null or an object carrying `code`, `message`, and the epoch milliseconds it was recorded at. The [React](https://react.dev) and [Vue](https://vuejs.org) `useSyncStatus` bindings surface the same value under the name `nextRetryAt`, so the phase is the stable field to branch on. [Sync health](./javascript/sync-health.md) documents the type and the subscription.
 
 ## Attachment states
 
@@ -80,8 +86,8 @@ One attachment row moves through seven states. Upload runs `queued` to `uploadin
 | `downloading` | Bytes are moving from Storage into the local sandbox. |
 | `synced` | The bytes are in the sandbox and the server has the metadata. |
 | `failed` | The last attempt threw. Retryable: the next sync picks the row up again and the attempt counter grows. |
-| `orphaned` | Server evidence, an applied push verdict or a pulled row or tombstone, says this device's own object no longer belongs to any row, and no local row or queued write still names it. Waiting for vacuum to remove the Storage object. |
-| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or gave up on an `orphaned` removal Storage refused or that spent its attempt budget. Vacuum deletes only the cached bytes; the row keeps its hash, size, and media type, and the Storage object stays as it is. |
+| `orphaned` | Server evidence, an applied push verdict or a pulled row or tombstone, says the row that carried this device's own object dropped it, and no local row or queued write still names it. [`vacuum`](./javascript/vacuum.md) asks the project whether the object is removable before it removes it. |
+| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or the project answered that an `orphaned` object stays, or this device gave up on an `orphaned` removal Storage refused or that spent its attempt budget. Vacuum deletes only the cached bytes; the row keeps its hash, size, and media type, and the Storage object stays as it is. |
 
 A download that fails because the peer's bytes are not uploaded returns to `queued` rather than `failed`, so a normal race does not look like an error. [Attachment state lifecycle](../attachments/media-and-attachments.md#attachment-state-lifecycle) shows the same states in an app.
 
@@ -90,7 +96,7 @@ Five transfer error codes travel on the thrown error's `code` and decide what th
 | Code | Condition | Queue effect |
 |---|---|---|
 | `ATTACHMENT_NOT_YET_AVAILABLE` | A peer's download met a [404 from Storage](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound) because the bytes are not uploaded. | Back to `queued`, and the attempt still counts against the budget |
-| `ATTACHMENT_UPLOAD_EXPIRED` | The offset probe on a [resumable upload URL](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) answered `404` or `410`, so it cannot be resumed. | `failed`, and the stale fingerprint is dropped so the next attempt restarts from zero |
+| `ATTACHMENT_UPLOAD_EXPIRED` | The offset probe on a [resumable upload URL](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) answered a `4xx` status, so it cannot be resumed. A `404` or `410` on a stored session URL opens a fresh session instead. | `failed`, and the stale fingerprint is dropped so the next attempt restarts from zero |
 | `ATTACHMENT_TRANSFER_TIMEOUT` | An adapter deadline beat a hung network call. | `failed`, and the session survives, so a later attempt resumes |
 | `ATTACHMENT_UNVERIFIED` | A download has no SHA-256 to verify against, from the server's own metadata or from this device's own record. | `failed`, and the attempt still counts against the budget; retryable through [`retry(ref)`](./javascript/attachment-retry.md), since a download outside a sync runs only on demand |
 | `ATTACHMENT_HASH_MISMATCH` | The downloaded bytes do not match the SHA-256 the row names. | `failed`, and the attempt still counts against the budget; retryable through [`retry(ref)`](./javascript/attachment-retry.md), since a download outside a sync runs only on demand |

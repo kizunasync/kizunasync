@@ -35,5 +35,5 @@ export function extForMime(contentType: string | null): string {
 
 /** Content type for a file extension (upload metadata). Unknown → null. */
 export function mimeForExt(ext: string): string | null {
-  return MIME_BY_EXT[ext] ?? null
+  return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext]! : null
 }

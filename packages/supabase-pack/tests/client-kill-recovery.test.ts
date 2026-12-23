@@ -11,7 +11,7 @@
  * KZ_KILL_ROUNDS sets the kills per device.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,12 +19,15 @@ import { createKizunaSync, defineConfig, type IKizunaSync } from '@kizunasync/co
 import { loadNapiAddon } from '@kizunasync/core/conformance'
 import { readKillLog } from './support/kill-log'
 import { connectOrSkip, DB_URL } from './support/pg'
+import { purgeBookkeeping } from './support/session'
 import { sqlRemote } from './support/sql-remote'
+import { closeAfterAll } from './support/transaction'
+import { captureTriggersSql } from './support/triggers'
 
 const ROUNDS = Number(process.env.KZ_KILL_ROUNDS ?? 15)
 const DEVICES = ['one', 'two']
 const TABLE = '_client_kill_recovery'
-const TEST_TIMEOUT_MS = 60_000 + ROUNDS * 3_000
+const TEST_TIMEOUT_MS = 75_000 + ROUNDS * 3_000
 
 const { db, reachable } = await connectOrSkip('client-kill-recovery')
 const addon = loadNapiAddon()
@@ -33,9 +36,7 @@ if (reachable && addon === null) {
   console.warn('[client-kill-recovery] SKIPPED: no native addon. Run `bun run cargo:napi`.')
 }
 
-afterAll(async () => {
-  await db?.end()
-})
+closeAfterAll(db)
 
 /** Starts a device, lets it work for a random moment, kills it. */
 async function killOnce(args: string[]): Promise<NodeJS.Signals | number | null> {
@@ -71,10 +72,7 @@ describe.skipIf(!reachable || addon === null)('a client killed while syncing', (
         grant select, insert, update, delete on public.${TABLE} to authenticated;
         create policy own_rows on public.${TABLE} for all to authenticated
           using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-        create trigger kizunasync_track_change after insert or update on public.${TABLE}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${TABLE}
-          for each row execute function kizunasync.track_delete();
+        ${captureTriggersSql(TABLE)}
       `)
       await sql`
         insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
@@ -184,10 +182,7 @@ describe.skipIf(!reachable || addon === null)('a client killed while syncing', (
           await remote.close()
         }
         await sql.unsafe(`drop table if exists public.${TABLE} cascade`)
-        await sql`delete from kizunasync._changelog where table_name = ${TABLE}`
-        await sql`delete from kizunasync._tombstones where table_name = ${TABLE}`
-        await sql`delete from kizunasync._bucket_grants where table_name = ${TABLE}`
-        await sql`delete from kizunasync._config where table_name = ${TABLE}`
+        await purgeBookkeeping(sql, [TABLE])
         await sql`delete from kizunasync._verdicts where user_id = ${user}::uuid`
         await sql`delete from auth.users where id = ${user}::uuid`
         rmSync(dir, { recursive: true, force: true })

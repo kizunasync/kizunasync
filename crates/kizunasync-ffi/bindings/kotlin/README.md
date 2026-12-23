@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">Kotlin bindings</span>
 </h1>
 
-This Gradle project runs the JVM tests and publishes two AARs. For the main release, add `com.kizunasync:kizunasync:0.3.0-alpha.1` to the app. Gradle resolves `com.kizunasync:kizunasync-engine` at the same version. The Expo SDK 58 host uses the client, and the separate React Native Turbo Module depends directly on the engine. Keep only one channel on the classpath.
+This Gradle project runs the JVM tests and publishes two AARs. Add `com.kizunasync:kizunasync:1.0.0-rc.1` to the app. Gradle resolves `com.kizunasync:kizunasync-engine` at the same version. The Expo SDK 58 and 59 host uses the client, and the separate React Native Turbo Module depends directly on the engine.
 
 ## Surfaces
 
@@ -42,7 +42,7 @@ Pass `needsResetSource` reading `client.checkpoint().softBlocked` so the schedul
 
 ## Tests
 
-Checked-in wrapper: Gradle 8.7. Kotlin 1.9.25, JVM 17, JNA 5.19.1 when generated bindings are present.
+Checked-in wrapper: Gradle 9.9.4. Kotlin 2.5.0, JVM 17, JNA 5.19.1 when generated bindings are present.
 
 ```bash
 cargo build -p kizunasync-ffi --features http
@@ -62,23 +62,25 @@ env -u ANDROID_HOME -u ANDROID_SDK_ROOT KSYNC_TEST_SCRIPTED_REMOTE=1 \
 
 Rebuild with `--features http` before testing a networked client.
 
+The same tests run on a device or an emulator, against the native library packaged in the `:engine` module. With one device on `adb`, the Android SDK present, and the libraries built by `bun run cargo:aar`, run `./gradlew :android:connectedDebugAndroidTest` from this directory.
+
 | Source set | Backend | Coverage |
 | --- | --- | --- |
 | `src/testGenerated/kotlin` | Generated API through JNA | Shared scenarios, builders, inspector, typed error mapping |
 | `src/test/kotlin` | None | Scheduler, query-plan helpers, scenario oracle structure |
 | `src/testFixtures/kotlin` | None | Scenario runner helpers (test-only; AAR ships the app client alone) |
 
-With the Android SDK present, `./gradlew :android:testDebugUnitTest` runs connectivity and foreground unit tests under Robolectric. The CI `ffi-aar` job runs it before assembling the AARs.
+With the Android SDK present, `./gradlew :android:testDebugUnitTest` runs connectivity and foreground unit tests under Robolectric. The CI `android` job runs it after assembling the AARs.
 
 ## Android artifacts
 
-`bun run cargo:aar` requires the Android NDK and `cargo-ndk`. It builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 with `http` into `engine/src/main/jniLibs`, then assembles two AARs with compileSdk 35. `engine/build/outputs/aar/engine-release.aar` holds the three libraries and no classes (minSdk 21, the API level `cargo-ndk` links against). `android/build/outputs/aar/android-release.aar` holds the app client and no native code (minSdk 26). JNI libraries and AAR outputs are gitignored.
+`bun run cargo:aar` requires the Android NDK and `cargo-ndk`. It builds `libkizunasync_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 with `http` into `engine/src/main/jniLibs`, then assembles two AARs with compileSdk 37. `engine/build/outputs/aar/engine-release.aar` holds the three libraries and no classes (minSdk 21, the API level `cargo-ndk` links against). `android/build/outputs/aar/android-release.aar` holds the app client and no native code (minSdk 26). JNI libraries and AAR outputs are gitignored.
 
 A remote works only when the loaded library was built with `http`, as the test build above is. A library built without it refuses any remote and syncs only against the offline `ScriptedRemote`.
 
 ## Publishing
 
-For the regular channel, `release-kotlin.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=0.3.0-alpha.1` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release-kotlin.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
+`release.yml` publishes `:engine` as `com.kizunasync:kizunasync-engine` and `:android` as `com.kizunasync:kizunasync`. The `:android` POM declares the engine as a compile dependency at the same version, so the client AAR carries no native library of its own. For a local check, run `./gradlew publishToMavenLocal -PkizunasyncVersion=1.0.0-rc.1` from this directory after `bun run cargo:aar`. The build signs only when the `signingInMemoryKey` Gradle property is set, as `release.yml` sets it for Maven Central, so a local run publishes unsigned artifacts.
 
 ## Regenerate
 

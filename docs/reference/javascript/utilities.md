@@ -1,7 +1,7 @@
 ---
 title: Utilities
 description: Standalone functions, types, and constants kizunasync exports beside its composed client surface.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: type
@@ -125,7 +125,7 @@ The filter behind [React: useQuery](../react/use-query.md) and [Vue: useQuery](.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `reReadsRows(event)` | `(event: TEngineEvent) => boolean` | — | `true` for `LOCAL_CHANGED`, `RESET_REQUIRED`, and `CHECKPOINT_EXPIRED`, the events that carry a row change of their own or gate/rehydrate the local snapshot. Every other event either carries no row change (`QUEUE_DEPTH`, a verdict) or rides a `LOCAL_CHANGED` from the same commit (`COLUMN_OVERWRITTEN`). |
+| `reReadsRows(event, table?)` | `(event: TEngineEvent, table?: string) => boolean` | — | `true` for `LOCAL_CHANGED`, `RESET_REQUIRED`, and `CHECKPOINT_EXPIRED`, the events that carry a row change of their own or gate/rehydrate the local snapshot. Every other event either carries no row change (`QUEUE_DEPTH`, a verdict) or rides a `LOCAL_CHANGED` from the same commit (`COLUMN_OVERWRITTEN`). With `table`, a `LOCAL_CHANGED` that names other tables answers `false`. |
 
 ## Logging
 
@@ -171,7 +171,7 @@ The Postgres schema name and object names [`kizunasync init`](../../cli/cli.md#k
 |---|---|---|---|
 | `SCHEMA` | `const` | — | `'kizunasync'`, the Postgres schema every server-side Kizuna object lives under. [`createRpcRemote`](./create-rpc-remote.md) and [`createSupabaseTransfer`](./create-supabase-transfer.md) pass it to `client.schema(...)` to reach that schema through [PostgREST](https://postgrest.org/). |
 | `INTERNAL_TABLES` | `const` | — | `{ config: '_config', provisions: '_provisions', settings: '_settings' }`, the bookkeeping table names, unqualified. Schema-qualify with `SCHEMA`. |
-| `TRACKERS` | `const` | — | `{ change: 'track_change', delete: 'track_delete' }`, the change-capture routine base names: the SQL function is `` `${SCHEMA}.<name>()` `` and the per-table trigger is `` `${SCHEMA}_<name>` ``. |
+| `TRACKERS` | `const` | — | `{ change: 'track_change', delete: 'track_delete', truncate: 'track_truncate' }`, the change-capture routine base names: the SQL function is `` `${SCHEMA}.<name>()` `` and the per-table trigger is `` `${SCHEMA}_<name>` ``. |
 | `SIGNED_URL_TTL_SECONDS` | `const` | — | `60`, the TTL in seconds `createSignedUrlDownload` requests for every signed download URL it mints. |
 
 ## Notes

@@ -30,11 +30,12 @@ export const EUniffiEngineEventTag = {
   BatchAborted: 'BatchAborted',
   DeadLetter: 'DeadLetter',
   ColumnOverwritten: 'ColumnOverwritten',
+  RowUnreadable: 'RowUnreadable',
 } as const
 export type TUniffiEngineEventTag = (typeof EUniffiEngineEventTag)[keyof typeof EUniffiEngineEventTag]
 
 export type TUniffiEngineEvent =
-  | { tag: typeof EUniffiEngineEventTag.LocalChanged }
+  | { tag: typeof EUniffiEngineEventTag.LocalChanged; inner: { tables?: string[] } }
   | { tag: typeof EUniffiEngineEventTag.MutationRejected; inner: { mutationId: string; reason: string } }
   | { tag: typeof EUniffiEngineEventTag.QueueDepth; inner: { depth: number } }
   | { tag: typeof EUniffiEngineEventTag.ResetRequired; inner: { reason?: string } }
@@ -52,6 +53,7 @@ export type TUniffiEngineEvent =
         conflictMode: string
       }
     }
+  | { tag: typeof EUniffiEngineEventTag.RowUnreadable; inner: { table: string; pk: string; reason: string } }
 
 /**
  * What `subscribe` registers. The engine calls `onEvent` from the handle's
@@ -107,7 +109,7 @@ function assertNever(value: never): never {
 function toTaggedEventJson(event: TUniffiEngineEvent): string {
   switch (event.tag) {
     case EUniffiEngineEventTag.LocalChanged:
-      return JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED })
+      return JSON.stringify({ type: EEngineEventType.LOCAL_CHANGED, tables: event.inner.tables })
     case EUniffiEngineEventTag.ResetRequired:
       return JSON.stringify({ type: EEngineEventType.RESET_REQUIRED, reason: event.inner.reason })
     case EUniffiEngineEventTag.CheckpointExpired:
@@ -141,6 +143,13 @@ function toTaggedEventJson(event: TUniffiEngineEvent): string {
         loser_value: parseEngineJson(event.inner.loserValueJson),
         winner_mutation_id: event.inner.winnerMutationId,
         conflict_mode: event.inner.conflictMode,
+      })
+    case EUniffiEngineEventTag.RowUnreadable:
+      return JSON.stringify({
+        type: EEngineEventType.ROW_UNREADABLE,
+        table: event.inner.table,
+        pk: event.inner.pk,
+        reason: event.inner.reason,
       })
     default:
       return assertNever(event)
@@ -191,7 +200,11 @@ function toEngineError(cause: unknown): unknown {
     const inner = cause.inner
 
     if (isJsonObject(inner) && typeof inner.code === 'string') {
-      return new TEngineError(inner.code as TEngineError['code'], typeof inner.msg === 'string' ? inner.msg : inner.code)
+      const code = asEngineErrorCode(inner.code)
+
+      if (code !== null) {
+        return new TEngineError(code, typeof inner.msg === 'string' ? inner.msg : code)
+      }
     }
     const expo = expoRejection(cause.cause) ?? expoRejection(cause)
 

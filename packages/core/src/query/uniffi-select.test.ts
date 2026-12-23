@@ -92,22 +92,6 @@ describe('createKizunaSync UniFFI selection', () => {
     kizunasync.dispose()
   })
 
-  // The handle wins over an addon this process may also have: a linked UniFFI engine is the React Native path, and it is checked first.
-  test('a linked handle is chosen even where the addon would also load', () => {
-    const handle = recordingHandle()
-    const store = createTempDatabase('kizunasync-select')
-    const kizunasync = createKizunaSync(store.driver, remote, config, {
-      uniffiHandle: handle,
-      nativeHttpRemote: { url: 'https://example.supabase.co', publishableKey: 'pub' },
-      pollIntervalMs: 0,
-      inspector: false,
-    })
-
-    expect(kizunasync.engine).toBe('rust')
-    expect(handle.creates).toHaveLength(1)
-    kizunasync.dispose()
-  })
-
   test('a linked handle without nativeHttpRemote is CONFIG_INVALID on the first use', async () => {
     const handle = recordingHandle()
     const store = createTempDatabase('kizunasync-select')
@@ -149,29 +133,56 @@ describe('createKizunaSync over a locator that loads its native engine', () => {
     expect((JSON.parse(handle.creates[0]!) as { database_path: string }).database_path).toBe(store.path)
     kizunasync.dispose()
   })
+})
 
-  test('an injected uniffiHandle wins, and the locator loader never runs', () => {
-    const handle = recordingHandle()
-    const store = createTempDatabase('kizunasync-select')
-    let loads = 0
-    const driver: IStoreLocator = {
-      databasePath: store.path,
-      loadNativeEngine: () => {
-        loads += 1
+describe('createKizunaSync UniFFI create', () => {
+  const WIRE_NAMES = { publishableKey: 'publishable_key', accessToken: 'access_token' }
 
-        return { ok: false, message: 'the locator loader must not run when a handle is injected' }
-      },
+  test('the engine opens on the given handle with exactly the given HTTP remote', () => {
+    let clients = 0
+
+    for (const source of ['option', 'locator', 'both'] as const) {
+      for (let presence = 0; presence < 8; presence += 1) {
+        const nativeHttpRemote = {
+          url: 'https://example.supabase.co',
+          ...(presence & 1 ? { publishableKey: 'publishable' } : {}),
+          ...(presence & 2 ? { anonKey: 'anon' } : {}),
+          ...(presence & 4 ? { accessToken: 'session-jwt' } : {}),
+        }
+        const key = nativeHttpRemote.publishableKey ?? nativeHttpRemote.anonKey
+        const expected = {
+          url: nativeHttpRemote.url,
+          ...(key === undefined ? {} : { [WIRE_NAMES.publishableKey]: key }),
+          ...(nativeHttpRemote.accessToken === undefined ? {} : { [WIRE_NAMES.accessToken]: nativeHttpRemote.accessToken }),
+        }
+        const fromOption = recordingHandle()
+        const fromLocator = recordingHandle()
+        let loads = 0
+        const driver: IStoreLocator = {
+          databasePath: null,
+          ...(source === 'option'
+            ? {}
+            : {
+                loadNativeEngine: () => {
+                  loads += 1
+
+                  return { ok: true as const, handle: fromLocator }
+                },
+              }),
+        }
+        const kizunasync = createKizunaSync(driver, remote, config, { ...(source === 'locator' ? {} : { uniffiHandle: fromOption }), nativeHttpRemote, pollIntervalMs: 0, inspector: false })
+        const chosen = source === 'locator' ? fromLocator : fromOption
+        const other = source === 'locator' ? fromOption : fromLocator
+
+        expect(loads).toBe(0)
+        expect(kizunasync.engine).toBe('rust')
+        expect(chosen.creates.map((json) => (JSON.parse(json) as { remote: unknown }).remote)).toStrictEqual([expected])
+        expect(other.creates).toEqual([])
+        expect(loads).toBe(source === 'locator' ? 1 : 0)
+        kizunasync.dispose()
+        clients += 1
+      }
     }
-    const kizunasync = createKizunaSync(driver, remote, config, {
-      uniffiHandle: handle,
-      nativeHttpRemote: { url: 'https://example.supabase.co', publishableKey: 'pub' },
-      pollIntervalMs: 0,
-      inspector: false,
-    })
-
-    expect(kizunasync.engine).toBe('rust')
-    expect(handle.creates).toHaveLength(1)
-    expect(loads).toBe(0)
-    kizunasync.dispose()
+    expect(clients).toBe(24)
   })
 })

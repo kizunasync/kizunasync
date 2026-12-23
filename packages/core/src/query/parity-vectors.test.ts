@@ -7,7 +7,7 @@
  * rows are inserted through `from(table).insert`, its plan is replayed as
  * builder calls, and the rows the kernel answers with are compared against
  * the vector's own. The two sibling runners,
- * `crates/kizunasync-query/tests/parity_vectors.rs` and
+ * `crates/kizunasync-query/tests/suite/parity_vectors.rs` and
  * `conformance/transport-parity.test.ts`, read the same file and assert the
  * same rows and the same refusal codes.
  *
@@ -24,12 +24,12 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { defineConfig } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
 import { parseFilterList } from './filter-clauses'
 import type { ILocalSelectBuilder } from './builder'
-import type { IProtocolRemote } from '../ports/protocol-remote'
+import { createIdleRemote } from '../fakes/remotes'
 import type { TColumnValue, TColumnValues, TContainsValue } from '../wire/types'
 
 const hasAddon = loadNapiAddon() !== null
@@ -43,10 +43,7 @@ const FIXED_NOW = '2020-01-01T00:00:00.000Z'
 const CONFIG = defineConfig({ tables: { [TABLE]: { sync: 'read-write' } } })
 
 /** These vectors never sync; the remote exists only because the client takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the parity vectors never sync')),
-  push: () => Promise.reject(new Error('the parity vectors never sync')),
-}
+const idleRemote = createIdleRemote('the parity vectors never sync')
 
 // MARK: - Vector shape
 
@@ -360,7 +357,7 @@ const buildSelect = (kizunasync: IKizunaSync, vector: TVector): ILocalSelectBuil
 // MARK: - One client per vector
 
 const openClient = (): IKizunaSync =>
-  createKizunaSync(createTempDatabase().driver, idleRemote, CONFIG, {
+  createKizunaSync(MEMORY_STORE, idleRemote, CONFIG, {
     pollIntervalMs: 0,
     now: () => FIXED_NOW,
   })

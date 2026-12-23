@@ -26,9 +26,9 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { commitWithin } from './commit-watchdog'
 import { resolveDbContainer } from './db-container'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL } from './support/pg'
+import { purgeBookkeeping, withSession } from './support/session'
+import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const CONTAINER = resolveDbContainer()
 const SEEDED = '_stamp_scale_seed'
@@ -76,10 +76,8 @@ type TSpan = { rows: number; seqs: number; pks: number; contiguous: boolean; abo
 
 async function dropTable(table: string): Promise<void> {
   await db!.unsafe(`drop table if exists public.${table} cascade`)
-
-  for (const ledger of ['_changelog', '_tombstones', '_change_pending', '_config']) {
-    await db!.unsafe(`delete from kizunasync.${ledger} where table_name = $1`, [table])
-  }
+  await db!.unsafe('delete from kizunasync._change_pending where table_name = $1', [table])
+  await purgeBookkeeping(db!, [table])
 }
 
 async function sequenceTop(): Promise<bigint> {
@@ -141,10 +139,7 @@ function sampleMemory(pid: number): { stop: () => Promise<TMemory> } {
 
 /** Runs `work` in one transaction on a reserved connection while sampling that backend's memory. */
 async function inSampledTransaction(work: (conn: SQL) => Promise<void>): Promise<{ ms: number } & TMemory> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
+  return withSession(async (conn) => {
     const [row] = await conn`select pg_backend_pid() as pid`
     const sampler = sampleMemory(Number(row.pid))
     const started = performance.now()
@@ -155,10 +150,7 @@ async function inSampledTransaction(work: (conn: SQL) => Promise<void>): Promise
     const ms = Math.round(performance.now() - started)
 
     return { ms, ...(await sampler.stop()) }
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 // MARK: - Cases
@@ -177,12 +169,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
       await conn`
         insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
         values (${SEEDED}, 'pull-only', 'owner_id', '{id}', 1, false)`
-      await conn.unsafe(`
-        create trigger kizunasync_track_change after insert or update on public.${SEEDED}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${SEEDED}
-          for each row execute function kizunasync.track_delete();
-      `)
+      await attachCaptureTriggers(conn, SEEDED)
       const [row] = await conn`select kizunasync._seed_changelog(${SEEDED})::text as queued`
 
       queued = row.queued as string
@@ -204,10 +191,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
     await dropTable(WRITTEN)
     await db!.unsafe(`
       create table public.${WRITTEN} (id bigint primary key, title text not null);
-      create trigger kizunasync_track_change after insert or update on public.${WRITTEN}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${WRITTEN}
-        for each row execute function kizunasync.track_delete();
+      ${captureTriggersSql(WRITTEN)}
     `)
     await db!`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
@@ -215,10 +199,7 @@ describe.skipIf(!reachable)('large transactions hold no per-row trigger event', 
     await dropTable(WARM)
     await db!.unsafe(`
       create table public.${WARM} (id bigint primary key, title text not null);
-      create trigger kizunasync_track_change after insert or update on public.${WARM}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${WARM}
-        for each row execute function kizunasync.track_delete();
+      ${captureTriggersSql(WARM)}
     `)
     await db!`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)

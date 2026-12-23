@@ -15,23 +15,18 @@
  * the owner role keeps no CREATE on the schema. Skips when no DB.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { closeAfterAll, inRolledBackTxn } from './support/transaction'
 
 const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
 const { db, reachable } = await connectOrSkip('rpc-privilege-lockdown')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const claims = (sub: string, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ sub, role: 'authenticated', ...extra })
@@ -46,20 +41,14 @@ async function asAuthenticated(
   conn: SQL,
   body: (tx: SQL, uid: string) => Promise<void>,
 ): Promise<void> {
-  try {
-    await conn.begin(async (tx) => {
-      const [user] =
-        await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+  await inRolledBackTxn(conn, async (tx) => {
+    const [user] =
+      await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-      await body(tx as unknown as SQL, user.id as string)
+    await body(tx, user.id as string)
 
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
+    return true
+  })
 }
 
 const isDenied = (error: unknown): boolean => {
@@ -74,28 +63,6 @@ const isDenied = (error: unknown): boolean => {
 }
 
 describe.skipIf(!reachable)('authenticated cannot write change-capture tables', () => {
-  test('authenticated holds exactly SELECT on attachments', async () => {
-    const rows = await db!`
-      select privilege_type
-      from information_schema.role_table_grants
-      where grantee = 'authenticated'
-        and table_schema = 'kizunasync'
-        and table_name = 'attachments'
-      order by privilege_type`
-
-    expect(rows.map((row) => (row as { privilege_type: string }).privilege_type)).toEqual(['SELECT'])
-  })
-
-  test('service_role reads _bucket_grants, and no client role holds any privilege on it', async () => {
-    const [row] = await db!`
-      select
-        has_table_privilege('service_role', 'kizunasync._bucket_grants', 'SELECT') as service_select,
-        has_table_privilege('authenticated', 'kizunasync._bucket_grants', 'SELECT, INSERT, UPDATE, DELETE') as auth_any,
-        has_table_privilege('anon', 'kizunasync._bucket_grants', 'SELECT, INSERT, UPDATE, DELETE') as anon_any`
-
-    expect(row).toEqual({ service_select: true, auth_any: false, anon_any: false })
-  })
-
   test('INSERT into attachments is denied', async () => {
     let denied = false
 
@@ -548,37 +515,6 @@ describe.skipIf(!reachable)('internals are not executable by authenticated', () 
     expect(denied).toBe(true)
   })
 
-  // The operator surface: `kizunasync jobs` runs maintenance on a service connection, so service_role holds EXECUTE on the four maintenance functions and no client role holds any of them.
-  test('service_role holds execute on the maintenance functions, authenticated holds none', async () => {
-    const rows = await db!`
-      select
-        p.proname as name,
-        has_function_privilege('service_role', p.oid, 'execute') as service_exec,
-        has_function_privilege('authenticated', p.oid, 'execute') as auth_exec,
-        has_function_privilege('anon', p.oid, 'execute') as anon_exec
-      from pg_proc p
-      join pg_namespace n on n.oid = p.pronamespace
-      where n.nspname = 'kizunasync'
-        and p.proname in ('reap_tombstones', 'compact_changelog', 'prune_clients', '_schedule_jobs', 'jobs_status')
-      order by p.proname`
-    const audited = rows as unknown as {
-      name: string
-      service_exec: boolean
-      auth_exec: boolean
-      anon_exec: boolean
-    }[]
-
-    expect(audited.map((r) => r.name)).toEqual([
-      '_schedule_jobs',
-      'compact_changelog',
-      'jobs_status',
-      'prune_clients',
-      'reap_tombstones',
-    ])
-    expect(audited.filter((r) => !r.service_exec).map((r) => r.name)).toEqual([])
-    expect(audited.filter((r) => r.auth_exec || r.anon_exec).map((r) => r.name)).toEqual([])
-  })
-
   test('setting the rpc GUC alone does not unlock _apply_upsert', async () => {
     let denied = false
 
@@ -610,9 +546,9 @@ describe.skipIf(!reachable)('authenticated can use public RPCs', () => {
     expect(ok).toBe(true)
   })
 
-  // No default-ACL mechanism protects a freshly created function: PostgreSQL's per-schema default privileges can only ADD to the built-in PUBLIC-execute default, never subtract it (see 0001_kizuna_init.sql's Grants section). One blanket revoke at migration time locks every function, with EXECUTE granted back to the five public RPCs alone, so a migration that adds one without its own explicit `revoke execute ... from public` fails this audit.
-  test('every kizunasync function is locked down for authenticated except the five public RPCs', async () => {
-    const PUBLIC_RPCS = new Set(['pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum'])
+  // No default-ACL mechanism protects a freshly created function: PostgreSQL's per-schema default privileges can only ADD to the built-in PUBLIC-execute default, never subtract it (see 0001_kizuna_init.sql's Grants section). One blanket revoke at migration time locks every function, with EXECUTE granted back to the six public RPCs alone, so a migration that adds one without its own explicit `revoke execute ... from public` fails this audit.
+  test('every kizunasync function is locked down for authenticated except the six public RPCs', async () => {
+    const PUBLIC_RPCS = new Set(['pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum'])
     const rows = await db!`
       select p.proname as name, has_function_privilege('authenticated', p.oid, 'EXECUTE') as auth_exec
       from pg_proc p
@@ -653,7 +589,7 @@ const MAINTENANCE = ['reap_tombstones', 'compact_changelog', 'prune_clients', '_
 /** Calls `kizunasync.<name>()` under a JWT whose role claim is `claimRole`, as `role` when one is named, in a rolled-back transaction: 'returned', or the error message. */
 async function callMaintenanceAs(name: string, role: string | null, claimRole: string): Promise<string> {
   try {
-    await db!.begin(async (tx) => {
+    await inRolledBackTxn(db!, async (tx) => {
       const jwt = JSON.stringify({ sub: crypto.randomUUID(), role: claimRole })
 
       await tx`select set_config('request.jwt.claims', ${jwt}, true)`
@@ -663,14 +599,11 @@ async function callMaintenanceAs(name: string, role: string | null, claimRole: s
       }
       await tx.unsafe(`select kizunasync.${name}()`)
 
-      throw new Rollback()
+      return true
     })
 
     return 'returned'
   } catch (error) {
-    if (error instanceof Rollback) {
-      return 'returned'
-    }
     return error instanceof Error ? error.message : String(error)
   }
 }

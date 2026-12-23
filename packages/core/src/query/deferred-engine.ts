@@ -28,7 +28,7 @@ import type { IInspector } from './inspector'
 import type { IAppClientEngine, TEngineKind } from './select-engine'
 
 /** What one open produces: the engine and the devtools handle built on it. */
-export interface IOpenedEngine {
+interface IOpenedEngine {
   engine: IAppClientEngine
   kind: TEngineKind
   inspector: IInspector | null

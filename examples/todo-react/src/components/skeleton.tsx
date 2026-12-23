@@ -3,7 +3,7 @@ import type { CSSProperties } from 'react'
 /**
  * A shimmering placeholder block. Width/height/radius come from the caller so it
  * matches the real element; the shimmer + reduced-motion fallback live in the
- * .skeleton rule in globals.css.
+ * .skeleton rule in @kizunasync/ui/board.css.
  */
 export function Skeleton({
   width,

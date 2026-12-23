@@ -1,4 +1,4 @@
-import { noopLogger, type ILogger, type IWakeup } from '@kizunasync/core'
+import { noopLogger, type ILogger, type ITimerPair, type IWakeup } from '@kizunasync/core'
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js'
 
 /**
@@ -9,21 +9,13 @@ import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js'
  * `kizunasync:` prefix the DB triggers broadcast on (0001_kizuna_init.sql). `private`
  * gates the channel behind the realtime.messages RLS policy (default true).
  */
-export interface IRealtimeWakeupOptions {
+export interface IRealtimeWakeupOptions extends ITimerPair {
   tables: readonly string[]
   topicPrefix?: string
   private?: boolean
 
   /** Diagnostics sink for channel lifecycle transitions. Absent ⇒ silent. */
   logger?: ILogger
-
-  /**
-   * Injectable timer pair (testability); defaults to the platform timers. The
-   * handle is opaque: it is only ever round-tripped to clearTimer.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 }
 
 // MARK: - Reconnect tuning

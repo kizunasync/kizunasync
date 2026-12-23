@@ -3,7 +3,7 @@ import { getNativeModule } from './native-module'
 import type { IKizunaExpoModule } from './native-module.types'
 
 const unavailable =
-  'KizunaSyncExpo is not linked. Rebuild the native app with Expo SDK 58; Expo Go does not include the Kizuna engine.'
+  'KizunaSyncExpo is not linked. Rebuild the native app with Expo SDK 58 or later; Expo Go does not include the Kizuna engine.'
 
 /** Resolve the existing SQLite directory without opening another SQL engine. */
 export function expoDatabasePath(name: string): string {
@@ -42,6 +42,7 @@ export function createExpoEngineHandle(module: IKizunaExpoModule): TUniffiHandle
 
 /** One engine owns its listener and waits for its native initialization. */
 class TExpoEngineHandle implements TUniffiHandle {
+  private readonly module: IKizunaExpoModule
   private readonly id: string
   private readonly observers = new Map<bigint, TUniffiEventObserver>()
   private nextObserver = 1n
@@ -50,7 +51,8 @@ class TExpoEngineHandle implements TUniffiHandle {
   private closed = false
   private subscription: { remove(): void } | null = null
 
-  constructor(private readonly module: IKizunaExpoModule) {
+  constructor(module: IKizunaExpoModule) {
+    this.module = module
     this.id = module.newEngineId()
   }
 

@@ -1,7 +1,7 @@
 ---
 title: FAQ
 description: Answers about offline periods, supabase-js, files, conflicts, security, platforms, and cost.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
@@ -16,11 +16,11 @@ This page answers common questions about Kizuna by theme, and each answer ends w
 
 It works with it. [`createSupabaseKizunaSync`](../reference/javascript/initializing.md) takes your app's supabase-js client and uses its session for every pull and push, its Realtime connection for the wake-up hint, and its Storage for attachments. Your screens read and write synced tables through `kizunasync.from(...)`, which answers from the local database, while your app keeps supabase-js for sign-in, Edge Functions, server RPCs, and the tables it does not sync (`rpc` and `schema` on the app client throw `LOCAL_UNSUPPORTED` rather than reach the network). Swift and Kotlin apps keep supabase-swift and supabase-kt for sign-in and hand the session token to the app client.
 
-A write that goes to a synced table through supabase-js or SQL still reaches the devices that pull that row, because the triggers Kizuna installs record it. In the default arrival mode, though, a device that still has a queued write to the same column replaces that value when it pushes. A table you write only through supabase-js can sync `pull-only` instead, which makes its local copy read-only and leaves every write on your supabase-js path. [How Kizuna works](../getting-started/how-kizuna-works.md) shows where each piece sits.
+A write that goes to a synced table through supabase-js or SQL still reaches the devices that pull that row, because the triggers Kizuna installs record it, including a key change and a `TRUNCATE`. In the default arrival mode, though, a device that still has a queued write to the same column replaces that value when it pushes. A table you write only through supabase-js can sync `pull-only` instead, which makes its local copy read-only and leaves every write on your supabase-js path. [How Kizuna works](../getting-started/how-kizuna-works.md) shows where each piece sits.
 
 ### Do I need to run a sync server?
 
-No. The server half of Kizuna is a SQL pack that `kizunasync init` installs into your own Supabase project: the `kizunasync` schema, five public RPCs (`pull`, `push`, and three attachment calls), two triggers on each synced table, and maintenance jobs that `pg_cron` runs inside the same database. Devices call those RPCs through your project's API with the signed-in user's session, so no service that Kizuna operates sits in the data path. [What Kizuna installs](../cli/whats-installed.md) lists every object the pack creates.
+No. The server half of Kizuna is a SQL pack that `kizunasync init` installs into your own Supabase project: the `kizunasync` schema, six public RPCs (`pull`, `push`, and four attachment calls), three triggers on each synced table, and maintenance jobs that `pg_cron` runs inside the same database. Devices call those RPCs through your project's API with the signed-in user's session, so no service that Kizuna operates sits in the data path. [What Kizuna installs](../cli/whats-installed.md) lists every object the pack creates.
 
 ### Is sync real-time, or does it poll?
 
@@ -32,7 +32,7 @@ No. The adapters and the SQL pack are written for Supabase and depend on Postgre
 
 ### Can I use my own SQLite library?
 
-You can use a library to locate the file. The Rust engine opens it with [Turso](../operations/turso-migration.md) and runs every statement. Close other connections to the file before upgrading. A driver implements the exported `IStoreLocator` interface, which names the database the engine opens or, in the browser, hands over an engine the driver already runs in a worker. Kizuna ships the browser worker driver, the [Expo driver](../reference/expo/open-expo-driver.md), and an opt-in op-sqlite driver. It has no Capacitor driver and no standalone test kit for third-party drivers, and `IStoreLocator` can still change during the Alpha. On Node, Bun, and React Native the compiled engine has to load, or the app client's first use fails with `ENGINE_UNAVAILABLE` and names the missing artifact, while the browser driver always carries its engine. [Drivers and the TCK](../reference/drivers-and-tck.md) describes the boundary a driver implements.
+You can use a library to locate the file. The Rust engine opens it with [Turso](../operations/turso-migration.md) and runs every statement. Close other connections to the file before upgrading. A driver implements the exported `IStoreLocator` interface, which names the database the engine opens or, in the browser, hands over an engine the driver already runs in a worker. Kizuna ships the browser worker driver, the [Expo driver](../reference/expo/open-expo-driver.md), and an opt-in op-sqlite driver. It has no Capacitor driver and no standalone test kit for third-party drivers, and `IStoreLocator` is [`experimental`](../reference/status-taxonomy.md#maturity-labels), so a minor release can change it. On Node, Bun, and React Native the compiled engine has to load, or the app client's first use fails with `ENGINE_UNAVAILABLE` and names the missing artifact, while the browser driver always carries its engine. [Drivers and the TCK](../reference/drivers-and-tck.md) describes the boundary a driver implements.
 
 ## Offline and reconciliation
 
@@ -72,7 +72,7 @@ Yes: give a uuid key to every table devices create rows in while offline. An ins
 
 ### When can a deleted row come back?
 
-A hard-deleted row stays deleted on every device that syncs within its tombstone retention, though an insert with the same key creates it again once the tombstone is reaped. A soft-deleted row comes back with any accepted update that clears its marker. A hard delete leaves a [tombstone](./glossary.md#tombstone), and while the table keeps it (`tombstone_ttl_days`, 30 days by default) any later queued write to that row is rejected, so an offline edit on another device cannot restore the row. The rejection reads `DELETE_WINS` when your account had already pulled a live row from that row's bucket, and `RLS_DENIED` otherwise. Devices that held the row drop their copy when the tombstone reaches them, and a device whose cursor falls behind the reaped history receives `CHECKPOINT_EXPIRED` and rebuilds its local copy without the row. With a `softDelete` column on the table, `delete()` instead stamps that column as an ordinary update and writes no tombstone. The row keeps its data, drops out of default reads, returns with `.includeDeleted()`, and follows the table's conflict rule like any other column. [Conflict resolution](../sync/conflict-resolution.md#deletes) describes both kinds of delete.
+A hard-deleted row stays deleted on every device that syncs within its tombstone retention, though an insert with the same key creates it again once the tombstone is reaped. A soft-deleted row comes back with any accepted update that clears its marker. A hard delete leaves a [tombstone](./glossary.md#tombstone), and while the table keeps it (`tombstone_ttl_days`, 30 days by default) any later queued write to that row is rejected, so an offline edit on another device cannot restore the row. The rejection reads `DELETE_WINS` when your account had pulled a live row from that row's bucket, or the server had accepted its insert of a row there that it can read, and `RLS_DENIED` otherwise. Devices that held the row drop their copy when the tombstone reaches them, and a device whose cursor falls behind the reaped history receives `CHECKPOINT_EXPIRED` and rebuilds its local copy without the row. With a `softDelete` column on the table, `delete()` instead stamps that column as an ordinary update and writes no tombstone. The row keeps its data, drops out of default reads, returns with `.includeDeleted()`, and follows the table's conflict rule like any other column. [Conflict resolution](../sync/conflict-resolution.md#deletes) describes both kinds of delete.
 
 ## Auth and security
 
@@ -120,7 +120,7 @@ Kizuna adds no bill of its own, because no service that Kizuna operates or charg
 
 ### How locked in am I?
 
-Your data stays in your own Postgres tables, and removing Kizuna never drops those tables or their data. Kizuna adds no columns to your rows; it adds its own schema, RPCs, and two triggers on each synced table. The app clients, drivers, CLI, and wire protocol are Apache-2.0, and the server SQL pack is readable SQL under PolyForm Shield 1.0.0, a source-available license that excludes using it to offer a competing product. `kizunasync deprovision` drops the objects its provision ledger records, the triggers on your tables among them, and `--purge` also drops the `kizunasync` schema. [Remove](../cli/removing.md) walks through the teardown.
+Your data stays in your own Postgres tables, and removing Kizuna never drops those tables or their data. Kizuna adds no columns to your rows; it adds its own schema, RPCs, and three triggers on each synced table. The app clients, drivers, CLI, and wire protocol are Apache-2.0, and the server SQL pack is readable SQL under PolyForm Shield 1.0.0, a source-available license that excludes using it to offer a competing product. `kizunasync deprovision` drops the objects its provision ledger records, the triggers on your tables among them, and `--purge` also drops the `kizunasync` schema. [Remove](../cli/removing.md) walks through the teardown.
 
 ## Comparison
 

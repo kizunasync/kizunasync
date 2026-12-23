@@ -26,9 +26,7 @@ use crate::commands::history_gate::gate_migration_history;
 use crate::commands::init::{ConnectionAnswers, STEP_BACK, report_pg_cron, verify_pg_cron};
 use crate::commands::panel::equivalent::Reach;
 use crate::commands::reconcile::{Gated, PackGate, ReapplyVia, gate_pack};
-use crate::commands::table_checks::{
-    review_proposal_keys, warn_unscoped_deletes, warn_unscoped_proposals,
-};
+use crate::commands::table_checks::{review_proposal_keys, warn_proposals, warn_table};
 use crate::commands::upgrade::ApplyEnd;
 use crate::commands::{FAILURE, OK, UNUSABLE, refuse_newer_ledger};
 use crate::config::{KizunaSyncConfig, MaxBatchSize, ProjectSettings};
@@ -375,7 +373,7 @@ fn decide_plan(
 
         return Err(code);
     }
-    warn_unscoped_changes(&plan, config, ui);
+    warn_changes(&plan, config, ui);
     // The wizard's answer wins over the flags that pre-filled its steps, the
     // same precedence the per-table flags keep.
     let settings = plan
@@ -401,13 +399,13 @@ fn decide_plan(
     Ok((plan, settings))
 }
 
-/// [`warn_unscoped_deletes`] for every table the plan adds, and for every
-/// synced one as its update leaves it.
-fn warn_unscoped_changes(plan: &TablePlan, config: &KizunaSyncConfig, ui: &mut Ui) {
-    warn_unscoped_proposals(&plan.added, ui);
+/// [`warn_table`] for every table the plan adds, and for every synced one as
+/// its update leaves it.
+fn warn_changes(plan: &TablePlan, config: &KizunaSyncConfig, ui: &mut Ui) {
+    warn_proposals(&plan.added, &plan.guards, ui);
     for update in &plan.updated {
         if let Some(live) = config.tables.get(&update.table) {
-            warn_unscoped_deletes(&update.table, &update.declared.over(live), ui);
+            warn_table(&update.table, &update.declared.over(live), &plan.guards, ui);
         }
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Offline writes
 description: Queue writes while the device is offline, show what sync is doing, and handle a write the server refuses.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -296,7 +296,7 @@ The [`reason`](../reference/protocol.md#rejection-reasons) field is a closed str
 | `COLUMN_DENIED` | The write named a column your role may not update. The local row reverts to the server row, narrowed to the columns you may read. |
 | `PRECONDITION` | The optimistic check failed against the current server state. The local row reverts to the current server row. |
 | `CONSTRAINT` | A database integrity constraint, a value your column type refused, or an app trigger's bare `RAISE EXCEPTION` failed when the server applied the write. Unique, not-null, foreign key, check, and exclusion violations all arrive under this reason. |
-| `DELETE_WINS` | A peer deleted the row and left a [tombstone](../resources/glossary.md#tombstone) of a [bucket](../resources/glossary.md#bucket) you already synced a live copy from, so editing it is refused. The local row is deleted. |
+| `DELETE_WINS` | A peer deleted the row and left a [tombstone](../resources/glossary.md#tombstone) of a [bucket](../resources/glossary.md#bucket) you pulled a live row of, or had an insert of a readable row accepted into, so editing it is refused. The local row is deleted. |
 | `SUPERSEDED` | In `hlc` conflict mode, every masked column lost the per-column [HLC](../resources/glossary.md#hybrid-logical-clock-hlc) compare. The whole mutation reverts to the winning server row. |
 
 > **Caution**: a client that has drifted from the server schema pack loses sync progress rather than a row. A `reason` value the engine does not recognize throws `TEngineError(UNKNOWN_VERDICT_REASON)` instead of reverting on a guess, so the write stays queued until a matching client ships. Keep the two in lockstep.
@@ -353,14 +353,19 @@ export function watchSyncEvents(notify: (message: string) => void): () => void {
       case 'CHECKPOINT_EXPIRED':
         // The stored cursor is too old to resume from, so the client re-hydrates from scratch.
         break
+      case 'ROW_UNREADABLE':
+        // event.table, event.pk, event.reason
+        // The server holds a value in this row that the client cannot read; an older local copy stays.
+        notify(`A row in ${event.table} could not be read`)
+        break
     }
   })
 }
 ```
 
-`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, `COLUMN_OVERWRITTEN`, and `QUEUE_DEPTH` report what became of a queued write. `CHECKPOINT_EXPIRED` is a different kind of news: the cursor the client saved is older than the oldest tombstone the server keeps, so the local database is filled again from the start.
+`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, `COLUMN_OVERWRITTEN`, and `QUEUE_DEPTH` report what became of a queued write. `CHECKPOINT_EXPIRED` is a different kind of news: the cursor the client saved is older than the oldest tombstone the server keeps, so the local database is filled again from the start. `ROW_UNREADABLE` is about the server's data: one row holds a value the client cannot read, and every other row syncs.
 
-`useSyncStatus` subscribes internally and surfaces `MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER` through `lastError`, so reach for `kizunasync.on` when that one field is not enough. `COLUMN_OVERWRITTEN` has its own durable read instead: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md), or [useOverwrites](../reference/react/use-overwrites.md) in React and Vue, so a component that missed the event can still show what a peer replaced.
+`useSyncStatus` subscribes internally and surfaces `MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, and `ROW_UNREADABLE` through `lastError`, so reach for `kizunasync.on` when that one field is not enough. `COLUMN_OVERWRITTEN` has its own durable read instead: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md), or [useOverwrites](../reference/react/use-overwrites.md) in React and Vue, so a component that missed the event can still show what a peer replaced.
 
 You should now see one handler call per event while you take the device offline and back.
 
@@ -381,7 +386,7 @@ Open the todo example app, check Offline in the network tab of DevTools, add a t
 3. `outboxDepth` back to 0 shortly after reconnecting.
 4. No duplicated row and no flicker as the pending row is confirmed.
 
-[Test offline behavior](../operations/test-offline-behavior.md) shows the headless engine and example integration tests for retries, acknowledgments, and rejections. None of them kills a running browser or a native process, so a pass is evidence for the engine path it runs and not for crash safety.
+[Test offline behavior](../operations/test-offline-behavior.md) shows the headless engine and example integration tests for retries, acknowledgments, and rejections. Its [table of claims](../operations/test-offline-behavior.md#6-match-the-test-to-the-claim) names the tests that kill a running process, and the platforms they cover.
 
 ## Common errors
 

@@ -5,12 +5,12 @@
  * on wasm, never a case to skip.
  */
 
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { closeEngines, openEngine, PAGE_PATH, readRowIds, waitForCorpus } from './harness'
 
 // MARK: - The golden corpus, in a browser
 
-const EXECUTED_CASES = 49
+const EXECUTED_CASES = 50
 
 /** `wakeup/002-wakeup-payload`, the one manifest entry with no transcript file. */
 const SKIPPED_CASES = 1

@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import Ajv2020, { type AnySchema } from 'ajv/dist/2020'
 import { assertCanonicalFile } from './canonical'
-import { CITE_PATTERN, checkCorpus, checkDomainTables, checkIdentifierRegistry, checkOpenDecisionRefs, checkTranscript } from './invariants'
+import { CITE_PATTERN, checkCorpus, checkDomainTables, checkIdentifierRegistry, checkOpenDecisionRefs, checkOpenDecisionStatus, checkRefusalRows, checkTranscript } from './invariants'
 import { listJsonFiles, loadCorpus } from './load'
 import { DEFAULT_PAGE_LIMIT } from '../spec/limits'
 import type { TValidationIssue } from './ajv-validate'
@@ -275,6 +275,56 @@ describe('D-corpus-soft-delete-and-refusal expect_error names a catalog code', (
 describe('I-12 corpus coherence', () => {
   test('case ids and the manifest bijection hold', () => {
     expect(checkCorpus(corpus.transcripts, corpus.manifest)).toEqual([])
+  })
+})
+
+// MARK: - I-12 open-decision status
+
+describe('I-12 open-decision status', () => {
+  test('open-decision status, a missing transcript and an open blocking decision always go together', () => {
+    expect(checkOpenDecisionStatus(corpus.transcripts, corpus.manifest, readJson('decisions/index.json'))).toEqual([])
+    expect(checkRefusalRows(corpus.transcripts)).toEqual([])
+  })
+})
+
+// MARK: - What a replay takes from a transcript
+
+type TReplayStep = { n?: unknown; kind?: string; rpc?: string; op?: unknown; mutation_id?: unknown; request?: { batch?: { atomic?: unknown }; buckets?: unknown[] } }
+
+type TReplayContext = { user_id: string; server: { tables: Record<string, { bucket_column: string }> } }
+
+/** The bucket order of a pull carries no meaning, the param values do. */
+const isSameBucketSet = (buckets: unknown[], wanted: unknown[]): boolean =>
+  buckets.length === wanted.length && wanted.every((want) => buckets.some((bucket) => Bun.deepEquals(bucket, want, true)))
+
+const listReplayGaps = (rel: string, json: unknown): string[] => {
+  const { context, steps } = json as { context: TReplayContext; steps: TReplayStep[] }
+  const identity = Object.entries(context.server.tables).map(([table, { bucket_column }]) => ({ table, params: { [bucket_column]: context.user_id } }))
+  const firstPull = steps.find((step) => step.kind === 'rpc' && step.rpc === 'pull')
+  const batchNumbers = new Set<unknown>()
+  const gaps: string[] = []
+
+  for (const step of steps) {
+    if (step.kind === 'local' && (typeof step.mutation_id !== 'string' || typeof step.op !== 'string')) {
+      gaps.push(`${rel}: local step ${step.n} lacks a mutation_id or an op`)
+    }
+    if (step.rpc === 'push' && step.request?.batch?.atomic === true) {
+      if (!Number.isInteger(step.n) || batchNumbers.has(step.n)) {
+        gaps.push(`${rel}: atomic push n ${step.n} is not an integer of its own`)
+      }
+      batchNumbers.add(step.n)
+    }
+  }
+  if (firstPull !== undefined && !isSameBucketSet(firstPull.request?.buckets ?? [], identity)) {
+    gaps.push(`${rel}: the first pull, step ${firstPull.n}, is a probe`)
+  }
+
+  return gaps
+}
+
+describe('what a replay takes from a transcript', () => {
+  test('each transcript pins the ids, the batch numbers and the first pull a replay depends on', () => {
+    expect(transcriptEntries.flatMap(([rel, entry]) => listReplayGaps(rel, entry.json))).toEqual([])
   })
 })
 

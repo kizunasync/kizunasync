@@ -45,11 +45,7 @@ Apps never import from other apps, and packages never import apps or examples, s
 
 ## Local setup
 
-You need [Bun](https://bun.sh/docs/installation) `1.4.5`, the version pinned by the root `packageManager` field. You also need a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`, and [Docker](https://docs.docker.com/get-started/get-docker/) for the local Supabase stack unless it runs on the stack's [native runtime](./docs/cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon.
-
-On Linux, building the Rust `kizunasync` CLI also needs `libdbus-1-dev` and `pkg-config` on `PATH`. On Debian or Ubuntu that is `apt install libdbus-1-dev pkg-config`.
-
-The `keyring` crate's Secret Service backend links against `libdbus`.
+You need [Bun](https://bun.sh/docs/installation) `1.5.0`, the version pinned by the root `packageManager` field. You also need a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`, and [Docker](https://docs.docker.com/get-started/get-docker/) for the local Supabase stack unless it runs on the stack's [native runtime](./docs/cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon.
 
 Building the browser engine for the `wasm32-unknown-unknown` target also needs a clang with a [WebAssembly](https://grokipedia.com/page/WebAssembly) backend, exported as `CC_wasm32_unknown_unknown`. The build needs binaryen `116` or newer for `wasm-opt`. [CI and CD](./docs/operations/ci-cd.md#toolchain-recorded-by-the-repository) lists the platform packages. Linux also needs `CFLAGS_wasm32_unknown_unknown` set to `-std=gnu2x`. `bun run cargo:wasm` sets that by default.
 
@@ -87,7 +83,7 @@ bun run --filter=@kizunasync/example-todo-expo start
 
 ## Running tests and checks
 
-Cargo crates are Turborepo packages, through experimental Cargo workspace discovery. `bun run build` is unfiltered `turbo run build`. JavaScript packages and Cargo entrypoints (`kizunasync-napi`, `kizunasync-ffi`, `kizunasync-cli`, `kizunasync-bindgen`, `kizunasync-conformance`, host `kizunasync-wasm`) therefore share one graph. `bun run test` is unfiltered `turbo run test --ui stream`. It runs the JavaScript tests plus `cargo test --workspace --locked` without Turbo's TUI, and then the conformance binary. `bun run dev` still filters `./apps/*`, `./packages/*`, and `./examples/*`, so it does not `cargo run` those CLI binaries.
+Turbo reaches Cargo through two private task adapters: `tools/cargo` (`kizunasync-cargo`) for the workspace and `crates/kizunasync-napi` for the addon. `bun run build` is unfiltered `turbo run build`. JavaScript packages and those two adapters therefore share one graph. `bun run test` is unfiltered `turbo run test --ui stream`. It runs the JavaScript tests plus `cargo test --workspace --locked` without Turbo's TUI, and then the conformance binary. `bun run dev` still filters `./apps/*`, `./packages/*`, and `./examples/*`, so it does not `cargo run` the CLI binaries.
 
 `turbo run build --filter=kizunasync-napi` builds the N-API addon. `turbo run test --filter=kizunasync-cargo` runs `cargo test --workspace --locked`. `bun run lint` and `turbo run lint --ui stream` run Clippy with `-D warnings`, `--all-targets`, and `kizunasync-ffi/http`. Nextest stays on `bun run cargo:test`.
 
@@ -99,7 +95,7 @@ Before marking any PR ready, run the full verification gauntlet in order:
 
 ```bash
 bun run test         # turbo: JavaScript tests, cargo test --workspace, then the conformance binary
-bun run type-check   # turbo: TypeScript across all workspaces
+bun run type-check   # turbo: TypeScript across all workspaces, then the root scripts
 bun run build        # turbo: JavaScript workspaces and Cargo entrypoints
 ```
 
@@ -113,12 +109,12 @@ CI and local development both work without it, because Turbo falls back to cachi
 
 A maintainer who wants Vercel Remote Cache for faster CI runs sets it up once. Run `turbo login` to authenticate. Run `turbo link` to connect this repository to the Vercel team. Then add `TURBO_TOKEN` (a secret) and `TURBO_TEAM` (the team slug, a plain variable) under the repository's GitHub Settings → Secrets and variables → Actions.
 
-Once both are present, `ci.yml` and the `examples-rust` job in `rust-ci.yml` pick them up automatically on every turbo invocation.
+Once both are present, the `turbo run` step of the `js` job in `ci.yml` reads and writes that cache. No other step receives the token. The `package` job, which builds the published npm packages, sets both variables to an empty string and builds with `--force`, so no `dist` it packs comes from a Turbo cache.
 
 ## Making changes
 
 1. Search the issues and Discussions first. For a protocol-shaped change, open a Discussion before writing code.
-2. Branch from `develop` and keep each PR to one logical change. Every pull request runs the Linux test lanes of `ci.yml` and `rust-ci.yml`.
+2. Branch from `develop` and keep each PR to one logical change. Every pull request runs the Linux test lanes of `ci.yml`.
 3. Follow [CONVENTIONS.md](./CONVENTIONS.md), which wins over any other document: no `any`, `as const` instead of `enum`, kebab-case filenames, theme tokens only, and `// MARK:` section markers.
 4. Write commits short, English, lowercase, and imperative, with no body: `feat(core): hold checkpoint while outbox non-empty`, `fix(website): broken anchor in quickstart`. Always pass `git commit -s`.
 5. Add a line under `[Unreleased]` in [CHANGELOG.md](./CHANGELOG.md) for every user-visible change, in the same PR and under the Keep a Changelog categories.
@@ -165,5 +161,3 @@ If you suspect a vulnerability in the SQL pack, the RPCs, the RLS templates, or 
 ## Releases
 
 All packages share one version from the root `Cargo.toml` and `package.json`. A maintainer cuts the release section from `[Unreleased]` in `CHANGELOG.md` before tagging. For regular releases, merge `develop` into `main` and push the annotated `v<version>` tag there. The release workflow checks the version, runs full CI, publishes Swift and Kotlin before npm, then deploys the demo and website.
-
-For the Turso pilot, branch from `feat/turso-expo58` and open the PR against that branch. Run the full Rust workflow on the PR head, wait for the checks, and tag the merged branch tip with an unused annotated `v0.2.7-turso.N`. The [release workflow](./docs/operations/ci-cd.md) checks the merged PR and repeats full CI. It publishes only to the Turso channels and skips both deployments.

@@ -1,6 +1,7 @@
 // MARK: - createFilterMethods
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { EEngineErrorCode, TEngineError, type TQueryFilter } from '../wire/types'
 import { createFilterMethods } from './filter-methods'
 import { unsupported } from './refusals'
@@ -188,5 +189,143 @@ describe('createFilterMethods', () => {
       expect((error as TEngineError).code).toBe(EEngineErrorCode.LOCAL_UNSUPPORTED)
       expect((error as TEngineError).message).toBe(expected.message)
     }
+  })
+
+  test('filter() reads its value with the clause grammar', async () => {
+    const columnArb = fc
+      .tuple(
+        fc.constantFrom(...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'.split('')),
+        fc.array(fc.constantFrom(...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$ '.split('')), { maxLength: 8 }),
+        fc.constantFrom(...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'.split('')),
+      )
+      .map(([head, inner, tail]) => `${head}${inner.join('')}${tail}`)
+    const valueArb = fc.oneof(
+      fc.constant(null),
+      fc.boolean(),
+      fc.double({ noNaN: true, noDefaultInfinity: true }).map((value) => (Object.is(value, -0) ? 0 : value)),
+      fc.array(fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)), { maxLength: 8 }).map((units) => units.join('')).filter((text) => !text.includes(',')),
+      fc.constantFrom('\t', ' a ', '"x"', 'it"s', '(1,2)', '1.50'),
+    )
+
+    await fc.assert(
+      fc.property(columnArb, fc.constantFrom('eq', 'not.eq', 'gt', 'like', 'in', 'is', 'cs'), valueArb, (column, operator, value) => {
+        const left = setup()
+        const right = setup()
+        const clause = `${column}.${operator}.${String(value)}`
+        let leftCode: string | null = null
+        let rightCode: string | null = null
+
+        try {
+          left.self.filter(column, operator, value)
+        } catch (error) {
+          leftCode = error instanceof TEngineError ? error.code : 'plain'
+        }
+        try {
+          right.self.and(clause)
+        } catch (error) {
+          rightCode = error instanceof TEngineError ? error.code : 'plain'
+        }
+        if (leftCode !== null || rightCode !== null) {
+          expect(leftCode).toBe(rightCode)
+          expect(left.filters).toEqual([])
+          expect(right.filters).toEqual([])
+
+          return
+        }
+        const wrapped = right.filters[0]
+
+        expect(wrapped?.kind).toBe('and')
+        expect(left.filters).toEqual(wrapped !== undefined && wrapped.kind === 'and' ? [...wrapped.filters] : [])
+      }),
+      { seed: 10404, numRuns: 3000 },
+    )
+  })
+
+  test('an operator outside the clause list is refused with LOCAL_UNSUPPORTED and adds no filter', async () => {
+    const ten = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'is', 'in'] as const
+    const operatorArb = fc.oneof(
+      fc.constantFrom(...ten),
+      fc.constantFrom('cs', 'cd', 'ov', 'fts', 'plfts', 'phfts', 'wfts', 'match', 'imatch', 'sl', 'not'),
+      fc.constantFrom('toString', 'constructor', '__proto__', 'EQ', ''),
+      fc.array(fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)), { maxLength: 12 }).map((units) => units.join('')),
+    )
+    const operandOf = (operator: string): unknown => {
+      const bare = operator.startsWith('not.') ? operator.slice(4) : operator
+
+      if (bare.toLowerCase() === 'is') {
+        return null
+      }
+      if (bare.toLowerCase() === 'in') {
+        return [1]
+      }
+      return 'x'
+    }
+    const clauseValue = (operator: string): string => {
+      const bare = operator.startsWith('not.') ? operator.slice(4) : operator
+
+      if (bare === 'is') {
+        return 'null'
+      }
+      if (bare === 'in') {
+        return '(1)'
+      }
+      return 'x'
+    }
+
+    await fc.assert(
+      fc.property(operatorArb, fc.boolean(), (operator, negated) => {
+        const named = negated ? `not.${operator}` : operator
+        const clauseOpSafe = !/[.",()]/.test(operator)
+        const clauseAccepted = ten.includes(operator as (typeof ten)[number])
+        const run = (call: (self: ReturnType<typeof setup>['self']) => unknown, accepted: boolean): void => {
+          const { filters, self } = setup()
+
+          if (accepted) {
+            expect(call(self)).toBe('SELF')
+            expect(filters).toHaveLength(1)
+
+            return
+          }
+          try {
+            call(self)
+
+            throw new Error('expected LOCAL_UNSUPPORTED')
+          } catch (error) {
+            expect(error).toBeInstanceOf(TEngineError)
+            expect((error as TEngineError).code).toBe(EEngineErrorCode.LOCAL_UNSUPPORTED)
+          }
+          expect(filters).toEqual([])
+        }
+
+        if (clauseOpSafe) {
+          const clause = `c.${named}.${clauseValue(named)}`
+
+          run((self) => self.or(clause), clauseAccepted)
+          run((self) => self.and(clause), clauseAccepted)
+          run((self) => self.filter('c', named, clauseValue(named)), clauseAccepted)
+        }
+        run((self) => self.not('c', operator, operandOf(operator)), ten.includes(operator.toLowerCase() as (typeof ten)[number]))
+      }),
+      { seed: 50404, numRuns: 2000 },
+    )
+    await fc.assert(
+      fc.property(fc.array(fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)), { maxLength: 40 }).map((units) => units.join('')), (text) => {
+        for (const call of [(self: ReturnType<typeof setup>['self']) => self.or(text), (self: ReturnType<typeof setup>['self']) => self.and(text)]) {
+          const { filters, self } = setup()
+
+          try {
+            call(self)
+          } catch (error) {
+            expect(error).toBeInstanceOf(TEngineError)
+            expect((error as TEngineError).code).toBe(EEngineErrorCode.LOCAL_UNSUPPORTED)
+            expect(filters).toEqual([])
+
+            continue
+          }
+          expect(filters).toHaveLength(1)
+        }
+      }),
+      { seed: 50405, numRuns: 2000 },
+    )
   })
 })

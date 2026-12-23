@@ -44,20 +44,27 @@ create trigger kizunasync_track_delete
   after delete on public."widgets"
   for each row execute function kizunasync.track_delete();
 
+drop trigger if exists kizunasync_track_truncate on public."widgets";
+create trigger kizunasync_track_truncate
+  before truncate on public."widgets"
+  for each statement execute function kizunasync.track_truncate();
+
 -- queue a changelog entry for every row the table already holds
 select kizunasync._seed_changelog('widgets');
 
 -- ledger the per-app provisioning so deprovision is exact
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.widgets', md5('widgets:read-write:workspace_id'), '0.3.0-alpha.1'),
-  ('trigger', 'public.widgets.kizunasync_track_change', md5('track_change'), '0.3.0-alpha.1'),
-  ('trigger', 'public.widgets.kizunasync_track_delete', md5('track_delete'), '0.3.0-alpha.1')
+  ('config',  'public.widgets', md5('widgets:read-write:workspace_id'), '1.0.0-rc.1'),
+  ('trigger', 'public.widgets.kizunasync_track_change', md5('track_change'), '1.0.0-rc.1'),
+  ('trigger', 'public.widgets.kizunasync_track_delete', md5('track_delete'), '1.0.0-rc.1'),
+  ('trigger', 'public.widgets.kizunasync_track_truncate', md5('track_truncate'), '1.0.0-rc.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- notes unsync: drop the change-capture triggers, the config row, the ledger rows
 drop trigger if exists kizunasync_track_change on public."notes";
 drop trigger if exists kizunasync_track_delete on public."notes";
+drop trigger if exists kizunasync_track_truncate on public."notes";
 
 delete from kizunasync._config where table_name = 'notes';
 
@@ -65,7 +72,8 @@ delete from kizunasync._provisions
 where (object_kind, object_name) in (
   ('config',  'public.notes'),
   ('trigger', 'public.notes.kizunasync_track_change'),
-  ('trigger', 'public.notes.kizunasync_track_delete')
+  ('trigger', 'public.notes.kizunasync_track_delete'),
+  ('trigger', 'public.notes.kizunasync_track_truncate')
 );
 
 -- project settings (kizunasync._settings, single row): only what this run declared

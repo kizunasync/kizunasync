@@ -24,6 +24,23 @@ final class KizunaSyncClientSurfaceTests: XCTestCase {
     }
   }
 
+  func testAWriteThroughTheClientDeliversTheChangeEventWithItsTable() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.remove() }
+    let client = try await sandbox.client()
+    let delivered = expectation(description: "the change event of the write")
+    let unsubscribe = try await client.on { event in
+      if case let .localChanged(tables) = event {
+        XCTAssertEqual(tables, ["items"])
+        delivered.fulfill()
+      }
+    }
+    try await client.from("items").insert(["title": "one", "user_id": "u1", "id": "p1"])
+    await fulfillment(of: [delivered], timeout: 5)
+    unsubscribe()
+    await client.dispose()
+  }
+
   func testACompositeKeyRowIsWrittenAndReadBackByItsKeyColumns() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }

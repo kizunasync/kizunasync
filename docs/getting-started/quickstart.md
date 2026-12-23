@@ -1,7 +1,7 @@
 ---
 title: Quick start
 description: Provision Kizuna into your Supabase app with kizunasync from your terminal.
-status: alpha
+status: stable
 docType: tutorial
 audience: app-developer
 ---
@@ -20,7 +20,7 @@ Provision Kizuna into the Supabase application you already ship, so your app rea
 | Your application repository | The project that holds your Supabase config, migrations and app source |
 | A primary key on every table you sync | One column or several, each `uuid`, `text`, `character varying`, `smallint`, `integer`, or `bigint`. The wizard lists a table without such a key as unavailable, and [Row keys](../sync/sync-rules-and-buckets.md#row-keys) explains the rule |
 | Supabase access | Linked project, local stack, Postgres URL, or account login. The wizard discovers what is available |
-| [Node.js](https://grokipedia.com/page/Node.js) `^20.19.0` or `>=22.12.0` | Required by the `kizunasync` npm launcher |
+| [Node.js](https://grokipedia.com/page/Node.js) `>=22.12.0` | Required by the `kizunasync` npm launcher |
 | Docker (optional) | Only if you run [Supabase locally](https://supabase.com/docs/guides/local-development#quickstart) inside your app repository |
 
 ## 1. Verify `kizunasync`

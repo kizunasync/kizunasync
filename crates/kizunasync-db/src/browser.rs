@@ -56,6 +56,8 @@ extern "C" {
     async fn flush_storage() -> std::result::Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = flushStorageLease)]
     async fn flush_storage_lease(id: u32) -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = discardImportedStore)]
+    async fn discard_imported_store(id: u32) -> std::result::Result<(), JsValue>;
 }
 
 fn message(value: &JsValue) -> String {
@@ -157,6 +159,11 @@ impl Lease {
     }
     pub(crate) fn mark_ready(&self) -> Result<()> {
         mark_ready(self.id).map_err(|error| Error::Browser(message(&error)))
+    }
+    pub(crate) async fn discard_imported(&self) -> Result<()> {
+        discard_imported_store(self.id)
+            .await
+            .map_err(|error| Error::Browser(message(&error)))
     }
 }
 impl Drop for Lease {

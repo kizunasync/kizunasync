@@ -26,7 +26,11 @@ impl LocalStore {
         self.transaction(|| self.dead_letter_inner(records, now))
     }
 
-    fn dead_letter_inner(&self, records: &[DeadLetterRecord], now: &str) -> Result<(), StoreError> {
+    pub(super) fn dead_letter_inner(
+        &self,
+        records: &[DeadLetterRecord],
+        now: &str,
+    ) -> Result<(), StoreError> {
         let mut reset = BTreeSet::new();
         for record in records.iter().rev() {
             let entry = &record.entry;
@@ -60,10 +64,11 @@ impl LocalStore {
             })?;
 
             self.revert_row(&entry.table, &entry.pk, entry.pre_image.as_ref())?;
-            self.conn.execute(
+            let removed = self.conn.execute(
                 "DELETE FROM _kizunasync_outbox WHERE seq = ?1",
                 params![entry.seq],
             )?;
+            self.memory.dequeued(removed);
             reset.insert((entry.table.clone(), entry.pk.clone()));
         }
         self.overlay_pending(&reset, now)
@@ -81,30 +86,21 @@ impl LocalStore {
             "SELECT mutation_id, table_name, pk, op, columns_json, reason, server_row_json, created_at
              FROM _kizunasync_dead_letter ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            <(
-                String,
-                String,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                String,
-            )>::try_from(r)
-        })?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        for item in rows {
-            let (mutation_id, table, pk, op, columns, reason, server_row, created_at) = item?;
+        while let Some(row) = rows.next()? {
             out.push(DeadLetterEntry {
-                mutation_id,
-                table,
-                pk,
-                op: stored("op", &op)?,
-                columns: serde_json::from_str(&columns)?,
-                reason,
-                server_row: server_row.map(|s| serde_json::from_str(&s)).transpose()?,
-                created_at,
+                mutation_id: row.get(0)?,
+                table: row.get(1)?,
+                pk: row.get(2)?,
+                op: stored("op", row.text(3)?)?,
+                columns: serde_json::from_str(row.text(4)?)?,
+                reason: row.get(5)?,
+                server_row: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?,
+                created_at: row.get(7)?,
             });
         }
         Ok(out)

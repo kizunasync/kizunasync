@@ -1,27 +1,31 @@
 /// <reference types="bun" />
 /**
- * @kizunasync/expo connectivity: the NetInfo subscription lifecycle.
+ * @kizunasync/expo connectivity: the NetInfo subscription lifetime and the gate verdicts.
  *
- * @react-native-community/netinfo is mocked so we can count the internal
- * addEventListener/unsubscribe: the adapter must subscribe LAZILY (only with a
- * caller listener attached) and unsubscribe when the last one detaches, so it
- * cannot leak a permanent process-wide subscription per instance.
+ * @react-native-community/netinfo is mocked so the live subscriptions can be counted and readings delivered by hand.
  */
 
 import { describe, expect, mock, test } from 'bun:test'
+import type { TExpoConnectivityGate } from './connectivity'
 
+type TReading = { isConnected: boolean | null | undefined; isInternetReachable: boolean | null | undefined }
+
+/** One token per live NetInfo subscription, so stopping one twice counts once. */
+const liveSubscriptions = new Set<object>()
 let addCalls = 0
-let unsubCalls = 0
-let lastCb: ((state: unknown) => void) | null = null
+let lastCb: ((state: TReading) => void) | null = null
 
 mock.module('@react-native-community/netinfo', () => ({
   default: {
-    addEventListener: (cb: (state: unknown) => void) => {
+    addEventListener: (cb: (state: TReading) => void) => {
+      const token = {}
+
       addCalls += 1
       lastCb = cb
+      liveSubscriptions.add(token)
 
       return () => {
-        unsubCalls += 1
+        liveSubscriptions.delete(token)
       }
     },
     fetch: async () => ({ isInternetReachable: true, isConnected: true }),
@@ -31,105 +35,98 @@ mock.module('@react-native-community/netinfo', () => ({
 const { createExpoConnectivity } = await import('./connectivity')
 
 describe('createExpoConnectivity NetInfo lifecycle', () => {
-  test('subscribes lazily and unsubscribes when the last listener detaches', () => {
-    addCalls = 0
-    unsubCalls = 0
-    const c = createExpoConnectivity()
+  test('one NetInfo subscription lives exactly while a caller is subscribed', () => {
+    const steps = ['subscribe', 'stopFirst', 'stopSecond', 'stopThird'] as const
+    const stopTargets = { stopFirst: 0, stopSecond: 1, stopThird: 2 }
 
-    expect(addCalls).toBe(0) // no NetInfo subscription until a caller subscribes
+    for (let code = 0; code < 4 ** 7; code += 1) {
+      const sequence = Array.from({ length: 7 }, (_, index) => steps[Math.floor(code / 4 ** index) % 4]!)
 
-    const un1 = c.subscribe(() => {})
+      liveSubscriptions.clear()
+      addCalls = 0
+      const connectivity = createExpoConnectivity()
+      const attached: boolean[] = []
+      const stops: Array<() => void> = []
+      let openings = 0
 
-    expect(addCalls).toBe(1) // lazy: one internal subscription on first listener
-    const un2 = c.subscribe(() => {})
+      expect(liveSubscriptions.size).toBe(0)
 
-    expect(addCalls).toBe(1) // still exactly one internal subscription
+      for (const [index, step] of sequence.entries()) {
+        if (step === 'subscribe') {
+          openings += attached.includes(true) ? 0 : 1
+          stops.push(connectivity.subscribe(() => undefined))
+          attached.push(true)
+        } else {
+          const target = stopTargets[step]
 
-    un1()
-    expect(unsubCalls).toBe(0) // one listener remains, so the subscription stays
-    un2()
-    expect(unsubCalls).toBe(1) // last listener gone → NetInfo unsubscribed (no leak)
-  })
+          stops[target]?.()
 
-  test('isOnline reflects NetInfo transitions fanned to caller listeners', () => {
-    addCalls = 0
-    const c = createExpoConnectivity()
-    const seen: boolean[] = []
+          if (target < attached.length) {
+            attached[target] = false
+          }
+        }
 
-    c.subscribe((online) => {
-      seen.push(online)
-    })
-    lastCb?.({ isInternetReachable: false, isConnected: false })
-    expect(c.isOnline()).toBe(false)
-    expect(seen.at(-1)).toBe(false)
-    lastCb?.({ isInternetReachable: true, isConnected: true })
-    expect(c.isOnline()).toBe(true)
-    expect(seen.at(-1)).toBe(true)
+        const expected = attached.includes(true) ? 1 : 0
+
+        // A plain check, so that only a failing step pays for an assertion.
+        if (liveSubscriptions.size !== expected || addCalls !== openings) {
+          expect.unreachable(`after "${sequence.slice(0, index + 1).join(' ')}": ${liveSubscriptions.size} live of ${expected}, ${addCalls} opened of ${openings}`)
+        }
+      }
+    }
   })
 })
 
+/** The documented verdicts, 1 online and 0 offline: one row per `isConnected`, one column per `isInternetReachable`, both in the order true, false, null, undefined. */
+const VERDICTS: Record<TExpoConnectivityGate, number[][]> = {
+  connected: [
+    [1, 1, 1, 1],
+    [0, 0, 0, 0],
+    [1, 1, 1, 1],
+    [1, 1, 1, 1],
+  ],
+  'internet-reachable': [
+    [1, 0, 1, 1],
+    [1, 0, 0, 0],
+    [1, 0, 0, 0],
+    [1, 0, 0, 0],
+  ],
+}
+
 describe('createExpoConnectivity connectivity gate', () => {
-  test("default gate ('connected'): isConnected true keeps online even when isInternetReachable is false", () => {
-    const c = createExpoConnectivity()
-    const seen: boolean[] = []
+  test('every NetInfo reading gives the documented verdict under every gate', () => {
+    const values = [true, false, null, undefined]
+    const readings = values.flatMap((isConnected, row) =>
+      values.map((isInternetReachable, column) => ({ reading: { isConnected, isInternetReachable }, row, column })),
+    )
 
-    c.subscribe((online) => {
-      seen.push(online)
-    })
-    lastCb?.({ isInternetReachable: false, isConnected: true })
-    expect(c.isOnline()).toBe(true)
-    expect(seen.includes(false)).toBe(false)
-  })
+    for (const gate of [undefined, 'connected', 'internet-reachable'] as const) {
+      for (const first of readings) {
+        for (const second of readings) {
+          const connectivity = createExpoConnectivity(gate === undefined ? {} : { gate })
+          const heard: boolean[] = []
+          const changes: boolean[] = []
+          let online = true
+          const stop = connectivity.subscribe((next) => {
+            heard.push(next)
+          })
 
-  test("default gate ('connected'): isConnected false goes offline even when isInternetReachable is true", () => {
-    const c = createExpoConnectivity()
-    const seen: boolean[] = []
+          expect(connectivity.isOnline()).toBe(true)
 
-    c.subscribe((online) => {
-      seen.push(online)
-    })
-    lastCb?.({ isInternetReachable: true, isConnected: false })
-    expect(c.isOnline()).toBe(false)
-    expect(seen.at(-1)).toBe(false)
-  })
+          for (const { reading, row, column } of [first, second]) {
+            const verdict = VERDICTS[gate ?? 'connected'][row]![column] === 1
 
-  test("default gate ('connected'): an unknown isConnected reading is optimistic (online)", () => {
-    const c = createExpoConnectivity()
-
-    c.subscribe(() => {})
-    lastCb?.({ isConnected: null, isInternetReachable: null })
-    expect(c.isOnline()).toBe(true)
-  })
-
-  test("gate: 'internet-reachable' goes offline when isInternetReachable is false, even with isConnected true", () => {
-    const c = createExpoConnectivity({ gate: 'internet-reachable' })
-    const seen: boolean[] = []
-
-    c.subscribe((online) => {
-      seen.push(online)
-    })
-    lastCb?.({ isInternetReachable: false, isConnected: true })
-    expect(c.isOnline()).toBe(false)
-    expect(seen.at(-1)).toBe(false)
-  })
-
-  test("gate: 'internet-reachable' falls back to isConnected true when isInternetReachable is unknown", () => {
-    const c = createExpoConnectivity({ gate: 'internet-reachable' })
-
-    c.subscribe(() => {})
-    lastCb?.({ isInternetReachable: null, isConnected: true })
-    expect(c.isOnline()).toBe(true)
-  })
-
-  test("gate: 'internet-reachable' falls back to isConnected false when isInternetReachable is unknown", () => {
-    const c = createExpoConnectivity({ gate: 'internet-reachable' })
-    const seen: boolean[] = []
-
-    c.subscribe((online) => {
-      seen.push(online)
-    })
-    lastCb?.({ isInternetReachable: null, isConnected: false })
-    expect(c.isOnline()).toBe(false)
-    expect(seen.at(-1)).toBe(false)
+            if (verdict !== online) {
+              changes.push(verdict)
+              online = verdict
+            }
+            lastCb!(reading)
+            expect({ gate, reading, online: connectivity.isOnline() }).toEqual({ gate, reading, online: verdict })
+            expect(heard).toEqual(changes)
+          }
+          stop()
+        }
+      }
+    }
   })
 })

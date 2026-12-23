@@ -6,11 +6,11 @@ use super::{AppliedWhere, ApplyWhere, SyncEngine, WriteCardinality, into_target}
 use crate::config::{AttachmentSpec, EngineEvent, SyncMode, TableConfig};
 use crate::error::EngineError;
 use crate::row_key::{
-    lowercase_uuid_key_operands, lowercase_uuid_keys, lowercase_uuid_pk, lowercase_uuid_text,
-    mints_key, pk_text,
+    lowercase_uuid_keys, lowercase_uuid_pk, lowercase_uuid_text, mints_key, pk_text,
+    spell_uuid_key_operands,
 };
 use crate::time::format_rfc3339_millis;
-use kizunasync_protocol::{ColumnValues, ConflictMode, Op, RowChange};
+use kizunasync_protocol::{ColumnValues, ConflictMode, MAX_ROW_KEY_BYTES, Op, RowChange};
 use kizunasync_query::{Filter, Predicate, QueryError, Row, validate_filters};
 use kizunasync_store::{AttachmentState, LocalMutation, ORIGIN_HLC_KEY};
 use serde_json::Value;
@@ -27,8 +27,8 @@ impl SyncEngine {
     /// [`EngineError::Query`] for any write to a `pull-only` table,
     /// [`EngineError::SoftDeleteViolation`] for a hard delete on a soft-delete
     /// table, [`EngineError::LocalConstraint`] when an insert's key columns
-    /// spell no pk or another pk than the one passed, or an update names a key
-    /// column, and [`EngineError::Store`] when the local store refuses it (a
+    /// spell no pk or another pk than the one passed, an update names a key
+    /// column, or the pk is over [`MAX_ROW_KEY_BYTES`], and [`EngineError::Store`] when the local store refuses it (a
     /// mutation id that is already queued answers `LOCAL_CONSTRAINT`).
     pub fn apply(&self, mutation: LocalMutation) -> Result<(), EngineError> {
         self.apply_at(mutation, None)
@@ -84,7 +84,22 @@ impl SyncEngine {
         }
         let conflict_mode = table_config.conflict_mode;
         self.fill_owner_column(&mut mutation, table_config)?;
+        // Read only when lowercasing would respell the pk: a text key column keeps the text it was written under.
+        let written_pk = (mutation.op != Op::Insert
+            && lowercase_uuid_pk(&table_config.key, &mutation.pk) != mutation.pk
+            && self.holds_row(&mutation.table, &mutation.pk)?)
+        .then(|| mutation.pk.clone());
         Self::settle_key(&mut mutation, &table_config.key)?;
+        if let Some(pk) = written_pk {
+            mutation.pk = pk;
+        }
+        // Refused here so the outbox never holds a write the server's push guard always refuses.
+        if mutation.pk.len() > MAX_ROW_KEY_BYTES {
+            return Err(EngineError::LocalConstraint(format!(
+                "write to \"{}\": the primary key is longer than {MAX_ROW_KEY_BYTES} bytes",
+                mutation.table
+            )));
+        }
 
         let mutation_id = mutation
             .mutation_id
@@ -104,10 +119,27 @@ impl SyncEngine {
         let kept = origin.as_ref().map(OriginClock::to_meta);
         let meta = kept.as_deref().map(|value| (ORIGIN_HLC_KEY, value));
         self.store.apply(&mutation, &mutation_id, &now, meta)?;
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(BTreeSet::from([mutation.table]));
         let depth = self.store.outbox_depth()?;
         self.emit(&EngineEvent::QueueDepth { depth });
         Ok(())
+    }
+
+    /// Whether the store holds a live row under exactly `pk`, read from the
+    /// table's image, or from the file for a table too large to keep in memory.
+    fn holds_row(&self, table: &str, pk: &str) -> Result<bool, EngineError> {
+        let named = [pk.to_string()];
+        let held = self
+            .store
+            .with_image(table, self.lone_key_column(table), |image| {
+                image
+                    .select(&[], None, Some(&named))
+                    .map(|rows| !rows.is_empty())
+            })?;
+        match held {
+            Some(held) => Ok(held?),
+            None => Ok(self.store.read(table, pk)?.is_some()),
+        }
     }
 
     /// Write the store owner into an insert on a `bucket_owner` table that
@@ -166,13 +198,15 @@ impl SyncEngine {
     }
 
     /// The key columns are the row's identity (D-row-key). Every uuid-shaped
-    /// key component is lowercased first, in the passed pk and in the key
-    /// columns, since the server keeps that form. An insert takes the pk its
-    /// key columns spell, and a pk the caller passed must be that one, or one
-    /// row would answer to two names; only a table keyed by `id` whose row
-    /// names no `id` keeps the passed pk, or an empty one the caller mints
-    /// next. An update may not name a key column at all, since the server
-    /// denies it whatever the value.
+    /// key component is lowercased first, in the passed pk and in an insert's
+    /// key columns, since the server keeps a uuid in that form. The pk of an
+    /// update or a delete that names a row held under its exact text is that
+    /// text, which the caller puts back, since a text column keeps what was
+    /// written. An insert takes the pk its key columns spell, and a pk the
+    /// caller passed must be that one, or one row would answer to two names;
+    /// only a table keyed by `id` whose row names no `id` keeps the passed pk,
+    /// or an empty one the caller mints next. An update may not name a key
+    /// column at all, since the server denies it whatever the value.
     fn settle_key(mutation: &mut LocalMutation, key: &[String]) -> Result<(), EngineError> {
         mutation.pk = lowercase_uuid_pk(key, &mutation.pk);
         match mutation.op {
@@ -413,12 +447,12 @@ impl SyncEngine {
     /// HLC and the server orders a builder `update()` like any other write.
     ///
     /// Targets are matched over the same rows a read sees, with the filters a
-    /// read would evaluate, a uuid-shaped key operand lowercased included, so
-    /// every filter shape naming a key column addresses the row a read reports
-    /// under that name, and a row a soft-delete column marks as deleted is no
-    /// more a write target than it is a read result. An `eq` or `in` on the
-    /// column of a single-column key among the filters, or inside a root `and`,
-    /// reads only the rows it names.
+    /// read would evaluate, the lowercase form of a uuid-shaped key operand
+    /// included, so every filter shape naming a key column addresses the row a
+    /// read reports under that name, and a row a soft-delete column marks as
+    /// deleted is no more a write target than it is a read result. An `eq` or
+    /// `in` on the column of a single-column key among the filters, or inside a
+    /// root `and`, reads only the rows it names.
     ///
     /// A `delete` on a soft-delete table is the app's delete, not a hard one: it
     /// becomes an update stamping that column with the engine's `now`, so the
@@ -456,7 +490,7 @@ impl SyncEngine {
             .filters
             .iter()
             .try_for_each(refuse_a_node_that_names_no_rows)?;
-        request.filters = lowercase_uuid_key_operands(&table_config.key, &request.filters);
+        request.filters = spell_uuid_key_operands(&table_config.key, &request.filters);
         // Refused before any row is matched, so the answer never depends on what the store holds.
         if request.op == Op::Update {
             refuse_key_change(
@@ -525,16 +559,34 @@ impl SyncEngine {
     }
 
     /// The visible rows `request.filters` select, each beside its pk, in pk
-    /// order: the rows a read with the same filters reports.
+    /// order: the rows a read with the same filters reports. A table held in
+    /// memory answers from memory. A lookup by key on a table not held reads
+    /// those rows from the file. Everything else loads the table, and a table
+    /// too large for the budget answers from the file.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Store`] when the local store cannot be read, and
+    /// [`EngineError::Query`] for a filter the local subset refuses.
     fn match_targets(&self, request: &ApplyWhere) -> Result<Vec<(String, Row)>, EngineError> {
         let hidden_by = self.hidden_by(&request.table, request.include_deleted);
-        let predicate = Predicate::new(&request.filters);
+        let pks = self.key_lookup(&request.table, &request.filters);
+        if pks.is_none() || self.store.holds_image(&request.table) {
+            let lone_key = self.lone_key_column(&request.table);
+            let held = self.store.with_image(&request.table, lone_key, |image| {
+                image.select(&request.filters, hidden_by, pks.as_deref())
+            })?;
+            if let Some(targets) = held {
+                return Ok(targets?);
+            }
+        }
+        let predicate = Predicate::new(&request.filters)?;
         let mut targets = Vec::new();
         for (pk, row) in self.read_targets(&request.table, &request.filters)? {
             if hidden_by.is_some_and(|column| Self::is_soft_deleted(&row, column)) {
                 continue;
             }
-            if predicate.matches(&row)? {
+            if predicate.matches(&row) {
                 targets.push((pk, row));
             }
         }

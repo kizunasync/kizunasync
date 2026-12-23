@@ -1,7 +1,7 @@
 ---
 title: Remove an attachment
 description: Forget one attachment reference and delete the sandbox bytes it cached.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

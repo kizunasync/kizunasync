@@ -7,15 +7,16 @@ use crate::config::{
     EngineConfig, EngineDeps, EngineEvent, EventHandler, ProtocolRemote, SoftBlockReason,
 };
 use crate::error::EngineError;
-use crate::row_key::{DEFAULT_KEY_COLUMN, lowercase_uuid_key_operands, operand_pks};
+use crate::row_key::{DEFAULT_KEY_COLUMN, operand_pks, spell_uuid_key_operands};
 use kizunasync_protocol::{ColumnValues, Op};
 use kizunasync_query::{
-    Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, conjunct_keys,
+    Cells, Filter, Predicate, QueryPlan, QueryResult, Row, apply_query, conjunct_keys,
 };
 use kizunasync_store::{CLIENT_ID_KEY, LocalRow, LocalStore, RejectionRecord, StoreError};
 use kizunasync_transfer::Transfer;
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -185,6 +186,9 @@ pub struct SyncEngine {
     pub(crate) attachment_root: Option<PathBuf>,
     dead_letter: Mutex<DeadLetterBudget>,
     upload_cursor: Mutex<Option<orchestration::UploadCursor>>,
+    /// Attachment paths a wipe dropped that no [`SyncEngine::reset`] has
+    /// returned yet.
+    unreturned_paths: Mutex<Vec<String>>,
     /// The `sub` claim of the token the remote sends, `None` once the token
     /// is cleared. See the `identity` module.
     token_subject: Mutex<Option<String>>,
@@ -194,6 +198,45 @@ pub struct SyncEngine {
     /// never take it. See [`SyncEngine::sync`].
     network: tokio::sync::Mutex<()>,
     buckets: Mutex<BucketRouting>,
+}
+
+/// The rows a read that may stop early walks before the engine decodes the
+/// whole table instead: enough for a screen of rows, too few to notice.
+const STREAMED_ROWS: usize = 1024;
+
+/// What a caller wants an answer turned into, over whichever rows hold it.
+///
+/// # Errors
+///
+/// [`EngineError::Json`] when a cell will not encode.
+trait Shape: Copy {
+    type Answer;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<Self::Answer, EngineError>;
+}
+
+/// The rows themselves.
+#[derive(Clone, Copy)]
+struct Owned;
+
+/// The JSON of the rows.
+#[derive(Clone, Copy)]
+struct Encoded;
+
+impl Shape for Owned {
+    type Answer = QueryResult;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<QueryResult, EngineError> {
+        Ok(answer.map(Cells::into_row))
+    }
+}
+
+impl Shape for Encoded {
+    type Answer = String;
+
+    fn of<R: Cells + Serialize>(self, answer: QueryResult<R>) -> Result<String, EngineError> {
+        Ok(serde_json::to_string(&answer)?)
+    }
 }
 
 impl SyncEngine {
@@ -235,6 +278,7 @@ impl SyncEngine {
             attachment_root: None,
             dead_letter: Mutex::new(DeadLetterBudget::default()),
             upload_cursor: Mutex::new(None),
+            unreturned_paths: Mutex::new(Vec::new()),
             token_subject: Mutex::new(None),
             network: tokio::sync::Mutex::new(()),
             buckets: Mutex::new(BucketRouting {
@@ -323,6 +367,15 @@ impl SyncEngine {
         }
     }
 
+    /// Announce the tables an operation touched, once it is durable. An operation that touched none is silent.
+    fn emit_changed(&self, tables: BTreeSet<String>) {
+        if !tables.is_empty() {
+            self.emit(&EngineEvent::LocalChanged {
+                tables: Some(tables),
+            });
+        }
+    }
+
     /// Event names emitted since this engine was created, oldest first. The ring
     /// keeps a bounded tail and drops the oldest name once it is full, so this is
     /// a recent window and never the whole history. Every name comes from the wire
@@ -406,25 +459,34 @@ impl SyncEngine {
     }
 
     /// The first `decisive` visible live rows of `table`, in pk order, that
-    /// `filters` select. The walk stops there, so no later row is read.
+    /// `filters` select. The walk stops there, so no later row is read. `None`
+    /// when it read `give_up_after` rows and found too few.
     fn first_matches(
         &self,
         table: &str,
         filters: &[Filter],
         decisive: usize,
         hidden_by: Option<&str>,
-    ) -> Result<Vec<Row>, EngineError> {
+        give_up_after: Option<usize>,
+    ) -> Result<Option<Vec<Row>>, EngineError> {
+        let predicate = Predicate::new(filters)?;
         let mut matches = Vec::new();
         if decisive == 0 {
-            return Ok(matches);
+            return Ok(Some(matches));
         }
+        let mut read = 0;
+        let mut gave_up = false;
 
-        let predicate = Predicate::new(filters);
         let lone_key = self.lone_key_column(table);
         self.store.for_each_row(table, |stored| {
+            if give_up_after == Some(read) {
+                gave_up = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            read += 1;
             let (_, row) = into_target(stored, lone_key);
             if hidden_by.is_some_and(|column| Self::is_soft_deleted(&row, column))
-                || !predicate.matches(&row)?
+                || !predicate.matches(&row)
             {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -436,7 +498,7 @@ impl SyncEngine {
                 ControlFlow::Continue(())
             })
         })?;
-        Ok(matches)
+        Ok((!gave_up).then_some(matches))
     }
 
     /// Live rows of one table as the query layer addresses them: the column of
@@ -479,14 +541,24 @@ impl SyncEngine {
     /// excluded before the plan is evaluated unless the plan asks for them, so a
     /// `limit` counts the rows the caller can see.
     ///
-    /// The store is read no further than the plan needs. An `eq` or `in` on the
-    /// column of a single-column key among the root filters, or inside a root
-    /// `and`, reads only the rows it names, unless an operand is a number the
-    /// evaluator could equal with more than one integer. Otherwise a plan with no `orders` and a `limit` or a one-row
-    /// cardinality stops at the matches that decide it, which for `single` and
-    /// `maybeSingle` is the second, counted past any `offset`. The answer is the
-    /// one the whole table gives, except that a cardinality refusal from a read
-    /// that stopped counts two rows.
+    /// The store is read no further than the plan needs:
+    ///
+    /// 1. A table held in memory answers from memory.
+    /// 2. A table not held answers a lookup by key from the file, without
+    ///    loading the table.
+    /// 3. A plan decided by its first matches reads up to 1,024 rows from the
+    ///    file, and loads the table only when those did not decide it.
+    /// 4. Everything else loads the table.
+    /// 5. A table too large for the budget answers from the file.
+    ///
+    /// An `eq` or `in` on the column of a single-column key among the root
+    /// filters, or inside a root `and`, is a lookup by key, unless an operand
+    /// is a number the evaluator could equal with more than one integer. A
+    /// plan with no `orders` and a `limit` or a one-row cardinality is decided
+    /// by its first matches, which for `single` and `maybeSingle` is the
+    /// second, counted past any `offset`. The answer is the one the whole
+    /// table gives, except that a cardinality refusal from a read that stopped
+    /// counts two rows.
     ///
     /// A uuid-shaped operand of an `eq`, `neq` or `in` on a key column is
     /// lowercased first, since the engine stores uuid keys in that form.
@@ -497,33 +569,147 @@ impl SyncEngine {
     /// [`EngineError::Query`] for a plan the local subset refuses or a row count
     /// that contradicts the cardinality.
     pub fn query(&self, table: &str, plan: &QueryPlan) -> Result<QueryResult, EngineError> {
+        self.answer(table, plan, Owned)
+    }
+
+    /// The answer of [`Self::query`] as the JSON it crosses a bridge in,
+    /// written without building the rows it carries.
+    ///
+    /// # Errors
+    /// The faults of [`Self::query`], and [`EngineError::Json`] when a cell
+    /// will not encode.
+    pub fn query_json(&self, table: &str, plan: &QueryPlan) -> Result<String, EngineError> {
+        self.answer(table, plan, Encoded)
+    }
+
+    fn answer<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        shape: S,
+    ) -> Result<S::Answer, EngineError> {
+        let plan = self.prepared_plan(table, plan)?;
+        let hidden_by = self.hidden_by(table, plan.include_deleted);
+        let pks = self.key_lookup(table, &plan.filters);
+        let decisive = plan.decisive_matches().filter(|_| pks.is_none());
+
+        if self.store.holds_image(table)
+            && let Some(answer) =
+                self.answer_from_memory(table, &plan, hidden_by, pks.as_deref(), shape)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.answer_from_file(table, &plan, hidden_by, pks.as_deref(), decisive, shape)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.answer_from_memory(table, &plan, hidden_by, pks.as_deref(), shape)?
+        {
+            return Ok(answer);
+        }
+        self.answer_from_whole_file(table, &plan, hidden_by, decisive, shape)
+    }
+
+    /// Refuse an unknown table or a plan outside the local subset, then spell
+    /// uuid-shaped key operands in both their forms.
+    fn prepared_plan(&self, table: &str, plan: &QueryPlan) -> Result<QueryPlan, EngineError> {
         if !self.config.tables.contains_key(table) {
             return Err(EngineError::UnknownTable(table.to_string()));
         }
-        // Refused before any row is read, so a plan outside the local subset never half-streams.
         plan.validate()?;
-        let plan = &QueryPlan {
-            filters: lowercase_uuid_key_operands(self.table_key(table), &plan.filters),
+        Ok(QueryPlan {
+            filters: spell_uuid_key_operands(self.table_key(table), &plan.filters),
             ..plan.clone()
-        };
+        })
+    }
 
-        let hidden_by = self.hidden_by(table, plan.include_deleted);
-        let rows = if let Some(decisive) = plan.decisive_matches()
-            && self.key_lookup(table, &plan.filters).is_none()
-        {
-            self.first_matches(table, &plan.filters, decisive, hidden_by)?
-        } else {
-            let mut rows: Vec<Row> = self
-                .read_targets(table, &plan.filters)?
-                .into_iter()
-                .map(|(_, row)| row)
-                .collect();
-            if let Some(column) = hidden_by {
-                rows.retain(|row| !Self::is_soft_deleted(row, column));
-            }
-            rows
+    /// Answer from the decoded table, loading it on the first read. `None` when
+    /// the table is too large for the budget.
+    fn answer_from_memory<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        pks: Option<&[String]>,
+        shape: S,
+    ) -> Result<Option<S::Answer>, EngineError> {
+        let lone_key = self.lone_key_column(table);
+        let held = self.store.with_image(table, lone_key, |image| {
+            shape.of(image.query(plan, hidden_by, pks)?)
+        })?;
+        held.transpose()
+    }
+
+    /// A lookup by key, or a plan decided by its first matches, answered from
+    /// the file without loading the table. `None` when the file path did not
+    /// decide the answer.
+    fn answer_from_file<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        pks: Option<&[String]>,
+        decisive: Option<usize>,
+        shape: S,
+    ) -> Result<Option<S::Answer>, EngineError> {
+        if pks.is_some() {
+            return Ok(Some(shape.of(apply_query(
+                self.visible_rows(table, plan, hidden_by)?,
+                plan,
+            )?)?));
+        }
+        let Some(decisive) = decisive else {
+            return Ok(None);
         };
-        Ok(apply_query(rows, plan)?)
+        let Some(rows) = self.first_matches(
+            table,
+            &plan.filters,
+            decisive,
+            hidden_by,
+            Some(STREAMED_ROWS),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(shape.of(apply_query(rows, plan)?)?))
+    }
+
+    /// The file path a table too large for the budget takes, as every read did.
+    fn answer_from_whole_file<S: Shape>(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+        decisive: Option<usize>,
+        shape: S,
+    ) -> Result<S::Answer, EngineError> {
+        let rows = match decisive {
+            Some(decisive) => self
+                .first_matches(table, &plan.filters, decisive, hidden_by, None)?
+                .unwrap_or_default(),
+            None => self.visible_rows(table, plan, hidden_by)?,
+        };
+        shape.of(apply_query(rows, plan)?)
+    }
+
+    /// The rows of [`Self::read_targets`] a read of `table` can see.
+    fn visible_rows(
+        &self,
+        table: &str,
+        plan: &QueryPlan,
+        hidden_by: Option<&str>,
+    ) -> Result<Vec<Row>, EngineError> {
+        let mut rows: Vec<Row> = self
+            .read_targets(table, &plan.filters)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        if let Some(column) = hidden_by {
+            rows.retain(|row| !Self::is_soft_deleted(row, column));
+        }
+        Ok(rows)
     }
 
     /// The durable pull cursor this device resumes from.
@@ -565,12 +751,12 @@ impl SyncEngine {
         if stored.is_empty() {
             return Ok(None);
         }
-        SoftBlockReason::parse(&stored).map(Some).ok_or_else(|| {
-            EngineError::Store(StoreError::UnknownVocabulary {
+        SoftBlockReason::parse(&stored)
+            .map(Some)
+            .ok_or(EngineError::Store(StoreError::UnknownVocabulary {
                 column: SOFT_BLOCK_REASON_KEY,
                 value: stored,
-            })
-        })
+            }))
     }
 
     /// Latch the soft block with `reason` and return the `RESET_REQUIRED`
@@ -751,12 +937,21 @@ impl SyncEngine {
     /// Waits for the network call in flight, so no pull commits over the
     /// wiped store and no push reconciles a write the reset dropped.
     ///
+    /// The copy of the database that an upgrade from the `SQLite` store left on
+    /// the device is deleted once the wipe has committed.
+    ///
     /// # Errors
-    /// [`EngineError::Store`] when the local store cannot be written.
+    /// [`EngineError::Store`] when the local store cannot be written, or when
+    /// that copy cannot be deleted. In the second case the wipe has committed,
+    /// and the next reset deletes the copy and returns those paths.
     pub async fn reset(&self) -> Result<Vec<String>, EngineError> {
         let _turn = self.network.lock().await;
         let client_id = (self.deps.uuid)();
         let paths = self.store.reset(self.config.schema_version, &client_id)?;
+        self.unreturned_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(paths);
         *self
             .upload_cursor
             .lock()
@@ -764,8 +959,18 @@ impl SyncEngine {
         self.unset_owner_buckets();
 
         self.with_budget(|budget| *budget = DeadLetterBudget::default());
-        self.emit(&EngineEvent::LocalChanged);
-        Ok(paths)
+        self.emit(&EngineEvent::LocalChanged { tables: None });
+        // Last, so a copy that will not go leaves the engine as reset as its store.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.store.discard_pre_upgrade_copy()?;
+        #[cfg(target_arch = "wasm32")]
+        self.store.discard_pre_upgrade_copy().await?;
+        Ok(std::mem::take(
+            &mut *self
+                .unreturned_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 
     /// Journalled rejections, newest first. See [`LocalStore::list_rejections`].
@@ -838,10 +1043,22 @@ impl SyncEngine {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::{EngineConfig, EngineEvent, SyncEngine};
-    use crate::{DEFAULT_ATTACHMENT_ATTEMPTS, EngineDeps, ScriptedRemote};
-    use kizunasync_store::LocalStore;
+    use crate::config::EventHandler;
+    use crate::{
+        AttachmentWatchers, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineDeps, ScriptedRemote,
+        SyncMode, TableConfig,
+    };
+    use kizunasync_protocol::{ColumnValues, Op};
+    use kizunasync_store::{AttachmentEntry, AttachmentState, LocalMutation, LocalStore};
+    use proptest::prelude::*;
+    use proptest::test_runner::{TestCaseError, TestRunner};
+    use serde_json::json;
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+    use std::time::Duration;
 
     /// An engine over an empty in-memory store with no tables, client `c1`, and a
     /// scripted remote, for the tests that need an engine and no synced table.
@@ -886,8 +1103,322 @@ pub(crate) mod tests {
         });
         assert!(listeners.is_poisoned());
 
-        engine.emit(&EngineEvent::LocalChanged);
+        engine.emit(&EngineEvent::LocalChanged { tables: None });
 
         assert_eq!(*seen.lock().unwrap(), vec!["LOCAL_CHANGED"]);
+    }
+
+    // MARK: - Listeners that call back
+
+    /// What a listener does while an event is being delivered to it.
+    #[derive(Debug, Clone, Copy)]
+    enum Action {
+        Subscribe,
+        RemoveItself,
+        /// Remove the listener at this place among the others.
+        RemoveAnother(usize),
+        ReadEventNames,
+        ReadRow,
+        ReadDepth,
+        Write,
+        NotifyWatchers,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<Option<Rc<SyncEngine>>> = const { RefCell::new(None) };
+    }
+
+    const REFERENCE: &str = "u1/p1/photo.png";
+
+    /// The registry as a plain list, and what each write should have delivered.
+    #[derive(Default)]
+    struct Registry {
+        listening: Vec<(usize, EventHandler)>,
+        created: usize,
+        /// The writes being applied, the innermost last.
+        applying: Vec<usize>,
+        writes: usize,
+        /// Per write, the listeners present when it was applied.
+        present: BTreeMap<usize, Vec<usize>>,
+        delivered: BTreeMap<usize, Vec<usize>>,
+    }
+
+    fn held_engine() -> Rc<SyncEngine> {
+        ENGINE.with(|held| held.borrow().clone().unwrap())
+    }
+
+    fn locked(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
+        registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(registry: &Arc<Mutex<Registry>>) {
+        let number = {
+            let mut held = locked(registry);
+            held.writes += 1;
+            let number = held.writes;
+            let present = held.listening.iter().map(|(id, _)| *id).collect();
+            held.present.insert(number, present);
+            held.applying.push(number);
+            number
+        };
+        held_engine()
+            .apply(LocalMutation {
+                table: "todos".into(),
+                pk: format!("p{number}"),
+                op: Op::Insert,
+                columns: ColumnValues::from_iter([("title".into(), json!(number))]),
+                transforms: None,
+                precondition: None,
+                batch_id: None,
+                hlc: None,
+                mutation_id: Some(format!("m{number}")),
+            })
+            .unwrap();
+        locked(registry).applying.pop();
+    }
+
+    fn assert_row_is_committed(number: usize) {
+        let row = held_engine()
+            .read_row("todos", &format!("p{number}"))
+            .unwrap();
+        assert_eq!(row.unwrap().columns.get("title"), Some(&json!(number)));
+    }
+
+    fn assert_depth_counts_every_write(registry: &Mutex<Registry>) {
+        let depth = held_engine().get_outbox_depth().unwrap();
+        assert_eq!(depth, locked(registry).writes);
+    }
+
+    fn notify_watchers() {
+        let engine = held_engine();
+        let mut watchers = AttachmentWatchers::new();
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&deliveries);
+        watchers.watch(
+            REFERENCE.into(),
+            Box::new(move |_| {
+                assert!(held_engine().get_attachment(REFERENCE).unwrap().is_some());
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        AttachmentWatchers::notify(watchers.pending_payloads(&engine, REFERENCE));
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    }
+
+    fn subscribe(
+        registry: &Arc<Mutex<Registry>>,
+        errors: &Arc<Mutex<Vec<String>>>,
+        actions: Vec<Action>,
+    ) {
+        let id = {
+            let mut held = locked(registry);
+            held.created += 1;
+            held.created
+        };
+        let (shared, failed) = (Arc::clone(registry), Arc::clone(errors));
+        let handler: EventHandler = Arc::new(move |event: EngineEvent| {
+            if !matches!(event, EngineEvent::LocalChanged { .. }) {
+                return;
+            }
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                react(&shared, &failed, id, &actions);
+            }));
+            if let Err(panic) = caught {
+                failed
+                    .lock()
+                    .unwrap()
+                    .push(format!("{:?}", panic.downcast_ref::<String>()));
+            }
+        });
+        let _ = held_engine().subscribe(Arc::clone(&handler));
+        locked(registry).listening.push((id, handler));
+    }
+
+    fn react(
+        registry: &Arc<Mutex<Registry>>,
+        errors: &Arc<Mutex<Vec<String>>>,
+        id: usize,
+        actions: &[Action],
+    ) {
+        let number = {
+            let mut held = locked(registry);
+            let number = *held.applying.last().unwrap();
+            held.delivered.entry(number).or_default().push(id);
+            number
+        };
+        assert_row_is_committed(number);
+        assert_depth_counts_every_write(registry);
+
+        for &action in actions {
+            let removed = match action {
+                Action::Subscribe => {
+                    subscribe(registry, errors, Vec::new());
+                    None
+                }
+                Action::RemoveItself => Some(id),
+                Action::RemoveAnother(place) => {
+                    let held = locked(registry);
+                    let others: Vec<usize> = held
+                        .listening
+                        .iter()
+                        .map(|(other, _)| *other)
+                        .filter(|other| *other != id)
+                        .collect();
+                    others.get(place % others.len().max(1)).copied()
+                }
+                Action::ReadEventNames => {
+                    assert_ne!(held_engine().recent_event_names(), Vec::<String>::new());
+                    None
+                }
+                Action::ReadRow => {
+                    assert_row_is_committed(number);
+                    None
+                }
+                Action::ReadDepth => {
+                    assert_depth_counts_every_write(registry);
+                    None
+                }
+                Action::Write => {
+                    if locked(registry).applying.len() == 1 {
+                        write(registry);
+                    }
+                    None
+                }
+                Action::NotifyWatchers => {
+                    notify_watchers();
+                    None
+                }
+            };
+            let Some(removed) = removed else { continue };
+            let handler = {
+                let mut held = locked(registry);
+                let place = held.listening.iter().position(|(id, _)| *id == removed);
+                place.map(|place| held.listening.remove(place).1)
+            };
+            if let Some(handler) = handler {
+                held_engine().remove_listener(&handler);
+            }
+        }
+    }
+
+    fn todos_engine() -> SyncEngine {
+        let todos = TableConfig {
+            bucket_column: "owner_id".into(),
+            bucket_params: ColumnValues::new(),
+            bucket_owner: false,
+            attachments: BTreeMap::new(),
+            soft_delete_column: None,
+            sync_mode: SyncMode::ReadWrite,
+            conflict_mode: ConflictMode::Arrival,
+            key: vec!["id".into()],
+        };
+        let engine = SyncEngine::new(
+            LocalStore::open_in_memory().unwrap(),
+            EngineConfig {
+                tables: BTreeMap::from([("todos".into(), todos)]),
+                schema_version: 1,
+                default_limit: None,
+                attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
+                client_id: "c1".into(),
+            },
+            Arc::new(ScriptedRemote::new()),
+            EngineDeps::default(),
+        );
+        engine
+            .put_attachment(&AttachmentEntry {
+                reference: REFERENCE.into(),
+                upload_id: "photo".into(),
+                table: "todos".into(),
+                pk: "p1".into(),
+                column: "photo".into(),
+                bucket: "media".into(),
+                owner: "u1".into(),
+                sha256: None,
+                content_type: None,
+                size: None,
+                local_path: None,
+                direction: "download".into(),
+                state: AttachmentState::Queued,
+                in_flight: false,
+                fingerprint: None,
+                progress: 0,
+                attempts: 0,
+                permanent: false,
+                chunk_offset: 0,
+                tus_url: None,
+                error: None,
+                created_at: "t0".into(),
+                updated_at: "t0".into(),
+                error_code: None,
+            })
+            .unwrap();
+        engine
+    }
+
+    /// Run one case on a thread of its own: a delivery that waits on a lock it
+    /// already holds never comes back.
+    fn deliver(listeners: Vec<Vec<Action>>, writes: usize) -> Result<(), String> {
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            ENGINE.with(|held| *held.borrow_mut() = Some(Rc::new(todos_engine())));
+            let registry = Arc::new(Mutex::new(Registry::default()));
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            for actions in listeners {
+                subscribe(&registry, &errors, actions);
+            }
+            for _ in 0..writes {
+                write(&registry);
+            }
+
+            let mut held = locked(&registry);
+            held.present.retain(|_, present| !present.is_empty());
+            let mut failed = std::mem::take(&mut *errors.lock().unwrap());
+            if held.present != held.delivered {
+                failed.push(format!(
+                    "present {:?}, delivered {:?}",
+                    held.present, held.delivered
+                ));
+            }
+            let outcome = failed.first().cloned().map_or(Ok(()), Err);
+            done.send(outcome).unwrap();
+        });
+        outcome
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("the delivery did not finish: {error}"))?
+    }
+
+    #[test]
+    fn reentrant_listeners_never_block_and_see_committed_state() {
+        use Action::{
+            NotifyWatchers, ReadDepth, ReadEventNames, ReadRow, RemoveAnother, RemoveItself,
+            Subscribe, Write,
+        };
+        for listeners in [
+            vec![vec![RemoveItself], vec![ReadRow]],
+            vec![vec![RemoveAnother(0)], vec![ReadRow]],
+            vec![vec![Subscribe]],
+            vec![vec![ReadEventNames]],
+            vec![vec![Write], vec![ReadDepth, NotifyWatchers]],
+        ] {
+            assert_eq!(deliver(listeners.clone(), 2), Ok(()), "{listeners:?}");
+        }
+        let action = prop_oneof![
+            Just(Subscribe),
+            Just(RemoveItself),
+            (0..5_usize).prop_map(RemoveAnother),
+            Just(ReadEventNames),
+            Just(ReadRow),
+            Just(ReadDepth),
+            Just(Write),
+            Just(NotifyWatchers),
+        ];
+        let listeners = prop::collection::vec(prop::collection::vec(action, 1..=4), 1..=5);
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(64));
+        let checked = runner.run(&(listeners, 1..=6_usize), |(listeners, writes)| {
+            deliver(listeners, writes).map_err(TestCaseError::fail)
+        });
+        if let Err(error) = checked {
+            panic!("{error}");
+        }
     }
 }

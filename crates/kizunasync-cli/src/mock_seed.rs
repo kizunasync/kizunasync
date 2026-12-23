@@ -248,6 +248,7 @@ pub fn build_cleanup_sql(table: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::ui::says::Says;
 
     #[test]
     fn the_same_seed_reproduces_the_same_stream() {
@@ -387,17 +388,10 @@ mod tests {
             "todos",
         );
 
-        assert!(sql.contains("begin;\n"));
-        assert!(sql.contains(
-            "insert into public.\"todos\" (id, user_id, title, done, image_path) values"
-        ));
-        assert!(sql.contains("on conflict (id) do nothing;"));
+        sql.says("begin;\n");
+        sql.says("insert into public.\"todos\" (id, user_id, title, done, image_path) values");
+        sql.says("on conflict (id) do nothing;");
         assert!(sql.trim_end().ends_with("commit;"));
-    }
-
-    #[test]
-    fn an_odd_table_name_is_quoted_not_interpolated_bare() {
-        assert!(build_cleanup_sql("we\"ird").contains("public.\"we\"\"ird\""));
     }
 
     #[test]

@@ -11,20 +11,15 @@
  * reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { describe, expect, test } from 'bun:test'
+import { connectOrSkip } from './support/pg'
+import { beginAs, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('trigger-noop-update')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
+closeAfterAll(db)
 
 interface IVerdict {
   mutation_id: string
@@ -83,9 +78,7 @@ async function provisionProbeTable(session: TConn, probe: IProbeTable): Promise<
 async function dropProbeTable(session: TConn, table: string): Promise<void> {
   await session`rollback`.catch(() => undefined)
   await session.unsafe(`drop table if exists public.${table} cascade`)
-  await session`delete from kizunasync._changelog where table_name = ${table}`
-  await session`delete from kizunasync._tombstones where table_name = ${table}`
-  await session`delete from kizunasync._config where table_name = ${table}`
+  await purgeBookkeeping(session, [table])
 }
 
 /**
@@ -107,28 +100,20 @@ async function readCounters(session: TConn, table: string = PROBE_TABLE): Promis
 
 /** Runs `body` on one session against a freshly provisioned probe table, then drops the table and its bookkeeping rows. */
 async function withProbeTable<T>(body: (session: TConn) => Promise<T>, probe: IProbeTable = NOOP_PROBE): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const session = await pool.reserve()
+  return withSession(async (session) => {
+    try {
+      await provisionProbeTable(session, probe)
 
-  try {
-    await provisionProbeTable(session, probe)
-
-    return await body(session)
-  } finally {
-    await dropProbeTable(session, probe.name)
-    session.release()
-    await pool.end()
-  }
+      return await body(session)
+    } finally {
+      await dropProbeTable(session, probe.name)
+    }
+  })
 }
 
 /** Pushes `mutation` as `actor` in its own committed transaction, then deletes the verdict it recorded. */
 async function pushAs(session: TConn, actor: string, mutation: Record<string, unknown>): Promise<IVerdict | undefined> {
-  // Become the actor: request JWT claims populate auth.uid() for the RLS the push applies under.
-  const claims = JSON.stringify({ sub: actor, role: 'authenticated' })
-
-  await session`begin`
-  await session`select set_config('request.jwt.claims', ${claims}, true)`
-  await session`set local role authenticated`
+  await beginAs(session, actor)
 
   // Pass the batch as an OBJECT: Bun.sql encodes it as a json param, so `::jsonb` yields a real object. A JSON string would cast to a jsonb string scalar (double-encoded) and the gate would see zero mutations.
   const batch = { atomic: false, mutations: [mutation] }

@@ -1,7 +1,7 @@
 ---
 title: Dismiss a rejection
 description: Acknowledge one journal entry so it stops appearing in the list.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

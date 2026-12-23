@@ -14,6 +14,9 @@ interface Bucket {
 
 const hits = new Map<string, Bucket>()
 
+/** No tracked key expires before this moment, so a sweep ahead of it would drop nothing. */
+let nextExpiryAt = Number.POSITIVE_INFINITY
+
 /**
  * Upper bound on distinct tracked keys. Without a trusted reverse proxy,
  * `x-real-ip` is caller-controlled (`WEBSITE_TRUST_PROXY_HEADERS`, see
@@ -22,19 +25,29 @@ const hits = new Map<string, Bucket>()
  */
 export const MAX_TRACKED_KEYS = 5_000
 
+function track(key: string, timestamps: number[], windowMs: number): void {
+  hits.set(key, { timestamps, windowMs })
+  nextExpiryAt = Math.min(nextExpiryAt, (timestamps.at(-1) ?? 0) + windowMs)
+}
+
 /**
  * Drops every key whose own window has fully elapsed, across the whole map.
  * A key an attacker touches once and abandons would otherwise linger forever,
  * since nothing else ever revisits it.
  */
 function evictExpired(now: number): void {
+  if (now < nextExpiryAt) {
+    return
+  }
+  nextExpiryAt = Number.POSITIVE_INFINITY
+
   for (const [trackedKey, bucket] of hits) {
     const recent = bucket.timestamps.filter((timestamp) => timestamp > now - bucket.windowMs)
 
     if (recent.length === 0) {
       hits.delete(trackedKey)
-    } else if (recent.length !== bucket.timestamps.length) {
-      bucket.timestamps = recent
+    } else {
+      track(trackedKey, recent, bucket.windowMs)
     }
   }
 }
@@ -55,7 +68,7 @@ export async function consumeRateLimit(
   const recent = (hits.get(key)?.timestamps ?? []).filter((timestamp) => timestamp > now - windowMs)
 
   if (recent.length >= limit) {
-    hits.set(key, { timestamps: recent, windowMs })
+    track(key, recent, windowMs)
 
     return false
   }
@@ -68,7 +81,7 @@ export async function consumeRateLimit(
       hits.delete(oldestKey)
     }
   }
-  hits.set(key, { timestamps: recent, windowMs })
+  track(key, recent, windowMs)
 
   return true
 }
@@ -76,6 +89,7 @@ export async function consumeRateLimit(
 /** Test-only: clears every counter so cases don't leak state across tests. */
 export function resetRateLimitForTests(): void {
   hits.clear()
+  nextExpiryAt = Number.POSITIVE_INFINITY
 }
 
 /** Test-only: the number of distinct keys currently tracked. */

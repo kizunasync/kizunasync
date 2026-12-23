@@ -1,7 +1,7 @@
 ---
 title: Create the RPC remote
 description: Build the protocol remote that calls the pull and push functions over supabase-js.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -82,7 +82,7 @@ export const kizunasync = createSupabaseKizunaSync({
 | `pull` | `(request: TPullRequest) => Promise<TPullResponse>` | — | Calls the `pull` function with the buckets, the cursor, the schema version, and the page limit. |
 | `push` | `(request: TPushRequest) => Promise<TPushResponse>` | — | Calls the `push` function with the batch, the exactly-once watermark, and the schema version, after stripping the device-only columns. |
 
-Both are ordinary [Postgres function calls](https://supabase.com/docs/reference/javascript/rpc#parameters) through supabase-js, bound to an abort controller rather than left to run without a deadline, because supabase-js has none of its own.
+Both are ordinary [Postgres function calls](https://supabase.com/docs/reference/javascript/rpc#parameters) through supabase-js, bound to an abort controller rather than left to run without a deadline, because supabase-js has none of its own. When the call's `IRemoteContext` carries an `accessToken`, that token is sent as the request's `Authorization` header, so a session that changes while the request is in flight cannot change who sends it.
 
 ## Errors
 

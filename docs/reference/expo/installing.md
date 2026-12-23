@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Install the Expo ports, the subpaths that build the client, and the native peers they wrap.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: installing
@@ -18,19 +18,19 @@ If your app links the React Native Turbo Module without Expo, the same package p
 
 :::tabs{group=pm}
 ```bash tab=npm
-npm install kizunasync@0.3.0-alpha.1 --save-exact
+npm install kizunasync@1.0.0-rc.1 --save-exact
 ```
 
 ```bash tab=pnpm
-pnpm add kizunasync@0.3.0-alpha.1 --exact
+pnpm add kizunasync@1.0.0-rc.1 --exact
 ```
 
 ```bash tab=yarn
-yarn add kizunasync@0.3.0-alpha.1 --exact
+yarn add kizunasync@1.0.0-rc.1 --exact
 ```
 
 ```bash tab=bun
-bun add kizunasync@0.3.0-alpha.1 --exact
+bun add kizunasync@1.0.0-rc.1 --exact
 ```
 :::
 
@@ -44,14 +44,14 @@ npx expo install expo-modules-core expo-file-system @react-native-async-storage/
 
 | Package | Why the app needs it |
 |---|---|
-| `expo-modules-core` | SDK 58 Modules API 2.0 runtime for `KizunaSyncExpo`, which hosts the shared Rust Turso engine. |
+| `expo-modules-core` | SDK 58 or 59 Modules API 2.0 runtime for `KizunaSyncExpo`, which hosts the shared Rust Turso engine. |
 | `@react-native-async-storage/async-storage` | Persists the Supabase session in the example configuration. |
 | [`expo-file-system`](https://docs.expo.dev/versions/latest/sdk/filesystem/) | An optional peer that backs the [File store](./open-expo-file-store.md), which only an app with attachments needs. The [op-sqlite driver](./open-op-sqlite-driver.md) example reads the app's document directory from it. |
 | [`@react-native-community/netinfo`](https://github.com/react-native-netinfo/react-native-netinfo#readme) | A required peer that backs the network signal the driver carries, the [Connectivity](./create-expo-connectivity.md) port. |
 | [`@supabase/supabase-js`](https://supabase.com/docs/reference/javascript/installing) | Supabase's JavaScript client, which `src/supabase-client.ts` creates and `kizunasync/supabase` takes as a peer. [Native download](./create-expo-supabase-download.md) from `kizunasync/expo/transfer` runs on it too. |
 | [`react-native-url-polyfill`](https://github.com/charpeni/react-native-url-polyfill) | A `URL` that follows the WHATWG URL Standard, in place of React Native's partial one. `src/supabase-client.ts` imports `react-native-url-polyfill/auto` first, as Supabase's [Expo quickstart](https://supabase.com/docs/guides/getting-started/quickstarts/expo-react-native) does. |
 
-Use Expo SDK 58 (`>=58.0.13 <59`) and [React Native](https://reactnative.dev) `>=0.86.0 <0.89.0`. Check both versions before upgrading an existing app.
+Use Expo SDK 58 or 59 (`>=58.0.13 <60`) and [React Native](https://reactnative.dev) `>=0.86.0 <0.90.0`. Check both versions before upgrading an existing app.
 
 The Expo Modules API 2.0 module inside `kizunasync` autolinks and links the native engine on iOS and Android, as [Native engine](#native-engine) describes. `@op-engineering/op-sqlite` is an optional peer for the [op-sqlite driver](./open-op-sqlite-driver.md), and nothing loads it until that path is imported.
 
@@ -72,7 +72,7 @@ TypeScript resolves `openExpoDriver` from `kizunasync/expo`.
 
 ## Set the Android minimum SDK
 
-Kizuna Sync requires Android API 26 or later. Expo SDK 58 starts at API 24, so a new Android app fails at `processDebugMainManifest` until you raise its minimum. If the app already requires a higher API level, keep it.
+Kizuna Sync requires Android API 26 or later. Expo SDK 58 and 59 start at API 24, so a new Android app fails at `processDebugMainManifest` until you raise its minimum. If the app already requires a higher API level, keep it.
 
 For an app that generates its native projects with Expo Prebuild, install [BuildProperties](https://docs.expo.dev/versions/v58.0.0/sdk/build-properties/).
 
@@ -96,9 +96,11 @@ Run `npx expo prebuild --platform android` and check that `android/gradle.proper
 
 ## Native engine
 
-The Expo Modules API 2.0 host inside `kizunasync` links a prebuilt engine library on iOS and Android. Both platforms fetch the library at the exact version of `kizunasync` from the registries the Swift and Kotlin clients use. The Turso engine needs native artifacts built from the same source version; [Turso migration and recovery](../../operations/turso-migration.md) describes the local build overrides and release checks.
+The Expo Modules API 2.0 host inside `kizunasync` links a prebuilt engine library on iOS and Android. Both platforms fetch the library at the exact version of `kizunasync` from the registries the Swift and Kotlin clients use. The Turso engine needs native artifacts built from the same source version; [Upgrade and recover local data](../../operations/turso-migration.md#expo-sdk-58-and-59-with-modules-api-20) describes the local build overrides and release checks.
 
-On iOS, `pod install` adds the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift` to the Pods project through React Native's `spm_dependency` helper, and Xcode fetches that package when it builds the app. The library requires iOS 16 or later. Expo SDK 58 sets its own floor at iOS 16.4, above that minimum, so an Expo app needs no change for it.
+On iOS, `pod install` adds the `KizunaSyncFfi` product of the Swift package `https://github.com/kizunasync/kizunasync-swift` to the Pods project through React Native's `spm_dependency` helper, and Xcode fetches that package when it builds the app. The library requires iOS 16 or later. Expo SDK 58 and 59 set their own floor at iOS 16.4, above that minimum, so an Expo app needs no change for it.
+
+On iOS, Kizuna Sync installs through CocoaPods. A project that `create-expo-app` made on SDK 59 uses Swift Package Manager by default: set `ios.useCocoaPods` to `true` in the app config and run `npx expo prebuild --clean`.
 
 On Android, Gradle resolves `com.kizunasync:kizunasync` and its transitive `kizunasync-engine` dependency from Maven Central. The engine supports `arm64-v8a`, `armeabi-v7a` and `x86_64`. Choose an `x86_64` or `arm64-v8a` emulator image and [set the Android minimum SDK](#set-the-android-minimum-sdk) before building.
 
@@ -110,9 +112,9 @@ Expo SDK 58 includes UIKit scene support. Apps upgrading from SDK 57 can remove 
 
 ## Upgrading an installed app
 
-Rebuild the native app after upgrading to SDK 58. JavaScript updates cannot add the new module or replace the Rust engine. SDK 58 includes UIKit scene support; remove the old SDK 57 `enableSceneSupport` workaround.
+Rebuild the native app after upgrading to SDK 58 or later. JavaScript updates cannot add the new module or replace the Rust engine. SDK 58 includes UIKit scene support; remove the old SDK 57 `enableSceneSupport` workaround.
 
-Keep the existing database name and Supabase auth storage. Changing where authentication tokens are stored requires a separate token migration; do not remove `expo-sqlite` from an app that still uses its localStorage auth adapter until that session has been transferred. See [Turso migration and recovery](../../operations/turso-migration.md).
+Keep the existing database name and Supabase auth storage. Changing where authentication tokens are stored requires a separate token migration; do not remove `expo-sqlite` from an app that still uses its localStorage auth adapter until that session has been transferred. See [Upgrade and recover local data](../../operations/turso-migration.md).
 
 ## Related reference
 

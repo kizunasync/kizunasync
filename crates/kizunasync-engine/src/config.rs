@@ -8,7 +8,7 @@ use kizunasync_protocol::{
     ColumnValues, ConflictMode, PullRequest, PullResponse, PushRequest, PushResponse,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One attachment column: which Storage bucket holds the object, and which row
@@ -146,8 +146,14 @@ const fn default_attachment_attempts() -> i64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EngineEvent {
-    /// A local write (apply, revert, or pull commit) changed `_kizunasync_rows`.
-    LocalChanged,
+    /// Rows of the local store changed: a local write, a revert, a committed
+    /// pull, or a reset.
+    LocalChanged {
+        /// The tables whose rows may have changed. Left out on the wire when
+        /// every table may have, as after a reset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tables: Option<BTreeSet<String>>,
+    },
     /// A queued write was journalled to `_kizunasync_rejections` (dead-lettered or
     /// otherwise rejected) without being dead-lettered itself.
     MutationRejected {
@@ -209,6 +215,19 @@ pub enum EngineEvent {
         /// The conflict-resolution mode that produced this overwrite.
         conflict_mode: String,
     },
+    /// A reply carried a value this client cannot read: nesting past the JSON
+    /// parser's depth limit, or a number outside its range. The rest of the
+    /// reply applied: a pulled row keeps its local copy unless the change deletes
+    /// it, a refused write goes back to the copy before it, and a conflict is
+    /// dropped.
+    RowUnreadable {
+        /// The synced table of the row that holds the value.
+        table: String,
+        /// The row's primary key.
+        pk: String,
+        /// What the parser answered. It never repeats the value.
+        reason: String,
+    },
 }
 
 impl EngineEvent {
@@ -216,7 +235,7 @@ impl EngineEvent {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
-            Self::LocalChanged => "LOCAL_CHANGED",
+            Self::LocalChanged { .. } => "LOCAL_CHANGED",
             Self::MutationRejected { .. } => "MUTATION_REJECTED",
             Self::QueueDepth { .. } => "QUEUE_DEPTH",
             Self::ResetRequired { .. } => "RESET_REQUIRED",
@@ -224,6 +243,7 @@ impl EngineEvent {
             Self::BatchAborted { .. } => "BATCH_ABORTED",
             Self::DeadLetter { .. } => "DEAD_LETTER",
             Self::ColumnOverwritten { .. } => "COLUMN_OVERWRITTEN",
+            Self::RowUnreadable { .. } => crate::error_catalog::ROW_UNREADABLE,
         }
     }
 
@@ -239,6 +259,7 @@ impl EngineEvent {
             "BATCH_ABORTED",
             "DEAD_LETTER",
             "COLUMN_OVERWRITTEN",
+            crate::error_catalog::ROW_UNREADABLE,
         ]
     }
 }
@@ -333,6 +354,34 @@ pub trait ProtocolRemote: MaybeSendSync {
     /// Returns [`EngineError`] when the transport fails or the server
     /// rejects the request.
     async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError>;
+    /// [`Self::pull`] for a store that belongs to `owner`, the `sub` of the
+    /// token the engine checked before this request. A remote that reads its
+    /// session on its own refuses the request when that session is another
+    /// user's; every other remote sends it as [`Self::pull`] does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::pull`].
+    async fn pull_for(
+        &self,
+        _owner: Option<&str>,
+        req: PullRequest,
+    ) -> Result<PullResponse, EngineError> {
+        self.pull(req).await
+    }
+    /// [`Self::push`] for a store that belongs to `owner`: see
+    /// [`Self::pull_for`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::push`].
+    async fn push_for(
+        &self,
+        _owner: Option<&str>,
+        req: PushRequest,
+    ) -> Result<PushResponse, EngineError> {
+        self.push(req).await
+    }
     /// Replace the user JWT used on the next pull/push. Default is a no-op
     /// (scripted remotes have no Authorization header).
     fn set_access_token(&self, _token: Option<String>) {}

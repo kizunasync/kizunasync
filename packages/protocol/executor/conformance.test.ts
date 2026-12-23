@@ -12,6 +12,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { asArray, asObject } from '../harness/json-guards'
 import { readCorpusFile } from '../harness/load'
 import { runTranscript } from './executor'
 import { makeReferenceServer } from './reference'
@@ -22,13 +23,6 @@ import type { TFencing } from './server-contract'
 // MARK: - Manifest iteration
 
 const ROOT = join(import.meta.dir, '..')
-
-type TJsonObject = Record<string, unknown>
-
-const asObject = (value: unknown): TJsonObject | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as TJsonObject) : null
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
 
 const strings = (value: unknown): string[] =>
   asArray(value).filter((item): item is string => typeof item === 'string')

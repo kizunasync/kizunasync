@@ -1,7 +1,7 @@
 ---
 title: Foreground
 description: Wrap AppState as the port that refreshes the session and wakes sync on resume, for an app that passes its own.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: method

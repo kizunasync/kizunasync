@@ -11,13 +11,15 @@ impl LocalStore {
     ///
     /// [`StoreError::Sqlite`] when the count cannot be read.
     pub fn outbox_depth(&self) -> Result<usize, StoreError> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM _kizunasync_outbox WHERE in_flight = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        // `COUNT(*)` is never negative, so the saturation is unreachable.
-        Ok(usize::try_from(n).unwrap_or(0))
+        self.memory.queued(|| {
+            let n: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM _kizunasync_outbox WHERE in_flight = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            // `COUNT(*)` is never negative, so the saturation is unreachable.
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
     }
 
     /// The oldest `limit` queued entries in FIFO order.
@@ -35,7 +37,24 @@ impl LocalStore {
         let mut rows = stmt.query(params![i64::try_from(limit).unwrap_or(i64::MAX)])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_outbox(row)?);
+            out.push(map_outbox(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// The queued writes to the row under `pk`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The faults [`Self::list_outbox`] reports.
+    pub fn list_outbox_of(&self, table: &str, pk: &str) -> Result<Vec<OutboxEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{OUTBOX_SELECT} AND table_name = ?1 AND pk = ?2 ORDER BY seq ASC"
+        ))?;
+        let mut rows = stmt.query(params![table, pk])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(map_outbox(&row)?);
         }
         Ok(out)
     }
@@ -66,7 +85,7 @@ impl LocalStore {
         let mut rows = stmt.query(params![from_seq])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let entry = map_outbox(row)?;
+            let entry = map_outbox(&row)?;
             if entry.batch_id.as_deref() != Some(batch_id) {
                 break;
             }
@@ -83,10 +102,11 @@ impl LocalStore {
     /// [`StoreError::Sqlite`] when a delete fails.
     pub fn clear_outbox_ids(&self, ids: &[String]) -> Result<(), StoreError> {
         for id in ids {
-            self.conn.execute(
+            let removed = self.conn.execute(
                 "DELETE FROM _kizunasync_outbox WHERE mutation_id = ?1",
                 params![id],
             )?;
+            self.memory.dequeued(removed);
         }
         Ok(())
     }

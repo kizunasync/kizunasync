@@ -115,6 +115,7 @@ pub enum AttachmentState {
     /// that carries the reference again downloads and verifies it.
     Evicted,
     /// No queue row carries the reference at all. Never written to `SQLite`.
+    #[serde(skip_deserializing)]
     Missing,
 }
 
@@ -149,9 +150,11 @@ impl AttachmentState {
 impl FromStr for AttachmentState {
     type Err = StoreError;
 
+    /// Reads the stored vocabulary, which [`Self::Missing`] is not part of.
+    ///
     /// # Errors
     ///
-    /// [`StoreError::Constraint`] when `raw` is outside the closed vocabulary.
+    /// [`StoreError::Constraint`] when `raw` is outside the stored vocabulary.
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
             "queued" => Ok(Self::Queued),
@@ -161,7 +164,6 @@ impl FromStr for AttachmentState {
             "failed" => Ok(Self::Failed),
             "orphaned" => Ok(Self::Orphaned),
             "evicted" => Ok(Self::Evicted),
-            "missing" => Ok(Self::Missing),
             other => Err(StoreError::Constraint(format!(
                 "unknown attachment state \"{other}\""
             ))),

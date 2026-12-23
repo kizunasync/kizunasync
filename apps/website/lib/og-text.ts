@@ -16,7 +16,8 @@ export function titleFontSize(title: string): number {
 
 // MARK: - Description sizing
 
-export const DESCRIPTION_MAX_WIDTH = 1072
+const DESCRIPTION_MAX_WIDTH = 1072
+
 export const DESCRIPTION_MAX_LINES = 3
 const DESCRIPTION_FONT_SIZES = [30, 28, 26, 24] as const
 const DESCRIPTION_PREFERRED_LINES = 2

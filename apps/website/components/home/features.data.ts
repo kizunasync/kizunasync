@@ -23,7 +23,7 @@ export const FEATURES = [
     icon: ICONS.shieldLock,
     title: 'Your RLS stays in charge',
     body: [
-      'The five public RPCs use SECURITY DEFINER to reach private bookkeeping. User-row reads and writes are delegated through helpers owned by a non-BYPASSRLS role under the caller JWT.',
+      'The six public RPCs use SECURITY DEFINER to reach private bookkeeping. User-row reads and writes are delegated through helpers owned by a non-BYPASSRLS role under the caller JWT.',
       'Buckets select candidate rows; grants and RLS authorize them. A denied mutation returns a typed rejection that the client journals and reconciles.',
     ],
     href: '/docs/consistency-model',
@@ -74,7 +74,7 @@ export const FEATURES = [
     icon: ICONS.database,
     title: 'Explicit driver and engine boundary',
     body: [
-      'IStoreLocator is exported but remains Alpha. A driver names the database file the Rust kernel opens, or hands over an engine it already runs. The repository implements the browser worker driver and the Expo driver for Turso, plus an opt-in op-sqlite adapter.',
+      'IStoreLocator is exported and experimental. A driver names the database file the Rust kernel opens, or hands over an engine it already runs. The repository implements the browser worker driver and the Expo driver for Turso, plus an opt-in op-sqlite adapter.',
       'Browsers run Rust as WebAssembly in the driver\'s worker; Node/Bun and React Native select Rust when the matching binding and database path are available. No Capacitor driver or standalone published TCK exists.',
     ],
     href: '/docs/architecture-overview',

@@ -1,7 +1,7 @@
 ---
 title: React
 description: Wire KizunaSyncProvider and kizunasync/react hooks into a React app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

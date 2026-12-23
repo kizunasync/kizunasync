@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/protocol",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna wire-protocol spec and golden conformance corpus: the single test oracle. Machine-readable JSON Schemas, canonical transcripts, validation, and executable conformance harnesses.",
@@ -10,7 +10,9 @@
     "./executor/reference": "./executor/reference.ts",
     "./executor/scenarios": "./executor/scenarios.ts",
     "./executor/server-contract": "./executor/server-contract.ts",
+    "./harness/ajv-validate": "./harness/ajv-validate.ts",
     "./harness/canonical": "./harness/canonical.ts",
+    "./harness/json-guards": "./harness/json-guards.ts",
     "./harness/load": "./harness/load.ts",
     "./heading-slug": "./tools/heading-slug.ts",
     "./package.json": "./package.json"
@@ -26,10 +28,10 @@
     "type-check": "tsc -p tsconfig.json"
   },
   "devDependencies": {
-    "fast-check": "^4.11.0",
-    "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.5",
+    "fast-check": "^5.0.1",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   }
 }

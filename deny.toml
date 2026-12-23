@@ -1,5 +1,5 @@
 # cargo-deny: supply-chain gate for the Cargo workspace.
-# Run with `bun run cargo:deny` for the version-scoped checks.
+# Run with `bun run cargo:deny`.
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -13,7 +13,14 @@ feature-depth = 1
 version = 2
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+# An ignore entry may be removed when the crate that brings it in drops it.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and enters the graph through turso_core" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml enters the graph through UniFFI" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant enters the graph through keyring's Secret Service store" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names enters the graph through keyring's Secret Service store" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive enters the graph through keyring's Secret Service store" },
+]
 
 [licenses]
 version = 2
@@ -42,6 +49,11 @@ unused-allowed-license = "allow"
 # so no other CDLA-licensed dependency slips in.
 [[licenses.exceptions]]
 name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+# The same Mozilla data in certificate form. It reaches the graph only through rustls-platform-verifier's wasm target.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
 # UniFFI is MPL-2.0 (file-level copyleft): it is the Swift/Kotlin binding

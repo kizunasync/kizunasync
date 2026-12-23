@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Create the JavaScript app client once, at module scope, against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: initializing
@@ -144,7 +144,7 @@ This client reads no session of its own. supabase-js still attaches its session 
 | `foreground` | `IForeground` | No | App-became-visible port. Default: the driver's `platformPorts.foreground`, else [the document source](./create-document-foreground.md) on the web, which fires on `visibilitychange` to visible, on `resume`, and on a `pageshow` whose `persisted` is true; none where `document` is undefined. The browser driver carries no foreground port, so a browser app gets the document source. |
 | `refreshOnForeground` | `boolean` | No | When true, a foreground signal calls `auth.refreshSession()` and applies the new token before the scheduler wakes. A failed refresh is logged, and the wake runs regardless. Default: `true`. |
 | `sessionTimeoutMs` | `number` | No | How long `auth.getSession()` before every pull and push, the anonymous recovery, and the foreground `auth.refreshSession()` may take before the attempt fails retryably with `AUTH_SESSION_TIMEOUT`. A value at or below `0` disables the deadline. Default: `DEFAULT_SESSION_TIMEOUT_MS` (`10000`). |
-| `pollIntervalMs` | `number` | No | The engine polls at a random point between half the interval and the whole interval. The default is `15000` milliseconds. [Define config](./define-config.md#parameters) takes precedence. Zero stops periodic polls. For manual sync only, also set `shouldSyncAutomatically: () => false`. |
+| `pollIntervalMs` | `number` | No | The engine polls at a random point between half the interval and the whole interval. The default is `15000` milliseconds. [Define config](./define-config.md#parameters) takes precedence. Zero stops periodic polls. The value cannot exceed `2147483647`. For manual sync only, also set `shouldSyncAutomatically: () => false`. |
 | `shouldSyncAutomatically` | `() => boolean` | No | Asked on every automatic wake: the first attempt when the loop starts, the poll tick, a return to connectivity, a Realtime wakeup, a return to the foreground, and a local write. While it answers `false` the wake starts no run and leaves [Sync health](./sync-health.md) as it was. An explicit [`sync()`](./sync.md) runs regardless. Default: none, so every automatic wake runs. |
 | `setTimer` / `clearTimer` | `(callback: () => void, delayMs: number) => unknown` / `(handle: unknown) => void` | No | Timer pair for the poll fallback and the session deadlines. Default: the platform `setTimeout` and `clearTimeout`. |
 | `schemaVersion` | `number` | No | The schema version carried on every pull and push and stored in the checkpoint. Default: `1`. |
@@ -205,7 +205,7 @@ Creating the client throws only for a configuration it can check on its own:
 | Code | Condition |
 |---|---|
 | `ATTACHMENT_PORTS_MISSING` | A table declares `attachment()` but `fileStore` or `transfer` is absent. [Troubleshooting](../../operations/troubleshooting.md#attachment_ports_missing) shows the fix. |
-| `CONFIG_INVALID` | `clientId` was supplied and is not a uuid string; a table's `sync` or `conflict` value is not one the client recognizes; `pullLimit` is not a positive integer; `schemaVersion` is not an integer; `pollIntervalMs` is negative or not a number; or an attachment column resolves no owner column, because its `attachment()` passed no `ownerColumn` and the table has no `byOwner` bucket to borrow it from. |
+| `CONFIG_INVALID` | `clientId` was supplied and is not a uuid string; a table's `sync` or `conflict` value is not one the client recognizes; `pullLimit` is not a positive integer; `schemaVersion` is not an integer; `pollIntervalMs` is negative, not a number, or above `2147483647`, the longest delay a JavaScript timer holds; or an attachment column resolves no owner column, because its `attachment()` passed no `ownerColumn` and the table has no `byOwner` bucket to borrow it from. |
 
 Opening the engine happens on the first call that needs it, and a failed open surfaces there, never at import:
 
@@ -219,7 +219,7 @@ A failed open is kept as one typed `TEngineError`, and the client never tries to
 
 ## Notes
 
-The composition reads `auth.getSession()` before every pull and push, applies the token to the engine, and subscribes to `auth.onAuthStateChange` so a refreshed session reaches the engine without another call from you. A missing session raises the retryable `AUTH_SESSION_MISSING`, after the anonymous recovery when `anonymousSignIn` is set, rather than falling back to the publishable key, which would run the pull and push RPCs as the [`anon` role](https://supabase.com/docs/guides/database/postgres/row-level-security#authenticated-and-unauthenticated-roles): those RPCs are granted only to `authenticated`, so an anon call would fail a different way. [Create the Storage transfer](./create-supabase-transfer.md#parameters) documents the separate publishable-key fallback a resumable upload takes when the Storage bucket allows it.
+The composition reads `auth.getSession()` before every pull and push, applies the token to the engine, and subscribes to `auth.onAuthStateChange` so a refreshed session reaches the engine without another call from you. A missing session raises the retryable `AUTH_SESSION_MISSING`, after the anonymous recovery when `anonymousSignIn` is set, rather than falling back to the publishable key, which would run the pull and push RPCs as the [`anon` role](https://supabase.com/docs/guides/database/postgres/row-level-security#authenticated-and-unauthenticated-roles): those RPCs are granted only to `authenticated`, so an anon call would fail a different way. A local store that has an owner sends each request under that user's token and no other: when the session belongs to another user, the composition hands the token to the engine, which latches the `identity_changed` block, raises the same retryable `AUTH_SESSION_MISSING`, and sends nothing. The anonymous recovery runs at the session read before the engine checks the owner, and never between that check and the request. [Create the Storage transfer](./create-supabase-transfer.md#parameters) documents the separate publishable-key fallback a resumable upload takes when the Storage bucket allows it.
 
 The first session token the engine sees names the user the local database belongs to. The engine keeps that owner in the database, fills every `byOwner` bucket with it, and fills the owner column of an [insert](./insert-data.md) that leaves it out. After a restart both are filled from the database before any session is read, offline included. A token of another user on the same device soft-blocks sync with `identity_changed` until [`reset()`](./reset.md) runs, so writes queued under one user never go out under another. An account switch is a `reset()`, which [Sync soft-blocks after switching accounts](../../operations/troubleshooting.md#sync-soft-blocks-after-switching-accounts) walks through. [`setBucket`](./set-bucket.md) is for `byColumn` buckets, whose value only the app knows.
 

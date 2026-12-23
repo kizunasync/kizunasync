@@ -14,10 +14,10 @@ export function HeroSection() {
         <div className="flex w-full flex-1 flex-col items-center justify-center">
           <Reveal>
             <p className="border-site-border bg-site-surface/70 text-site-muted mb-6 inline-block rounded-full border px-4 py-1 font-mono text-[11px] tracking-wide sm:text-xs">
-              Alpha · on npm, Swift Package Manager, and Maven Central
+              On npm, Swift Package Manager, and Maven Central
             </p>
           </Reveal>
-          <Reveal delay={0.08} className="w-full">
+          <Reveal delay={0.08} fades={false} className="w-full">
             <HeroShowcase />
           </Reveal>
           <Reveal delay={0.16}>

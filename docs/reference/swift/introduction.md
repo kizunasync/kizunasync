@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: What the Swift reference covers, its version, and which concerns Supabase's own SDK handles.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: introduction
@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync-ffi` `0.3.0-alpha.1` (Alpha). Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
+`kizunasync-ffi` `1.0.0-rc.1`. Swift package `https://github.com/kizunasync/kizunasync-swift`, product `KizunaSync`. See [Installing](./installing.md).
 
 ## What this reference covers
 

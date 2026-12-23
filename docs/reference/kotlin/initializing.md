@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Open the Kotlin client against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: initializing
@@ -107,28 +107,35 @@ package com.example.todo
 
 import com.kizunasync.kizunasync.KizunaSyncClient
 import com.kizunasync.kizunasync.KizunaSyncClientConfig
+import com.kizunasync.kizunasync.KizunaSyncRemoteConfig
 import com.kizunasync.kizunasync.KizunaSyncTableConfig
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 
 class TodoClientTest {
     @Test
-    fun opensWithoutARemote() = runBlocking {
+    fun writesOffline() = runBlocking {
         val databaseFile = File.createTempFile("todos-test", ".sqlite")
         val client = KizunaSyncClient()
         client.create(
             KizunaSyncClientConfig(
                 tables = mapOf("todos" to KizunaSyncTableConfig()),
                 databasePath = databaseFile.absolutePath,
+                remote = KizunaSyncRemoteConfig(url = "http://127.0.0.1:9", publishableKey = "test"),
             ),
         )
+        client.from("todos").insert(mapOf("title" to "works on a plane", "done" to false))
+        val rows = client.from("todos").select().execute() as JSONArray
+        assertEquals(1, rows.length())
         client.dispose()
     }
 }
 ```
 
-`clientId` is left unset here, so the client mints its own uuid for the device. A packaged build of the library (the `.aar` an app links) refuses a missing `remote` with `CONFIG_INVALID`; only a build without the `http` Cargo feature, such as this package's own JVM test target, falls back to an offline scripted remote.
+`clientId` is left unset here, so the client mints its own uuid for the device. `remote` is required, so the test names an address where nothing listens. Opening a client, writing, and reading send no request, and the test never calls [Sync](./sync.md). The AAR carries Android libraries only, so run it as an instrumented test on a device or an emulator.
 
 ## Parameters
 
@@ -167,7 +174,9 @@ class TodoClientTest {
 |---|---|
 | `ATTACHMENT_PORTS_MISSING` | A table declares `attachments` and `attachmentRoot` is `null`. The client raises this before the configuration reaches the engine. |
 | `CONFIG_INVALID` | `clientId` is not a uuid. The client raises this before the configuration reaches the engine. |
-| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `databasePath` that cannot be opened, a `remote` that is `null` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `ByOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `remote` that is `null` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `ByOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `STORE_BUSY` | Another process holds the database file. The message says so, and the open can be tried again. |
+| `STORE` | The database at `databasePath` cannot be opened or migrated. |
 
 Errors arrive as `KizunaSyncError.Engine`; `message` reads `"CODE: message"`, but a caller switches on `code` directly.
 

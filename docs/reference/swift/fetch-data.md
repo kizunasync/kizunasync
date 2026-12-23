@@ -1,7 +1,7 @@
 ---
 title: Fetch data
 description: Read rows out of the local database with a query plan.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method
@@ -122,11 +122,11 @@ Every code in the table is the `code` on a thrown `KizunaSyncError.engine(code:m
 
 ## Notes
 
-The operators and modifiers keep the meaning Supabase documents for [`select()`](https://supabase.com/docs/reference/swift/select#examples), with three local-first differences: the rows come from local [SQLite](https://grokipedia.com/page/SQLite) rather than from [PostgREST](https://postgrest.org/), they already include writes that have not reached the server, and an operator the local evaluator does not implement throws `LOCAL_UNSUPPORTED` instead of being sent to the database. [How Kizuna works](../../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) explains why the read is local, and [Supported query operators](../query-operators.md) lists every postgrest-js method with its Swift name and status.
+The operators and modifiers keep the meaning Supabase documents for [`select()`](https://supabase.com/docs/reference/swift/select#examples), with three local-first differences: the rows come from local [SQLite](https://grokipedia.com/page/SQLite) rather than from [PostgREST](https://postgrest.org/), they already include writes that have not reached the server, and an operator the local evaluator does not implement throws `LOCAL_UNSUPPORTED` instead of being sent to the database. [How Kizuna works](../../getting-started/how-kizuna-works.md#1-your-screen-uses-local-sqlite) explains why the read is local, and [Supported query operators](../query-operators.md) lists every postgrest-js method with its Swift name and status. The first read of a table decodes it into memory, up to 32 MB of row data across all tables (8 MB in a browser or on a phone), and later reads answer from there. A table past that size is read from the file each time.
 
 [Row Level Security](https://grokipedia.com/page/Row-level_security) decides which rows ever arrive, but it does so during the pull, not during this call. A row the policy hides is never delivered, so it cannot be read here.
 
-There is no live query on the native clients. Re-run `query` or [`from(_:).select()`](https://supabase.com/docs/reference/swift/select#examples) after `LOCAL_CHANGED` from [Subscribe to events](./on.md#returns) to refresh a screen.
+There is no live query on the native clients. Re-run `query` or [`from(_:).select()`](https://supabase.com/docs/reference/swift/select#examples) after `LOCAL_CHANGED` from [Subscribe to events](./on.md#returns), when its `tables` names the table or is `nil`, to refresh a screen.
 
 ## Related reference
 

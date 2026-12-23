@@ -23,9 +23,10 @@ use postgres::Config;
 use postgres::config::{Host, SslMode};
 
 use crate::error::{Error, Result};
+use crate::target_url::{self, Param};
 
-const SSLMODE: &str = "sslmode";
-const SSLROOTCERT: &str = "sslrootcert";
+pub(crate) const SSLMODE: &str = "sslmode";
+pub(crate) const SSLROOTCERT: &str = "sslrootcert";
 
 /// rustls vs cleartext, chosen by [`prepare_connect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,28 +125,22 @@ pub fn prepare_connect(url: &str) -> Result<PreparedConnect> {
     }
 }
 
-/// Every value `key` takes in `conn`, a URL's query or a key-value string,
-/// exactly as written.
-fn param_values<'a>(conn: &'a str, key: &str) -> Vec<&'a str> {
-    let pairs: Vec<&str> = if conn.contains("://") {
-        conn.split_once('?')
-            .map_or_else(Vec::new, |(_, query)| query.split('&').collect())
-    } else {
-        conn.split_whitespace().collect()
-    };
-
-    pairs
-        .into_iter()
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(name, _)| name.eq_ignore_ascii_case(key))
-        .map(|(_, value)| value)
-        .collect()
+/// Every value `key` takes in `conn`, a URL's query or a key-value string.
+fn param_values(conn: &str, key: &str) -> Vec<String> {
+    target_url::layout(conn).map_or_else(Vec::new, |layout| {
+        layout
+            .params
+            .into_iter()
+            .filter(|param| param.key.eq_ignore_ascii_case(key))
+            .map(|param| param.value)
+            .collect()
+    })
 }
 
 /// The `sslrootcert` path `conn` names. A URL's value is percent-decoded the
-/// way libpq and the driver read URL parameters; a key-value string's is taken
-/// as written, as libpq takes it.
-fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
+/// way libpq and the driver read URL parameters; a key-value string's has its
+/// quotes and backslashes resolved and nothing decoded, as libpq reads it.
+pub(crate) fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
     let values = param_values(conn, SSLROOTCERT);
     if values.len() > 1 {
         return Err(Error::Db(
@@ -153,14 +148,14 @@ fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
         ));
     }
 
-    let Some(&raw) = values.first() else {
+    let Some(raw) = values.first() else {
         return Ok(None);
     };
-    let path = if conn.contains("://") {
+    let path = if target_url::layout(conn).is_some_and(|layout| layout.is_url) {
         percent_decode(raw)
             .ok_or_else(|| Error::Db(format!("invalid percent-encoding in sslrootcert={raw}")))?
     } else {
-        raw.to_owned()
+        raw.clone()
     };
 
     Ok(Some(PathBuf::from(path)))
@@ -168,8 +163,8 @@ fn root_cert(conn: &str) -> Result<Option<PathBuf>> {
 
 /// `value` with each `%XX` escape decoded. `+` stays a plus sign, as libpq
 /// reads it; a truncated or non-hex escape, or bytes that are not UTF-8, is
-/// `None`. `pub(crate)`: [`crate::db::split_db_url_password`] decodes a
-/// `--db-url` userinfo or query password with it too.
+/// `None`. `pub(crate)`: [`crate::target_url`] decodes a URL's query keys with
+/// it too.
 pub(crate) fn percent_decode(value: &str) -> Option<String> {
     let mut decoded = Vec::with_capacity(value.len());
     let mut bytes = value.bytes();
@@ -193,49 +188,39 @@ fn hex_digit(byte: u8) -> Option<u8> {
         .and_then(|digit| u8::try_from(digit).ok())
 }
 
-/// `url` as the driver must parse it: without `sslrootcert`, which the driver
+/// `conn` as the driver must parse it: without `sslrootcert`, which the driver
 /// rejects and the rustls store reads instead, and with its `sslmode` value
 /// spelled the way the driver parses it. The driver knows neither `verify-ca`,
 /// `verify-full`, nor `allow`: both verifying modes become `require` (rustls
 /// verifies anyway) and `allow` becomes `disable`, so the URL parses and the
 /// policy above, not the driver, decides what a cleartext-capable mode means
 /// for the host it names.
-fn driver_url(url: &str) -> String {
-    if let Some((head, query)) = url.split_once('?') {
-        let pairs = query
-            .split('&')
-            .filter_map(driver_pair)
-            .collect::<Vec<_>>()
-            .join("&");
-        return format!("{head}?{pairs}");
+pub(crate) fn driver_url(conn: &str) -> String {
+    match target_url::layout(conn) {
+        Some(layout) if !layout.is_url || layout.query.is_some() => {
+            target_url::rewrite(conn, &layout, |param| driver_pair(conn, param), &[])
+        }
+        _ => conn.to_owned(),
     }
-    if url.contains("://") {
-        return url.to_owned();
-    }
-
-    url.split_whitespace()
-        .filter_map(driver_pair)
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
-fn driver_pair(pair: &str) -> Option<String> {
-    let Some((key, value)) = pair.split_once('=') else {
-        return Some(pair.to_owned());
-    };
-    if key.eq_ignore_ascii_case(SSLROOTCERT) {
+fn driver_pair(conn: &str, param: &Param) -> Option<String> {
+    if param.key.eq_ignore_ascii_case(SSLROOTCERT) {
         return None;
     }
-    if !key.eq_ignore_ascii_case(SSLMODE) {
+    let pair = &conn[param.pair.clone()];
+    if !param.key.eq_ignore_ascii_case(SSLMODE) {
         return Some(pair.to_owned());
     }
 
-    let value = value.to_ascii_lowercase();
+    let value = param.value.to_ascii_lowercase();
     let driver = match value.as_str() {
         "verify-ca" | "verify-full" => "require",
         "allow" => "disable",
         other => other,
     };
+    // The key stays as written, so the driver still refuses a spelling it does not know.
+    let key = pair.split_once('=').map_or(pair, |(key, _)| key);
 
     Some(format!("{key}={driver}"))
 }
@@ -255,7 +240,7 @@ fn has_unix_host(config: &Config) -> bool {
     }
 }
 
-fn has_remote_tcp(config: &Config) -> bool {
+pub(crate) fn has_remote_tcp(config: &Config) -> bool {
     let remote_name = config.get_hosts().iter().any(|host| match host {
         Host::Tcp(name) => !is_loopback_host(name),
         #[cfg(unix)]
@@ -282,6 +267,8 @@ pub(crate) fn is_loopback_host(name: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -529,6 +516,10 @@ mod tests {
                 "host=db.example.com user=postgres sslrootcert=/etc/ssl/100%25.pem",
                 "/etc/ssl/100%25.pem",
             ),
+            (
+                "host=db.example.com user=postgres password='a://b' sslrootcert=/etc/ssl/100%25.pem",
+                "/etc/ssl/100%25.pem",
+            ),
         ] {
             assert_eq!(
                 prepare_connect(url).unwrap().root_cert,
@@ -556,6 +547,218 @@ mod tests {
                 matches!(error, Error::Db(ref message) if *message == format!("invalid percent-encoding in sslrootcert={raw}")),
                 "{raw}: {error}"
             );
+        }
+    }
+
+    /// Where a generated host or address points, as the generator wrote it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reach {
+        Loopback,
+        Remote,
+        Socket,
+    }
+
+    /// A host as a URL authority spells it and as a key-value string does.
+    type Target = (&'static str, &'static str, Reach);
+
+    const TARGETS: [Target; 12] = [
+        ("LocalHost", "LocalHost", Reach::Loopback),
+        ("127.0.0.1", "127.0.0.1", Reach::Loopback),
+        ("127.9.9.9", "127.9.9.9", Reach::Loopback),
+        ("[::1]", "::1", Reach::Loopback),
+        (
+            "db.example.supabase.co",
+            "db.example.supabase.co",
+            Reach::Remote,
+        ),
+        ("10.0.0.5", "10.0.0.5", Reach::Remote),
+        ("192.0.2.1", "192.0.2.1", Reach::Remote),
+        ("[2001:db8::1]", "2001:db8::1", Reach::Remote),
+        (
+            "localhost.example.com",
+            "localhost.example.com",
+            Reach::Remote,
+        ),
+        (
+            "127.0.0.1.example.com",
+            "127.0.0.1.example.com",
+            Reach::Remote,
+        ),
+        ("0.0.0.0", "0.0.0.0", Reach::Remote),
+        (
+            "%2Fvar%2Frun%2Fpostgresql",
+            "/var/run/postgresql",
+            Reach::Socket,
+        ),
+    ];
+
+    const ADDRESSES: [(&str, Reach); 5] = [
+        ("127.0.0.1", Reach::Loopback),
+        ("::1", Reach::Loopback),
+        ("10.0.0.5", Reach::Remote),
+        ("2001:db8::1", Reach::Remote),
+        ("0.0.0.0", Reach::Remote),
+    ];
+
+    #[derive(Debug, Clone)]
+    struct Connection {
+        url: bool,
+        targets: Vec<Target>,
+        hostaddr: Option<(&'static str, Reach)>,
+        modes: Vec<(&'static str, String)>,
+    }
+
+    impl Connection {
+        fn render(&self) -> String {
+            let mut params: Vec<String> = Vec::new();
+            if let Some((address, _)) = self.hostaddr {
+                params.push(format!("hostaddr={address}"));
+            }
+            params.extend(
+                self.modes
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}")),
+            );
+            if self.url {
+                let hosts: Vec<&str> = self.targets.iter().map(|target| target.0).collect();
+                let query = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", params.join("&"))
+                };
+
+                return format!("postgresql://u:p@{}/db{query}", hosts.join(","));
+            }
+            let hosts: Vec<&str> = self.targets.iter().map(|target| target.1).collect();
+
+            format!("host={} user=u {}", hosts.join(","), params.join(" "))
+        }
+
+        fn any(&self, reach: Reach) -> bool {
+            self.targets.iter().any(|target| target.2 == reach)
+                || self.hostaddr.is_some_and(|(_, found)| found == reach)
+        }
+    }
+
+    fn mode() -> impl Strategy<Value = (&'static str, String)> {
+        let documented = proptest::sample::select(vec![
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+            "bogus",
+        ]);
+        let key = prop_oneof![4 => Just("sslmode"), 1 => Just("SSLMODE")];
+
+        (key, documented, any::<u16>()).prop_map(|(key, value, mask)| {
+            let value = value
+                .chars()
+                .enumerate()
+                .map(|(index, letter)| {
+                    if mask & (1 << (index % 16)) == 0 {
+                        letter
+                    } else {
+                        letter.to_ascii_uppercase()
+                    }
+                })
+                .collect();
+
+            (key, value)
+        })
+    }
+
+    fn connection() -> impl Strategy<Value = Connection> {
+        let target = proptest::sample::select(TARGETS.to_vec());
+        let loopback = proptest::sample::select(TARGETS[..4].to_vec());
+        let targets = prop_oneof![
+            3 => proptest::collection::vec(target, 1..=3),
+            1 => proptest::collection::vec(loopback, 1..=3),
+        ];
+        let modes = proptest::collection::vec(mode(), 0..=2);
+        let hostaddr =
+            proptest::option::weighted(0.3, proptest::sample::select(ADDRESSES.to_vec()));
+        let random = (any::<bool>(), targets, hostaddr, modes).prop_map(
+            |(url, targets, hostaddr, modes)| Connection {
+                url,
+                targets,
+                hostaddr,
+                modes,
+            },
+        );
+        let hosted_without_a_mode = any::<bool>().prop_map(|url| Connection {
+            url,
+            targets: vec![TARGETS[4]],
+            hostaddr: None,
+            modes: Vec::new(),
+        });
+        let address_behind_localhost = (any::<bool>(), proptest::collection::vec(mode(), 0..=1))
+            .prop_map(|(url, modes)| Connection {
+                url,
+                targets: vec![TARGETS[0]],
+                hostaddr: Some(ADDRESSES[2]),
+                modes,
+            });
+
+        // The fixed arms are the shapes random draws seldom take.
+        prop_oneof![
+            18 => random,
+            1 => hosted_without_a_mode,
+            1 => address_behind_localhost,
+        ]
+    }
+
+    /// The table of `docs/cli/cli.md`, "Database connection".
+    fn assert_the_documented_choice(
+        connection: &Connection,
+        prepared: &Result<PreparedConnect>,
+    ) -> std::result::Result<(), TestCaseError> {
+        let url = connection.render();
+        let choice = prepared
+            .as_ref()
+            .ok()
+            .map(|prepared| (prepared.tls, prepared.config.get_ssl_mode()));
+        let tls = Some((TlsChoice::Rustls, SslMode::Require));
+        let cleartext = Some((TlsChoice::NoTls, SslMode::Disable));
+        let remote = connection.any(Reach::Remote);
+        if remote {
+            prop_assert!(choice.is_none() || choice == tls, "{url}: {choice:?}");
+        }
+        let mode = connection
+            .modes
+            .first()
+            .map(|(_, value)| value.to_ascii_lowercase());
+        let mode = mode.as_deref();
+        // Postgres spells its keywords in lowercase, so `SSLMODE` is an unknown one.
+        let unknown = connection.modes.iter().any(|(key, _)| *key != "sslmode");
+        if unknown || connection.modes.len() > 1 || mode == Some("bogus") {
+            prop_assert!(choice.is_none(), "{url}: {choice:?}");
+
+            return Ok(());
+        }
+        let wants_cleartext = matches!(mode, Some("disable" | "allow"));
+        let wants_tls = matches!(mode, Some("require" | "verify-ca" | "verify-full"));
+        let socket = connection.any(Reach::Socket);
+        let loopback = connection.any(Reach::Loopback);
+        match (remote, socket) {
+            (true, false) if wants_cleartext => prop_assert!(choice.is_none(), "{url}: {choice:?}"),
+            (true, false) => prop_assert_eq!(choice, tls, "{}", url),
+            (false, false) if wants_tls => prop_assert_eq!(choice, tls, "{}", url),
+            (false, false) => prop_assert_eq!(choice, cleartext, "{}", url),
+            (false, true) if !loopback => prop_assert_eq!(choice, cleartext, "{}", url),
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn only_loopback_and_sockets_may_connect_without_tls(connection in connection()) {
+            assert_the_documented_choice(&connection, &prepare_connect(&connection.render()))?;
         }
     }
 }

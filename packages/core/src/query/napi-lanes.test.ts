@@ -18,9 +18,10 @@ import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon, type INapiEngine } from './napi-loader'
 import { bridgeRemote, isPullRequest, isPushRequest } from './remote-bridge'
 import { toRustConfig } from './rust-engine'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
+import { applyEveryMutation, EMPTY_PULL } from '../fakes/remotes'
 import type { IProtocolRemote } from '../ports/protocol-remote'
-import { EVerdictKind, type TEngineConfig, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '../wire/types'
+import type { TEngineConfig, TPullRequest, TPushRequest } from '../wire/types'
 
 const addon = loadNapiAddon()
 
@@ -34,21 +35,6 @@ const ENGINE_CONFIG: TEngineConfig = {
   schemaVersion: 1,
   tables: { items: { bucketColumn: 'user_id', bucketParams: { user_id: 'u1' } } },
 }
-
-const EMPTY_PULL: TPullResponse = {
-  cursor: '0',
-  has_more: false,
-  rows: [],
-  signal: null,
-  tombstones: [],
-}
-
-const applyAll = (request: TPushRequest): TPushResponse => ({
-  verdicts: request.batch.mutations.map((mutation) => ({
-    mutation_id: mutation.mutation_id,
-    verdict: EVerdictKind.applied,
-  })),
-})
 
 // MARK: - A remote the test holds
 
@@ -91,7 +77,7 @@ const heldRemote = (): IHeldRemote => {
     push: async (request) => {
       pushes.push(request)
 
-      return applyAll(request)
+      return applyEveryMutation(request)
     },
   }
 }
@@ -257,7 +243,7 @@ describe.skipIf(addon === null)('createKizunaSync keeps issue order on the addon
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, appConfig, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, appConfig, { pollIntervalMs: 0 })
 
     open.push(kizunasync)
     kizunasync.setBucket({ user_id: 'u1' })

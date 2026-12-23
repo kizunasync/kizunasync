@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createKizunaSync, defineConfig, EEngineErrorCode, parseFailureEnvelope, TEngineError } from '@kizunasync/core'
 import type { IEngineTransport, IKizunaSync, IProtocolRemote } from '@kizunasync/core'
 import { createFollowerTransport } from './follower-transport'
@@ -21,6 +22,9 @@ import { electLeader } from './leader'
 import type { ILeaderFailure } from './leader'
 import { isLeaderMessage } from './leader-protocol'
 import type { TLeaderMessage } from './leader-protocol'
+import { createTakenCalls } from './taken-calls'
+import { FakeWorker, flush, noRemote, withBrowserGlobals } from './test-helpers'
+import { installVirtualClock } from './testing/virtual-clock'
 import { createEngineTransport, createWebWorkerDriver } from './worker-driver'
 import type { IRoleTransport, IWebEngineDriver } from './worker-driver'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
@@ -52,12 +56,31 @@ type TLockCallback = () => unknown
  * callback settles.
  */
 class FakeLockManager {
+  static grantDelayMs = 0
+
   private readonly waiting = new Map<string, Array<() => void>>()
   private readonly held = new Set<string>()
+  private readonly abandoned = new Set<object>()
+  private readonly holder = new Map<string, object>()
 
   /** How many tabs are still waiting their turn on `name`. */
   queued(name: string): number {
     return this.waiting.get(name)?.length ?? 0
+  }
+
+  /** The browser released the lock because the page died; the holder's callback never settles. */
+  dropHeld(name: string): void {
+    if (!this.held.has(name)) {
+      return
+    }
+    const token = this.holder.get(name)
+
+    if (token !== undefined) {
+      this.abandoned.add(token)
+    }
+    this.held.delete(name)
+    this.holder.delete(name)
+    this.waiting.get(name)?.shift()?.()
   }
 
   async request(
@@ -68,6 +91,11 @@ class FakeLockManager {
     // The browser never grants a lock in the caller's own tick. A fake that did would close the window between a transport being built and its tab being promoted, which is exactly the window these tests are about.
     await Promise.resolve()
 
+    if (FakeLockManager.grantDelayMs > 0) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, FakeLockManager.grantDelayMs)
+      })
+    }
     if (this.held.has(name)) {
       await new Promise<void>((resolve, reject) => {
         const queue = this.waiting.get(name) ?? []
@@ -84,15 +112,24 @@ class FakeLockManager {
         })
       })
     }
+    const token = {}
+
     this.held.add(name)
+    this.holder.set(name, token)
 
     try {
       await callback()
     } finally {
+      if (this.abandoned.has(token)) {
+        this.abandoned.delete(token)
+
+        return
+      }
       const next = this.waiting.get(name)?.shift()
 
       if (next === undefined) {
         this.held.delete(name)
+        this.holder.delete(name)
       } else {
         next()
       }
@@ -113,6 +150,12 @@ class FakeBroadcastChannel {
    */
   static latencyMs = 0
 
+  /** When set, `leader-closed` uses this delay and every other message keeps `latencyMs`. */
+  static goodbyeLatencyMs: number | null = null
+
+  /** The page is unloading. As in Firefox, a channel opened from here on delivers nothing. */
+  static unloading = false
+
   private readonly listeners: Array<(event: { data: unknown }) => void> = []
   private closed = false
 
@@ -120,7 +163,7 @@ class FakeBroadcastChannel {
   private led = false
 
   /** The page holding this channel stopped executing: nothing more it posts lands. */
-  private gone = false
+  private gone = FakeBroadcastChannel.unloading
 
   /** This leader's answers are lost, while everything else it says still arrives. */
   private answersLost = false
@@ -155,7 +198,11 @@ class FakeBroadcastChannel {
     }
   }
 
-  constructor(readonly name: string) {
+  readonly name: string
+
+  constructor(name: string) {
+    this.name = name
+
     const bus = FakeBroadcastChannel.buses.get(name) ?? new Set<FakeBroadcastChannel>()
 
     bus.add(this)
@@ -178,7 +225,10 @@ class FakeBroadcastChannel {
     if (this.gone || (this.answersLost && isLeaderMessage(data) && data.type === 'result')) {
       return
     }
-    const latencyMs = FakeBroadcastChannel.latencyMs
+    const latencyMs =
+      FakeBroadcastChannel.goodbyeLatencyMs !== null && isLeaderMessage(data) && data.type === 'leader-closed'
+        ? Math.max(FakeBroadcastChannel.goodbyeLatencyMs, FakeBroadcastChannel.latencyMs)
+        : FakeBroadcastChannel.latencyMs
 
     for (const peer of FakeBroadcastChannel.buses.get(this.name) ?? []) {
       if (peer === this) {
@@ -215,7 +265,7 @@ class FakeBroadcastChannel {
  * stall its answers, delay its close acknowledgement, refuse to be constructed,
  * and crash: the handover cases need each of those.
  */
-class LeaderWorker {
+class LeaderWorker extends FakeWorker {
   static readonly spawned: LeaderWorker[] = []
 
   /** Spawns and terminations in order, so a test can see which came first. */
@@ -241,21 +291,32 @@ class LeaderWorker {
    */
   static refuseCallsWith: string | null = null
 
+  static callDelayMs = 0
+
+  static waitCloseForCalls = false
+
+  static defaultCloseDelayMs = 0
+
+  static alive = 0
+
+  static mostAlive = 0
+
   static executions(method: string): number {
-    return LeaderWorker.spawned.flatMap((worker) => worker.methods).filter((name) => name === method)
+    return LeaderWorker.spawned.flatMap((worker) => worker.ran).filter((name) => name === method)
       .length
   }
 
-  readonly posted: TWorkerRequest[] = []
-  readonly listeners: Record<string, Array<(event: { data: unknown }) => void>> = {
-    message: [],
-    error: [],
-  }
+  readonly ran: string[] = []
   holdCalls = LeaderWorker.holdNewCalls
-  closeDelayMs = 0
+  closeDelayMs = LeaderWorker.defaultCloseDelayMs
+  private dead = false
+  private outstanding = 0
+  private closeWaiters: Array<() => void> = []
   private readonly stalled: TWorkerRequest[] = []
 
-  constructor(_url: unknown, _options: unknown) {
+  constructor() {
+    super()
+
     if (LeaderWorker.failNextSpawn) {
       LeaderWorker.failNextSpawn = false
 
@@ -263,37 +324,48 @@ class LeaderWorker {
     }
     LeaderWorker.spawned.push(this)
     LeaderWorker.trace.push('spawn')
+    LeaderWorker.alive += 1
+    LeaderWorker.mostAlive = Math.max(LeaderWorker.mostAlive, LeaderWorker.alive)
   }
 
   get methods(): string[] {
     return this.posted.filter((message) => message.type === 'call').map((message) => message.method)
   }
 
-  addEventListener(type: string, callback: (event: { data: unknown }) => void): void {
-    ;(this.listeners[type] ??= []).push(callback)
-  }
-
-  postMessage(message: TWorkerRequest): void {
-    this.posted.push(message)
+  override postMessage(message: TWorkerRequest): void {
+    super.postMessage(message)
 
     if (message.type === 'remote-result') {
       return
     }
+    if (this.dead) {
+      return
+    }
     if (message.type === 'close') {
-      this.answer(message, this.closeDelayMs)
+      this.closeWhenIdle(message)
 
       return
+    }
+    if (message.type === 'call') {
+      this.outstanding += 1
+      this.ran.push(message.method)
     }
     if (message.type === 'call' && this.holdCalls) {
       this.stalled.push(message)
 
       return
     }
-    this.answer(message, 0)
+    this.answer(message, message.type === 'call' ? LeaderWorker.callDelayMs : 0)
   }
 
-  terminate(): void {
+  override terminate(): void {
+    super.terminate()
+    this.markDead()
     LeaderWorker.trace.push('terminate')
+  }
+
+  vanish(): void {
+    this.markDead()
   }
 
   /** Let the calls held back since `holdCalls` was set through. */
@@ -307,37 +379,65 @@ class LeaderWorker {
 
   /** The engine's own event stream, as the worker forwards it to the page. */
   emitEvent(eventJson: string): void {
-    this.emit({ type: 'event', eventJson })
+    const response: TWorkerResponse = { type: 'event', eventJson }
+
+    this.emit('message', response)
   }
 
-  /** An `error` event carries its text on `message`, not on `data`. */
-  crash(message: string): void {
-    for (const callback of this.listeners.error ?? []) {
-      ;(callback as unknown as (event: { message: string }) => void)({ message })
+  override crash(message: string): void {
+    this.markDead()
+    super.crash(message)
+  }
+
+  private markDead(): void {
+    if (this.dead) {
+      return
     }
+    this.dead = true
+    LeaderWorker.alive -= 1
+  }
+
+  private closeWhenIdle(message: TWorkerRequest & { id: number }): void {
+    const ack = (): void => this.answer(message, this.closeDelayMs)
+
+    if (!LeaderWorker.waitCloseForCalls || this.outstanding === 0) {
+      ack()
+
+      return
+    }
+    this.closeWaiters.push(ack)
   }
 
   private answer(message: TWorkerRequest & { id: number }, delayMs: number): void {
     const value =
       message.type === 'call' && message.method === 'store_kind' ? LeaderWorker.storeKind : PONG
     const refusal = message.type === 'call' ? LeaderWorker.refuseCallsWith : null
-    const respond = (): void =>
-      this.emit(
+    const respond = (): void => {
+      if (this.dead) {
+        return
+      }
+      const response: TWorkerResponse =
         refusal === null
           ? { type: 'result', id: message.id, ok: true, value }
-          : { type: 'result', id: message.id, ok: false, error: refusal },
-      )
+          : { type: 'result', id: message.id, ok: false, error: refusal }
+
+      this.emit('message', response)
+
+      if (message.type === 'call') {
+        this.outstanding -= 1
+
+        if (this.outstanding === 0) {
+          for (const waiter of this.closeWaiters.splice(0)) {
+            waiter()
+          }
+        }
+      }
+    }
 
     if (delayMs === 0) {
       queueMicrotask(respond)
     } else {
       setTimeout(respond, delayMs)
-    }
-  }
-
-  private emit(response: TWorkerResponse): void {
-    for (const callback of this.listeners.message ?? []) {
-      callback({ data: response })
     }
   }
 }
@@ -347,48 +447,52 @@ const opened: IEngineTransport[] = []
 let locks = new FakeLockManager()
 
 const withTabs = async <T>(body: () => Promise<T>): Promise<T> => {
-  const scope = globalThis as { BroadcastChannel?: unknown; Worker?: unknown }
-  const previousChannel = scope.BroadcastChannel
-  const previousWorker = scope.Worker
-
-  scope.BroadcastChannel = FakeBroadcastChannel as unknown
-  scope.Worker = LeaderWorker as unknown
   locks = new FakeLockManager()
-  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
   LeaderWorker.spawned.length = 0
   LeaderWorker.trace.length = 0
   LeaderWorker.failNextSpawn = false
   LeaderWorker.holdNewCalls = false
   LeaderWorker.storeKind = PONG
   LeaderWorker.refuseCallsWith = null
+  LeaderWorker.callDelayMs = 0
+  LeaderWorker.waitCloseForCalls = false
+  LeaderWorker.defaultCloseDelayMs = 0
+  LeaderWorker.alive = 0
+  LeaderWorker.mostAlive = 0
+  FakeLockManager.grantDelayMs = 0
   FakeBroadcastChannel.buses.clear()
   FakeBroadcastChannel.latencyMs = 0
+  FakeBroadcastChannel.goodbyeLatencyMs = null
   opened.length = 0
 
-  try {
-    return await body()
-  } finally {
-    // Closed here, not in each body: a failing assertion would otherwise leak an open channel and a worker into the next test. Followers close on the same tick as the leader, so no promotion outlives the fakes.
-    for (const transport of opened) {
-      transport.close()
+  return withBrowserGlobals({ Worker: LeaderWorker, BroadcastChannel: FakeBroadcastChannel, locks }, async () => {
+    try {
+      return await body()
+    } finally {
+      // Closed here, not in each body: a failing assertion would otherwise leak an open channel and a worker into the next test. Followers close on the same tick as the leader, so no promotion outlives the fakes.
+      for (const transport of opened) {
+        transport.close()
+      }
+      opened.length = 0
     }
-    opened.length = 0
-    scope.BroadcastChannel = previousChannel
-    scope.Worker = previousWorker
-    delete (navigator as { locks?: unknown }).locks
-  }
+  })
 }
 
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-const noRemote = async (): Promise<string> => '{"ok":true,"data":{}}'
 
 const track = <T extends IEngineTransport>(transport: T): T => {
   opened.push(transport)
 
   return transport
+}
+
+const firstWorker = (): LeaderWorker => {
+  const worker = LeaderWorker.spawned[0]
+
+  if (worker === undefined) {
+    throw new Error('no worker was spawned')
+  }
+  return worker
 }
 
 interface ITab {
@@ -560,11 +664,8 @@ describe('leader election across tabs', () => {
       const leader = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       // A worker that takes its time acknowledging the close is exactly the case the 5 s budget exists for; the next tab must still wait for it.
       worker.closeDelayMs = 30
       openTab('todos.db')
@@ -580,50 +681,14 @@ describe('leader election across tabs', () => {
     })
   })
 
-  test('a call posted into the handover window is answered exactly once', async () => {
-    await withTabs(async () => {
-      const leader = openTab('todos.db')
-
-      openTab('todos.db')
-      const bystander = openTab('todos.db')
-
-      await flush()
-
-      leader.close()
-      // Posted with the outgoing leader no longer serving and the next one not yet listening: nothing on the bus would ever answer it unaided.
-      const answered = bystander.call('ping', '{}')
-
-      expect(await answered).toBe(PONG)
-      expect(LeaderWorker.executions('ping')).toBe(1)
-    })
-  })
-
-  test('a tab that joins during a handover is answered exactly once', async () => {
-    await withTabs(async () => {
-      const leader = openTab('todos.db')
-
-      openTab('todos.db')
-      await flush()
-
-      leader.close()
-      const joiner = openTab('todos.db')
-
-      expect(await joiner.call('ping', '{}')).toBe(PONG)
-      expect(LeaderWorker.executions('ping')).toBe(1)
-    })
-  })
-
   test('a call the leader took is acknowledged and still answered as it closes', async () => {
     await withTabs(async () => {
       const leader = openTab('todos.db')
       const follower = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       const wire = watchWire('todos.db')
 
       worker.holdCalls = true
@@ -723,11 +788,8 @@ describe('leader election across tabs', () => {
       const follower = openTab('todos.db')
 
       await flush()
-      const first = LeaderWorker.spawned[0]
+      const first = firstWorker()
 
-      if (first === undefined) {
-        throw new Error('no worker was spawned')
-      }
       first.holdCalls = true
       first.closeDelayMs = 30
 
@@ -807,11 +869,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 300)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
       const stranded = follower.call('stranded', '{}').then(
         () => null,
@@ -841,11 +900,8 @@ describe('leader election across tabs', () => {
       const tab = openImpatientTab('todos.db', 200)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.closeDelayMs = 40
       let torn = false
 
@@ -870,11 +926,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 40)
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
 
       const stranded = follower.call('stranded', '{}').then(
@@ -911,11 +964,8 @@ describe('leader election across tabs', () => {
       const follower = openImpatientTab('todos.db', 80, (eventJson) => seen.push(eventJson))
 
       await flush()
-      const first = LeaderWorker.spawned[0]
+      const first = firstWorker()
 
-      if (first === undefined) {
-        throw new Error('no worker was spawned')
-      }
       // An accepted call nobody will answer keeps the hand-over open, which is the only window in which this tab both leads and still holds a follower.
       first.holdCalls = true
       const stranded = follower.call('stranded', '{}').then(
@@ -988,7 +1038,7 @@ describe('leader election across tabs', () => {
       await flush()
 
       follower.stopFollowing()
-      const inherited = follower.handOver()
+      const inherited = follower.handOver(createTakenCalls())
 
       expect(inherited.map((call) => call.method)).toEqual(['untaken'])
 
@@ -1144,34 +1194,32 @@ describe('leader election across tabs', () => {
 
   test('the single-tab fallback fails a call at once rather than at the timeout', async () => {
     expect((navigator as { locks?: unknown }).locks).toBeUndefined()
-    const scope = globalThis as { Worker?: unknown }
-    const previous = scope.Worker
 
-    scope.Worker = LeaderWorker as unknown
     LeaderWorker.failNextSpawn = true
 
     try {
-      const driver = createWebWorkerDriver('todos.db')
-      const transport = driver.engineTransport(
-        '{"client_id":"c1"}',
-        'todos.db',
-        noRemote,
-        noRemote,
-        () => {},
-      )
+      await withBrowserGlobals({ Worker: LeaderWorker, locks: null }, async () => {
+        const driver = createWebWorkerDriver('todos.db')
+        const transport = driver.engineTransport(
+          '{"client_id":"c1"}',
+          'todos.db',
+          noRemote,
+          noRemote,
+          () => {},
+        )
 
-      // Issued in the same tick, with no timer advanced and not even a microtask: with no lock manager there is no second tab to wait for, so the reason has to be on the call that is already being made.
-      const failure = await transport.call('ping', '{}').then(
-        () => null,
-        (reason: unknown) => reason,
-      )
+        // Issued in the same tick, with no timer advanced and not even a microtask: with no lock manager there is no second tab to wait for, so the reason has to be on the call that is already being made.
+        const failure = await transport.call('ping', '{}').then(
+          () => null,
+          (reason: unknown) => reason,
+        )
 
-      expect(failure).toBeInstanceOf(TEngineError)
-      expect((failure as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
-      expect((failure as TEngineError).message).toBe(`this tab's own promotion failed: ${BLOCKED}`)
-      transport.close()
+        expect(failure).toBeInstanceOf(TEngineError)
+        expect((failure as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
+        expect((failure as TEngineError).message).toBe(`this tab's own promotion failed: ${BLOCKED}`)
+        transport.close()
+      })
     } finally {
-      scope.Worker = previous
       LeaderWorker.failNextSpawn = false
     }
   })
@@ -1181,11 +1229,8 @@ describe('leader election across tabs', () => {
       const leader = openTab('todos.db')
 
       await flush()
-      const worker = LeaderWorker.spawned[0]
+      const worker = firstWorker()
 
-      if (worker === undefined) {
-        throw new Error('no worker was spawned')
-      }
       worker.holdCalls = true
       // The leader's upload holds its claim for as long as the transfer runs.
       const uploading = outcomeOf(leader.call('attachment_claim', '{"reference":"a","state":"uploading"}'))
@@ -1470,7 +1515,26 @@ describe('calls a leader accepted', () => {
  * wait out `closeTimeoutMs` before it can trust its own flags.
  */
 const dispatchPageEvent = (type: string): void => {
-  globalThis.dispatchEvent(new Event(type))
+  FakeBroadcastChannel.unloading = type === 'pagehide'
+
+  try {
+    globalThis.dispatchEvent(new Event(type))
+  } finally {
+    FakeBroadcastChannel.unloading = false
+  }
+}
+
+const hearLeaders = (name: string): { heard: TLeaderMessage[]; close: () => void } => {
+  const heard: TLeaderMessage[] = []
+  const channel = new BroadcastChannel(`kizunasync:${name}`)
+
+  channel.addEventListener('message', (event: MessageEvent<unknown>) => {
+    if (isLeaderMessage(event.data)) {
+      heard.push(event.data)
+    }
+  })
+
+  return { heard, close: () => channel.close() }
 }
 
 describe('leader pagehide', () => {
@@ -1481,14 +1545,7 @@ describe('leader pagehide', () => {
       openTab('todos.db')
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       dispatchPageEvent('pagehide')
       await flush()
@@ -1497,7 +1554,7 @@ describe('leader pagehide', () => {
       const leader = ready !== undefined && 'leader' in ready ? ready.leader : 'no leader-ready was heard'
 
       expect(heard.find((message) => message.type === 'leader-closed')).toEqual({ type: 'leader-closed', leader })
-      listener.close()
+      close()
       wire.close()
     })
   })
@@ -1507,20 +1564,13 @@ describe('leader pagehide', () => {
       openTab('todos.db')
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       dispatchPageEvent('visibilitychange')
       await flush()
 
       expect(heard).toEqual([])
-      listener.close()
+      close()
     })
   })
 
@@ -1533,21 +1583,14 @@ describe('leader pagehide', () => {
       leader.close()
       await flush()
 
-      const heard: TLeaderMessage[] = []
-      const listener = new BroadcastChannel('kizunasync:todos.db')
-
-      listener.addEventListener('message', (event: MessageEvent<unknown>) => {
-        if (isLeaderMessage(event.data)) {
-          heard.push(event.data)
-        }
-      })
+      const { heard, close } = hearLeaders('todos.db')
 
       // The tab that gave up the lock unregistered its listener, so the goodbye on this pagehide is the promoted tab's, once, not twice.
       dispatchPageEvent('pagehide')
       await flush()
 
       expect(heard.filter((message) => message.type === 'leader-closed')).toHaveLength(1)
-      listener.close()
+      close()
     })
   })
 })
@@ -1758,4 +1801,581 @@ describe('automatic sync runs on the leading tab only', () => {
       following.client.dispose()
     })
   })
+})
+
+// MARK: - Generated tab histories
+
+const HISTORY_SEED = 4
+const ELECT_SEED = 5
+
+type TPageLife = {
+  transport: IRoleTransport
+  gone: 'open' | 'closed' | 'crashed' | 'vanished'
+  worker: LeaderWorker | undefined
+}
+
+type TTrackedCall = {
+  method: string
+  page: number
+  settled: number
+  outcome: Promise<unknown>
+  ownGone: boolean
+  acceptorGone: boolean
+}
+
+const livePages = (pages: TPageLife[]): TPageLife[] => pages.filter((page) => page.gone === 'open')
+
+const leadersNow = (pages: TPageLife[]): number =>
+  livePages(pages).filter((page) => page.transport.leadership.isLeader()).length
+
+const openHistoryTab = (name: string): IRoleTransport =>
+  track(
+    createEngineTransport({ name, onDurability: () => {}, closeTimeoutMs: 100 })(
+      '{"client_id":"c1"}',
+      name,
+      noRemote,
+      noRemote,
+      () => {},
+    ),
+  )
+
+describe('generated tab histories', () => {
+  test('one worker holds the database and every surviving call settles once, however tabs open, close, crash and vanish', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 4 }),
+        fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 30 })),
+        fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 60 })),
+        fc.oneof(
+          fc.record({
+            latencyMs: fc.constant(0),
+            callDelayMs: fc.oneof(fc.integer({ min: 0, max: 30 }), fc.integer({ min: 80, max: 300 })),
+          }),
+          fc.record({
+            latencyMs: fc.integer({ min: 1, max: 10 }),
+            callDelayMs: fc.integer({ min: 0, max: 300 }),
+          }),
+        ),
+        fc.array(
+          fc.record({
+            waitMs: fc.oneof(fc.integer({ min: 0, max: 3 }), fc.integer({ min: 0, max: 60 })),
+            op: fc.oneof(
+              { weight: 4, arbitrary: fc.constant('call' as const) },
+              { weight: 3, arbitrary: fc.constantFrom('close' as const, 'crash' as const, 'vanish' as const, 'pagehide' as const) },
+              { weight: 1, arbitrary: fc.constant('open' as const) },
+              { weight: 3, arbitrary: fc.constant('race' as const) },
+            ),
+            tab: fc.nat(),
+            aimLeader: fc.boolean(),
+            raceMs: fc.integer({ min: 0, max: 20 }),
+          }),
+          { minLength: 1, maxLength: 10 },
+        ),
+        async (startTabs, lockDelayMs, closeAckMs, timing, steps) => {
+          await withTabs(async () => {
+            const clock = installVirtualClock()
+            const name = 'history.db'
+            const pages: TPageLife[] = []
+            const calls: TTrackedCall[] = []
+            const acceptedBy = new Map<string, number>()
+            const idMethod = new Map<string, string>()
+            const instancePage = new Map<string, number>()
+            const wire = watchWire(name)
+            const spy = new BroadcastChannel(`kizunasync:${name}`)
+            let nextMethod = 0
+
+            spy.addEventListener('message', (event: MessageEvent<unknown>) => {
+              if (!isLeaderMessage(event.data)) {
+                return
+              }
+              if (event.data.type === 'call') {
+                idMethod.set(event.data.id, event.data.method)
+              }
+              if (event.data.type === 'leader-ready') {
+                const owner = pages.findIndex((page) => page.gone === 'open' && page.transport.leadership.isLeader())
+
+                if (owner >= 0) {
+                  instancePage.set(event.data.leader, owner)
+                }
+              }
+              if (event.data.type === 'accepted') {
+                const method = idMethod.get(event.data.id) ?? ''
+                const owner = instancePage.get(event.data.leader)
+
+                if (method !== '' && owner !== undefined && !acceptedBy.has(method)) {
+                  acceptedBy.set(method, owner)
+                }
+              }
+            })
+
+            FakeLockManager.grantDelayMs = lockDelayMs
+            FakeBroadcastChannel.latencyMs = timing.latencyMs
+            LeaderWorker.callDelayMs = timing.callDelayMs
+            LeaderWorker.waitCloseForCalls = true
+            LeaderWorker.defaultCloseDelayMs = closeAckMs
+
+            const drain = async (ms: number): Promise<void> => {
+              await clock.advance(ms)
+
+              for (const page of pages) {
+                if (page.gone === 'open' && page.transport.leadership.isLeader() && page.worker === undefined) {
+                  page.worker = LeaderWorker.spawned.find((worker) => pages.every((other) => other.worker !== worker))
+                }
+              }
+              expect(LeaderWorker.mostAlive).toBeLessThanOrEqual(1)
+              expect(leadersNow(pages)).toBeLessThanOrEqual(1)
+
+              for (const call of calls) {
+                expect(LeaderWorker.executions(call.method)).toBeLessThanOrEqual(1)
+              }
+            }
+
+            const openPage = (): void => {
+              if (livePages(pages).length >= 5) {
+                return
+              }
+              pages.push({ transport: openHistoryTab(name), gone: 'open', worker: undefined })
+            }
+
+            const pickPage = (tab: number, aimLeader: boolean): TPageLife | undefined => {
+              const live = livePages(pages)
+
+              if (live.length === 0) {
+                return undefined
+              }
+              if (aimLeader) {
+                return live.find((page) => page.transport.leadership.isLeader()) ?? live[tab % live.length]
+              }
+
+              return live[tab % live.length]
+            }
+
+            const issue = (page: TPageLife): void => {
+              const method = `h${nextMethod}`
+              const index = pages.indexOf(page)
+
+              nextMethod += 1
+              const tracked: TTrackedCall = {
+                method,
+                page: index,
+                settled: 0,
+                outcome: page.transport.call(method, '{}').then(
+                  (envelope) => envelope,
+                  (reason: unknown) => reason,
+                ),
+                ownGone: false,
+                acceptorGone: false,
+              }
+
+              void tracked.outcome.then(() => {
+                tracked.settled += 1
+                tracked.ownGone = pages[index]?.gone !== 'open'
+                const acceptor = acceptedBy.get(method)
+
+                tracked.acceptorGone =
+                  acceptor !== undefined && pages[acceptor] !== undefined && pages[acceptor]?.gone !== 'open'
+              })
+              calls.push(tracked)
+            }
+
+            const endPage = (page: TPageLife, how: TPageLife['gone']): void => {
+              if (page.gone !== 'open') {
+                return
+              }
+              const leading = page.transport.leadership.isLeader()
+
+              page.gone = how
+
+              if (how === 'closed') {
+                page.transport.close()
+
+                return
+              }
+              if (how === 'crashed') {
+                if (page.worker === undefined) {
+                  page.gone = 'open'
+
+                  return
+                }
+                page.worker.crash('the worker crashed')
+
+                return
+              }
+              if (how === 'vanished') {
+                if (leading) {
+                  FakeBroadcastChannel.loseTheLeader()
+                  page.worker?.vanish()
+                  locks.dropHeld(`kizunasync:${name}`)
+                } else {
+                  page.transport.close()
+                }
+              }
+            }
+
+            try {
+              for (let i = 0; i < startTabs; i += 1) {
+                openPage()
+              }
+
+              for (const step of steps) {
+                await drain(step.waitMs)
+
+                if (step.op === 'open') {
+                  openPage()
+                }
+                if (step.op === 'call') {
+                  const page = pickPage(step.tab, step.aimLeader)
+
+                  if (page !== undefined) {
+                    issue(page)
+                  }
+                }
+                if (step.op === 'close' || step.op === 'crash' || step.op === 'vanish' || step.op === 'pagehide') {
+                  const page = pickPage(step.tab, step.aimLeader)
+
+                  if (page !== undefined) {
+                    if (step.op === 'pagehide') {
+                      if (page.transport.leadership.isLeader()) {
+                        dispatchPageEvent('pagehide')
+                      }
+                      endPage(page, 'vanished')
+                    } else if (step.op === 'close') {
+                      endPage(page, 'closed')
+                    } else if (step.op === 'crash') {
+                      endPage(page, 'crashed')
+                    } else {
+                      endPage(page, 'vanished')
+                    }
+                  }
+                }
+                if (step.op === 'race') {
+                  const followers = livePages(pages).filter((page) => !page.transport.leadership.isLeader())
+                  const leader = livePages(pages).find((page) => page.transport.leadership.isLeader())
+                  const follower = followers[step.tab % Math.max(followers.length, 1)]
+
+                  if (follower !== undefined) {
+                    issue(follower)
+                  }
+                  await drain(timing.latencyMs + (step.raceMs % (timing.latencyMs + 1)))
+
+                  if (leader !== undefined) {
+                    endPage(leader, 'closed')
+                  }
+                }
+                await drain(0)
+              }
+
+              if (livePages(pages).length === 0) {
+                openPage()
+              }
+              await drain(61_000)
+              expect(leadersNow(pages)).toBe(1)
+
+              for (const call of calls) {
+                const page = pages[call.page]
+                const ran = LeaderWorker.executions(call.method)
+
+                expect(ran).toBeLessThanOrEqual(1)
+
+                if (page !== undefined && page.gone !== 'vanished') {
+                  let settled: unknown = 'pending'
+
+                  void call.outcome.then((value) => {
+                    settled = value
+                  })
+                  await drain(0)
+                  expect(settled).not.toBe('pending')
+                  expect(call.settled).toBe(1)
+
+                  if (settled === PONG) {
+                    expect(ran).toBe(1)
+                  } else {
+                    const thrown = settled instanceof TEngineError && settled.code === EEngineErrorCode.ENGINE_UNAVAILABLE
+                    const enveloped =
+                      typeof settled === 'string' && settled.includes('engine_unavailable')
+
+                    expect(thrown || enveloped).toBe(true)
+                    expect(call.ownGone || call.acceptorGone).toBe(true)
+                  }
+                }
+              }
+
+              const finals = livePages(pages).map((page) => page.transport.call(`final${pages.indexOf(page)}`, '{}'))
+
+              await drain(61_000)
+
+              for (const pending of finals) {
+                expect(await pending).toBe(PONG)
+              }
+              expect(leadersNow(pages)).toBe(1)
+            } finally {
+              spy.close()
+              wire.close()
+              clock.restore()
+            }
+          })
+        },
+      ),
+      {
+        seed: HISTORY_SEED,
+        numRuns: 1_000,
+        examples: [
+          [3, 0, 5, { latencyMs: 0, callDelayMs: 0 }, [
+            { waitMs: 0, op: 'close', tab: 0, aimLeader: true, raceMs: 0 },
+            { waitMs: 0, op: 'call', tab: 1, aimLeader: false, raceMs: 0 },
+          ]],
+          [2, 0, 5, { latencyMs: 0, callDelayMs: 0 }, [
+            { waitMs: 0, op: 'close', tab: 0, aimLeader: true, raceMs: 0 },
+            { waitMs: 0, op: 'open', tab: 0, aimLeader: false, raceMs: 0 },
+            { waitMs: 0, op: 'call', tab: 1, aimLeader: false, raceMs: 0 },
+          ]],
+          [1, 1, 0, { latencyMs: 9, callDelayMs: 75 }, [{ waitMs: 0, op: 'call', tab: 0, aimLeader: false, raceMs: 0 }]],
+        ],
+      },
+    )
+  }, 60_000)
+
+  test('a late goodbye from the old leader hands over no call this tab already runs', async () => {
+    for (const callDelayMs of [0, 99]) {
+      for (let goodbyeMs = 0; goodbyeMs <= 25; goodbyeMs += 1) {
+        await withTabs(async () => {
+          const clock = installVirtualClock()
+
+          try {
+            FakeBroadcastChannel.latencyMs = 5
+            FakeBroadcastChannel.goodbyeLatencyMs = goodbyeMs
+            LeaderWorker.callDelayMs = callDelayMs
+            const leader = openHistoryTab('late.db')
+            const follower = openHistoryTab('late.db')
+
+            await clock.advance(20)
+            const answered = follower.call('late-call', '{}')
+
+            leader.close()
+            await clock.advance(400)
+
+            expect(await answered).toBe(PONG)
+            expect(LeaderWorker.executions('late-call')).toBe(1)
+          } finally {
+            clock.restore()
+          }
+        })
+      }
+    }
+  }, 30_000)
+
+  test('a page reports leader exactly while it holds the lock and its promotion has not failed', async () => {
+    type TElectStep =
+      | { kind: 'open'; fate: 'return' | 'throw' | 'reject' | 'later' | 'reject-later' }
+      | { kind: 'release'; index: number }
+      | { kind: 'settle'; index: number }
+
+    const stepsArb = fc.array(
+      fc.oneof(
+        fc.record({
+          kind: fc.constant('open' as const),
+          fate: fc.constantFrom('return', 'throw', 'reject', 'later', 'reject-later'),
+        }),
+        fc.record({ kind: fc.constant('release' as const), index: fc.nat() }),
+        fc.record({ kind: fc.constant('settle' as const), index: fc.nat() }),
+      ),
+      { minLength: 1, maxLength: 14 },
+    )
+
+    await fc.assert(
+      fc.asyncProperty(stepsArb, async (steps) => {
+        await withTabs(async () => {
+          type TFate = 'return' | 'throw' | 'reject' | 'later' | 'reject-later'
+          type TElectPage = {
+            election: ReturnType<typeof electLeader>
+            fate: TFate
+            released: boolean
+            failures: number
+            settle: ((ok: boolean) => void) | null
+          }
+          type TModelPage = {
+            fate: TFate
+            released: boolean
+            failed: boolean
+            expectedFailures: number
+            promotion: 'waiting' | 'pending' | 'done'
+          }
+          const pages: TElectPage[] = []
+          const model: TModelPage[] = []
+          const queue: number[] = []
+
+          const dropSettledHead = (): void => {
+            for (;;) {
+              const head = queue[0]
+              const page = head === undefined ? undefined : model[head]
+
+              if (page === undefined) {
+                return
+              }
+              if (page.failed || (page.released && page.promotion !== 'pending')) {
+                queue.shift()
+                continue
+              }
+
+              return
+            }
+          }
+
+          const grantChain = (): void => {
+            for (;;) {
+              dropSettledHead()
+              const head = queue[0]
+              const page = head === undefined ? undefined : model[head]
+
+              if (page === undefined) {
+                return
+              }
+              if (page.promotion === 'waiting') {
+                page.promotion = 'pending'
+              }
+              if (page.promotion === 'pending') {
+                if (page.fate === 'later' || page.fate === 'reject-later') {
+                  return
+                }
+                page.promotion = 'done'
+
+                if (page.fate === 'throw' || page.fate === 'reject') {
+                  page.failed = true
+                  page.expectedFailures = 1
+                  continue
+                }
+              }
+              if (page.released) {
+                continue
+              }
+
+              return
+            }
+          }
+
+          const flushElection = async (): Promise<void> => {
+            for (let turn = 0; turn < 16; turn += 1) {
+              await Promise.resolve()
+            }
+          }
+
+          for (const step of steps) {
+            if (step.kind === 'open') {
+              const page: TElectPage = {
+                election: electLeader('elect.db', {
+                  onLeader: () => {
+                    if (step.fate === 'throw') {
+                      throw new Error(BLOCKED)
+                    }
+                    if (step.fate === 'reject') {
+                      return Promise.reject(new Error(BLOCKED))
+                    }
+                    if (step.fate === 'later' || step.fate === 'reject-later') {
+                      return new Promise<void>((resolve, reject) => {
+                        page.settle = (ok) => {
+                          if (ok) {
+                            resolve()
+                          } else {
+                            reject(new Error(BLOCKED))
+                          }
+                        }
+                      })
+                    }
+                  },
+                  onFollower: () => {},
+                  onLeaderFailed: () => {
+                    page.failures += 1
+                  },
+                }),
+                fate: step.fate,
+                released: false,
+                failures: 0,
+                settle: null,
+              }
+
+              pages.push(page)
+              model.push({
+                fate: step.fate,
+                released: false,
+                failed: false,
+                expectedFailures: 0,
+                promotion: 'waiting',
+              })
+              queue.push(pages.length - 1)
+            }
+            if (step.kind === 'release') {
+              const index = step.index % Math.max(pages.length, 1)
+              const page = pages[index]
+              const modelled = model[index]
+
+              if (page !== undefined && modelled !== undefined && !page.released) {
+                page.released = true
+                modelled.released = true
+                void page.election.release()
+
+                if (!(queue[0] === index && modelled.promotion === 'pending')) {
+                  const at = queue.indexOf(index)
+
+                  if (at >= 0) {
+                    queue.splice(at, 1)
+                  }
+                }
+              }
+            }
+            if (step.kind === 'settle') {
+              const index = step.index % Math.max(pages.length, 1)
+              const page = pages[index]
+              const modelled = model[index]
+
+              if (page !== undefined && modelled !== undefined) {
+                page.settle?.(page.fate !== 'reject-later')
+                page.settle = null
+
+                if (queue[0] === index && modelled.promotion === 'pending') {
+                  modelled.promotion = 'done'
+
+                  if (page.fate === 'reject-later') {
+                    modelled.failed = true
+                    modelled.expectedFailures = 1
+                  }
+                }
+              }
+            }
+            await flushElection()
+            grantChain()
+
+            const leaderAt = queue[0] ?? -1
+
+            for (const [index, page] of pages.entries()) {
+              if (page.released) {
+                continue
+              }
+              expect(page.election.role).toBe(index === leaderAt ? 'leader' : 'follower')
+              expect(page.failures).toBe(model[index]?.expectedFailures ?? 0)
+            }
+          }
+          for (const page of pages) {
+            page.settle?.(true)
+
+            if (!page.released) {
+              await page.election.release()
+            }
+          }
+        })
+      }),
+      {
+        seed: ELECT_SEED,
+        numRuns: 1_000,
+        examples: [
+          [
+            [
+              { kind: 'open', fate: 'reject-later' },
+              { kind: 'open', fate: 'return' },
+              { kind: 'settle', index: 0 },
+            ],
+          ],
+        ],
+      },
+    )
+  }, 30_000)
 })

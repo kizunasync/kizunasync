@@ -10,16 +10,15 @@
 
 use async_trait::async_trait;
 use kizunasync_transfer::{
-    ConfirmMeta, DEFAULT_SINGLE_SHOT_MAX_BYTES, ObjectTarget, TUS_CHUNK_SIZE, Transfer,
-    TransferError, UploadProgress, UploadTarget, atomic_write, sha256_hex,
+    ConfirmMeta, DEFAULT_SINGLE_SHOT_MAX_BYTES, ObjectMetadata, ObjectTarget, Removal,
+    TUS_CHUNK_SIZE, Transfer, TransferError, UploadTarget, atomic_write, sha256_hex,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::auth::{AccessToken, supabase_http_headers};
 use crate::base64;
@@ -155,26 +154,12 @@ impl fmt::Debug for TusConfig {
     }
 }
 
-/// What a HEAD on a session URL says about continuing it.
-enum HeadOutcome {
-    /// The session is live and holds this many bytes.
-    Offset(u64),
-    /// The session cannot take these bytes: the host no longer has it
-    /// (404/410), or it declares a length other than the object's. The
-    /// upload is created again from zero.
-    Unusable,
-}
-
 /// The Supabase Storage [`Transfer`] adapter: single-shot below the threshold,
 /// resumable TUS above it.
 pub struct TusTransfer {
     config: TusConfig,
     access_token: AccessToken,
     transport: Arc<dyn HttpTransport>,
-    /// `bucket/path` -> TUS upload URL. The durable copy lives in the store
-    /// (`_kizunasync_attachments.tus_url`); this is the in-process fingerprint that
-    /// survives a retry inside one run, mirroring `FakeTransfer.tus_sessions`.
-    sessions: Mutex<HashMap<String, String>>,
 }
 
 fn matches_metadata(metadata: &str, key: &str, value: &str) -> bool {
@@ -215,7 +200,6 @@ impl TusTransfer {
             config,
             access_token,
             transport,
-            sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -264,13 +248,15 @@ impl TusTransfer {
         })
     }
 
-    /// Reads a HEAD on a session that should hold `total` bytes. Any other
-    /// client error than 404/410 is a refusal of the session itself, so the
-    /// caller drops its URL; a server error is an ordinary HTTP failure.
-    fn head_outcome(response: &HttpResponse, total: u64) -> Result<HeadOutcome, TransferError> {
+    /// The offset a HEAD reports for a session that should hold `total` bytes.
+    /// A session the host has dropped (404/410), or one that declares another
+    /// length, is [`TransferError::SessionExpired`]. Any other client error is a
+    /// refusal of the session itself, so the caller drops its URL; a server
+    /// error is an ordinary HTTP failure.
+    fn head_outcome(response: &HttpResponse, total: u64) -> Result<u64, TransferError> {
         let status = storage_status(response);
         if status == 404 || status == 410 {
-            return Ok(HeadOutcome::Unusable);
+            return Err(TransferError::SessionExpired);
         }
         if (400..500).contains(&status) {
             return Err(TransferError::SessionRefused {
@@ -302,7 +288,7 @@ impl TusTransfer {
             .header("Upload-Length")
             .and_then(|value| value.parse::<u64>().ok());
         if declared != Some(total) {
-            return Ok(HeadOutcome::Unusable);
+            return Err(TransferError::SessionExpired);
         }
         if offset > total {
             return Err(TransferError::Protocol {
@@ -312,7 +298,7 @@ impl TusTransfer {
             });
         }
 
-        Ok(HeadOutcome::Offset(offset))
+        Ok(offset)
     }
 
     async fn head_offset(
@@ -320,9 +306,9 @@ impl TusTransfer {
         upload_url: &str,
         total: u64,
         target: &UploadTarget,
-    ) -> Result<HeadOutcome, TransferError> {
+    ) -> Result<u64, TransferError> {
         let response = self.send(self.head_request(upload_url)?).await?;
-        let outcome = Self::head_outcome(&response, total)?;
+        let offset = Self::head_outcome(&response, total)?;
         // A stale session of equal length must not redirect an overwrite to another key.
         let matches_target =
             response
@@ -331,54 +317,11 @@ impl TusTransfer {
                     matches_metadata(metadata, "bucketName", &target.bucket)
                         && matches_metadata(metadata, "objectName", &target.path)
                 });
-        Ok(if matches_target {
-            outcome
+        if matches_target {
+            Ok(offset)
         } else {
-            HeadOutcome::Unusable
-        })
-    }
-
-    async fn create(&self, target: &UploadTarget, size: u64) -> Result<String, TransferError> {
-        let metadata = [
-            ("bucketName", target.bucket.as_str()),
-            ("objectName", target.path.as_str()),
-            ("contentType", target.content_type.as_str()),
-            ("cacheControl", self.config.cache_control.as_str()),
-        ]
-        .iter()
-        .map(|(key, value)| format!("{key} {}", base64::encode(value.as_bytes())))
-        .collect::<Vec<_>>()
-        .join(",");
-
-        let mut headers = self.auth_headers(self.config.upsert)?;
-        headers.push(("Upload-Length".into(), size.to_string()));
-        headers.push(("Upload-Metadata".into(), metadata));
-        headers.push(("Content-Type".into(), OFFSET_CONTENT_TYPE.into()));
-
-        let response = self
-            .send(HttpRequest {
-                method: HttpMethod::Post,
-                url: self.config.tus_endpoint.clone(),
-                headers,
-                body: Vec::new(),
-                timeout: None,
-            })
-            .await?;
-        if !response.is_success() {
-            return Err(TransferError::Http {
-                status: storage_status(&response),
-                detail: format!("tus create refused: {}", response.text()),
-            });
+            Err(TransferError::SessionExpired)
         }
-
-        let location = response.header("Location").unwrap_or_default();
-        if location.is_empty() {
-            return Err(TransferError::Protocol {
-                detail: "tus create answered without a Location header".into(),
-            });
-        }
-
-        resolve_tus_location(&self.config.tus_endpoint, location)
     }
 
     /// PATCH successive 6 MiB chunks until the object is complete.
@@ -386,10 +329,10 @@ impl TusTransfer {
     /// A transport-class failure, where the request produced no HTTP response
     /// because the network went away under a live session, surfaces as
     /// [`TransferError::Interrupted`] carrying the last offset the server
-    /// confirmed and the session URL, which is what makes a kill mid-flight
-    /// resumable instead of a full re-upload. So does a run of
-    /// [`TUS_MAX_OFFSET_CONFLICTS`] conflicts over an offset that never moves:
-    /// the session is live and the durable resume state belongs to the caller.
+    /// confirmed, which is what makes a kill mid-flight resumable instead of a
+    /// full re-upload. So does a run of more than [`TUS_MAX_OFFSET_CONFLICTS`]
+    /// conflicts with no offset past the furthest one: the session is live and
+    /// the durable resume state belongs to the caller.
     /// A refusal the server chose is [`TransferError::Http`], a session the
     /// server has dropped is [`TransferError::SessionExpired`], a re-probe the
     /// server refuses is [`TransferError::SessionRefused`], and a response
@@ -399,9 +342,12 @@ impl TusTransfer {
         upload_url: &str,
         bytes: &[u8],
         start_offset: u64,
-    ) -> Result<u64, TransferError> {
+    ) -> Result<(), TransferError> {
         let total = bytes.len() as u64;
         let mut offset = start_offset.min(total);
+        // Only an offset past every earlier one is progress: a server that moves
+        // back and forth never converges.
+        let mut furthest = offset;
         let mut conflicts: u32 = 0;
         while offset < total {
             let end = (offset + TUS_CHUNK_SIZE).min(total);
@@ -423,33 +369,31 @@ impl TusTransfer {
                 .await;
 
             let Ok(response) = patched else {
-                return Err(interrupted_at(offset, upload_url));
+                return Err(TransferError::Interrupted { offset });
             };
 
             let status = storage_status(&response);
             if status == 409 {
                 // Offset conflict: re-HEAD and continue from the server's truth.
                 let Ok(head) = self.execute(self.head_request(upload_url)?).await else {
-                    return Err(interrupted_at(offset, upload_url));
+                    return Err(TransferError::Interrupted { offset });
                 };
-                match Self::head_outcome(&head, total)? {
-                    HeadOutcome::Offset(server_offset) => {
-                        let advanced = server_offset > offset;
-                        offset = server_offset;
-                        if advanced {
-                            conflicts = 0;
-                        } else {
-                            conflicts += 1;
-                            if conflicts > TUS_MAX_OFFSET_CONFLICTS {
-                                return Err(interrupted_at(offset, upload_url));
-                            }
-                        }
+                offset = Self::head_outcome(&head, total)?;
+                if offset > furthest {
+                    furthest = offset;
+                    conflicts = 0;
+                } else {
+                    conflicts += 1;
+                    if conflicts > TUS_MAX_OFFSET_CONFLICTS {
+                        return Err(TransferError::Interrupted { offset });
                     }
-                    HeadOutcome::Unusable => return Err(TransferError::SessionExpired),
                 }
                 continue;
             }
 
+            if status == 404 || status == 410 {
+                return Err(TransferError::SessionExpired);
+            }
             if !response.is_success() {
                 return Err(TransferError::Http {
                     status,
@@ -483,42 +427,32 @@ impl TusTransfer {
                 });
             }
 
-            conflicts = 0;
             offset = advanced;
+            if offset > furthest {
+                furthest = offset;
+                conflicts = 0;
+            }
         }
-        Ok(offset)
-    }
-
-    fn session_key(target: &UploadTarget) -> String {
-        format!("{}/{}", target.bucket, target.path)
-    }
-
-    fn remembered_session(&self, key: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
-    }
-
-    fn remember_session(&self, key: &str, url: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.to_string(), url.to_string());
-    }
-
-    /// Forget a session that finished or can no longer be continued, so the
-    /// map holds only uploads a retry in this process could still resume.
-    fn forget_session(&self, key: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+        Ok(())
     }
 
     fn project_url(&self) -> &str {
         self.config.storage_url.trim_end_matches('/')
+    }
+
+    /// The Storage address of one object. `route` is the path before the bucket.
+    ///
+    /// # Errors
+    /// [`TransferError::Failed`] for a bucket or key [`require_plain_key`] refuses.
+    fn object_url(&self, route: &str, bucket: &str, key: &str) -> Result<String, TransferError> {
+        require_plain_key(bucket)?;
+        require_plain_key(key)?;
+        Ok(format!(
+            "{}/storage/v1/{route}/{}/{}",
+            self.project_url(),
+            encode_component(bucket),
+            encode_object_path(key)
+        ))
     }
 
     fn rpc_headers(&self) -> Result<Vec<(String, String)>, TransferError> {
@@ -560,14 +494,6 @@ fn transfer_error(error: HttpError) -> TransferError {
         HttpError::Transport(message) | HttpError::Config(message) => {
             TransferError::Failed(message)
         }
-    }
-}
-
-/// The resume state a caller must persist after a network loss mid-flight.
-fn interrupted_at(offset: u64, upload_url: &str) -> TransferError {
-    TransferError::Interrupted {
-        offset,
-        tus_url: Some(upload_url.to_string()),
     }
 }
 
@@ -615,6 +541,17 @@ fn storage_status(response: &HttpResponse) -> u16 {
     }
 }
 
+/// Whether `PostgREST` (`PGRST202`) or Postgres (`42883`) refused an RPC because
+/// the project has no such function.
+fn lacks_function(response: &HttpResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|body| {
+        matches!(
+            body.get("code").and_then(serde_json::Value::as_str),
+            Some("PGRST202" | "42883")
+        )
+    })
+}
+
 /// Bounds-checked slice: an out-of-range offset is a caller bug we must not panic on.
 fn slice(bytes: &[u8], from: u64, to: u64) -> Result<&[u8], TransferError> {
     let from =
@@ -648,12 +585,7 @@ impl Transfer for TusTransfer {
         let response = self
             .send(HttpRequest {
                 method: HttpMethod::Post,
-                url: format!(
-                    "{}/storage/v1/object/{}/{}",
-                    self.config.storage_url.trim_end_matches('/'),
-                    encode_component(&target.bucket),
-                    encode_object_path(&target.path)
-                ),
+                url: self.object_url("object", &target.bucket, &target.path)?,
                 headers,
                 body: bytes.to_vec(),
                 timeout: Some(DEFAULT_BYTES_TIMEOUT),
@@ -668,66 +600,81 @@ impl Transfer for TusTransfer {
         Ok(())
     }
 
-    /// Resume against the server's own offset: the durable `start_offset` is only
-    /// a hint, a HEAD on the session URL is the truth (the TypeScript client does
-    /// the same).
+    async fn create_session(
+        &self,
+        target: &UploadTarget,
+        size: u64,
+    ) -> Result<String, TransferError> {
+        require_plain_key(&target.bucket)?;
+        require_plain_key(&target.path)?;
+        let metadata = [
+            ("bucketName", target.bucket.as_str()),
+            ("objectName", target.path.as_str()),
+            ("contentType", target.content_type.as_str()),
+            ("cacheControl", self.config.cache_control.as_str()),
+        ]
+        .iter()
+        .map(|(key, value)| format!("{key} {}", base64::encode(value.as_bytes())))
+        .collect::<Vec<_>>()
+        .join(",");
+
+        let mut headers = self.auth_headers(self.config.upsert)?;
+        headers.push(("Upload-Length".into(), size.to_string()));
+        headers.push(("Upload-Metadata".into(), metadata));
+        headers.push(("Content-Type".into(), OFFSET_CONTENT_TYPE.into()));
+
+        let response = self
+            .send(HttpRequest {
+                method: HttpMethod::Post,
+                url: self.config.tus_endpoint.clone(),
+                headers,
+                body: Vec::new(),
+                timeout: None,
+            })
+            .await?;
+        if !response.is_success() {
+            return Err(TransferError::Http {
+                status: storage_status(&response),
+                detail: format!("tus create refused: {}", response.text()),
+            });
+        }
+
+        let location = response.header("Location").unwrap_or_default();
+        if location.is_empty() {
+            return Err(TransferError::Protocol {
+                detail: "tus create answered without a Location header".into(),
+            });
+        }
+
+        resolve_tus_location(&self.config.tus_endpoint, location)
+    }
+
+    /// Resume against the server's own offset: `held` speaks for a session
+    /// opened a moment ago, and a HEAD on the session URL is the truth otherwise
+    /// (the TypeScript client does the same).
     ///
-    /// A persisted session URL is dropped, and the upload created again from
-    /// zero, when it sits off the endpoint's origin (it is never probed: the
-    /// probe would carry the user's token there), when the HEAD answers
-    /// 404/410, or when the session's length or destination check fails.
-    /// Any other client error on the HEAD is [`TransferError::SessionRefused`],
-    /// which tells the caller to drop the URL it persisted.
+    /// [`TransferError::SessionExpired`] answers a URL off the endpoint's origin
+    /// (it is never probed: the probe would carry the user's token there), a
+    /// HEAD or a PATCH that answers 404/410, and a session that fails the length
+    /// or destination check. Any other client error on the HEAD is
+    /// [`TransferError::SessionRefused`].
     async fn upload_resumable(
         &self,
         target: &UploadTarget,
         bytes: &[u8],
-        _start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        let total = bytes.len() as u64;
-        let key = Self::session_key(target);
-        let mut session = existing_tus_url
-            .map(str::to_string)
-            .or_else(|| self.remembered_session(&key))
-            .and_then(|url| resolve_tus_location(&self.config.tus_endpoint, &url).ok());
-
-        let mut offset = 0;
-        if let Some(url) = session.clone() {
-            match self.head_offset(&url, total, target).await {
-                Ok(HeadOutcome::Offset(server_offset)) => offset = server_offset,
-                Ok(HeadOutcome::Unusable) => session = None,
-                Err(error) => {
-                    if matches!(error, TransferError::SessionRefused { .. }) {
-                        self.forget_session(&key);
-                    }
-                    return Err(error);
-                }
+        url: &str,
+        held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        let upload_url = resolve_tus_location(&self.config.tus_endpoint, url)
+            .map_err(|_| TransferError::SessionExpired)?;
+        let offset = match held {
+            Some(offset) => offset,
+            None => {
+                self.head_offset(&upload_url, bytes.len() as u64, target)
+                    .await?
             }
-        }
-
-        let upload_url = match session {
-            Some(url) => url,
-            None => self.create(target, total).await?,
         };
-
-        // Record BEFORE patching: a mid-flight kill must leave the session URL
-        // behind, or the next attempt would upload the whole object again.
-        self.remember_session(&key, &upload_url);
-
-        let patched = self.patch_all(&upload_url, bytes, offset).await;
-        if matches!(
-            patched,
-            Ok(_) | Err(TransferError::SessionExpired | TransferError::SessionRefused { .. })
-        ) {
-            self.forget_session(&key);
-        }
-
-        Ok(UploadProgress {
-            bytes_uploaded: patched?,
-            bytes_total: total,
-            tus_url: Some(upload_url),
-        })
+        self.patch_all(&upload_url, bytes, offset).await
     }
 
     async fn confirm(
@@ -788,7 +735,10 @@ impl Transfer for TusTransfer {
     /// Reads `kizunasync.attachment_metadata`, not the table: the table is
     /// owner-only under RLS, while the definer RPC also answers a peer for an
     /// object a synced row it can read carries.
-    async fn metadata(&self, target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         let response = self
             .rpc_json(
                 "attachment_metadata",
@@ -804,11 +754,47 @@ impl Transfer for TusTransfer {
                 detail: format!("attachment_metadata refused: {}", response.text()),
             });
         }
-        let rows: Vec<AttachmentShaRow> =
+        let rows: Vec<AttachmentMetadataRow> =
             serde_json::from_slice(&response.body).map_err(|e| TransferError::Protocol {
                 detail: format!("attachment metadata json: {e}"),
             })?;
-        Ok(rows.into_iter().next().and_then(|row| row.sha256))
+        Ok(rows.into_iter().next().and_then(|row| {
+            let media_type = row.media_type;
+            row.sha256
+                .map(|sha256| ObjectMetadata { sha256, media_type })
+        }))
+    }
+
+    /// Calls `kizunasync.attachment_removable`. A project that does not have the
+    /// function answers [`Removal::Unknown`].
+    async fn removable(&self, target: &ObjectTarget) -> Result<Removal, TransferError> {
+        let response = self
+            .rpc_json(
+                "attachment_removable",
+                serde_json::json!({
+                    "p_bucket": target.bucket,
+                    "p_path": target.path,
+                }),
+            )
+            .await?;
+        if !response.is_success() {
+            if lacks_function(&response) {
+                return Ok(Removal::Unknown);
+            }
+            return Err(TransferError::Http {
+                status: response.status,
+                detail: format!("attachment_removable refused: {}", response.text()),
+            });
+        }
+        let removable: bool =
+            serde_json::from_slice(&response.body).map_err(|e| TransferError::Protocol {
+                detail: format!("attachment_removable json: {e}"),
+            })?;
+        Ok(if removable {
+            Removal::Allowed
+        } else {
+            Removal::Kept
+        })
     }
 
     async fn remove(&self, target: &ObjectTarget) -> Result<(), TransferError> {
@@ -816,12 +802,7 @@ impl Transfer for TusTransfer {
         let response = self
             .send(HttpRequest {
                 method: HttpMethod::Delete,
-                url: format!(
-                    "{}/storage/v1/object/{}/{}",
-                    self.project_url(),
-                    encode_component(&target.bucket),
-                    encode_object_path(&target.path)
-                ),
+                url: self.object_url("object", &target.bucket, &target.path)?,
                 headers,
                 body: Vec::new(),
                 timeout: None,
@@ -858,8 +839,9 @@ impl Transfer for TusTransfer {
 }
 
 #[derive(Debug, Deserialize)]
-struct AttachmentShaRow {
+struct AttachmentMetadataRow {
     sha256: Option<String>,
+    media_type: Option<String>,
 }
 
 /// Storage's answer to a sign request. The signed URL is a bearer capability,
@@ -946,12 +928,7 @@ impl TusTransfer {
         let sign = self
             .send(HttpRequest {
                 method: HttpMethod::Post,
-                url: format!(
-                    "{}/storage/v1/object/sign/{}/{}",
-                    self.project_url(),
-                    encode_component(&target.bucket),
-                    encode_object_path(&target.path)
-                ),
+                url: self.object_url("object/sign", &target.bucket, &target.path)?,
                 headers: headers.clone(),
                 body: serde_json::to_vec(&options)
                     .map_err(|e| TransferError::Failed(format!("sign json: {e}")))?,
@@ -992,12 +969,7 @@ impl TusTransfer {
         let get = self
             .send(HttpRequest {
                 method: HttpMethod::Get,
-                url: format!(
-                    "{}/storage/v1/object/{}/{}",
-                    self.project_url(),
-                    encode_component(&target.bucket),
-                    encode_object_path(&target.path)
-                ),
+                url: self.object_url("object", &target.bucket, &target.path)?,
                 headers,
                 body: Vec::new(),
                 timeout: Some(DEFAULT_BYTES_TIMEOUT),
@@ -1029,10 +1001,12 @@ impl TusTransfer {
         let (path, query) = signed
             .rsplit_once('?')
             .map_or((signed, None), |(path, query)| (path, Some(query)));
+        let path = path.trim_start_matches('/');
+        require_plain_key(path)?;
         let mut url = format!(
             "{}/storage/v1/{}",
             self.project_url(),
-            encode_object_path(path.trim_start_matches('/'))
+            encode_object_path(path)
         );
         if let Some(query) = query {
             url.push('?');
@@ -1064,6 +1038,17 @@ fn read_object_get(response: HttpResponse) -> Result<Vec<u8>, TransferError> {
         });
     }
     Ok(response.body)
+}
+
+/// Refuse a key with a `.` or `..` segment. A URL parser removes those, so the
+/// request would reach another object, or another endpoint of the project.
+fn require_plain_key(key: &str) -> Result<(), TransferError> {
+    if key.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err(TransferError::Failed(
+            "an object key cannot carry a `.` or `..` segment".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Percent-encode an object key for a Storage URL **path**: every segment is

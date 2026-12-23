@@ -1,5 +1,37 @@
 import { ETransferError } from '../ports/transfer'
 
+// MARK: - Timer pair and transfer deadlines
+
+export interface ITimerPair {
+  /**
+   * Injectable timer pair (testability): defaults to the platform
+   * setTimeout/clearTimeout.
+   */
+  setTimer?: (callback: () => void, delayMs: number) => unknown
+
+  clearTimer?: (handle: unknown) => void
+}
+
+export interface ITransferDeadlineOptions extends ITimerPair {
+  /**
+   * Deadline for short control requests (session lookup, TUS create/offset
+   * probe, createSignedUrl, confirm, vacuum, remove, metadata). `<= 0`
+   * disables the deadline. Defaults to
+   * {@link DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS}.
+   */
+  controlTimeoutMs?: number
+
+  /**
+   * Deadline for requests that carry bytes (single-shot upload, each TUS
+   * chunk, download). `<= 0` disables the deadline. Defaults to
+   * {@link DEFAULT_TRANSFER_BYTES_TIMEOUT_MS}.
+   */
+  bytesTimeoutMs?: number
+}
+
+/** The longest delay `setTimeout` holds. A longer one fires after 1 ms. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+
 // MARK: - withDeadline
 
 /**
@@ -13,7 +45,7 @@ import { ETransferError } from '../ports/transfer'
  * rejection. For `getSession`/`refreshSession` a late completion only updates
  * auth storage and is harmless to drop.
  */
-export interface IDeadlineOptions {
+export interface IDeadlineOptions extends ITimerPair {
   /**
    * Milliseconds `run()` may take before the deadline wins. `<= 0` disables
    * the deadline entirely: no timer is armed and `run()` is returned as is,
@@ -26,14 +58,6 @@ export interface IDeadlineOptions {
    * when the timer fires, so a caller can attach fresh context.
    */
   onTimeout: () => Error
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 }
 
 export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions): Promise<T> => {
@@ -55,7 +79,7 @@ export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions
       }
       settled = true
       reject(onTimeout())
-    }, timeoutMs)
+    }, Math.min(timeoutMs, MAX_TIMER_DELAY_MS))
 
     runPromise.then(
       (value) => {
@@ -82,7 +106,7 @@ export const withDeadline = <T>(run: () => Promise<T>, options: IDeadlineOptions
 
 // MARK: - createRequestSignal
 
-export interface ICreateRequestSignalOptions {
+export interface ICreateRequestSignalOptions extends ITimerPair {
   /**
    * Milliseconds before the deadline aborts the returned signal. `<= 0` or
    * omitted arms no timer.
@@ -94,14 +118,6 @@ export interface ICreateRequestSignalOptions {
    * the returned signal. Aborting the parent is NEVER reported as a timeout.
    */
   parentSignal?: AbortSignal
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
 }
 
 export interface IRequestSignal {
@@ -127,6 +143,7 @@ export interface IRequestSignal {
  * caller's own abort, so every fetch/`.abortSignal()` call across the
  * transfer adapters shares one answer to "which of these two reasons ended
  * the request" instead of duplicating the race per call site.
+ * AbortController + setTimeout rather than AbortSignal.timeout: React Native/Hermes lacks the latter.
  */
 export const createRequestSignal = (options: ICreateRequestSignalOptions = {}): IRequestSignal => {
   const { timeoutMs = 0, parentSignal, setTimer, clearTimer } = options
@@ -154,7 +171,7 @@ export const createRequestSignal = (options: ICreateRequestSignalOptions = {}): 
         didTimeOut = true
         controller.abort()
       }
-    }, timeoutMs)
+    }, Math.min(timeoutMs, MAX_TIMER_DELAY_MS))
   }
 
   return {

@@ -10,7 +10,7 @@ import { describe, expect, test } from 'bun:test'
 import { createKizunaSync } from './kizunasync'
 import { byOwner, defineConfig } from '../config/config'
 import { ERejectReason, ERejectionKind, EVerdictKind } from '../wire/types'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 
 type TDb = {
@@ -46,7 +46,7 @@ const rejectAllRemote = (): IProtocolRemote => ({
 })
 
 const makeKizunaSync = () =>
-  createKizunaSync(createTempDatabase().driver, rejectAllRemote(), testConfig(), {
+  createKizunaSync(MEMORY_STORE, rejectAllRemote(), testConfig(), {
     uuid: () => '00000000-0000-4000-8000-000000000001',
     now: () => new Date(1_900_000_000_000).toISOString(),
   })

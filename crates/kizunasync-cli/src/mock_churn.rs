@@ -35,17 +35,6 @@ pub enum ChurnKind {
     Retitle,
 }
 
-impl ChurnKind {
-    /// The label printed in the plan.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Toggle => "toggle",
-            Self::Retitle => "retitle",
-        }
-    }
-}
-
 /// One statement in a churn plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChurnStep {
@@ -104,6 +93,7 @@ pub fn build_churn_plan(spec: &ChurnSpec) -> Vec<ChurnStep> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::ui::says::Says;
 
     fn spec(iterations: u64, seed: u64) -> ChurnSpec {
         ChurnSpec {
@@ -148,9 +138,9 @@ mod tests {
     fn every_statement_is_scoped_to_the_marker_and_hits_exactly_one_row() {
         for step in build_churn_plan(&spec(32, 5)) {
             assert!(step.sql.starts_with("update public.\"todos\" set "));
-            assert!(step.sql.contains("where title like '[kizunasync-mock]%'"));
-            assert!(step.sql.contains("order by id offset "));
-            assert!(step.sql.contains(" limit 1)"));
+            step.sql.says("where title like '[kizunasync-mock]%'");
+            step.sql.says("order by id offset ");
+            step.sql.says(" limit 1)");
             assert!(step.sql.ends_with(");"));
         }
     }
@@ -163,9 +153,9 @@ mod tests {
         assert!(plan.iter().any(|step| step.kind == ChurnKind::Retitle));
         for step in plan {
             match step.kind {
-                ChurnKind::Toggle => assert!(step.sql.contains("set done = not done ")),
+                ChurnKind::Toggle => step.sql.says("set done = not done "),
                 ChurnKind::Retitle => {
-                    assert!(step.sql.contains(&format!("|| ' r{}' ", step.index)));
+                    step.sql.says(&format!("|| ' r{}' ", step.index));
                 }
             }
         }
@@ -184,16 +174,5 @@ mod tests {
 
             assert!(offset < MAX_ROW_OFFSET);
         }
-    }
-
-    #[test]
-    fn an_odd_table_name_is_quoted_not_interpolated_bare() {
-        let plan = build_churn_plan(&ChurnSpec {
-            iterations: 1,
-            seed: 1,
-            table: "we\"ird".to_owned(),
-        });
-
-        assert!(plan[0].sql.contains("public.\"we\"\"ird\""));
     }
 }

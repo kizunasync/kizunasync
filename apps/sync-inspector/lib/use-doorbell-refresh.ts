@@ -36,7 +36,7 @@ const LOCAL_SUPABASE_URL = 'http://127.0.0.1:55321'
 
 const DOORBELL_CHANNELS = ['kizunasync:todos', 'kizunasync:clients'] as const
 
-export type TDoorbellState = 'active' | 'paused' | 'auth-failed'
+type TDoorbellState = 'active' | 'paused' | 'auth-failed'
 
 export interface IUseDoorbellRefreshResult {
   doorbellState: TDoorbellState

@@ -1,7 +1,7 @@
 ---
 title: Insert data
 description: Insert one row with the write builder or the low-level apply call.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method
@@ -68,7 +68,7 @@ try await kizunasync.from("todos").insert(["id": todoId, "title": "works on a pl
 let todo = try await kizunasync.from("todos").select("id, title").eq("id", todoId).single()
 ```
 
-`insert(_:)` writes the row at once and answers nothing. Pass the `id`, then read the row back by it, with any column the engine filled. `UUID().uuidString` is uppercase and the engine stores the key in lowercase, and the `eq` filter on the key column is lowercased the same way, so `todoId` finds the row as it is.
+`insert(_:)` writes the row at once and answers nothing. Pass the `id`, then read the row back by it, with any column the engine filled. `UUID().uuidString` is uppercase and the engine stores the key in lowercase, and the `eq` filter on the key column also matches the lowercase form, so `todoId` finds the row as it is.
 
 ## Parameters
 
@@ -76,7 +76,7 @@ let todo = try await kizunasync.from("todos").select("id, title").eq("id", todoI
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `columns` | `[String: Any]` | No | Column values for the row. On a table keyed by `id` alone, a row without `"id"` gets a minted lowercase [UUID](https://grokipedia.com/page/Universally_unique_identifier). Every other row names each column of the table's [row key](../../sync/sync-rules-and-buckets.md#row-keys) with a non-empty string or an integer, and the engine derives the primary key from them. A uuid-shaped key value is stored and pushed in lowercase, whatever case you pass. Default: empty. |
+| `columns` | `[String: Any]` | Yes | Column values for the row. On a table keyed by `id` alone, a row without `"id"` gets a minted lowercase [UUID](https://grokipedia.com/page/Universally_unique_identifier). Every other row names each column of the table's [row key](../../sync/sync-rules-and-buckets.md#row-keys) with a non-empty string or an integer, and the engine derives the primary key from them. A uuid-shaped key value is stored and pushed in lowercase, whatever case you pass. |
 
 ### `apply(table:pk:op:columns:mutationId:transforms:precondition:)`
 
@@ -87,7 +87,7 @@ let todo = try await kizunasync.from("todos").select("id, title").eq("id", todoI
 | `op` | `KizunaSyncOp` | Yes | Set to [`.insert`](https://supabase.com/docs/reference/swift/insert#examples), whose column payload is the one Supabase documents. |
 | `columns` | `[String: Any]` | No | Column values for the row, encoded to JSON. Default: empty. |
 | `mutationId` | `String?` | No | Client-side id of this mutation, echoed in the server verdict and in the journal. Default: `nil`, which makes the engine generate a UUID. |
-| `transforms` | `[String: Any]?` | No | Field transforms, keyed by column. The local insert path writes `columns` only, so a transform changes nothing locally on an insert. See [Using transforms](./using-transforms.md). Default: `nil`. |
+| `transforms` | `[String: Any]?` | No | Field transforms, keyed by column. A transform rides only an update: on an insert or a delete it throws `LOCAL_CONSTRAINT`. See [Using transforms](./using-transforms.md). Default: `nil`. |
 | `precondition` | `[String: Any]?` | No | Column values the server compares against the row it can see before it applies the mutation. A mismatch is rejected with reason `PRECONDITION` instead of applied. Default: `nil`. |
 
 ## Returns

@@ -96,6 +96,7 @@ const TRANSCRIPTS: { id: string; file: string }[] = [
   { id: 'push/006-constraint-not-a-wedge', file: 'transcripts/push/006-constraint-not-a-wedge.json' },
   { id: 'push/007-replay-renders-current-row', file: 'transcripts/push/007-replay-renders-current-row.json' },
   { id: 'push/008-composite-key-writes', file: 'transcripts/push/008-composite-key-writes.json' },
+  { id: 'push/009-replay-shows-the-newer-row', file: 'transcripts/push/009-replay-shows-the-newer-row.json' },
   { id: 'tombstones/001-delete-propagates', file: 'transcripts/tombstones/001-delete-propagates.json' },
   { id: 'tombstones/002-offline-edit-no-resurrection', file: 'transcripts/tombstones/002-offline-edit-no-resurrection.json' },
   { id: 'tombstones/003-bucket-scoped-delete', file: 'transcripts/tombstones/003-bucket-scoped-delete.json' },
@@ -541,6 +542,7 @@ const EXPECTED: Record<string, TExpected> = {
   'push/006-constraint-not-a-wedge': { outcome: 'PASS-SEMANTIC' },
   'push/007-replay-renders-current-row': { outcome: 'PASS-SEMANTIC' },
   'push/008-composite-key-writes': { outcome: 'PASS-SEMANTIC' },
+  'push/009-replay-shows-the-newer-row': { outcome: 'PASS-SEMANTIC' },
   'tombstones/001-delete-propagates': { outcome: 'PASS-SEMANTIC' },
   'tombstones/002-offline-edit-no-resurrection': { outcome: 'PASS-SEMANTIC' },
   'tombstones/003-bucket-scoped-delete': { outcome: 'PASS-SEMANTIC' },
@@ -805,9 +807,9 @@ describe.skipIf(!reachable)('golden corpus × LIVE kizunasync SQL RPCs', () => {
       'EXPECTED allowlist must pin exactly the TRANSCRIPTS set: add/remove the entry deliberately (with a reason for any DIVERGED/UNSUPPORTED).',
     ).toEqual(transcriptIds)
 
-    // AGGREGATE LOCK: the conformance shape: 45 conformant (PASS-BYTE+PASS-SEMANTIC), 0 DIVERGED (push/002 and push/006 both stay conformant because the replay uses a strict owner-only-RLS fixture, the corpus owner-only model, so an absent or cross-owner row is RLS_DENIED with a null server_row; see the EXPECTED entries above), 1 UNSUPPORTED (the held-txn race), 0 ERROR. A drift in any bucket trips here in addition to the per-family lock.
+    // AGGREGATE LOCK: the conformance shape: 46 conformant (PASS-BYTE+PASS-SEMANTIC), 0 DIVERGED (push/002 and push/006 both stay conformant because the replay uses a strict owner-only-RLS fixture, the corpus owner-only model, so an absent or cross-owner row is RLS_DENIED with a null server_row; see the EXPECTED entries above), 1 UNSUPPORTED (the held-txn race), 0 ERROR. A drift in any bucket trips here in addition to the per-family lock.
     const conformant = by('PASS-BYTE').length + by('PASS-SEMANTIC').length
-    const expected = { conformant: 45, diverged: 0, unsupported: 1, error: 0 }
+    const expected = { conformant: 46, diverged: 0, unsupported: 1, error: 0 }
 
     expect({
       conformant,

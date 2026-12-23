@@ -14,6 +14,7 @@ use crate::commands::OK;
 use crate::commands::jobs::JobStatus;
 use crate::provision::{Drift, DriftReason, LedgerRow, Plan, PlanFile};
 use crate::ui::Ui;
+use crate::ui::says::Says;
 use crate::workdir::ProjectPaths;
 
 /// The whole-row `_settings` read.
@@ -35,40 +36,61 @@ fn a_fresh_project_reads_as_not_provisioned() {
     assert_eq!(pack.state, NOT_PROVISIONED);
 }
 
-#[test]
-fn an_unversioned_ledger_with_the_core_rpcs_present_names_the_missing_pack_file_row() {
-    let applier = FakeApplier::new().answer(
-        "pg_proc",
-        vec![
-            text_row(&[("proname", "pull")]),
-            text_row(&[("proname", "push")]),
-        ],
-    );
-    let plan = Plan::ProvisionedUnversioned {
-        files: vec![plan_file("0001.sql")],
-        recorded_objects: 3,
-    };
+/// The catalog answers to try: every subset of the two RPCs a client calls
+/// (`docs/reference/sql-pack.md`) and an unrelated function, in both row orders
+/// and with a duplicated row.
+fn catalog_answers() -> Vec<Vec<&'static str>> {
+    let mut answers = Vec::new();
+    for members in 0..8_u8 {
+        let held: Vec<&str> = ["pull", "push", "touch_updated_at"]
+            .into_iter()
+            .enumerate()
+            .filter(|(bit, _)| members & (1 << bit) != 0)
+            .map(|(_, name)| name)
+            .collect();
+        let reversed: Vec<&str> = held.iter().rev().copied().collect();
+        let mut duplicated = held.clone();
+        duplicated.extend(held.first().copied());
+        answers.extend([held, reversed, duplicated]);
+    }
 
-    assert_eq!(
-        describe_pack(&plan, &applier).unwrap().state,
-        "provisioned (no pack-file row: not installed by kizunasync init)"
-    );
+    answers
 }
 
 #[test]
-fn an_unversioned_ledger_missing_an_rpc_is_drift_that_names_it() {
-    let applier = FakeApplier::new().answer("pg_proc", vec![text_row(&[("proname", "pull")])]);
-    let plan = Plan::ProvisionedUnversioned {
-        files: vec![plan_file("0001.sql")],
-        recorded_objects: 3,
-    };
-    let pack = describe_pack(&plan, &applier).unwrap();
+fn an_unversioned_ledger_is_provisioned_only_with_both_core_rpcs() {
+    for held in catalog_answers() {
+        let missing: Vec<String> = ["pull", "push"]
+            .iter()
+            .filter(|rpc| !held.contains(rpc))
+            .map(|rpc| format!("kizunasync.{rpc}"))
+            .collect();
+        for recorded_objects in [1, 3, 200] {
+            let rows = held
+                .iter()
+                .map(|name| text_row(&[("proname", name)]))
+                .collect();
+            let applier = FakeApplier::new().answer("pg_proc", rows);
+            let plan = Plan::ProvisionedUnversioned {
+                files: vec![plan_file("0001.sql")],
+                recorded_objects,
+            };
+            let pack = describe_pack(&plan, &applier).unwrap();
+            let case = format!("{held:?} over {recorded_objects} object(s)");
 
-    assert_eq!(pack.state, "drift (missing core RPCs: kizunasync.push)");
-    assert_eq!(
-        pack.offenders.as_deref(),
-        Some(["kizunasync.push".to_owned()].as_slice())
-    );
+            if missing.is_empty() {
+                assert_eq!(
+                    pack.state, "provisioned (no pack-file row: not installed by kizunasync init)",
+                    "{case}"
+                );
+                assert_eq!(pack.offenders, None, "{case}");
+            } else {
+                let named = format!("drift (missing core RPCs: {})", missing.join(", "));
+                assert_eq!(pack.state, named, "{case}");
+                assert_eq!(pack.offenders.as_ref(), Some(&missing), "{case}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -255,12 +277,9 @@ fn the_clients_reads_take_the_client_ttl_from_the_whole_settings_row() {
 
     assert_eq!(executed.len(), 2, "{executed:?}");
     for sql in executed.iter() {
-        assert!(
-            sql.contains("(to_jsonb(s) ->> 'client_ttl_days')::int"),
-            "{sql}"
-        );
-        assert!(!sql.contains("s.client_ttl_days"), "{sql}");
-        assert!(!sql.contains("select client_ttl_days"), "{sql}");
+        sql.says("(to_jsonb(s) ->> 'client_ttl_days')::int");
+        sql.never_says("s.client_ttl_days");
+        sql.never_says("select client_ttl_days");
     }
 }
 
@@ -621,7 +640,7 @@ fn status_reports_the_storage_setting_only_when_the_database_exposes_it() {
         assert_eq!(bucket["versioningStatus"], setting);
         let (mut ui, capture) = Ui::capture();
         assert_eq!(report(&mut ui, &status, StatusView::Text), OK);
-        assert!(capture.stderr().contains(&format!("versioning {setting}")));
+        capture.says(&format!("versioning {setting}"));
     }
 }
 
@@ -732,39 +751,29 @@ fn the_human_view_labels_every_section_on_stderr() {
     let text = capture.stderr();
 
     assert_eq!(capture.stdout(), "");
-    assert!(text.contains("  pack:             up to date (1 pack file(s))"));
-    assert!(text.contains(
-        "todos                   synced   read-write  key (owner_id, slug)  bucket user_id"
-    ));
-    assert!(text.contains("columns: id uuid, title text"));
-    assert!(text.contains(
-        "soft-delete deleted_at  ttl 30d (project default)  schema v1  created 2024-01-01"
-    ));
-    assert!(text.contains("2 client(s), 1 user(s), 1 stale (silent over 90d), last seen never"));
-    assert!(text.contains(
-        "    2f6c1f1e-0000-4000-8000-000000000001  user 8e1bd1f8-0000-4000-8000-0000000000aa  last seen 2026-09-11 03:16:00+00  cursor 88  mutation 1a2b3c4d-0000-4000-8000-00000000000f"
-    ));
-    assert!(text.contains("max batch unlimited, require atomic true"));
-    assert!(text.contains("    reap schedule           16 3 * * *"));
-    assert!(text.contains("    client ttl              90 day(s)"));
-    assert!(text.contains("    hlc max skew            5000 ms"));
-    assert!(text.contains("    tombstone ttl           30 day(s)"));
-    assert!(text.contains("    max pull scan           5000 candidate(s)"));
-    assert!(text.contains(
-        "  jobs:             2/2 scheduled, pg_cron present, 1 off the declared schedule"
-    ));
-    assert!(text.contains(
-        "    kizunasync-reap-tombstones    16 3 * * *    last run 2026-09-11 03:16:00+00 succeeded"
-    ));
-    assert!(text.contains("    kizunasync-compact-changelog  0 4 * * *     never ran"));
-    assert!(text.contains(
-        "  retention:        12 tombstone(s), 340 changelog row(s), reaped to seq 88 at 2026-09-11 03:16:00+00"
-    ));
-    assert!(text.contains("    todos                   12 tombstone(s)"));
-    assert!(text.contains("  journal:          4 overwritten value(s) recorded"));
-    assert!(text.contains("  attachments:      7 row(s), 6 with sha256, 1 without"));
-    assert!(text.contains("    todo-images             7 row(s)"));
-    assert!(text.contains("api schemas:      exposed"));
+    text.says("  pack:             up to date (1 pack file(s))");
+    text.says("todos                   synced   read-write  key (owner_id, slug)  bucket user_id");
+    text.says("columns: id uuid, title text");
+    text.says("soft-delete deleted_at  ttl 30d (project default)  schema v1  created 2024-01-01");
+    text.says("2 client(s), 1 user(s), 1 stale (silent over 90d), last seen never");
+    text.says("    2f6c1f1e-0000-4000-8000-000000000001  user 8e1bd1f8-0000-4000-8000-0000000000aa  last seen 2026-09-11 03:16:00+00  cursor 88  mutation 1a2b3c4d-0000-4000-8000-00000000000f");
+    text.says("max batch unlimited, require atomic true");
+    text.says("    reap schedule           16 3 * * *");
+    text.says("    client ttl              90 day(s)");
+    text.says("    hlc max skew            5000 ms");
+    text.says("    tombstone ttl           30 day(s)");
+    text.says("    max pull scan           5000 candidate(s)");
+    text.says("  jobs:             2/2 scheduled, pg_cron present, 1 off the declared schedule");
+    text.says(
+        "    kizunasync-reap-tombstones    16 3 * * *    last run 2026-09-11 03:16:00+00 succeeded",
+    );
+    text.says("    kizunasync-compact-changelog  0 4 * * *     never ran");
+    text.says("  retention:        12 tombstone(s), 340 changelog row(s), reaped to seq 88 at 2026-09-11 03:16:00+00");
+    text.says("    todos                   12 tombstone(s)");
+    text.says("  journal:          4 overwritten value(s) recorded");
+    text.says("  attachments:      7 row(s), 6 with sha256, 1 without");
+    text.says("    todo-images             7 row(s)");
+    text.says("api schemas:      exposed");
 }
 
 /// The sections a consumer keys on, and the fact that every one of them is
@@ -856,15 +865,15 @@ fn the_pretty_report_lists_every_section_in_order_with_its_own_numbers() {
             "api schemas"
         ]
     );
-    assert!(sections[0].1.contains("up to date"));
-    assert!(sections[0].1.contains("1 pack file(s)"));
-    assert!(sections[1].1.contains("todos"));
-    assert!(sections[1].1.contains("id uuid, title text"));
-    assert!(sections[1].1.contains("soft-delete deleted_at"));
-    assert!(sections[4].1.contains("kizunasync-reap-tombstones"));
-    assert!(sections[5].1.contains("12 tombstone(s)"));
-    assert!(sections[6].1.contains("4 overwritten value(s)"));
-    assert!(sections[7].1.contains("todo-images"));
+    sections[0].1.says("up to date");
+    sections[0].1.says("1 pack file(s)");
+    sections[1].1.says("todos");
+    sections[1].1.says("id uuid, title text");
+    sections[1].1.says("soft-delete deleted_at");
+    sections[4].1.says("kizunasync-reap-tombstones");
+    sections[5].1.says("12 tombstone(s)");
+    sections[6].1.says("4 overwritten value(s)");
+    sections[7].1.says("todo-images");
     assert_eq!(sections[8].1, API_SCHEMAS_EXPOSED);
 }
 
@@ -889,7 +898,7 @@ fn an_unprovisioned_report_says_so_in_every_db_backed_section() {
     };
     report(&mut ui, &status, StatusView::Text);
 
-    assert!(capture.stderr().contains("tables:           none"));
+    capture.says("tables:           none");
     // The pack state plus the six sections that need a provisioned database.
     assert_eq!(capture.stderr().matches(NOT_PROVISIONED).count(), 7);
 }
@@ -1047,11 +1056,9 @@ fn a_table_with_no_retention_of_its_own_reports_the_project_default() {
 #[test]
 fn columns_query_skips_an_empty_table_list() {
     assert!(columns_for_tables_query(&[]).is_none());
-    assert!(
-        columns_for_tables_query(&["todos".to_owned()])
-            .unwrap()
-            .contains("information_schema.columns")
-    );
+    columns_for_tables_query(&["todos".to_owned()])
+        .unwrap()
+        .says("information_schema.columns");
 }
 
 fn pack_file_row(version: &str) -> LedgerRow {

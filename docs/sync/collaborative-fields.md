@@ -1,7 +1,7 @@
 ---
 title: Collaborative fields
 description: Independent columns, increment and array transforms, the conflict journal, and client-side text merge on insert-only rows.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -183,9 +183,9 @@ You should now see both members present in the array after two devices union dif
 
 Turn on the table's [`conflict_journal`](../cli/configuration.md#kizunasync_config) column, with `kizunasync sync --conflict-journal` or the wizard's journal question.
 
-When an arrival-mode or HLC-mode assign wins and overwrites a column value that was not null, the server records the losing value in [`kizunasync._conflict_journal`](../reference/sql-pack.md#kizunasync_conflict_journal). A pull attaches matching rows as an optional `conflicts` array, omitted when empty. A journal row is attached only when the winning row is in the page you received, so you see loser values only for rows your policies deliver to you. Authenticated clients have no `SELECT` on the journal table itself, and Supabase documents the policies that decide what a caller reads in [SELECT policies](https://supabase.com/docs/guides/database/postgres/row-level-security#select-policies).
+When an arrival-mode or HLC-mode assign wins and overwrites a column value that was not null, the server records the losing value in [`kizunasync._conflict_journal`](../reference/sql-pack.md#kizunasync_conflict_journal). A pull attaches matching rows as an optional `conflicts` array, omitted when empty. A journal row is attached only when the winning row is in the page you received and a write of your own to that row was accepted, as [Conflict history](./conflict-resolution.md#conflict-history) explains. Authenticated clients have no `SELECT` on the journal table itself, and Supabase documents the policies that decide what a caller reads in [SELECT policies](https://supabase.com/docs/guides/database/postgres/row-level-security#select-policies).
 
-Once the pull that carried the winning row commits its [checkpoint](../resources/glossary.md#checkpoint), the engine writes the loser value into the client-local `_kizunasync_overwrites` journal. It then emits `COLUMN_OVERWRITTEN` through [`kizunasync.on`](../reference/javascript/on.md). The event reaches the device that pulled the winning row, and the device whose value lost gets no notification. It reaches neither device when the winning write is the pulling device's own: the engine keeps the ids of the mutations it pushed and saw applied, and a conflict its own write won is neither journaled nor emitted, since telling a device that its own write beat someone else's is not news. The journal records no increment or array transform, because a transform overwrites nothing. [Server-side conflict journal](../reference/protocol.md#server-side-conflict-journal) gives the wire shape.
+Once the pull that carried the winning row commits its [checkpoint](../resources/glossary.md#checkpoint), the engine writes the loser value into the client-local `_kizunasync_overwrites` journal. It then emits `COLUMN_OVERWRITTEN` through [`kizunasync.on`](../reference/javascript/on.md). The event reaches a device that pulls the winning row for a user whose own write to that row was accepted, such as the device whose value was replaced. It does not reach the device that made the winning write: the engine keeps the ids of the mutations it pushed and saw applied, and a conflict its own write won is neither journaled nor emitted, since telling a device that its own write beat someone else's is not news. The journal records no increment or array transform, because a transform overwrites nothing. [Server-side conflict journal](../reference/protocol.md#server-side-conflict-journal) gives the wire shape.
 
 :::tabs{group=lang}
 ```ts tab=TypeScript
@@ -235,7 +235,7 @@ suspend fun watchOverwrites(
 ```
 :::
 
-You should now see one `COLUMN_OVERWRITTEN` event on the winning device, naming the column and the value the write replaced.
+You should now see one `COLUMN_OVERWRITTEN` event on the device whose value was replaced, naming the column and the value the write replaced.
 
 That event is fire-and-forget, so a device that was not listening at the time still has the durable side: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md) reads the same information back from local storage, newest first, and [`dismissOverwrite(id)`](../reference/javascript/dismiss-overwrite.md) acknowledges one entry. [React: useOverwrites](../reference/react/use-overwrites.md) and [Vue: useOverwrites](../reference/vue/use-overwrites.md) wrap both calls for a component that lists what a peer replaced.
 

@@ -266,7 +266,7 @@ pub fn linked_connection(
         });
     }
 
-    let pooler = match saved_pooler_url(paths)? {
+    let pooler = match saved_pooler_url(paths, project_ref)? {
         Some(saved) => saved,
         None => pooler_primary(
             ports.transport,
@@ -293,15 +293,17 @@ fn require_token(token: Option<&str>) -> Result<&str> {
 /// `supabase link` ever saves.
 const POOLER_HOST_SUFFIX: &str = ".pooler.supabase.com";
 
-/// The pooler URL `supabase link` saved, trimmed, when it is there and not
-/// blank. `supabase/.temp/pooler-url` is a local file, not an API answer, so
-/// its host is checked before [`pooler_url`] ever attaches the freshly minted
-/// login to it: a wrong or tampered file must never receive that password.
+/// The pooler URL built from the one `supabase link` saved, when that file is
+/// there and not blank. `supabase/.temp/pooler-url` is a file of the checkout,
+/// not an API answer, so only a host that is one Supabase pooler and the
+/// database name are taken from it: a wrong or tampered file never receives the
+/// login [`pooler_url`] attaches.
 ///
 /// # Errors
-/// Returns [`Error::Db`] when the file holds a value whose URL does not parse
-/// or whose host does not end with [`POOLER_HOST_SUFFIX`].
-fn saved_pooler_url(paths: &ProjectPaths) -> Result<Option<String>> {
+/// Returns [`Error::Db`] when the file holds a value whose URL does not parse,
+/// whose host is not one label before [`POOLER_HOST_SUFFIX`], or which names no
+/// database.
+fn saved_pooler_url(paths: &ProjectPaths, project_ref: &ProjectRef) -> Result<Option<String>> {
     let path = POOLER_URL_FILE
         .iter()
         .fold(paths.supabase_dir.clone(), |path, segment| {
@@ -315,14 +317,33 @@ fn saved_pooler_url(paths: &ProjectPaths) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let host = parse(trimmed)?.host_str().unwrap_or_default().to_owned();
-    if !host.ends_with(POOLER_HOST_SUFFIX) {
+    let saved = parse(trimmed)?;
+    let host = saved.host_str().unwrap_or_default();
+    if !is_pooler_host(host) {
         return Err(Error::Db(format!(
             "supabase/.temp/pooler-url names {host:?}, not a {POOLER_HOST_SUFFIX} host: refusing to attach credentials to it"
         )));
     }
+    let database = saved.path().trim_start_matches('/');
+    if database.is_empty() {
+        return Err(Error::Db(
+            "supabase/.temp/pooler-url names no database: refusing to attach credentials to it"
+                .into(),
+        ));
+    }
 
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(format!(
+        "postgresql://postgres.{project_ref}@{host}:{POSTGRES_PORT}/{database}?{SSLMODE}={REQUIRE}"
+    )))
+}
+
+fn is_pooler_host(host: &str) -> bool {
+    host.strip_suffix(POOLER_HOST_SUFFIX).is_some_and(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
 }
 
 fn direct_url(host: &str, login: &LoginRole) -> Result<String> {
@@ -428,10 +449,14 @@ fn connect_with_backoff(url: &str, ports: &LinkedPorts<'_>) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::fmt::Write as _;
     use std::path::Path;
 
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
-    use crate::management::HttpResponse;
+    use crate::management::fake::RecordingHttp;
 
     const REF: &str = "abcdefghijklmnopqrst";
 
@@ -446,55 +471,11 @@ mod tests {
         {"database_type":"PRIMARY","connection_string":"postgresql://postgres.abcdefghijklmnopqrst:[YOUR-PASSWORD]@aws-0-eu-central-1.pooler.supabase.com:6543/postgres"}
     ]"#;
 
-    /// Answers by URL fragment and records every request.
-    struct FakeTransport {
-        answers: Vec<(&'static str, u16, &'static str)>,
-        seen: RefCell<Vec<(String, String, Option<String>)>>,
-    }
-
-    impl FakeTransport {
-        fn new(answers: &[(&'static str, u16, &'static str)]) -> Self {
-            Self {
-                answers: answers.to_vec(),
-                seen: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.seen
-                .borrow()
-                .iter()
-                .map(|(method, url, _)| format!("{method} {url}"))
-                .collect()
-        }
-    }
-
-    impl HttpTransport for FakeTransport {
-        fn send(
-            &self,
-            method: &str,
-            url: &str,
-            token: &str,
-            body: Option<&str>,
-        ) -> Result<HttpResponse> {
-            assert_eq!(token, TOKEN);
-            self.seen.borrow_mut().push((
-                method.to_owned(),
-                url.to_owned(),
-                body.map(ToOwned::to_owned),
-            ));
-            let (_, status, body) = self
-                .answers
-                .iter()
-                .find(|(needle, _, _)| url.ends_with(needle))
-                .copied()
-                .unwrap_or(("", 404, ""));
-
-            Ok(HttpResponse {
-                status,
-                body: body.to_owned(),
-            })
-        }
+    fn http(answers: &[(&str, u16, &str)]) -> RecordingHttp {
+        answers.iter().fold(
+            RecordingHttp::new().expecting(TOKEN),
+            |transport, &(ending, status, body)| transport.answer(ending, status, body),
+        )
     }
 
     fn project(root: &Path) -> ProjectPaths {
@@ -510,7 +491,7 @@ mod tests {
     /// Runs [`linked_connection`] with the direct host answering or not, and
     /// the pooler connect failing `failures` times first.
     struct Run {
-        transport: FakeTransport,
+        transport: RecordingHttp,
         direct_reachable: bool,
         failures: usize,
         connects: RefCell<Vec<String>>,
@@ -521,7 +502,7 @@ mod tests {
     impl Run {
         fn new(answers: &[(&'static str, u16, &'static str)], direct_reachable: bool) -> Self {
             Self {
-                transport: FakeTransport::new(answers),
+                transport: http(answers),
                 direct_reachable,
                 failures: 0,
                 connects: RefCell::new(Vec::new()),
@@ -698,6 +679,102 @@ mod tests {
         assert!(run.connects.borrow().is_empty());
     }
 
+    /// The URL the pooler route connects with for the saved file `body`.
+    fn url_from_saved(body: &str) -> Result<String> {
+        let dir = tempfile::tempdir().unwrap();
+        write_saved_pooler(dir.path(), body);
+        let run = Run::new(&[("/cli/login-role", 201, MINTED)], false);
+        let outcome = run.connect(dir.path(), Some(TOKEN), &Env::default());
+        if outcome.is_err() {
+            assert!(run.connects.borrow().is_empty(), "{body}");
+        }
+
+        outcome.map(|connection| connection.url)
+    }
+
+    const BUILT: &str = "postgresql://cli_login_postgres.abcdefghijklmnopqrst:p%40ss%3Aw%2Frd@aws-0.pooler.supabase.com:5432/postgres?sslmode=require";
+
+    #[test]
+    fn a_saved_pooler_url_contributes_its_host_and_database_and_nothing_else() {
+        for saved in [
+            "postgresql://postgres@aws-0.pooler.supabase.com/postgres",
+            "postgresql://someone:secret@aws-0.pooler.supabase.com:1/postgres?host=evil.example",
+            "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?hostaddr=203.0.113.7&sslrootcert=evil.pem",
+            "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?sslmode=disable&load_balance_hosts=random#x",
+        ] {
+            assert_eq!(url_from_saved(saved).unwrap(), BUILT, "{saved}");
+        }
+    }
+
+    #[test]
+    fn a_saved_pooler_url_whose_host_is_not_one_pooler_host_is_never_used() {
+        for host in [
+            "evil.example,aws-0.pooler.supabase.com",
+            "aws-0.pooler.supabase.com,evil.example",
+            "evil%2Cx.pooler.supabase.com",
+            "a.b.pooler.supabase.com",
+            ".pooler.supabase.com",
+            "evil.example",
+        ] {
+            let saved = format!("postgresql://postgres@{host}/postgres");
+
+            assert!(
+                matches!(url_from_saved(&saved), Err(Error::Db(_))),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_pooler_url_naming_no_database_is_never_used() {
+        for tail in ["", "/", "?dbname=postgres"] {
+            let saved = format!("postgresql://postgres@aws-0.pooler.supabase.com{tail}");
+
+            assert!(
+                matches!(url_from_saved(&saved), Err(Error::Db(_))),
+                "{saved}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn no_query_of_a_saved_pooler_url_reaches_the_connection(
+            pairs in prop::collection::vec(
+                (
+                    prop::sample::select(vec![
+                        "host",
+                        "hostaddr",
+                        "port",
+                        "user",
+                        "password",
+                        "dbname",
+                        "sslmode",
+                        "sslrootcert",
+                        "options",
+                        "load_balance_hosts",
+                    ]),
+                    "[a-z0-9.,%/:-]{0,20}",
+                ),
+                0..=4,
+            ),
+        ) {
+            let query: Vec<String> = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            let saved = format!(
+                "postgresql://postgres@aws-0.pooler.supabase.com:6543/postgres?{}",
+                query.join("&")
+            );
+            let url = url_from_saved(&saved).map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+
+            prop_assert_eq!(url, BUILT, "{}", saved);
+        }
+    }
+
     #[test]
     fn without_a_saved_pooler_url_the_api_primary_pooler_is_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -770,55 +847,6 @@ mod tests {
             .unwrap(),
             "postgresql://r:pw@h.example:5432/postgres?sslmode=verify-full"
         );
-    }
-
-    /// Appending `sslmode` and rewriting a weak one both leave the
-    /// `sslrootcert` pair's bytes alone, so the TLS policy decodes the file the
-    /// pooler URL named, a `%20` included.
-    #[test]
-    fn the_pooler_rewrite_keeps_the_sslrootcert_file() {
-        let login = LoginRole {
-            role: "r".to_owned(),
-            password: "pw".to_owned(),
-            ttl_seconds: 0,
-        };
-        for (pooler, path) in [
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom-ca_2.pem",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom-ca_2.pem&sslmode=disable",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslmode=prefer&sslrootcert=%2Fetc%2Fssl%2Fcustom-ca_2.pem",
-                "/etc/ssl/custom-ca_2.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslrootcert=/etc/ssl/custom%20ca.pem",
-                "/etc/ssl/custom ca.pem",
-            ),
-            (
-                "postgresql://u@h.example:6543/postgres?sslmode=prefer&sslrootcert=/etc/ssl/custom%20ca.pem",
-                "/etc/ssl/custom ca.pem",
-            ),
-        ] {
-            let url = pooler_url(pooler, &project_ref(), &login).unwrap();
-            let pair = pooler
-                .split(['?', '&'])
-                .find(|pair| pair.starts_with("sslrootcert="))
-                .unwrap();
-            let prepared = crate::tls_url::prepare_connect(&url).unwrap();
-
-            assert!(url.contains(pair), "{pooler} -> {url}");
-            assert!(url.contains("sslmode=require"), "{pooler} -> {url}");
-            assert_eq!(
-                prepared.root_cert.as_deref(),
-                Some(Path::new(path)),
-                "{pooler} -> {url}"
-            );
-        }
     }
 
     #[test]
@@ -909,7 +937,7 @@ mod tests {
 
     #[test]
     fn a_pooler_list_without_a_primary_is_reported() {
-        let transport = FakeTransport::new(&[(
+        let transport = http(&[(
             "/config/database/pooler",
             200,
             r#"[{"database_type":"READ_REPLICA","connection_string":"postgresql://x@h:6543/postgres"}]"#,
@@ -926,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_login_answer_without_a_password_is_reported() {
-        let transport = FakeTransport::new(&[("/cli/login-role", 201, r#"{"role":"r"}"#)]);
+        let transport = http(&[("/cli/login-role", 201, r#"{"role":"r"}"#)]);
         let Error::Transport(message) =
             create_login_role(&transport, TOKEN, &project_ref(), true, None)
                 .err()
@@ -944,10 +972,150 @@ mod tests {
 
     #[test]
     fn the_minted_ttl_is_kept() {
-        let transport = FakeTransport::new(&[("/cli/login-role", 201, MINTED)]);
+        let transport = http(&[("/cli/login-role", 201, MINTED)]);
         let login = create_login_role(&transport, TOKEN, &project_ref(), true, None).unwrap();
 
         assert_eq!(login.role, "cli_login_postgres");
         assert_eq!(login.ttl_seconds, 300);
+    }
+
+    // MARK: - the pooler rewrite
+
+    const POOLER: &str =
+        "postgresql://postgres.abcdefghijklmnopqrst:pw@aws-0.pooler.supabase.com:6543/postgres";
+
+    /// `path` as a URL parameter: `%XX` only, a `+` standing for itself.
+    fn encode_path(path: &str, raw_plus: bool, upper_hex: bool) -> String {
+        let mut encoded = String::new();
+        for byte in path.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'/' || (byte == b'+' && raw_plus) {
+                encoded.push(char::from(byte));
+            } else if upper_hex {
+                write!(encoded, "%{byte:02X}").unwrap();
+            } else {
+                write!(encoded, "%{byte:02x}").unwrap();
+            }
+        }
+
+        encoded
+    }
+
+    /// A pooler URL with its `sslmode`, if any, and the certificate path it was
+    /// encoded from.
+    fn pooler_case() -> impl Strategy<Value = (String, Option<&'static str>, String)> {
+        let others = [
+            "application_name=my%20app",
+            "connect_timeout=10",
+            "options=-c%20search_path%3Dpublic",
+        ];
+        let modes = [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ];
+        (
+            prop::collection::vec(prop::sample::select(others.to_vec()), 0..=3),
+            prop::option::of(prop::sample::select(modes.to_vec())),
+            "[a-zA-Z0-9/ %+&=#éàüñ]{1,30}",
+            any::<(bool, bool)>(),
+        )
+            .prop_flat_map(|(others, mode, path, (raw_plus, upper_hex))| {
+                let certificate = encode_path(&path, raw_plus, upper_hex);
+                let mut pairs: Vec<String> = others.into_iter().map(ToOwned::to_owned).collect();
+                pairs.push(format!("sslrootcert={certificate}"));
+                pairs.extend(mode.map(|mode| format!("sslmode={mode}")));
+
+                (Just(pairs).prop_shuffle(), Just(mode), Just(path))
+            })
+            .prop_map(|(pairs, mode, path)| (format!("{POOLER}?{}", pairs.join("&")), mode, path))
+    }
+
+    fn split_pairs(url: &str) -> (Vec<&str>, Vec<&str>) {
+        let query = url.split_once('?').map_or("", |(_, query)| query);
+
+        query
+            .split('&')
+            .partition(|pair| pair.starts_with("sslmode="))
+    }
+
+    fn check_rewrite(
+        pooler: &str,
+        sslmode: Option<&str>,
+        path: &str,
+    ) -> std::result::Result<(), TestCaseError> {
+        let login = LoginRole {
+            role: "r".to_owned(),
+            password: "pw".to_owned(),
+            ttl_seconds: 0,
+        };
+        let url = pooler_url(pooler, &project_ref(), &login)
+            .map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+        let (_, given) = split_pairs(pooler);
+        let (modes, kept) = split_pairs(&url);
+        prop_assert_eq!(kept, given, "{} -> {}", pooler, url);
+        let expected = sslmode
+            .filter(|mode| ["require", "verify-ca", "verify-full"].contains(mode))
+            .unwrap_or("require");
+        prop_assert_eq!(
+            modes,
+            [format!("sslmode={expected}")],
+            "{} -> {}",
+            pooler,
+            url
+        );
+        let prepared = crate::tls_url::prepare_connect(&url)
+            .map_err(|cause| TestCaseError::fail(cause.to_string()))?;
+        let opened = prepared.root_cert.map(std::path::PathBuf::into_os_string);
+        prop_assert_eq!(opened, Some(path.into()), "{} -> {}", pooler, url);
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_rewrite_of_the_apis_pooler_url_changes_only_the_sslmode_pair() {
+        for (query, sslmode, path) in [
+            (
+                "sslrootcert=/etc/ssl/custom-ca_2.pem",
+                None,
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslrootcert=/etc/ssl/custom-ca_2.pem&sslmode=disable",
+                Some("disable"),
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslmode=prefer&sslrootcert=%2Fetc%2Fssl%2Fcustom-ca_2.pem",
+                Some("prefer"),
+                "/etc/ssl/custom-ca_2.pem",
+            ),
+            (
+                "sslrootcert=/etc/ssl/custom%20ca.pem",
+                None,
+                "/etc/ssl/custom ca.pem",
+            ),
+            (
+                "sslmode=prefer&sslrootcert=/etc/ssl/custom%20ca.pem",
+                Some("prefer"),
+                "/etc/ssl/custom ca.pem",
+            ),
+            (
+                "sslrootcert=/etc/c+a%20b&sslmode=allow",
+                Some("allow"),
+                "/etc/c+a b",
+            ),
+        ] {
+            check_rewrite(&format!("{POOLER}?{query}"), sslmode, path).unwrap();
+        }
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(&pooler_case(), |(pooler, sslmode, path)| {
+                check_rewrite(&pooler, sslmode, &path)
+            })
+            .unwrap();
     }
 }

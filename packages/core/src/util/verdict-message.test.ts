@@ -72,6 +72,16 @@ describe('verdictToMessage', () => {
     })
   })
 
+  test('ROW_UNREADABLE names the table, the row and the reason', () => {
+    const event: TEngineEvent = { type: EEngineEventType.ROW_UNREADABLE, table: 'todos', pk: 'p1', reason: 'recursion limit exceeded' }
+
+    expect(verdictToMessage(event)).toEqual({
+      level: EVerdictLevel.error,
+      title: 'Row unreadable',
+      message: 'A value of todos row p1 cannot be read, so it was not applied: recursion limit exceeded',
+    })
+  })
+
   test('LOCAL_CHANGED is not a verdict and maps to null', () => {
     const event: TEngineEvent = { type: EEngineEventType.LOCAL_CHANGED }
 

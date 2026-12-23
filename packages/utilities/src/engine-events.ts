@@ -79,6 +79,8 @@ export function summarizeEngineEvent(event: TEngineEvent): string {
       return `depth ${String(event.depth)}`
     case EEngineEventType.COLUMN_OVERWRITTEN:
       return `${event.table}.${event.column} · ${event.conflictMode}`
+    case EEngineEventType.ROW_UNREADABLE:
+      return `${event.table} ${event.pk} · ${event.reason}`
     default:
       return assertNever(event)
   }

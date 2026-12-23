@@ -1,11 +1,14 @@
 {
-  "$schema": "https://v2-10-12.turborepo.dev/schema.json",
+  "$schema": "https://v2-11-17.turborepo.dev/schema.json",
   "extends": ["//"],
   "tasks": {
     "test": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/scripts/swift-package/**"
+        "$TURBO_ROOT$/scripts/swift-package/**",
+        "$TURBO_ROOT$/scripts/build-xcframework.sh",
+        "$TURBO_ROOT$/scripts/build-android-aar.sh",
+        "$TURBO_ROOT$/crates/kizunasync-ffi/bindings/swift/Generated/kizunasync_ffi.swift"
       ]
     }
   }

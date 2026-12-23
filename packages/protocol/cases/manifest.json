@@ -539,6 +539,19 @@
     },
     {
       "cites": [
+        "P:verdict-completeness-transforms-and-conflict-rejection",
+        "P:session-guarantees-and-exactly-once-effect",
+        "D-verdict-ownership"
+      ],
+      "fencing": "shared",
+      "file": "transcripts/push/009-replay-shows-the-newer-row.json",
+      "id": "push/009-replay-shows-the-newer-row",
+      "priority": "P1",
+      "status": "decided",
+      "title": "lost ack, identical retry of an applied mutation: the answer carries the newer row"
+    },
+    {
+      "cites": [
         "P:mutations-and-column-masked-conflict-resolution",
         "P:cursor-monotonicity-rebase-and-atomic-checkpoints",
         "SQL:tombstone-trigger"

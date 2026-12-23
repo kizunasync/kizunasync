@@ -8,16 +8,22 @@
  */
 export const AUTH_SESSION_MISSING = 'AUTH_SESSION_MISSING'
 
-export const sessionMissingError = (): Error => {
-  const err = new Error(
-    `${AUTH_SESSION_MISSING}: no authenticated session, refresh the JWT before pull/push`,
-  )
+/** The retryable `AUTH_SESSION_MISSING` failure, saying why no session can carry the request. */
+const missingSession = (why: string): Error => {
+  const err = new Error(`${AUTH_SESSION_MISSING}: ${why}`)
 
   ;(err as { retryable?: boolean; code?: string }).retryable = true
   ;(err as { code?: string }).code = AUTH_SESSION_MISSING
 
   return err
 }
+
+export const sessionMissingError = (): Error =>
+  missingSession('no authenticated session, refresh the JWT before pull/push')
+
+/** The session present is not the one of the user the local store belongs to. */
+export const sessionOwnerError = (): Error =>
+  missingSession('the session belongs to another user than the local store, sign that user in or call reset()')
 
 /**
  * Stable code on the retryable error thrown when `auth.getSession()` (the

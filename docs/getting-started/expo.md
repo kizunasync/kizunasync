@@ -1,7 +1,7 @@
 ---
 title: Expo / React Native
 description: Wire kizunasync/expo drivers and React hooks into an Expo app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -26,9 +26,9 @@ Screens read and write the local Turso database. The client syncs those changes 
 
 Follow the [Expo installation instructions](../reference/expo/installing.md) to install `kizunasync` and its Expo dependencies. The npm package includes `kizunasync/expo`, `kizunasync/supabase` and `kizunasync/react`.
 
-For Android, [set the minimum SDK to API 26 or higher](../reference/expo/installing.md#set-the-android-minimum-sdk) before building. Expo SDK 58 projects that use Prebuild can set this with `expo-build-properties`.
+For Android, [set the minimum SDK to API 26 or higher](../reference/expo/installing.md#set-the-android-minimum-sdk) before building. Expo SDK 58 and 59 projects that use Prebuild can set this with `expo-build-properties`.
 
-Use Expo SDK 58, which includes UIKit scene support. Remove the SDK 57 `enableSceneSupport` workaround when upgrading, then regenerate and rebuild the native projects as [Upgrading an installed app](../reference/expo/installing.md#upgrading-an-installed-app) describes. You should now resolve `openExpoDriver` from `kizunasync/expo`.
+Use Expo SDK 58 or 59. SDK 58 includes UIKit scene support. Remove the SDK 57 `enableSceneSupport` workaround when upgrading, then regenerate and rebuild the native projects as [Upgrading an installed app](../reference/expo/installing.md#upgrading-an-installed-app) describes. You should now resolve `openExpoDriver` from `kizunasync/expo`.
 
 ## 2. Connect Supabase
 
@@ -235,7 +235,7 @@ Start a development build against your provisioned project with `npx expo run:io
 - A pull fails with `KZL01` when the config's bucket does not match the bucket column `kizunasync init` provisioned. Copy the bucket column from `kizunasync status` into `defineConfig`. See [KZL01](../operations/troubleshooting.md#kzl01).
 - Sync that soft-blocks with `identity_changed` after a relaunch means session persistence did not carry the anonymous user across, so a new anonymous user signed in and the engine held the queued writes back. Check the `storage` option in `src/supabase-client.ts`, and see [Sync soft-blocks after switching accounts](../operations/troubleshooting.md#sync-soft-blocks-after-switching-accounts).
 - If Metro cannot reach the bundler, disable the VPN or restart with `--localhost`.
-- Expo SDK 58 requires lazy worker bundling on web. Keep `wasm` in Metro asset extensions and leave `EXPO_NO_METRO_LAZY` unset.
+- Expo SDK 58 and 59 require lazy worker bundling on web. Keep `wasm` in Metro asset extensions and leave `EXPO_NO_METRO_LAZY` unset.
 
 
 ## Next steps

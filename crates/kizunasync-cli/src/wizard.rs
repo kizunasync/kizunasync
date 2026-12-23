@@ -384,7 +384,7 @@ impl Ladder {
             .map(proposal_summary)
             .collect::<Vec<_>>()
             .join("\n");
-        prompter.note("Inferred settings", &summary)?;
+        prompter.note("Recommended settings", &summary)?;
         let Some(mode) = answer(prompter.select_mode(self.mode))? else {
             return Ok(Moved::Back);
         };
@@ -684,21 +684,22 @@ mod tests {
         TableStep,
     };
     use crate::proposals::{ColumnInfo, SchemaCatalog, SyncMode, TableProposal};
+    use crate::ui::says::Says;
 
     #[test]
     fn a_recommended_run_shows_every_default_and_says_it_writes_none_of_them() {
         let note = settings_note(&ProjectSettings::default(), false);
 
-        assert!(note.contains("largest push         500 mutations (pack default, left alone)"));
-        assert!(note.contains("reap tombstones      16 3 * * * (pack default, left alone)"));
-        assert!(note.contains("compact changelog    47 3 * * * (pack default, left alone)"));
-        assert!(note.contains("prune clients        31 3 * * * (pack default, left alone)"));
-        assert!(note.contains("client retention     90 days (pack default, left alone)"));
-        assert!(note.contains("HLC skew ceiling     5000 ms (pack default, left alone)"));
-        assert!(note.contains("tombstone retention  30 days (pack default, left alone)"));
-        assert!(note.contains("pull scan cap        5000 candidates (pack default, left alone)"));
-        assert!(note.contains("pg_cron absent       stop the install"));
-        assert!(note.contains("Schedules are UTC."));
+        note.says("largest push         500 mutations (pack default, left alone)");
+        note.says("reap tombstones      16 3 * * * (pack default, left alone)");
+        note.says("compact changelog    47 3 * * * (pack default, left alone)");
+        note.says("prune clients        31 3 * * * (pack default, left alone)");
+        note.says("client retention     90 days (pack default, left alone)");
+        note.says("HLC skew ceiling     5000 ms (pack default, left alone)");
+        note.says("tombstone retention  30 days (pack default, left alone)");
+        note.says("pull scan cap        5000 candidates (pack default, left alone)");
+        note.says("pg_cron absent       stop the install");
+        note.says("Schedules are UTC.");
     }
 
     #[test]
@@ -712,10 +713,10 @@ mod tests {
             true,
         );
 
-        assert!(note.contains("largest push         50 mutations\n"));
-        assert!(note.contains("reap tombstones      0 4 * * *\n"));
-        assert!(note.contains("compact changelog    47 3 * * * (pack default, left alone)"));
-        assert!(note.contains("pg_cron absent       install anyway, retention by hand"));
+        note.says("largest push         50 mutations\n");
+        note.says("reap tombstones      0 4 * * *\n");
+        note.says("compact changelog    47 3 * * * (pack default, left alone)");
+        note.says("pg_cron absent       install anyway, retention by hand");
     }
 
     #[test]

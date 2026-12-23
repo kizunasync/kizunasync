@@ -9,19 +9,14 @@
  * reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { becomeUser, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-client-registry')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const claims = (sub: string, sessionId: string): string =>
   JSON.stringify({ sub, role: 'authenticated', session_id: sessionId })
@@ -32,76 +27,58 @@ const become = async (tx: SQL, sub: string, sessionId: string): Promise<void> =>
   await tx`set local role authenticated`
 }
 
-/**
- * No `session_id` key at all, not a null one: the JWT that D-client-identity says a request
- * client_id needs no session match against.
- */
-const claimsWithoutSession = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
-
-const becomeWithoutSession = async (tx: SQL, sub: string): Promise<void> => {
-  await tx`reset role`
-  await tx`select set_config('request.jwt.claims', ${claimsWithoutSession(sub)}, true)`
-  await tx`set local role authenticated`
-}
-
 const BUCKETS = [{ table: 'todos', params: {} }]
 
 /** The registrations `_register_client` keeps per user. */
 const MAX_REGISTRATIONS = 100
 
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
+/** Every way a call can be identified or not, on a table that opts in or not, answered or refused with a signal. */
+const CALLS = [true, false].flatMap((hasClientId) => [true, false].flatMap((hasSession) => (['pull', 'push'] as const).flatMap((direction) => [true, false].flatMap((optsIn) => [true, false].map((signals) => ({ hasClientId, hasSession, direction, optsIn, signals }))))))
 
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
+/** Makes one call as a new user and reads back whether it signalled and which client ids it registered. */
+const runCall = async ({ hasClientId, hasSession, direction, optsIn, signals }: (typeof CALLS)[number]) =>
+  inRolledBackTxn(db!, async (tx) => {
+    const user = await insertUser(tx)
+    const clientId = hasClientId ? crypto.randomUUID() : null
+    const session = hasSession ? crypto.randomUUID() : null
+    // The todos row asks for schema version 1, so a call at 0 is behind it.
+    const version = signals ? 0 : 1
 
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+    await tx`update kizunasync._config set register_clients = ${optsIn} where table_name = 'todos'`
+
+    if (session === null) {
+      await becomeUser(tx, user)
+    } else {
+      await become(tx, user, session)
     }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
+    const batch = { atomic: false, mutations: [{ mutation_id: crypto.randomUUID(), table: 'todos', pk: crypto.randomUUID(), op: 'insert', columns: { user_id: user, title: 'registry' } }] }
+    const [answered] = direction === 'pull'
+      ? await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', ${version}, 10, ${clientId}::uuid) as resp`
+      : await tx`select kizunasync.push(${batch}::jsonb, null::uuid, ${version}, ${clientId}::uuid) as resp`
 
-async function newUser(tx: SQL): Promise<string> {
-  const [user] =
-    await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    await tx`reset role`
+    const rows = await tx`select client_id::text as client_id from kizunasync._clients where user_id = ${user}::uuid`
 
-  return (user as { id: string }).id
-}
+    return {
+      signalled: ((answered as { resp: { signal?: unknown } }).resp.signal ?? null) !== null,
+      registered: rows.map((row: { client_id: string }) => row.client_id),
+      identity: clientId ?? session,
+    }
+  })
 
 describe.skipIf(!reachable)('client identity on pull and push', () => {
-  test('pull registers under the request client_id, not the session', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const session = crypto.randomUUID()
-      const clientId = crypto.randomUUID()
+  test('a call registers its client exactly when it can be identified', async () => {
+    for (const call of CALLS) {
+      const { signalled, registered, identity } = await runCall(call)
+      const registers = identity !== null && call.optsIn && !call.signals
 
-      await become(tx, user, session)
-      await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10, ${clientId}::uuid)`
-      await tx`reset role`
-      const [rows] = await tx`
-        select
-          count(*) filter (where client_id::text = ${clientId}) as by_client,
-          count(*) filter (where client_id::text = ${session}) as by_session
-        from kizunasync._clients where user_id = ${user}::uuid`
-
-      return rows as { by_client: string; by_session: string }
-    })
-
-    expect(Number(result.by_client)).toBe(1)
-    expect(Number(result.by_session)).toBe(0)
+      expect({ ...call, signalled, registered }).toEqual({ ...call, signalled: call.signals, registered: registers ? [identity] : [] })
+    }
   })
 
   test('pull without a client_id registers under the JWT session id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const session = crypto.randomUUID()
 
       await become(tx, user, session)
@@ -124,8 +101,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('push records the last mutation the server accepted, not the requested one', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
       const session = crypto.randomUUID()
       const clientId = crypto.randomUUID()
       const [todo] = await tx`
@@ -175,9 +152,9 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('a client_id registered to another user is refused, not silently rewritten', async () => {
-    const failure = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const attacker = await newUser(tx)
+    const failure = await inRolledBackTxn(db!, async (tx) => {
+      const owner = await insertUser(tx)
+      const attacker = await insertUser(tx)
       const clientId = crypto.randomUUID()
 
       await become(tx, owner, crypto.randomUUID())
@@ -196,57 +173,10 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
     expect(failure).toContain('registered to another user')
   })
 
-  test('pull registers under a request client_id even when the JWT carries no session_id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const clientId = crypto.randomUUID()
-
-      await becomeWithoutSession(tx, user)
-      await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10, ${clientId}::uuid)`
-      await tx`reset role`
-      const [rows] = await tx`
-        select count(*) as registered
-        from kizunasync._clients where client_id = ${clientId}::uuid and user_id = ${user}::uuid`
-
-      return rows as { registered: string }
-    })
-
-    expect(Number(result.registered)).toBe(1)
-  })
-
-  test('push registers under a request client_id even when the JWT carries no session_id', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const clientId = crypto.randomUUID()
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${user}::uuid, 'first', false)
-        returning id`
-      const pk = (todo as { id: string }).id
-      const batch = {
-        atomic: false,
-        mutations: [
-          { mutation_id: crypto.randomUUID(), table: 'todos', pk, op: 'update', columns: { title: 'updated' } },
-        ],
-      }
-
-      await becomeWithoutSession(tx, user)
-      await tx`select kizunasync.push(${batch}::jsonb, ${crypto.randomUUID()}::uuid, 1, ${clientId}::uuid)`
-      await tx`reset role`
-      const [rows] = await tx`
-        select count(*) as registered
-        from kizunasync._clients where client_id = ${clientId}::uuid and user_id = ${user}::uuid`
-
-      return rows as { registered: string }
-    })
-
-    expect(Number(result.registered)).toBe(1)
-  })
-
   test('a user keeps at most 100 registrations, and the least recently seen goes first', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const bystander = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
+      const bystander = await insertUser(tx)
       const clientId = crypto.randomUUID()
 
       await tx`
@@ -281,8 +211,8 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
   })
 
   test('a known client registering again at the cap evicts nobody', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      const user = await insertUser(tx)
 
       await tx`
         insert into kizunasync._clients (client_id, user_id, last_seen)
@@ -305,21 +235,5 @@ describe.skipIf(!reachable)('client identity on pull and push', () => {
 
     expect(Number(result.registered)).toBe(MAX_REGISTRATIONS)
     expect(Number(result.known)).toBe(1)
-  })
-
-  test('without a client_id, a JWT with no session_id registers nobody', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-
-      await becomeWithoutSession(tx, user)
-      await tx`select kizunasync.pull(${BUCKETS}::jsonb, '0', 1, 10)`
-      await tx`reset role`
-      const [rows] = await tx`
-        select count(*) as registered from kizunasync._clients where user_id = ${user}::uuid`
-
-      return rows as { registered: string }
-    })
-
-    expect(Number(result.registered)).toBe(0)
   })
 })

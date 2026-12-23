@@ -160,11 +160,36 @@ pub struct KeyringStore;
 
 impl TokenStore for KeyringStore {
     fn read(&self, account: &str) -> Option<String> {
-        keyring::Entry::new(KEYRING_SERVICE, account)
+        #[cfg(windows)]
+        if let Some(secret) = read_go_keyring(account) {
+            return Some(secret);
+        }
+
+        match keyring::Entry::new(KEYRING_SERVICE, account)
             .ok()?
             .get_password()
-            .ok()
+        {
+            Ok(password) => Some(password),
+            // Secret Service can hold one item per collection for the same service and account.
+            Err(keyring::Error::Ambiguous(entries)) => {
+                entries.iter().find_map(|entry| entry.get_password().ok())
+            }
+            Err(_) => None,
+        }
     }
+}
+
+/// Reads the item the Supabase CLI writes: go-keyring names the target `service:account` and stores UTF-8.
+#[cfg(windows)]
+fn read_go_keyring(account: &str) -> Option<String> {
+    // Opens the default store that `keyring_core` needs.
+    keyring::Entry::new(KEYRING_SERVICE, account).ok()?;
+    let target = format!("{KEYRING_SERVICE}:{account}");
+    let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
+    let entry =
+        keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, account, &modifiers).ok()?;
+
+    String::from_utf8(entry.get_secret().ok()?).ok()
 }
 
 /// A store that never answers: the wiring for every path that must not touch a
@@ -325,6 +350,28 @@ fn profile_name(env: &Env) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_item_go_keyring_writes_is_read_as_utf_8() {
+        use std::hash::{BuildHasher, Hasher, RandomState};
+
+        let account = format!(
+            "kizunasync-test-{:x}",
+            RandomState::new().build_hasher().finish()
+        );
+        keyring::Entry::new(KEYRING_SERVICE, &account).unwrap();
+        let target = format!("{KEYRING_SERVICE}:{account}");
+        let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
+        let entry =
+            keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, &account, &modifiers).unwrap();
+        entry.set_secret(b"sbp_stored-as-utf-8").unwrap();
+
+        let read = read_go_keyring(&account);
+        entry.delete_credential().unwrap();
+
+        assert_eq!(read.as_deref(), Some("sbp_stored-as-utf-8"));
+    }
 
     /// Four distinguishable, structurally valid tokens, one per rung, so a
     /// test that asserts precedence cannot pass on the wrong one.

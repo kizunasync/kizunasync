@@ -16,9 +16,11 @@
  * reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { beginAs, provisionOwnedTable, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 
 const FIXTURE_TABLE = '_change_stamp_recovery'
 const ARM_TRIGGER = 'kizunasync_arm_stamp'
@@ -27,13 +29,7 @@ const TEST_TIMEOUT_MS = 30_000
 
 const { db, reachable } = await connectOrSkip('change-stamp-recovery')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
+closeAfterAll(db)
 
 interface IPullPage {
   cursor: string
@@ -74,31 +70,12 @@ create constraint trigger ${STAMP_TRIGGER}
 /**
  * A fixture table with the columns the push path writes, readable by every
  * signed-in session and insertable as yourself, bucketed by its owner so each
- * queued change carries a bucket label, with both capture triggers exactly as
+ * queued change carries a bucket label, with the three capture triggers exactly as
  * `kizunasync init` attaches them. A table a crashed run left behind is
  * dropped first, so its rows never reach this run's counts.
  */
 async function provisionFixture(conn: SQL): Promise<void> {
-  await conn.unsafe(`
-    drop table if exists public.${FIXTURE_TABLE} cascade;
-    create table public.${FIXTURE_TABLE} (
-      id uuid primary key,
-      user_id uuid not null,
-      title text not null
-    );
-    alter table public.${FIXTURE_TABLE} enable row level security;
-    grant select, insert, update, delete on public.${FIXTURE_TABLE} to authenticated;
-    create policy csr_all on public.${FIXTURE_TABLE} for all to authenticated
-      using (true) with check (user_id = (select auth.uid()));
-    drop trigger if exists kizunasync_track_change on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_change
-      after insert or update on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public."${FIXTURE_TABLE}";
-    create trigger kizunasync_track_delete
-      after delete on public."${FIXTURE_TABLE}"
-      for each row execute function kizunasync.track_delete();
-  `)
+  await provisionOwnedTable(conn, { table: FIXTURE_TABLE, policy: 'csr_all', check: 'user_id = (select auth.uid())' })
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
     values (${FIXTURE_TABLE}, 'read-write', 'user_id', 1, false)
@@ -108,10 +85,9 @@ async function provisionFixture(conn: SQL): Promise<void> {
 async function dropFixture(conn: SQL): Promise<void> {
   await conn.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
   await conn`delete from kizunasync._change_pending where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
   await conn`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await conn`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await conn`delete from kizunasync._verdicts where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(conn, [FIXTURE_TABLE])
 }
 
 /** `_change_pending` and `_stamp_marker` as a new session sees them: neither row outlives its transaction once the stamp runs. */
@@ -140,9 +116,7 @@ async function stampedRows(): Promise<IStamped[]> {
 
 /** One pull of the owner's bucket on the given connection, in its own transaction, the way a client's request arrives. */
 async function pullOn(conn: TConn, user: string, cursor: string): Promise<IPullPage> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
-  await conn`set local role authenticated`
+  await beginAs(conn, user)
   const [row] = await conn`select kizunasync.pull(${[{ table: FIXTURE_TABLE, params: { user_id: user } }]}::jsonb, ${cursor}, 1, 500) as resp`
 
   await conn`commit`
@@ -152,12 +126,17 @@ async function pullOn(conn: TConn, user: string, cursor: string): Promise<IPullP
 
 /**
  * Commits the first row together with a conflict-journal entry that names its
- * queued change, the way a push that overwrote a column records one, then
- * commits the second row on its own.
+ * queued change, and the owner's applied verdict for that row, the way a push
+ * that overwrote a column records both, then commits the second row on its own.
  */
 async function writeWhileBroken(admin: TConn, input: { owner: string; first: string; second: string }): Promise<void> {
   await admin`begin`
   await admin.unsafe(`insert into public.${FIXTURE_TABLE} (id, user_id, title) values ($1, $2, 'first while the stamp is down')`, [input.first, input.owner])
+  await admin.unsafe(
+    `insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk)
+     values (gen_random_uuid(), '{"verdict":"applied"}', $1, $2, $3)`,
+    [input.owner, FIXTURE_TABLE, input.first],
+  )
   await admin.unsafe(
     `insert into kizunasync._conflict_journal (table_name, pk, column_name, loser_value, winner_mutation_id, conflict_mode, pending_id)
      select table_name, pk, 'title', '"before"'::jsonb, gen_random_uuid(), 'arrival', id
@@ -219,22 +198,22 @@ async function expectRecoveryDelivers(admin: TConn, recovery: IRecoveryCase): Pr
   ])
 }
 
-/** Provisions the fixture, runs one recovery case on its own reserved connection, and restores both triggers whatever happens. */
+/** Provisions the fixture, runs one recovery case on its own reserved connection, and restores the triggers whatever happens. */
 async function runRecoveryCase(recovery: IRecoveryCase): Promise<void> {
   const conn = db!
 
   await provisionFixture(conn)
 
-  // A reserved connection, because the recovery's own `begin`/`commit` needs one physical connection throughout.
-  const pool = new SQL(DB_URL, { max: 1 })
-  const admin = await pool.reserve()
-
   try {
-    await expectRecoveryDelivers(admin, recovery)
+    // One session for the whole case: the recovery's own `begin`/`commit` needs one physical connection throughout.
+    await withSession(async (admin) => {
+      try {
+        await expectRecoveryDelivers(admin, recovery)
+      } finally {
+        await conn.unsafe(RESTORE_TRIGGER_SQL).catch(() => undefined)
+      }
+    })
   } finally {
-    await conn.unsafe(RESTORE_TRIGGER_SQL).catch(() => undefined)
-    admin.release()
-    await pool.end()
     await dropFixture(conn)
   }
 }

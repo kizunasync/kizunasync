@@ -27,9 +27,11 @@
  * loudly when no DB is reachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { beforeAll, describe, expect, test } from 'bun:test'
+import { connectOrSkip } from './support/pg'
+import { asUser, purgeBookkeeping } from './support/session'
+import { closeAfterAll } from './support/transaction'
+import { attachCaptureTriggers } from './support/triggers'
 
 const { db, reachable } = await connectOrSkip('rpc-authz-rls')
 
@@ -59,7 +61,6 @@ type TPullRow = { pk: string; row: Record<string, unknown> | null; seq: string; 
 type TPullResp = { cursor: string; has_more: boolean; rows: TPullRow[]; signal: unknown; tombstones: unknown[] }
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 
 /** Committed seed insert (table names are test-fixture constants, never input). */
 async function seedRow(table: string, cols: Record<string, string>): Promise<void> {
@@ -90,31 +91,6 @@ async function mintUser(): Promise<string> {
   mintedUsers.push(u.id as string)
 
   return u.id as string
-}
-
-/** Run pull/push as `sub` on a reserved connection, one txn, jwt claims local. */
-async function asUser<T>(sub: string, fn: (w: SQL) => Promise<T>): Promise<T> {
-  const w = await new SQL(DB_URL, { max: 1 }).reserve()
-
-  try {
-    await w`begin`
-
-    try {
-      await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-      await w`set local role authenticated`
-      const out = await fn(w as unknown as SQL)
-
-      await w`commit`
-
-      return out
-    } catch (error) {
-      await w`rollback`.catch(() => {})
-
-      throw error
-    }
-  } finally {
-    await w.release()
-  }
 }
 
 async function pullAs(sub: string, table: string, params: Record<string, string> = {}): Promise<TPullResp> {
@@ -182,14 +158,7 @@ async function provision(): Promise<void> {
   `)
 
   for (const t of TABLES) {
-    await conn.unsafe(`
-      drop trigger if exists kizunasync_track_change on public.${t};
-      drop trigger if exists kizunasync_track_delete on public.${t};
-      create trigger kizunasync_track_change after insert or update on public.${t}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${t}
-        for each row execute function kizunasync.track_delete();
-    `)
+    await attachCaptureTriggers(conn, t)
     const bucketCol = BUCKET_COLUMNS[t] ?? null
 
     await conn`
@@ -207,13 +176,8 @@ async function cleanup(): Promise<void> {
   }
   await conn.unsafe(`drop function if exists public._authz_is_member(uuid)`)
 
-  for (const t of TABLES) {
-    await conn`delete from kizunasync._changelog where table_name = ${t}`
-    await conn`delete from kizunasync._tombstones where table_name = ${t}`
-    await conn`delete from kizunasync._row_hlc where table_name = ${t}`
-    await conn`delete from kizunasync._bucket_grants where table_name = ${t}`
-    await conn`delete from kizunasync._config where table_name = ${t}`
-  }
+  await purgeBookkeeping(conn, TABLES)
+
   if (pushedMutationIds.length > 0) {
     await conn`delete from kizunasync._verdicts where mutation_id::text in ${conn(pushedMutationIds)}`
   }
@@ -228,12 +192,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 describe.skipIf(!reachable)('RLS is the sole authorization boundary for pull/push', () => {
   // MARK: - Strict byOwner

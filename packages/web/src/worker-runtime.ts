@@ -30,8 +30,8 @@ import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
 export interface IWasmEngine {
   create(
     configJson: string,
-    pull: (requestJson: string) => Promise<string>,
-    push: (requestJson: string) => Promise<string>,
+    pull: (requestJson: string, owner?: string | null) => Promise<string>,
+    push: (requestJson: string, owner?: string | null) => Promise<string>,
   ): Promise<void>
   call(method: string, paramsJson: string): Promise<string>
   subscribe(callback: (eventJson: string) => void): number
@@ -149,8 +149,8 @@ async function openEngine(state: IRuntimeState, request: Extract<TServedRequest,
   try {
     await opened.create(
       request.configJson,
-      (requestJson) => roundTrip(state, { kind: 'pull', requestJson }),
-      (requestJson) => roundTrip(state, { kind: 'push', requestJson }),
+      (requestJson, owner) => roundTrip(state, { kind: 'pull', requestJson, owner: owner ?? null }),
+      (requestJson, owner) => roundTrip(state, { kind: 'push', requestJson, owner: owner ?? null }),
     )
 
     // `0` means the observer list refused the callback. The open still looks fine from here, so an unchecked 0 would cost the page every engine event and with them its reactivity, silently.
@@ -198,6 +198,7 @@ function requireEngine(state: IRuntimeState): IWasmEngine {
 type TRoundTrip = {
   kind: 'pull' | 'push'
   requestJson: string
+  owner: string | null
 }
 
 function roundTrip(state: IRuntimeState, trip: TRoundTrip): Promise<string> {
@@ -207,7 +208,7 @@ function roundTrip(state: IRuntimeState, trip: TRoundTrip): Promise<string> {
     const id = state.nextRemoteId++
 
     state.remotes.set(id, { resolve, reject })
-    post({ type: 'remote', id, kind: trip.kind, requestJson: trip.requestJson })
+    post({ type: 'remote', id, ...trip })
   })
 }
 

@@ -1,7 +1,7 @@
 ---
 title: Protocol overview
 description: How the pull and push protocol moves row state, verdicts, cursors, and lifecycle signals.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -12,7 +12,7 @@ The row-sync protocol is the request and response contract between a Kizuna clie
 
 Pull answers what changed after this position. Push answers what became of the writes the device made. The rest of the protocol is the vocabulary those answers use: an opaque cursor, a closed set of [verdict](../resources/glossary.md#verdict) reasons, and a short list of lifecycle signals.
 
-The SQL pack also exposes three attachment metadata functions. Attachment bytes and their lifecycle are not part of the pull and push wire corpus.
+The SQL pack also exposes four attachment functions. Attachment bytes and their lifecycle are not part of the pull and push wire corpus.
 
 ## Pull
 
@@ -28,7 +28,7 @@ A [pull response](../reference/protocol.md#pull-response) carries:
 
 Each row is filtered twice: buckets narrow the requested scope, and the caller's policies remain the authorization boundary, which Supabase documents in [SELECT policies](https://supabase.com/docs/guides/database/postgres/row-level-security#select-policies). Kizuna runs each row read under those policies rather than around them, so a change that is hidden or out of bucket can advance the global cursor without its row image being returned.
 
-Deletes are filtered by grant as well as by snapshot: a deleted primary key is delivered when its stored bucket snapshot matches the request params and the caller already pulled a live row of that bucket, and tables with no bucket stay table-scoped. A table provisioned with a bucket column refuses an unscoped pull with `KZL01` before the server builds a page. [Row Level Security](https://grokipedia.com/page/Row-level_security) cannot be replayed against a row that is gone, so a tombstone can reach a caller whose policies would have hidden the row itself, once that caller has received a live copy of it. Supabase covers writing those policies in [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security).
+Deletes are filtered by grant as well as by snapshot: a deleted primary key is delivered when its stored bucket snapshot matches the request params and the caller pulled a live row of that bucket, or the server accepted the caller's insert of one the caller can read, and tables with no bucket stay table-scoped. A table provisioned with a bucket column refuses an unscoped pull with `KZL01` before the server builds a page. [Row Level Security](https://grokipedia.com/page/Row-level_security) cannot be replayed against a row that is gone, so a tombstone can reach a caller whose policies would have hidden the row itself, once that caller has received a live copy of it or inserted it. Supabase covers writing those policies in [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security).
 
 Rows and tombstones travel as one stream in `(seq, table, pk)` order, and each page is the next part of that stream. A page holds at most `limit` entries, with rows and tombstones counted together, so a delete that comes first in the stream arrives on the first page like any row. The page that reaches the end of the stream returns `has_more: false` and closes the checkpoint, and that includes a page that ends with exactly `limit` entries. Every other page carries the first `limit` entries that remain, returns `has_more: true`, and points its cursor at the last entry it carried.
 
@@ -87,11 +87,11 @@ A Realtime [wake-up](../resources/glossary.md#wake-up) is a scheduling hint rath
 
 ## Attachments
 
-[`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm), [`attachment_metadata`](../reference/sql-pack.md#kizunasyncattachment_metadata), and [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum) bring the authenticated public SQL surface to five functions. They manage caller-owned attachment metadata. Object bytes travel through Storage, using [standard uploads](https://supabase.com/docs/guides/storage/uploads/standard-uploads) at or below 6 MiB and [resumable uploads](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) above it, and never appear in a pull or push transcript. [Media attachments](../attachments/media-and-attachments.md) wires that path in an app.
+[`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm), [`attachment_metadata`](../reference/sql-pack.md#kizunasyncattachment_metadata), [`attachment_removable`](../reference/sql-pack.md#kizunasyncattachment_removable), and [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum) bring the authenticated public SQL surface to six functions. They manage caller-owned attachment metadata and say when an object may be deleted. Object bytes travel through Storage, using [standard uploads](https://supabase.com/docs/guides/storage/uploads/standard-uploads) at or below 6 MiB and [resumable uploads](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) above it, and never appear in a pull or push transcript. [Media attachments](../attachments/media-and-attachments.md) wires that path in an app.
 
 ## Conformance boundary
 
-Three lanes replay the corpus against the engine, and each of them executes the same 49 of the 50 manifest entries. `cargo run -p kizunasync-conformance` drives the Rust engine in process and reports `passed=49 failed=0 skipped_steps=1`. The transport lane in `packages/core/src/conformance/` drives the same engine through the [N-API](https://nodejs.org/api/n-api.html) addon on [Bun](https://bun.sh) and reports 49 passed with 1 skipped. The browser lane in `packages/web/conformance` drives that engine compiled to [WebAssembly](https://grokipedia.com/page/WebAssembly) inside the `kizunasync/web` worker, and it asserts the identical 49 and 1. A browser-only divergence is therefore a finding about the engine on wasm rather than a case to skip.
+Three lanes replay the corpus against the engine, and each of them executes the same 50 of the 51 manifest entries. `cargo run -p kizunasync-conformance` drives the Rust engine in process and reports `passed=50 failed=0 skipped_steps=1`. The transport lane in `packages/core/src/conformance/` drives the same engine through the [N-API](https://nodejs.org/api/n-api.html) addon on [Bun](https://bun.sh) and reports 50 passed with 1 skipped. The browser lane in `packages/web/conformance` drives that engine compiled to [WebAssembly](https://grokipedia.com/page/WebAssembly) inside the `kizunasync/web` worker, and it asserts the identical 50 and 1. A browser-only divergence is therefore a finding about the engine on wasm rather than a case to skip.
 
 A fourth lane covers the native hosts and is not the wire corpus. The Swift and Kotlin bindings replay the 24 shared scenarios in `crates/kizunasync-scenarios/scenarios.json` through the generated [UniFFI](https://mozilla.github.io/uniffi-rs/) surface, which checks the host wiring around the engine rather than protocol bytes.
 

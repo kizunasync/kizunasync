@@ -10,9 +10,11 @@
  * its own rows. Skips loudly when no DB.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser } from './support/session'
+import { closeAfterAll } from './support/transaction'
 
 const PAGE = 500
 const BACKLOG = PAGE + 1
@@ -20,11 +22,7 @@ const MAX_DRAIN_PAGES = 8
 
 const { db, reachable } = await connectOrSkip('pull-fencing-continuation')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 interface IRow {
   pk: string
@@ -47,23 +45,12 @@ interface IPullResponse {
 const uuidArray = (ids: string[]): string => `{${ids.join(',')}}`
 
 async function pullImpl(owner: string, cursor: string, limit: number): Promise<IPullResponse> {
-  const w = await new SQL(DB_URL, { max: 1 }).reserve()
-
-  try {
-    const claims = JSON.stringify({ sub: owner, role: 'authenticated' })
-
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims}, true)`
-    await w`set local role authenticated`
+  return asUser(owner, async (w) => {
     const buckets = [{ table: 'todos', params: { user_id: owner } }]
     const [r] = await w`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, ${limit}) as resp`
 
-    await w`commit`
-
     return r.resp as IPullResponse
-  } finally {
-    await w.release()
-  }
+  })
 }
 
 describe.skipIf(!reachable)('pull continuation delivers a write held open across a full page', () => {

@@ -25,6 +25,7 @@
 
 import { EFencing } from '@kizunasync/protocol/executor/server-contract'
 import type { TFencing } from '@kizunasync/protocol/executor/server-contract'
+import { asArray, asObject, asString, errorText, type TJsonObject } from '@kizunasync/protocol/harness/json-guards'
 import { configFromContext, FIXED_NOW, makeTransportClient, parseCallEnvelope, runTranscriptClient, TranscriptRemote } from '@kizunasync/core/conformance'
 import type { IEngineTransport, TEngineConfig, TEngineTransportFactory } from '@kizunasync/core'
 import { createWebWorkerDriver, type IRoleTransport } from '../src/worker-driver'
@@ -47,28 +48,6 @@ const CORPUS: Record<string, unknown> = import.meta.glob(
   '../../protocol/{cases,transcripts,fixtures}/**/*.json',
   { eager: true },
 )
-
-// MARK: - JSON guards
-
-type TJsonObject = Record<string, unknown>
-
-function asObject(value: unknown): TJsonObject | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as TJsonObject)
-    : null
-}
-
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : []
-}
-
-function asText(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-}
 
 function readCorpusFile(relative: string): unknown {
   const module = asObject(CORPUS[CORPUS_PREFIX + relative])
@@ -252,7 +231,7 @@ async function runCase(
     const client = makeTransportClient({
       factory: engine.factory,
       config: configFromContext(transcript),
-      clientId: asText(asObject(transcript.context)?.client_id),
+      clientId: asString(asObject(transcript.context)?.client_id),
       databasePath: null,
       remote: new TranscriptRemote(),
     })
@@ -298,7 +277,7 @@ async function runCorpus(): Promise<ICorpusSummary> {
     if (entry === null) {
       continue
     }
-    const id = asText(entry.id)
+    const id = asString(entry.id)
 
     if (entry.file === null) {
       summary.skipped += 1
@@ -373,7 +352,7 @@ function sameIds(actual: string[], expected: string[]): boolean {
 function resultIds(result: unknown): string[] {
   const rows = Array.isArray(result) ? result : result === null ? [] : [result]
 
-  return rows.map((row) => asText(asObject(row)?.id) || '<missing id>')
+  return rows.map((row) => asString(asObject(row)?.id) || '<missing id>')
 }
 
 /**
@@ -396,7 +375,7 @@ async function runVector(vector: IVector, index: number): Promise<string[]> {
     for (const [rowIndex, row] of vector.rows.entries()) {
       await client.applyLocal({
         table: PARITY_TABLE,
-        pk: asText(row.id),
+        pk: asString(row.id),
         op: 'insert',
         columns: row,
         mutation_id: `parity-${rowIndex}`,
@@ -580,10 +559,10 @@ function createPage(): IConformancePage {
     insertOn: async (name, table, columns): Promise<void> => {
       await require(name).client.applyLocal({
         table,
-        pk: asText(columns.id),
+        pk: asString(columns.id),
         op: 'insert',
         columns,
-        mutation_id: `${name}-${String(engines.size)}-${asText(columns.id)}`,
+        mutation_id: `${name}-${String(engines.size)}-${asString(columns.id)}`,
       })
     },
     // Both closers settle only once the workers are gone, so a spec that reopens the same database is never racing the outgoing one for its store.

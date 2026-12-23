@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/example-todo-react",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna React web example: normal todo CRUD uses Kizuna over browser SQLite; explicit edge-case probes may call Supabase directly.",
@@ -18,7 +18,7 @@
     "@heroui/styles": "^3.2.9",
     "@kizunasync/ui": "workspace:*",
     "@kizunasync/utilities": "workspace:*",
-    "@supabase/supabase-js": "^2.120.0",
+    "@supabase/supabase-js": "^2.121.0",
     "kizunasync": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -26,12 +26,12 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/bun": "^1.4.5",
-    "@types/react": "^19.3.3",
+    "@types/bun": "^1.5.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "~7.0.2",
-    "vite": "^8.4.2"
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5"
   }
 }

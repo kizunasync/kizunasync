@@ -9,17 +9,21 @@
  *
  * The fixture is a bucketed and an unbucketed table, each given rows before it
  * is configured, then provisioned in one transaction the way a migration does
- * it: the `_config` row, the two capture triggers, and the seed. Both tables are
+ * it: the `_config` row, the three capture triggers, and the seed. Both tables are
  * dropped with every bookkeeping row they produced. Skips loudly when Postgres
  * is unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DB_URL, connectOrSkip } from './support/pg'
+import * as fc from 'fast-check'
+import { connectOrSkip } from './support/pg'
+import { asUser, purgeBookkeeping } from './support/session'
+import { closeAfterAll } from './support/transaction'
+import { attachCaptureTriggers } from './support/triggers'
 
 const TEAMS = '_seed_teams'
 const OPEN = '_seed_open'
@@ -97,12 +101,7 @@ async function provision(): Promise<void> {
         set sync_mode = excluded.sync_mode, bucket_column = excluded.bucket_column`
 
     for (const table of TABLES) {
-      await tx.unsafe(`
-        create trigger kizunasync_track_change after insert or update on public.${table}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${table}
-          for each row execute function kizunasync.track_delete();
-      `)
+      await attachCaptureTriggers(tx as unknown as SQL, table)
     }
     const [teams] = await tx`select kizunasync._seed_changelog(${TEAMS})::text as queued`
     const [teamsAgain] = await tx`select kizunasync._seed_changelog(${TEAMS})::text as queued`
@@ -119,13 +118,7 @@ async function provision(): Promise<void> {
 async function cleanup(): Promise<void> {
   await db!.unsafe(`drop table if exists public.${TEAMS} cascade`)
   await db!.unsafe(`drop table if exists public.${OPEN} cascade`)
-
-  for (const table of TABLES) {
-    await db!`delete from kizunasync._changelog where table_name = ${table}`
-    await db!`delete from kizunasync._tombstones where table_name = ${table}`
-    await db!`delete from kizunasync._bucket_grants where table_name = ${table}`
-    await db!`delete from kizunasync._config where table_name = ${table}`
-  }
+  await purgeBookkeeping(db!, TABLES)
 }
 
 beforeAll(async () => {
@@ -136,12 +129,7 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
 
@@ -153,22 +141,11 @@ async function entriesOf(table: string): Promise<TEntry[]> {
 
 /** A bootstrap pull under a fresh caller's JWT, rolled back so it leaves no grant behind. */
 async function bootstrap(buckets: TBucket[]): Promise<TPullResp> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims(uid())}, true)`
-    await w`set local role authenticated`
+  return asUser(uid(), async (w) => {
     const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as resp`
 
-    await w`rollback`
-
     return r.resp
-  } finally {
-    w.release()
-    await pool.end()
-  }
+  }, { end: 'rollback' })
 }
 
 const pksOf = (page: TPullResp, table: string): string[] =>
@@ -266,5 +243,139 @@ describe('the example migration', () => {
     expect(seed).toBeGreaterThan(-1)
     expect(seed).toBeGreaterThan(EXAMPLE.indexOf('create trigger kizunasync_track_change'))
     expect(seed).toBeGreaterThan(EXAMPLE.indexOf('create trigger kizunasync_track_delete'))
+    expect(seed).toBeGreaterThan(EXAMPLE.indexOf('create trigger kizunasync_track_truncate'))
   })
+})
+
+const READD = '_seed_readd'
+const READD_SEED = 33011
+
+type TReaddRow = { id: string; team_id: string; title: string }
+
+const shapeReaddRow = ({ id, team_id, title }: TReaddRow): TReaddRow => ({ id, team_id, title })
+const compareReaddRows = (left: TReaddRow, right: TReaddRow): number => left.id.localeCompare(right.id)
+
+async function provisionReadd(bucket: string): Promise<void> {
+  await db!`
+    insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
+    values (${READD}, 'read-write', ${bucket}, 1, false)`
+  await attachCaptureTriggers(db!, READD)
+  await db!`select kizunasync._seed_changelog(${READD})`
+}
+
+async function removeReadd(): Promise<void> {
+  await db!.unsafe(`
+    drop trigger if exists kizunasync_track_change on public.${READD};
+    drop trigger if exists kizunasync_track_delete on public.${READD};
+    drop trigger if exists kizunasync_track_truncate on public.${READD};
+    delete from kizunasync._config where table_name = '${READD}';
+  `)
+}
+
+describe.skipIf(!reachable)('a table synced again expires the checkpoints taken before it left', () => {
+  test('a table synced again expires the checkpoints taken before it left', async () => {
+    await db!.unsafe(`
+      drop table if exists public.${READD} cascade;
+      create table public.${READD} (id text primary key, team_id text not null, title text not null);
+      alter table public.${READD} enable row level security;
+      grant select, insert, update, delete on public.${READD} to authenticated;
+      create policy r_all on public.${READD} for all to authenticated using (true) with check (true);
+    `)
+
+    try {
+      const [freshHorizon] = await db!`select reaped_seq::text as seq from kizunasync._reap_state where id`
+      const beforeAdd = freshHorizon.seq as string
+
+      await provisionReadd('team_id')
+      const [afterFirst] = await db!`select reaped_seq::text as seq from kizunasync._reap_state where id`
+
+      expect(afterFirst.seq).toBe(beforeAdd)
+      const [second] = await db!`select kizunasync._seed_changelog(${READD})::text as queued`
+      const [afterSecond] = await db!`select reaped_seq::text as seq from kizunasync._reap_state where id`
+
+      expect(second.queued).toBe('0')
+      expect(afterSecond.seq).toBe(afterFirst.seq)
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 1, max: 5 }),
+          fc.array(fc.constantFrom('update', 'delete', 'insert', 'move'), { minLength: 0, maxLength: 6 }),
+          fc.boolean(),
+          fc.boolean(),
+          fc.integer({ min: 0, max: 4 }),
+          async (count, unsynced, reap, otherBucket, after) => {
+            await db!.unsafe(`delete from public.${READD}`)
+            await db!`delete from kizunasync._changelog where table_name = ${READD}`
+            await db!`delete from kizunasync._tombstones where table_name = ${READD}`
+            await db!`delete from kizunasync._config where table_name = ${READD}`
+            await db!.unsafe(`drop trigger if exists kizunasync_track_change on public.${READD}`)
+            await db!.unsafe(`drop trigger if exists kizunasync_track_delete on public.${READD}`)
+            await db!.unsafe(`drop trigger if exists kizunasync_track_truncate on public.${READD}`)
+            await provisionReadd('team_id')
+
+            for (let i = 0; i < count; i++) {
+              await db!.unsafe(`insert into public.${READD} (id, team_id, title) values ($1, 'A', 'v0')`, [`r${i}`])
+            }
+            const user = uid()
+            const first = await asUser(user, async (w) => {
+              const buckets = [{ table: READD, params: { team_id: 'A' } }]
+              const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as resp`
+
+              return r.resp
+            })
+            const checkpoint = first.cursor
+
+            await removeReadd()
+
+            for (const [index, op] of unsynced.entries()) {
+              if (op === 'insert') {
+                await db!.unsafe(`insert into public.${READD} (id, team_id, title) values ($1, 'A', 'new') on conflict do nothing`, [`n${index}`])
+              } else if (op === 'update') {
+                await db!.unsafe(`update public.${READD} set title = 'v1' where id = 'r0'`)
+              } else if (op === 'delete') {
+                await db!.unsafe(`delete from public.${READD} where id = 'r1'`)
+              } else {
+                await db!.unsafe(`update public.${READD} set team_id = 'B' where id = 'r0'`)
+              }
+            }
+            if (reap) {
+              await db!`delete from kizunasync._changelog where table_name = ${READD}`
+            }
+            await provisionReadd(otherBucket ? 'title' : 'team_id')
+            const [horizon] = await db!`select reaped_seq::text as seq from kizunasync._reap_state where id`
+            const [again] = await db!`select kizunasync._seed_changelog(${READD})::text as queued`
+            const [horizonAgain] = await db!`select reaped_seq::text as seq from kizunasync._reap_state where id`
+
+            expect(again.queued).toBe('0')
+            expect(horizonAgain.seq).toBe(horizon.seq)
+
+            for (let i = 0; i < after; i++) {
+              await db!.unsafe(`update public.${READD} set title = 'after' where id = 'r0'`)
+            }
+            const expired = await asUser(user, async (w) => {
+              const buckets = [{ table: READD, params: otherBucket ? { title: 'v0' } : { team_id: 'A' } }]
+              const [r] = await w<{ resp: TPullResp }[]>`select kizunasync.pull(${buckets}::jsonb, ${checkpoint}, 1, 500) as resp`
+
+              return r.resp
+            }, { end: 'rollback' })
+
+            if (BigInt(checkpoint) > 0n) {
+              expect(expired.signal).toEqual({ type: 'CHECKPOINT_EXPIRED' })
+            }
+            const boot = await bootstrap([{ table: READD, params: otherBucket ? { title: 'v0' } : { team_id: 'A' } }])
+            const table = await db!.unsafe(`select id, team_id, title from public.${READD}`)
+            const rows = table as TReaddRow[]
+            const visible = rows.filter((row) => (otherBucket ? row.title === 'v0' : row.team_id === 'A')).map(shapeReaddRow)
+            const delivered = boot.rows.filter((row) => row.table === READD).map((row) => shapeReaddRow(row.row as TReaddRow))
+
+            expect(delivered.sort(compareReaddRows)).toEqual(visible.sort(compareReaddRows))
+          },
+        ),
+        { seed: READD_SEED, numRuns: 40 },
+      )
+    } finally {
+      await db!.unsafe(`drop table if exists public.${READD} cascade`)
+      await purgeBookkeeping(db!, [READD])
+    }
+  }, 180_000)
 })

@@ -11,7 +11,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
-import org.junit.jupiter.api.Assumptions.assumeFalse
 import uniffi.kizunasync_ffi.FfiEngineEvent
 
 class KizunaSyncInspectorTest {
@@ -43,8 +42,8 @@ class KizunaSyncInspectorTest {
         try {
             client.sync()
         } catch (error: KizunaSyncError.Engine) {
-            assumeFalse(
-                KSYNC_TEST_REMOTE != null && (error.code == "AUTH_SESSION_MISSING" || error.code.startsWith("REMOTE")),
+            skipUnless(
+                !(KSYNC_TEST_REMOTE != null && (error.code == "AUTH_SESSION_MISSING" || error.code.startsWith("REMOTE"))),
                 "queue snapshot across a push needs the offline scripted remote; the packaged build has none",
             )
             throw error
@@ -70,7 +69,7 @@ class KizunaSyncInspectorTest {
 
         inspector.record(FfiEngineEvent.MutationRejected("m1", "rls"))
         inspector.record(FfiEngineEvent.BatchAborted("m2", "conflict"))
-        inspector.record(FfiEngineEvent.LocalChanged)
+        inspector.record(FfiEngineEvent.LocalChanged(listOf("items")))
 
         val recorded = inspector.verdicts()
         assertEquals(2, recorded.size, "only a refusal joins the ring")

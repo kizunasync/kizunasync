@@ -2,7 +2,6 @@ import { CodePanel } from '@/components/code-panel'
 import { JourneyNav } from '@/components/journey-nav'
 import { RevealOnScroll } from '@/components/motion/reveal-on-scroll'
 import { Section } from '@/components/section'
-import { StatusChip } from '@/components/status-chip'
 import { TerminalShowcase } from '@/components/terminal-showcase'
 import { QuickstartTabs } from '@/components/quickstart-tabs'
 import { JOURNEY_STEPS, TANSTACK_ROADMAP_SLUG } from '@/components/home/journey.data'
@@ -31,12 +30,9 @@ function JourneyOverview() {
       containerClassName="pb-0 sm:pb-0"
     >
       <RevealOnScroll>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <p className="text-site-accent font-mono text-xs tracking-wide uppercase">
-            How it works
-          </p>
-          <StatusChip />
-        </div>
+        <p className="text-site-accent font-mono text-xs tracking-wide uppercase">
+          How it works
+        </p>
         <h2 className="font-display mt-3 text-2xl font-bold tracking-tight sm:text-3xl">
           Three pieces: source-built CLI, sync config, and local client.
         </h2>

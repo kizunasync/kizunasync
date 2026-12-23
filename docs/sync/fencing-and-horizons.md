@@ -1,7 +1,7 @@
 ---
 title: Fencing and horizons
 description: Why transaction commit order requires fencing and how the live SQL and reference oracle represent a safe pull position.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -34,7 +34,7 @@ Drawing each number at commit removes the race. Transaction A has no number whil
 
 ## The live SQL horizon
 
-[`kizunasync.track_change`](../reference/sql-pack.md#kizunasynctrack_change) and [`kizunasync.track_delete`](../reference/sql-pack.md#kizunasynctrack_delete) queue each row change and delete in `kizunasync._change_pending` without numbering it. The first queued change of a transaction arms a deferred constraint trigger, [`kizunasync._stamp_transaction`](../reference/sql-pack.md#kizunasync_stamp_transaction), which runs once as the writing transaction commits and numbers every change the transaction queued, in queue order, while it holds one transaction-scoped advisory lock. It writes each numbered change to [`kizunasync._changelog`](../reference/sql-pack.md#kizunasync_changelog), or to [`kizunasync._tombstones`](../reference/sql-pack.md#kizunasync_tombstones) for a delete.
+[`kizunasync.track_change`](../reference/sql-pack.md#kizunasynctrack_change), [`kizunasync.track_delete`](../reference/sql-pack.md#kizunasynctrack_delete), and [`kizunasync.track_truncate`](../reference/sql-pack.md#kizunasynctrack_truncate) queue each row change, delete, and `TRUNCATE` in `kizunasync._change_pending` without numbering it. The first queued change of a transaction arms a deferred constraint trigger, [`kizunasync._stamp_transaction`](../reference/sql-pack.md#kizunasync_stamp_transaction), which runs once as the writing transaction commits and numbers every change the transaction queued, in queue order, while it holds one transaction-scoped advisory lock. It writes each numbered change to [`kizunasync._changelog`](../reference/sql-pack.md#kizunasync_changelog), or to [`kizunasync._tombstones`](../reference/sql-pack.md#kizunasync_tombstones) for a delete.
 
 Postgres makes a committing transaction visible before it releases its locks, so a transaction draws its numbers only after every transaction that drew before it is visible or aborted. The numbers any snapshot sees therefore form a gapless prefix, apart from numbers an aborted commit consumed. [`kizunasync.pull`](../reference/sql-pack.md#kizunasyncpull) takes one snapshot per run and advances the cursor to the largest sequence number visible in it. That number is the consistency horizon for the pull, because no later commit can land below it. The page that closes the checkpoint returns it as a flat cursor, and the pack still honors a composite one.
 
@@ -52,13 +52,14 @@ Holding one lock across the commit step has these consequences:
 - A deferred constraint trigger of your own can deadlock with the lock. Postgres aborts one side, and the client retries.
 - `statement_timeout` applies to a `COMMIT` that waits for the lock.
 - A session running with `session_replication_role = replica` skips the capture triggers, so the pack records none of that session's changes.
+- `TRUNCATE` fires no row trigger. `kizunasync_track_truncate` fires before it and queues a delete for every row the table still holds.
 - [`kizunasync._change_seq`](../reference/sql-pack.md#kizunasync_change_seq) keeps `CACHE 1`, and nothing but `kizunasync._stamp_transaction` and `kizunasync._seed_changelog`, which takes the same advisory lock, may call `nextval` on it. A cached block or a second caller would let a later number land below one that is already visible.
 
 ## What the cursor counts
 
 Rows outside the requested [buckets](../resources/glossary.md#bucket) or hidden by [Row Level Security](https://grokipedia.com/page/Row-level_security) are not returned as row images, and their positions in the global sequence can be crossed by the cursor regardless. [Sync rules & buckets](./sync-rules-and-buckets.md#1-understand-the-two-layers) covers why those are two separate filters. The cursor is a position in the shared change history rather than a count of the rows one caller received, so passing a position you may not read is normal and does not mean something was lost. Supabase documents the read side in [SELECT policies](https://supabase.com/docs/guides/database/postgres/row-level-security#select-policies); Kizuna adds the bucket filter above them and never widens what a policy already allows.
 
-Tombstones are bucket-scoped. A pull that names a table receives the deleted primary keys whose stored bucket snapshot matches the request params, and tables with no bucket stay table-scoped. A table provisioned with a bucket column refuses an unscoped pull with `KZL01` before any page is built. That snapshot is the `bucket_snapshot` column on [`kizunasync._tombstones`](../reference/sql-pack.md#kizunasync_tombstones). A matching snapshot is necessary but not sufficient: the pull also withholds the tombstone while the pk's current state is still deliverable to the caller under the requested buckets, and it delivers one only for a bucket value the caller already received a live row of, never for a value the caller has newly named. [Sync rules & buckets](./sync-rules-and-buckets.md#soft-delete) covers the residual that grant-based delivery leaves. The cursor can advance past a delete that was withheld regardless.
+Tombstones are bucket-scoped. A pull that names a table receives the deleted primary keys whose stored bucket snapshot matches the request params, and tables with no bucket stay table-scoped. A table provisioned with a bucket column refuses an unscoped pull with `KZL01` before any page is built. That snapshot is the `bucket_snapshot` column on [`kizunasync._tombstones`](../reference/sql-pack.md#kizunasync_tombstones). A matching snapshot is necessary but not sufficient: the pull also withholds the tombstone while the pk's current state is still deliverable to the caller under the requested buckets, and it delivers one only for a bucket value the caller pulled a live row of, or had the server accept an insert of a readable row into, never for a value the caller has only named. [Sync rules & buckets](./sync-rules-and-buckets.md#soft-delete) covers the residual that grant-based delivery leaves. The cursor can advance past a delete that was withheld regardless.
 
 ## Flat and composite cursors
 

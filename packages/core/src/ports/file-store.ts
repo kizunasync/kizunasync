@@ -65,9 +65,11 @@ export interface IFileStore {
   /**
    * A renderable URI for a sandbox path (web `blob:` object URL, RN `file:`),
    * for an immediate optimistic preview before/while bytes sync. The caller
-   * must not assume the URI outlives the file.
+   * must not assume the URI outlives the file. `contentType` is the type the
+   * attachment row records, which another user may have chosen: a store whose
+   * URI carries a type must not let it open the bytes as a page.
    */
-  toUri(path: string): Promise<string>
+  toUri(path: string, contentType?: string | null): Promise<string>
 }
 
 /** The content-addressed store path for a payload with hash `sha`. */

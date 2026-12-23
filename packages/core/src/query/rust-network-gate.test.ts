@@ -11,28 +11,16 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
+import { createIdleRemote } from '../fakes/remotes'
+import { openScriptedEngine } from '../fakes/scripted-engine'
 import type { IAppClientEngine } from './select-engine'
-import { noopLogger } from '../util/logger'
-import type { INapiAddon, INapiEngine } from './napi-loader'
 import type { IConnectivity } from '../ports/connectivity'
-import type { IProtocolRemote } from '../ports/protocol-remote'
-import type { TEngineConfig, TQueryPlan } from '../wire/types'
-
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
+import type { TQueryPlan } from '../wire/types'
 
 /** A plan with no filters or orders: enough shape for the fake addon, which ignores its content. */
 const EMPTY_QUERY_PLAN: TQueryPlan = { filters: [], orders: [], cardinality: 'many' }
 
-const NOW = '2024-01-01T00:00:00.000Z'
-
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake addon never calls the remote')),
-  push: () => Promise.reject(new Error('the fake addon never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake addon never calls the remote')
 
 /** The coded failure a Supabase session gate rejects with when no session can be had. */
 const sessionMissing = (): Error => {
@@ -73,31 +61,22 @@ afterEach(() => {
 const harness = (options: TGateOptions): TGateHarness => {
   const steps: string[] = []
   let open: () => void = () => undefined
-  const KizunaSyncEngine = function KizunaSyncEngine(this: INapiEngine): void {
-    this.call = (method: string) => {
-      // The checkpoint read the adapter makes as it opens is not a step of the sequences under test.
-      if (method === 'checkpoint') {
-        return JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } })
-      }
-      steps.push(method)
-
-      return JSON.stringify({ ok: true, value: method === 'query' ? [] : null })
+  const answer = (method: string): string => {
+    // The checkpoint read the adapter makes as it opens is not a step of the sequences under test.
+    if (method === 'checkpoint') {
+      return JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } })
     }
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
+    steps.push(method)
+
+    return JSON.stringify({ ok: true, value: method === 'query' ? [] : null })
+  }
   const connectivity: IConnectivity = {
     isOnline: () => options.online ?? true,
     subscribe: () => () => undefined,
   }
-  const engine = createRustEngine({
-    addon: { ping: () => 'pong', KizunaSyncEngine },
-    databasePath: null,
+  const engine = openScriptedEngine({
+    answer,
     remote: idleRemote,
-    config: CONFIG,
-    clientId: '00000000-0000-4000-8000-000000000001',
-    now: () => NOW,
-    uuid: () => '00000000-0000-4000-8000-000000000002',
-    logger: noopLogger,
     deps: {
       pollIntervalMs: 0,
       connectivity,
@@ -107,12 +86,13 @@ const harness = (options: TGateOptions): TGateHarness => {
         if (options.gate === 'refused') {
           return Promise.reject(sessionMissing())
         }
+
         return new Promise<void>((resolve) => {
           open = resolve
         })
       },
     },
-  })
+  }).engine
 
   opened.push(engine)
 

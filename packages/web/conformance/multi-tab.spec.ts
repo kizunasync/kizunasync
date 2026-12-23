@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { callEngine, closeEngines, insertRow, openEngine, openEngineExpectingFailure, PAGE_PATH, readRowIds, readStoreKind } from './harness'
 
 // MARK: - One engine per database, not per tab

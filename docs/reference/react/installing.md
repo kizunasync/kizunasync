@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Install the React bindings and the subpaths that build the client they read.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: installing
@@ -16,19 +16,19 @@ The React hooks ship in the `kizunasync` package as the `kizunasync/react` subpa
 
 :::tabs{group=pm}
 ```bash tab=npm
-npm install kizunasync@0.3.0-alpha.1 --save-exact @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 ```bash tab=pnpm
-pnpm add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+pnpm add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=yarn
-yarn add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+yarn add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 
 ```bash tab=bun
-bun add kizunasync@0.3.0-alpha.1 --exact @supabase/supabase-js
+bun add kizunasync@1.0.0-rc.1 --exact @supabase/supabase-js
 ```
 :::
 

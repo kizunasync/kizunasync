@@ -1,7 +1,7 @@
 ---
 title: Open the browser driver
 description: Open the browser driver, which carries the Rust engine in a dedicated worker with OPFS or IndexedDB storage.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

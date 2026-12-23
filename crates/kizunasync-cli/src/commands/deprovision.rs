@@ -7,7 +7,7 @@
 //! the I/O shell around it.
 //!
 //! Destructive guard: the plan is printed first, and applying needs `--yes` or
-//! `KSYNC_ALLOW_DEPROVISION=1`. This binary never prompts, so a session with
+//! `KSYNC_ALLOW_DEPROVISION=1`. `deprovision` never prompts, so a session with
 //! neither is refused (exit 2). `--dry-run` alone is always safe.
 //!
 //! Ledger-honest teardown: the generated down-migration ends with one cleanup
@@ -75,7 +75,7 @@ use crate::env::Env;
 use crate::error::Result;
 use crate::ledger::{
     CanonicalizationReport, DropPlan, DropStatement, ObjectKind, ProvisionRow, audit_object_names,
-    build_drop_plan, required_relation,
+    build_drop_plan, owns_outside_schema, required_relation,
 };
 use crate::management::{ExposedSchemas, UnexposeOutcome, unexpose_outcome};
 use crate::migration_history::local_versions;
@@ -84,6 +84,7 @@ use crate::provision::{is_ledger_present, read_ledger_rows};
 use crate::row::{optional_string, require_bool, require_number, require_string};
 use crate::supabase_cli::{PushTarget, SupabaseCli};
 use crate::supabase_config::{filename, is_json, schemas_key};
+use crate::target_url::Target;
 use crate::ui::Ui;
 use crate::workdir::ProjectPaths;
 
@@ -132,7 +133,7 @@ pub struct SchemaCounts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeRequest {
     /// The word this connection's purge must be confirmed with: the project
-    /// ref, or `local`.
+    /// ref, the host name, or `local`.
     pub expected: String,
     /// What `--confirm` carried.
     pub typed: Option<String>,
@@ -153,46 +154,18 @@ impl PurgeRequest {
     }
 }
 
-/// What a purge over this connection must be confirmed with: the Supabase
-/// project ref when the URL names a hosted project (the `db.<ref>.supabase.co`
-/// host, or the `postgres.<ref>` pooler user), and `local` for anything else.
+/// What a purge over this connection must be confirmed with: `local` when every
+/// endpoint is this machine and the user names no project, else the project ref
+/// the string names, else the host name. `None` for a string that names no
+/// database the driver can read, which no word confirms.
 #[must_use]
-pub fn expected_confirmation(url: &str) -> String {
-    hosted_project_ref(url).unwrap_or(LOCAL_TARGET).to_owned()
-}
-
-/// The Supabase project ref a connection string names: the
-/// `db.<ref>.supabase.co` host, or the `postgres.<ref>` pooler user.
-fn hosted_project_ref(url: &str) -> Option<&str> {
-    let (user, host) = user_and_host(url);
-    if let Some(rest) = host.strip_prefix("db.")
-        && let Some(reference) = rest.strip_suffix(".supabase.co")
-        && !reference.is_empty()
-    {
-        return Some(reference);
+pub fn expected_confirmation(url: &str) -> Option<String> {
+    let target = Target::read(url)?;
+    match target.project_ref() {
+        Some(project_ref) => Some(project_ref.to_string()),
+        None if target.is_local() => Some(LOCAL_TARGET.to_owned()),
+        None => target.host_name(),
     }
-
-    user.strip_prefix("postgres.")
-        .filter(|reference| !reference.is_empty())
-}
-
-/// The user and the host of a connection string, without the password, the
-/// port, or an IPv6 host's brackets.
-fn user_and_host(url: &str) -> (&str, &str) {
-    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?'])
-        .next()
-        .unwrap_or(after_scheme);
-    let (user, host) = authority
-        .rsplit_once('@')
-        .map_or(("", authority), |(user, host)| (user, host));
-    let host = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
-        None => host.split(':').next().unwrap_or(host),
-    };
-
-    (user.split(':').next().unwrap_or(user), host)
 }
 
 /// The list a direct connection's purge takes `kizunasync` out of, decided by
@@ -212,7 +185,7 @@ pub enum ExposureTarget {
 /// the Supabase config when there is one. A hosted project goes through
 /// the Management API when the run `has_token` and the ref is known:
 /// `linked` for a `--linked` push, else the one the URL names. A pooler user
-/// (`postgres.<ref>`) names a hosted project even on this machine's address,
+/// (`<user>.<ref>`) names a hosted project even on this machine's address,
 /// as a tunnel does. Anything else is by hand: a local file never stands in
 /// for a hosted project's settings.
 #[must_use]
@@ -222,18 +195,20 @@ pub fn exposure_target(
     linked: Option<&ProjectRef>,
     has_token: bool,
 ) -> ExposureTarget {
+    let local_stack = || {
+        if paths.config_file.is_file() {
+            ExposureTarget::ConfigFile
+        } else {
+            ExposureTarget::ByHand
+        }
+    };
     let project_ref = match &connection.push {
         PushTarget::Linked => linked.cloned(),
-        PushTarget::DbUrl(url) if is_hosted(url) => {
-            hosted_project_ref(url).and_then(|reference| ProjectRef::parse(reference).ok())
-        }
-        PushTarget::Local | PushTarget::DbUrl(_) => {
-            return if paths.config_file.is_file() {
-                ExposureTarget::ConfigFile
-            } else {
-                ExposureTarget::ByHand
-            };
-        }
+        PushTarget::Local => return local_stack(),
+        PushTarget::DbUrl(url) => match Target::read(url) {
+            Some(target) if !target.is_hosted() => return local_stack(),
+            target => target.and_then(|target| target.project_ref()),
+        },
     };
 
     match project_ref {
@@ -242,19 +217,10 @@ pub fn exposure_target(
     }
 }
 
-/// Whether a connection string reaches a hosted project: a pooler user that
-/// names a project ref, or any host but this machine. The local stack's own
-/// pooler user (`postgres.pooler-dev`) names none.
-fn is_hosted(url: &str) -> bool {
-    let (user, host) = user_and_host(url);
-    let names_a_project = user
-        .strip_prefix("postgres.")
-        .is_some_and(|reference| ProjectRef::parse(reference).is_ok());
+/// Why a connection string no word confirms stops a removal.
+pub(crate) const UNREADABLE_TARGET: &str = "kizunasync deprovision: the connection string names no database that can be read, so nothing is removed";
 
-    names_a_project || !crate::tls_url::is_loopback_host(host)
-}
-
-/// What a connection that names no hosted project is confirmed with.
+/// What a database on this machine that names no project is confirmed with.
 pub const LOCAL_TARGET: &str = "local";
 
 fn schema_counts_query() -> String {
@@ -437,7 +403,7 @@ pub fn render_down_migration(rows: &[ProvisionRow], purge: Option<&PurgeRequest>
 /// The header of a `--purge` teardown, in either form.
 const PURGE_HEADER: &str = "-- Generated by `kizunasync deprovision --purge`. Drops every kizunasync._provisions\n\
      -- object in reverse dependency order, then the schema itself with every table,\n\
-     -- sequence, index, policy, and grant in it, and every kizunasync role.\n\
+     -- sequence, index, policy, and grant in it, and every kizunasync role that owns nothing outside it.\n\
      -- YOUR OWN tables are untouched; the sync bookkeeping, including the ledger, is not.\n";
 
 /// The teardown as a migration file: the statements of
@@ -519,7 +485,7 @@ fn ledger_statement(statement: &DropStatement, form: Form) -> String {
 /// first so the plan names each one it removes, then the grants, then the
 /// schema, which takes the tables, the sequence, the indexes, and the ledger
 /// itself with it: the ledger is the last of the schema to go, because every
-/// statement above it was read from it. [`ROLE_CLEANUP`] follows, which no
+/// statement above it was read from it. [`role_cleanup`] follows, which no
 /// ledger row has to name. The migration form guards each policy and grant
 /// statement on what it needs.
 fn purge_tail(counts: &SchemaCounts, form: Form) -> Vec<String> {
@@ -540,15 +506,23 @@ fn purge_tail(counts: &SchemaCounts, form: Form) -> Vec<String> {
         Form::Migration => guarded(&schema_exists, revoke),
     }));
     statements.push(drop_schema());
-    statements.push(ROLE_CLEANUP.to_owned());
+    statements.push(role_cleanup());
 
     statements
 }
 
-/// Every role named like the pack's, whatever the ledger says: what it owns in
+/// Every role named like the pack's that owns nothing of this database
+/// outside the `kizunasync` schema, whatever the ledger says: what it owns in
 /// this database goes, then the role, kept when another database of the
-/// server still depends on it (the same rule as a ledgered role).
-const ROLE_CLEANUP: &str = "do $$ declare role_name text; begin for role_name in select rolname from pg_roles where rolname like 'kizunasync%' loop execute format('drop owned by %I', role_name); begin execute format('drop role %I', role_name); exception when dependent_objects_still_exist then null; end; end loop; end $$;";
+/// server still depends on it (the same rule as a ledgered role). Postgres
+/// refuses `drop owned by` for a role this login is not a member of, which
+/// would end the whole purge, so such a role is left alone.
+fn role_cleanup() -> String {
+    format!(
+        "do $$ declare role_name text; begin for role_name in select r.rolname from pg_roles r where r.rolname like 'kizunasync%' and pg_has_role(r.oid, 'usage') and not {} loop execute format('drop owned by %I', role_name); begin execute format('drop role %I', role_name); exception when dependent_objects_still_exist then null; end; end loop; end $$;",
+        owns_outside_schema("r")
+    )
+}
 
 /// `statement`, run only when `relation` exists.
 fn when_relation_exists(relation: &str, statement: &str) -> String {
@@ -934,7 +908,7 @@ pub fn plan_and_apply(
     }
 
     print_apply_summary(&plan, flags, ui);
-    report_kept_roles(&plan, read, ui);
+    report_kept_roles(&plan, read, flags.purge.is_some(), ui);
 
     OK
 }
@@ -1441,7 +1415,7 @@ fn guard_before_apply(flags: &DeprovisionFlags, env: &Env, ui: &mut Ui) -> Optio
     {
         ui.error(&format!(
             "\n  --purge needs the target typed out: --yes alone does not apply it.\n  \
-             Re-run with --confirm {} (the project ref, or \"{LOCAL_TARGET}\" for a connection that names no project).",
+             Re-run with --confirm {} (\"{LOCAL_TARGET}\" for a database on this machine, else the project ref, or the host name when the connection names no project).",
             purge.expected
         ));
 
@@ -1466,24 +1440,36 @@ fn print_apply_summary(plan: &DropPlan, flags: &DeprovisionFlags, ui: &mut Ui) {
     }
 }
 
-/// Every role the plan dropped that is still there after the apply. Its drop
-/// met 2BP01 inside its savepoint: another database of this server still owns
-/// objects through it, so the role stays and the teardown committed anyway.
-fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, ui: &mut Ui) {
-    let dropped: Vec<String> = plan
-        .statements
-        .iter()
-        .filter(|statement| statement.row.object_kind == ObjectKind::Role)
-        .map(|statement| format!("'{}'", escape_literal(&statement.row.object_name)))
-        .collect();
-    if dropped.is_empty() {
-        return;
-    }
-
-    let query = format!(
-        "select rolname from pg_roles where rolname in ({}) order by 1;",
-        dropped.join(", ")
+/// Every role the teardown meant to drop that is still there after the apply.
+/// A purge asks for every role named like the pack's; a plain teardown asks
+/// for the ledgered ones. A role that owns an object of this database outside
+/// the `kizunasync` schema was left on purpose. One whose drop met 2BP01
+/// inside its savepoint is kept because another database of this server still
+/// owns objects through it, so the role stays and the teardown committed
+/// anyway. [`role_cleanup`] leaves one this login is not a member of.
+fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, purge: bool, ui: &mut Ui) {
+    let columns = format!(
+        "r.rolname, {} as owns_here, pg_has_role(r.oid, 'usage') as member",
+        owns_outside_schema("r")
     );
+    let query = if purge {
+        format!("select {columns} from pg_roles r where r.rolname like 'kizunasync%' order by 1;")
+    } else {
+        let dropped: Vec<String> = plan
+            .statements
+            .iter()
+            .filter(|statement| statement.row.object_kind == ObjectKind::Role)
+            .map(|statement| format!("'{}'", escape_literal(&statement.row.object_name)))
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+
+        format!(
+            "select {columns} from pg_roles r where r.rolname in ({}) order by 1;",
+            dropped.join(", ")
+        )
+    };
     let kept = match read.run_query(&query) {
         Ok(kept) => kept,
         Err(cause) => {
@@ -1495,11 +1481,21 @@ fn report_kept_roles(plan: &DropPlan, read: &dyn Applier, ui: &mut Ui) {
         }
     };
     for row in &kept {
-        match require_string(row, "rolname") {
-            Ok(role) => ui.log(&format!(
+        match (
+            require_string(row, "rolname"),
+            require_bool(row, "owns_here"),
+            require_bool(row, "member"),
+        ) {
+            (Ok(role), Ok(true), Ok(_)) => ui.log(&format!(
+                "  kept the role {role}: it owns an object of this database outside the kizunasync schema. To drop it, run `reassign owned by {role} to <another role>;`, then `drop owned by {role};` and `drop role {role};`."
+            )),
+            (Ok(role), Ok(false), Ok(false)) => ui.log(&format!(
+                "  kept the role {role}: this login is not a member of it. To drop it, sign in as a member and run `drop owned by {role};`, then `drop role {role};`."
+            )),
+            (Ok(role), Ok(false), Ok(true)) => ui.log(&format!(
                 "  kept the role {role}: other databases of this server still use it. To drop it later, run `drop owned by {role};` in each database that still uses it, then `drop role {role};`."
             )),
-            Err(cause) => ui.warn(&format!(
+            (Err(cause), ..) | (_, Err(cause), _) | (_, _, Err(cause)) => ui.warn(&format!(
                 "  could not check whether the pack's role was dropped:\n    {cause}"
             )),
         }
@@ -1523,12 +1519,15 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
     use serde_json::Value;
 
     use super::*;
     use crate::applier::fake::{FakeApplier, row, text_row};
     use crate::config::KizunaSyncConfig;
     use crate::error::Error;
+    use crate::ledger::drop_for_row;
     use crate::management::ExposeOutcome;
     use crate::migration_history::AppliedMigration;
     use crate::migration_history::fake::recorded;
@@ -1982,17 +1981,17 @@ mod tests {
         let drop_schema = sql
             .find("drop schema if exists kizunasync cascade;")
             .unwrap();
-        let roles = sql.find(ROLE_CLEANUP).unwrap();
+        let cleanup = role_cleanup();
+        let roles = sql.find(&cleanup).unwrap();
 
         assert!(drop_schema < roles, "{sql}");
         assert!(
-            sql.trim_end()
-                .ends_with(&format!("{ROLE_CLEANUP}\ncommit;")),
+            sql.trim_end().ends_with(&format!("{cleanup}\ncommit;")),
             "{sql}"
         );
         assert_eq!(
             purge_tail(&request.counts, Form::Transaction).last(),
-            Some(&ROLE_CLEANUP.to_owned())
+            Some(&cleanup)
         );
         assert!(sql.contains("and every kizunasync role"), "{sql}");
     }
@@ -2007,44 +2006,68 @@ mod tests {
         assert!(sql.contains("Your tables and data are untouched."));
     }
 
-    #[test]
-    fn purge_needs_the_target_typed_out_and_yes_is_not_enough() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            purge: Some(purge_request(None)),
-            ..DeprovisionFlags::default()
-        };
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
+    /// `--purge` as a run can carry it (`None` without the flag), each with
+    /// whether that leaves the target typed out.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer level is the flag, the inner one its typed target"
+    )]
+    const PURGES: [(Option<Option<&str>>, bool); 5] = [
+        (None, true),
+        (Some(None), false),
+        (Some(Some("abcdefghijklmnop")), false),
+        (Some(Some("local")), true),
+        (Some(Some("  local  ")), true),
+    ];
 
-        assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("--yes alone does not apply it"));
-        assert!(capture.stderr().contains("--confirm local"));
-        assert!(recorder.applied.borrow().is_empty());
+    /// The guards of `docs/cli/removing.md` and the exit codes of
+    /// `docs/cli/cli.md`: a dry run exits 0, an authorised run exits 0 after one
+    /// script, every other run exits 2, and only the authorised one writes.
+    fn assert_guarded_run(flags: &DeprovisionFlags, variable: Option<&str>, typed_out: bool) {
+        let env = variable.map_or_else(Env::default, |value| {
+            Env::from_pairs(&[("KSYNC_ALLOW_DEPROVISION", value)])
+        });
+        let recorder = Recorder::new(false);
+        let (code, capture) = drive(&ledgered_todos(), flags, &env, &recorder);
+        let applied = recorder.applied.borrow();
+        let case = format!("{flags:?} with KSYNC_ALLOW_DEPROVISION={variable:?}");
+        let authorised = flags.yes || variable == Some("1");
+
+        if flags.dry_run {
+            assert_eq!((code, applied.len()), (0, 0), "{case}");
+        } else if authorised && typed_out {
+            assert_eq!((code, applied.len()), (0, 1), "{case}");
+            assert!(applied[0].contains("begin;"), "{case}");
+            let stderr = capture.stderr();
+            assert!(stderr.contains("deprovisioned 3 object(s)."), "{case}");
+        } else {
+            assert_eq!((code, applied.len()), (2, 0), "{case}");
+            let stderr = capture.stderr();
+            if authorised {
+                assert!(stderr.contains("--yes alone does not apply it"), "{case}");
+                assert!(stderr.contains("--confirm local"), "{case}");
+            } else {
+                assert!(stderr.contains("this is destructive"), "{case}");
+            }
+        }
     }
 
     #[test]
-    fn a_confirmation_for_another_target_is_refused() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            purge: Some(purge_request(Some("abcdefghijklmnop"))),
-            ..DeprovisionFlags::default()
-        };
-        let (code, _) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, UNUSABLE);
-        assert!(recorder.applied.borrow().is_empty());
+    fn every_guard_combination_applies_only_what_was_authorised() {
+        let variables = [None, Some(""), Some("0"), Some("1"), Some("true")];
+        for (dry_run, yes) in [(false, false), (false, true), (true, false), (true, true)] {
+            for variable in variables {
+                for (purge, typed_out) in PURGES {
+                    let flags = DeprovisionFlags {
+                        dry_run,
+                        yes,
+                        purge: purge.map(purge_request),
+                        ..DeprovisionFlags::default()
+                    };
+                    assert_guarded_run(&flags, variable, typed_out);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2095,28 +2118,65 @@ mod tests {
     }
 
     #[test]
-    fn the_confirmation_target_is_read_from_the_connection() {
-        assert_eq!(
-            expected_confirmation("postgresql://postgres:postgres@127.0.0.1:55322/postgres"),
-            LOCAL_TARGET
-        );
-        assert_eq!(
-            expected_confirmation(
-                "postgresql://postgres:pw@db.abcdefghijklmnop.supabase.co:5432/postgres"
+    fn the_confirmation_word_is_read_from_the_connection() {
+        let pooler = "aws-0-eu-central-1.pooler.supabase.com";
+        for (url, word) in [
+            (
+                "postgresql://postgres:postgres@127.0.0.1:55322/postgres".to_owned(),
+                LOCAL_TARGET,
             ),
-            "abcdefghijklmnop"
-        );
-        assert_eq!(
-            expected_confirmation(
-                "postgres://postgres.abcdefghijklmnop:pw@aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require"
+            (
+                "postgres://localhost/postgres?sslmode=disable".to_owned(),
+                LOCAL_TARGET,
             ),
-            "abcdefghijklmnop"
-        );
-        assert_eq!(
-            expected_confirmation("postgres://localhost/postgres"),
-            LOCAL_TARGET
-        );
-        assert_eq!(expected_confirmation(""), LOCAL_TARGET);
+            (
+                "postgresql://postgres.pooler-dev:pw@127.0.0.1:54329/postgres".to_owned(),
+                LOCAL_TARGET,
+            ),
+            (
+                format!("postgresql://postgres:pw@db.{REF}.supabase.co:5432/postgres"),
+                REF,
+            ),
+            (
+                format!("postgres://prisma.{REF}:pw@{pooler}:5432/postgres?sslmode=require"),
+                REF,
+            ),
+            (format!("host=db.{REF}.supabase.co user=postgres"), REF),
+            (
+                format!("postgresql:///postgres?host=db.{REF}.supabase.co"),
+                REF,
+            ),
+            (
+                format!("postgresql://postgres:pa/ss@db.{REF}.supabase.co/postgres"),
+                REF,
+            ),
+            (
+                format!("postgres://prisma.{REF}:pw@127.0.0.1:6543/postgres"),
+                REF,
+            ),
+            (
+                "postgresql://postgres:pw@db.example.com/postgres".to_owned(),
+                "db.example.com",
+            ),
+            (
+                "host=localhost hostaddr=10.0.0.5 user=postgres".to_owned(),
+                "10.0.0.5",
+            ),
+        ] {
+            assert_eq!(expected_confirmation(&url).as_deref(), Some(word), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_connection_the_driver_cannot_read_has_no_confirmation_word() {
+        for url in [
+            "",
+            "user=postgres",
+            "not a connection",
+            "postgresql://[::1/postgres",
+        ] {
+            assert_eq!(expected_confirmation(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -2216,56 +2276,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn without_a_guard_the_apply_is_refused() {
-        let recorder = Recorder::new(false);
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &DeprovisionFlags::default(),
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, UNUSABLE);
-        assert!(capture.stderr().contains("this is destructive"));
-        assert!(recorder.applied.borrow().is_empty());
-    }
-
-    #[test]
-    fn the_environment_escape_hatch_allows_the_apply() {
-        let recorder = Recorder::new(false);
-        let env = Env::from_pairs(&[("KSYNC_ALLOW_DEPROVISION", "1")]);
-        let (code, capture) = drive(
-            &[provision("config", "public.todos")],
-            &DeprovisionFlags::default(),
-            &env,
-            &recorder,
-        );
-
-        assert_eq!(code, OK);
-        assert!(capture.stderr().contains("deprovisioned 1 object(s)."));
-        assert_eq!(recorder.applied.borrow().len(), 1);
-    }
-
-    #[test]
-    fn yes_applies_the_generated_down_migration_exactly_once() {
-        let recorder = Recorder::new(false);
-        let flags = DeprovisionFlags {
-            yes: true,
-            ..DeprovisionFlags::default()
-        };
-        let (code, _) = drive(
-            &[provision("config", "public.todos")],
-            &flags,
-            &Env::default(),
-            &recorder,
-        );
-
-        assert_eq!(code, OK);
-        assert_eq!(recorder.applied.borrow().len(), 1);
-        assert!(recorder.applied.borrow()[0].contains("begin;"));
-    }
-
     fn ledgered_role() -> Vec<ProvisionRow> {
         vec![
             provision("function", "kizunasync.track_change"),
@@ -2284,7 +2294,11 @@ mod tests {
         };
         let read = read_port().answer(
             "from pg_roles",
-            vec![text_row(&[("rolname", "kizunasync_rls")])],
+            vec![text_row(&[
+                ("rolname", "kizunasync_rls"),
+                ("owns_here", "f"),
+                ("member", "t"),
+            ])],
         );
         let (code, capture) =
             drive_over(&read, &ledgered_role(), &flags, &Env::default(), &recorder);
@@ -2298,6 +2312,32 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains("drop role kizunasync_rls;"), "{stderr}");
+    }
+
+    #[test]
+    fn a_role_the_login_is_no_member_of_is_named_with_how_to_drop_it() {
+        let recorder = Recorder::new(false);
+        let flags = DeprovisionFlags {
+            yes: true,
+            ..DeprovisionFlags::default()
+        };
+        let read = read_port().answer(
+            "from pg_roles",
+            vec![text_row(&[
+                ("rolname", "kizunasync_rls"),
+                ("owns_here", "f"),
+                ("member", "f"),
+            ])],
+        );
+        let (code, capture) =
+            drive_over(&read, &ledgered_role(), &flags, &Env::default(), &recorder);
+        let stderr = capture.stderr();
+
+        assert_eq!(code, OK, "{stderr}");
+        assert!(
+            stderr.contains("kept the role kizunasync_rls: this login is not a member of it."),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -2511,7 +2551,8 @@ mod tests {
         let sql = render_deprovision_migration(&[], Some(&purge_request(Some(LOCAL_TARGET))));
         let lines: Vec<&str> = sql.lines().collect();
 
-        assert_eq!(lines.last(), Some(&ROLE_CLEANUP), "{sql}");
+        let cleanup = role_cleanup();
+        assert_eq!(lines.last().copied(), Some(cleanup.as_str()), "{sql}");
         assert_eq!(
             lines.get(lines.len() - 2),
             Some(&"drop schema if exists kizunasync cascade;"),
@@ -2524,8 +2565,11 @@ mod tests {
             &"do $kizunasync$ begin if exists (select 1 from pg_namespace where nspname = 'kizunasync') then revoke usage on schema kizunasync from authenticated, service_role; end if; end $kizunasync$;"
         ), "{sql}");
         assert!(!lines.contains(&"begin;"), "{sql}");
-        assert!(ROLE_CLEANUP.contains("where rolname like 'kizunasync%'"));
-        assert!(ROLE_CLEANUP.contains("exception when dependent_objects_still_exist then null;"));
+        let cleanup = role_cleanup();
+        assert!(
+            cleanup.contains("where r.rolname like 'kizunasync%' and pg_has_role(r.oid, 'usage')")
+        );
+        assert!(cleanup.contains("exception when dependent_objects_still_exist then null;"));
     }
 
     /// A name the ledger carries cannot close the quoting it is written in.
@@ -2600,7 +2644,7 @@ mod tests {
         assert!(
             capture
                 .stdout()
-                .contains(&format!("[purge] {ROLE_CLEANUP}"))
+                .contains(&format!("[purge] {}", role_cleanup()))
         );
     }
 
@@ -3859,5 +3903,221 @@ mod tests {
                 by_hand,
             ),
         ]);
+    }
+
+    /// Every function the pack records lives in `kizunasync`, so the
+    /// external-dependents refusal sees every object a drop would cascade into.
+    #[test]
+    fn every_ledgered_function_lives_in_the_schema_the_refusal_reads() {
+        let pack_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/supabase-pack");
+        let files = crate::pack::read_pack_files(&pack_dir).unwrap();
+        let mut seeded = std::collections::BTreeSet::new();
+        let mut created = std::collections::BTreeSet::new();
+        for file in &files {
+            for line in file.sql.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("('function', '") {
+                    let name = rest.split('\'').next().unwrap();
+                    assert!(
+                        name.starts_with("kizunasync."),
+                        "ledgered function {name} is outside the schema the refusal reads"
+                    );
+                    seeded.insert(name.to_owned());
+                }
+                let created_name = trimmed
+                    .strip_prefix("create or replace function ")
+                    .or_else(|| trimmed.strip_prefix("create function "));
+                if let Some(rest) = created_name {
+                    let name = rest.split('(').next().unwrap().trim();
+                    created.insert(name.to_owned());
+                }
+            }
+        }
+
+        assert_eq!(seeded, created);
+        assert!(!seeded.is_empty());
+    }
+
+    // MARK: - teardown quoting
+
+    /// What a ledger name may carry besides ordinary characters.
+    const FRAGMENTS: [&str; 6] = [
+        "$",
+        "$$",
+        "$kizunasync$",
+        "$kizunasync1$",
+        "$kizunasync2$",
+        "end $$; select 1; --",
+    ];
+
+    fn name_part() -> impl Strategy<Value = String> {
+        let fragment = (
+            prop::sample::select(FRAGMENTS.to_vec()),
+            any::<prop::sample::Index>(),
+        );
+        (
+            "[a-zA-Z '\";]{1,24}",
+            prop::collection::vec(fragment, 0..=3),
+        )
+            .prop_map(|(mut name, fragments)| {
+                for (fragment, at) in fragments {
+                    name.insert_str(at.index(name.len() + 1), fragment);
+                }
+
+                name
+            })
+    }
+
+    fn ledger_row() -> impl Strategy<Value = ProvisionRow> {
+        let kinds = ["trigger", "policy", "config", "pack-file", "cron", "role"];
+        (
+            prop::sample::select(kinds.to_vec()),
+            [name_part(), name_part(), name_part()],
+        )
+            .prop_map(|(kind, [schema, table, object])| {
+                let name = match kind {
+                    "trigger" | "policy" => format!("{schema}.{table}.{object}"),
+                    "config" => format!("{schema}.{object}"),
+                    "role" => format!("kizunasync{object}"),
+                    _ => object,
+                };
+
+                provision(kind, &name)
+            })
+    }
+
+    /// The length of the string or identifier `text` opens with, where a doubled
+    /// quote stands for itself.
+    fn quoted_length(text: &str, quote: char) -> usize {
+        let mut chars = text.char_indices().skip(1).peekable();
+        while let Some((at, found)) = chars.next() {
+            if found == quote && chars.next_if(|(_, next)| *next == quote).is_none() {
+                return at + 1;
+            }
+        }
+
+        text.len()
+    }
+
+    /// The `$tag$` that `text` opens with.
+    fn dollar_tag(text: &str) -> Option<&str> {
+        let (tag, _) = text.strip_prefix('$')?.split_once('$')?;
+        let plain = tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+
+        (plain && !tag.starts_with(|c: char| c.is_ascii_digit())).then(|| &text[..tag.len() + 2])
+    }
+
+    fn dollar_quoted_length(text: &str) -> usize {
+        dollar_tag(text).map_or(1, |tag| {
+            text[tag.len()..]
+                .find(tag)
+                .map_or(text.len(), |at| at + 2 * tag.len())
+        })
+    }
+
+    /// The statements of a script as Postgres splits them: a `;` ends one unless
+    /// it sits in a string, a quoted identifier, or a dollar-quoted body, and a
+    /// `--` comment is none of any.
+    fn split_statements(sql: &str) -> Vec<String> {
+        let mut statements = Vec::new();
+        let mut current = String::new();
+        let mut rest = sql;
+        while let Some(first) = rest.chars().next() {
+            if rest.starts_with("--") {
+                rest = rest.find('\n').map_or("", |at| &rest[at..]);
+                continue;
+            }
+            let length = match first {
+                '\'' | '"' => quoted_length(rest, first),
+                '$' => dollar_quoted_length(rest),
+                _ => first.len_utf8(),
+            };
+            current.push_str(&rest[..length]);
+            rest = &rest[length..];
+            if first == ';' {
+                statements.push(current.trim().to_owned());
+                current.clear();
+            }
+        }
+        if !current.trim().is_empty() {
+            statements.push(current.trim().to_owned());
+        }
+
+        statements
+    }
+
+    /// The body of a `do` statement that closes on its own tag and ends there.
+    fn read_do_body(statement: &str) -> std::result::Result<&str, TestCaseError> {
+        let broken = || TestCaseError::fail(format!("not one whole do block: {statement:?}"));
+        let opened = statement.strip_prefix("do ").ok_or_else(broken)?;
+        let tag = dollar_tag(opened).ok_or_else(broken)?;
+        let (body, tail) = opened[tag.len()..].split_once(tag).ok_or_else(broken)?;
+        prop_assert_eq!(tail, ";", "text follows the closing tag: {:?}", statement);
+
+        Ok(body.trim())
+    }
+
+    fn check_teardown_blocks(rows: &[ProvisionRow]) -> std::result::Result<(), TestCaseError> {
+        let in_own_block =
+            |row: &ProvisionRow| matches!(row.object_kind, ObjectKind::Cron | ObjectKind::Role);
+        let refused = |row: &ProvisionRow| in_own_block(row) && row.object_name.contains('$');
+        let (dropped_by_hand, remaining): (Vec<&ProvisionRow>, Vec<&ProvisionRow>) =
+            rows.iter().partition(|row| refused(row));
+        let warnings = build_drop_plan(rows).warnings;
+        prop_assert_eq!(warnings.len(), dropped_by_hand.len(), "{:?}", warnings);
+        prop_assert!(warnings.iter().all(|warning| refused(&warning.row)));
+
+        let mut statements = split_statements(&render_deprovision_migration(rows, None));
+        let cleanup = remaining
+            .iter()
+            .any(|row| row.object_kind != ObjectKind::PackFile);
+        prop_assert_eq!(
+            statements.len(),
+            remaining.len() + usize::from(cleanup),
+            "{:?}",
+            statements
+        );
+        for statement in &statements {
+            read_do_body(statement)?;
+        }
+        for row in remaining {
+            let sql = drop_for_row(row).map(|drop| drop.sql);
+            let sql = sql.map_err(|warning| TestCaseError::fail(warning.reason))?;
+            let guarded_end = format!(" then {sql} end if; end");
+            let found = statements.iter().position(|statement| {
+                if in_own_block(row) {
+                    return *statement == sql;
+                }
+                read_do_body(statement)
+                    .is_ok_and(|body| body.starts_with("begin if ") && body.ends_with(&guarded_end))
+            });
+            let at = found.ok_or_else(|| {
+                TestCaseError::fail(format!("no block runs {sql:?}: {statements:?}"))
+            })?;
+            statements.remove(at);
+        }
+        for statement in &statements {
+            let body = read_do_body(statement)?;
+            prop_assert!(body.contains(" then delete from kizunasync._provisions where "));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn every_teardown_block_reads_back_to_the_body_it_was_given() {
+        check_teardown_blocks(&[
+            provision("policy", "public.todos.a $kizunasync$ and $kizunasync1$"),
+            provision("cron", "reap $$ now"),
+        ])
+        .unwrap();
+
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        runner
+            .run(&prop::collection::vec(ledger_row(), 1..=6), |rows| {
+                check_teardown_blocks(&rows)
+            })
+            .unwrap();
     }
 }

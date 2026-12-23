@@ -15,7 +15,7 @@ This workspace is private. Apps install the `kizunasync` package and import it a
 npm install kizunasync
 ```
 
-`kizunasync/web` depends only on `kizunasync`. The published package carries the wasm-bindgen output under `src/wasm/`. In this checkout `bun run cargo:wasm` generates all four files; the two committed ones are `src/wasm/kizunasync_wasm.d.ts` and `src/wasm/kizunasync_wasm_bg.wasm.d.ts`. `kizunasync_wasm.js` and `kizunasync_wasm_bg.wasm` are build output, ignored by `.gitignore` and rebuilt by the `wasm-build` job. Your bundler has to handle `new URL('./worker.ts', import.meta.url)` and the worker's own wasm URL. Vite does this automatically; no `optimizeDeps` entry is needed. Where the bundler leaves the wasm URL alone, pass `wasmUrl` to `createWebWorkerDriver`: a URL, or a function the driver calls when the worker spawns, so a driver built during a static render never resolves it.
+`kizunasync/web` depends only on `kizunasync`. The published package carries the wasm-bindgen output under `src/wasm/`. In this checkout `bun run cargo:wasm` generates all four files; the two committed ones are `src/wasm/kizunasync_wasm.d.ts` and `src/wasm/kizunasync_wasm_bg.wasm.d.ts`. `kizunasync_wasm.js` and `kizunasync_wasm_bg.wasm` are build output, ignored by `.gitignore` and rebuilt by the `js-engine` job. Your bundler has to handle `new URL('./worker.ts', import.meta.url)` and the worker's own wasm URL. Vite does this automatically; no `optimizeDeps` entry is needed. Where the bundler leaves the wasm URL alone, pass `wasmUrl` to `createWebWorkerDriver`: a URL, or a function the driver calls when the worker spawns, so a driver built during a static render never resolves it.
 
 ## Exports
 
@@ -53,7 +53,7 @@ There is no rollback and nothing to select. A store the worker cannot open fails
 
 A new replica normally uses OPFS. The worker can use IndexedDB if the browser lacks synchronous access handles or denies the directory request with `SecurityError`. A replica already in IndexedDB stays there when OPFS becomes available. If the store is busy, the worker retries for about 1.8 seconds before reporting `STORE_BUSY`. Neither backend requires cross-origin isolation.
 
-To reopen a committed Turso replica, pass `existingReplica` with its original origin and backend to `createWebWorkerDriver`. A mismatch or missing replica stops the open. Omit this option on a first install and when importing a legacy SQLite database. See [Turso migration and recovery](../../docs/operations/turso-migration.md#existing-browser-databases) before changing the name or clearing storage.
+To reopen a committed Turso replica, pass `existingReplica` with its original origin and backend to `createWebWorkerDriver`. A mismatch or missing replica stops the open. Omit this option on a first install and when importing a legacy SQLite database. See [Existing browser databases](../../docs/operations/turso-migration.md#existing-browser-databases) before changing the name or clearing storage.
 
 After opening the store, check `driver.durability`. OPFS reports `'full'` and IndexedDB reports `'relaxed'`. A private memory store reports `'none'`. This can happen without Web Locks or when the browser refuses the OPFS directory with `UnknownError` on a fresh open. Use `:memory:` to select temporary storage explicitly. Writes in memory disappear when the tab closes.
 
@@ -65,7 +65,7 @@ When the leading tab closes or its worker dies, the lock is released and a waiti
 
 Without `navigator.locks`, the default driver keeps a private memory store. Passing `existingReplica` requires Web Locks and a matching persistent store.
 
-Bun tests cover the transport protocol, election, follower handover, and worker runtime against a scripted worker. The real browser round trip lives in the Playwright suite under `conformance/`.
+Bun tests cover the transport protocol, election, follower handover, and worker runtime against a scripted worker. The real browser round trip lives in the Playwright suite under `conformance/`, which runs in Chromium, Firefox and WebKit and also kills each browser while it writes.
 
 ## Related
 

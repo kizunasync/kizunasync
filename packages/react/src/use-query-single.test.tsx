@@ -12,7 +12,8 @@ import '../happydom'
 import { describe, expect, test } from 'bun:test'
 import * as React from 'react'
 import { render, waitFor } from '@testing-library/react'
-import { createKizunaSync, defineConfig, EEngineErrorCode, type IKizunaSync, type ILocalSelectBuilder, type IProtocolRemote } from '@kizunasync/core'
+import { createKizunaSync, defineConfig, EEngineErrorCode, type IKizunaSync, type ILocalSelectBuilder } from '@kizunasync/core'
+import { createRecordingRemote } from '@kizunasync/core/fakes'
 import { useQuery } from './use-query'
 
 interface IUser {
@@ -31,10 +32,7 @@ const AUTH_USER_ID = 'auth-ada'
 const ADA: IUser = { id: '00000000-0000-4000-8000-00000000a0da', first_name: 'Ada', last_name: 'Lovelace' }
 
 /** These tests never sync; the remote exists only because the app client takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.resolve({ cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }),
-  push: () => Promise.resolve({ verdicts: [] }),
-}
+const idleRemote = createRecordingRemote(async () => ({ verdicts: [] }))
 
 const openClient = async (withAda: boolean): Promise<IKizunaSync> => {
   const client = createKizunaSync({ databasePath: null }, idleRemote, defineConfig({ tables: { users: { sync: 'read-write' } } }))

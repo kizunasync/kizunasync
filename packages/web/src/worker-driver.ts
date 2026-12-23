@@ -27,6 +27,7 @@ import type { IFollowerTransport } from './follower-transport'
 import { electLeader, hasWebLocks, type ILeaderFailure } from './leader'
 import { createTag, databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderRequest, TLeaderResponse } from './leader-protocol'
+import { createTakenCalls, type ITakenCalls } from './taken-calls'
 import { CRASH_RECOVERY_METHOD } from './worker-protocol'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
 
@@ -164,8 +165,8 @@ interface IWorkerOptions {
   databasePath: string | null
   wasmUrl?: TWasmUrl
 
-  pull: (requestJson: string) => Promise<string>
-  push: (requestJson: string) => Promise<string>
+  pull: (requestJson: string, owner?: string | null) => Promise<string>
+  push: (requestJson: string, owner?: string | null) => Promise<string>
   onEvent: (eventJson: string) => void
   onDurability: (durability: TStoreDurability) => void
 
@@ -330,7 +331,7 @@ async function answerRemote(
   let value: string
 
   try {
-    value = await (message.kind === 'pull' ? pull : push)(message.requestJson)
+    value = await (message.kind === 'pull' ? pull : push)(message.requestJson, message.owner)
   } catch (error) {
     value = remoteFailureEnvelope(error)
   }
@@ -400,8 +401,8 @@ interface IRoleOptions {
   configJson: string
   databasePath: string | null
   wasmUrl?: TWasmUrl
-  pull: (requestJson: string) => Promise<string>
-  push: (requestJson: string) => Promise<string>
+  pull: (requestJson: string, owner?: string | null) => Promise<string>
+  push: (requestJson: string, owner?: string | null) => Promise<string>
   onEvent: (eventJson: string) => void
   onDurability: (durability: TStoreDurability) => void
   closeTimeoutMs: number
@@ -460,6 +461,12 @@ interface IRoleState {
    */
   readonly owed: Set<Promise<void>>
 
+  /**
+   * The ids of the follower calls this tab's worker was given. A follower re-posts
+   * a call it has heard no `accepted` for, so one call can arrive twice.
+   */
+  readonly taken: ITakenCalls
+
   /** `election.release`, bound through a closure because the election is created after this record. */
   readonly releaseElection: () => Promise<void>
 }
@@ -496,6 +503,7 @@ function createRoleTransport(options: IRoleOptions): IRoleTransport {
     promotionFailure: undefined,
     fatal: null,
     owed: new Set(),
+    taken: createTakenCalls(),
     releaseElection: () => election.release(),
   }
   const election = electLeader(options.name, {
@@ -595,6 +603,9 @@ async function answerFollower(state: IRoleState, followerCall: TFollowerCall): P
 
 function takeFollowerCall(state: IRoleState, followerCall: TFollowerCall): void {
   if (!state.serving || state.channel === null) {
+    return
+  }
+  if (!state.taken.take(followerCall.request.id)) {
     return
   }
   state.channel.postMessage({
@@ -704,7 +715,8 @@ async function promoteFrom(state: IRoleState, handOver: THandOver): Promise<void
   previous.stopFollowing()
   const settled = await settleBeforeHandOver(state, previous)
 
-  for (const taken of previous.handOver()) {
+  for (const taken of previous.handOver(state.taken)) {
+    state.taken.take(taken.id)
     void worker.call(taken.method, taken.paramsJson).then(taken.resolve, taken.reject)
   }
   if (!settled) {
@@ -725,7 +737,7 @@ async function settleBeforeHandOver(state: IRoleState, previous: IFollowerTransp
     if (await raceTheBudget(state, previous)) {
       return true
     }
-    if (state.owed.size === 0) {
+    if (state.owed.size === 0 && !previous.awaits(state.taken)) {
       return false
     }
     // The budget expired on this tab's own worker, not on a vanished leader. Answering what it owes is what makes the transport idle.
@@ -750,13 +762,24 @@ async function raceTheBudget(state: IRoleState, previous: IFollowerTransport): P
 }
 
 async function drain(state: IRoleState, previous: IFollowerTransport): Promise<void> {
-  let expiry: ReturnType<typeof setTimeout> | undefined
-  const expired = new Promise<void>((resolve) => {
-    expiry = setTimeout(resolve, state.options.closeTimeoutMs)
-  })
+  for (;;) {
+    let expiry: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<boolean>((resolve) => {
+      expiry = setTimeout(() => resolve(false), state.options.closeTimeoutMs)
+    })
+    const idle = await Promise.race([previous.whenIdle().then(() => true), expired])
 
-  await Promise.race([previous.whenIdle(), expired])
-  clearTimeout(expiry)
+    clearTimeout(expiry)
+
+    if (idle) {
+      break
+    }
+    if (state.owed.size === 0 && !previous.awaits(state.taken)) {
+      break
+    }
+    // The budget expired on this tab's own worker, not on a vanished leader. Closing now would fail a call this engine is still executing.
+    await Promise.all([...state.owed])
+  }
   previous.close()
 
   if (state.draining === previous) {

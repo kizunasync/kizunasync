@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::applier::Applier;
 use crate::commands::jobs::read_jobs;
 use crate::config::{config_query, default_key_columns, settings_query};
+use crate::config_sql::sql_string;
 use crate::constants::{INTERNAL_CLIENTS, INTERNAL_SETTINGS, SCHEMA};
 use crate::env::Env;
 use crate::error::Result;
@@ -32,7 +33,7 @@ pub(crate) fn columns_for_tables_query(tables: &[String]) -> Option<String> {
 
     let list = tables
         .iter()
-        .map(|name| format!("'{}'", name.replace('\'', "''")))
+        .map(|name| sql_string(name))
         .collect::<Vec<_>>()
         .join(", ");
 

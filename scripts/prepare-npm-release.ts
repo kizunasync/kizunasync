@@ -1,7 +1,8 @@
 /**
- * prepare-npm-release: assemble the npm distribution into `<out>/`, ready for
- * `npm publish` in `publish-order.txt` order. `kizunasync` is built from the
- * private workspaces: each one is packed with `npm pack`, placed by
+ * prepare-npm-release: assemble the npm distribution into `<out>/` and pack it
+ * into `<out>/tarballs/`, ready for `npm publish` in the order of that
+ * folder's `publish-order.txt`, one `<package name> <tarball file name>` line
+ * per package. `kizunasync` is built from the private workspaces: each one is packed with `npm pack`, placed by
  * PUBLISHED_LAYOUT (the single owner of the published layout), and every
  * private specifier in the staged code becomes a relative path. One
  * `@kizunasync/<triple>` package per platform carries the CLI binary and the
@@ -11,7 +12,7 @@
  *
  * `--binaries <dir>` must contain `<dir>/<triple>/<N-API library file>` and
  * `<dir>/<triple>/<CLI binary file>` for every triple in PLATFORM_TARGETS;
- * without it, only `kizunasync` is staged. The workspace builds and
+ * without it, only `kizunasync` is staged and packed. The workspace builds and
  * `bun run cargo:wasm` must have run first. `--smoke` installs the staged
  * output into `<out>/smoke/node_modules` and imports/execs it.
  */
@@ -29,7 +30,7 @@ const REPO_ROOT = resolve(import.meta.dir, '..')
 type TPlatform = 'darwin' | 'linux' | 'win32'
 type TArch = 'arm64' | 'x64'
 
-interface IPlatformTarget {
+export interface IPlatformTarget {
   triple: string
   platform: TPlatform
   arch: TArch
@@ -37,7 +38,7 @@ interface IPlatformTarget {
   cliBinary: string
 }
 
-const PLATFORM_TARGETS: IPlatformTarget[] = [
+export const PLATFORM_TARGETS: IPlatformTarget[] = [
   {
     triple: 'darwin-arm64',
     platform: 'darwin',
@@ -161,6 +162,10 @@ const LICENSE_FILE = 'LICENSE'
 const THIRD_PARTY_NOTICES_FILE = 'THIRD_PARTY_NOTICES.md'
 
 const PACKAGE_JSON_FILE = 'package.json'
+
+const TARBALLS_DIR = 'tarballs'
+
+const PUBLISH_ORDER_FILE = 'publish-order.txt'
 
 function unmoved(path: string): IStagedPlacement {
   return { from: path, to: path }
@@ -794,6 +799,8 @@ export function stagePlatformPackage({ target, version, binariesDir, outDir }: I
     ...(target.platform === 'linux' ? { libc: ['glibc'] } : {}),
     ...(engines !== undefined ? { engines } : {}),
     files: [cliPath, target.napiLibrary, LICENSE_FILE, THIRD_PARTY_NOTICES_FILE],
+    // Yarn keeps packages zipped, and neither a zipped library nor a zipped binary can be loaded.
+    preferUnplugged: true,
     publishConfig: { access: 'public' },
   }
 
@@ -805,27 +812,22 @@ export function stagePlatformPackage({ target, version, binariesDir, outDir }: I
   chmodSync(join(destDir, cliPath), 0o755)
 }
 
-// MARK: - publish-order.txt and summary
+// MARK: - Tarballs, publish order and summary
 
-function writePublishOrder(outDir: string, hasBinaries: boolean): void {
-  const platformDirs = hasBinaries ? PLATFORM_TARGETS.map((target) => stagedDirName(platformPackageName(target))) : []
-
-  writeFileSync(join(outDir, 'publish-order.txt'), `${[...platformDirs, PUBLIC_PACKAGE_NAME].join('\n')}\n`)
-}
-
-interface ISummaryRow {
+export interface IPackedTarball {
   name: string
   version: string
-  fileCount: number
-  unpackedSize: number
-}
-
-interface INpmPackDryRun {
-  name: string
-  version: string
+  filename: string
   entryCount: number
   unpackedSize: number
   files?: Array<{ path: string }>
+}
+
+/** The package names in publish order: the platform packages first, so `kizunasync` never reaches npm before them. */
+export function listPublishOrder(hasBinaries: boolean): string[] {
+  const platformNames = hasBinaries ? PLATFORM_TARGETS.map(platformPackageName) : []
+
+  return [...platformNames, PUBLIC_PACKAGE_NAME]
 }
 
 /** Fails the run when a packed tarball omits the third-party notice. */
@@ -835,19 +837,32 @@ export function validatePackedNotice(packedFiles: readonly string[]): void {
   }
 }
 
-function packDryRun(packageDir: string): ISummaryRow {
-  const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+function packStagedPackage(packageDir: string, tarballsDir: string): IPackedTarball {
+  const output = execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', tarballsDir], {
     cwd: packageDir,
     encoding: 'utf8',
   })
-  const [result] = JSON.parse(output) as INpmPackDryRun[]
+  const [packed] = JSON.parse(output) as IPackedTarball[]
 
-  if (result === undefined) {
-    throw new Error(`npm pack --dry-run produced no result for ${packageDir}`)
+  if (packed === undefined) {
+    throw new Error(`npm pack produced no result for ${packageDir}`)
   }
-  validatePackedNotice((result.files ?? []).map((file) => file.path))
+  validatePackedNotice((packed.files ?? []).map((file) => file.path))
 
-  return { name: result.name, version: result.version, fileCount: result.entryCount, unpackedSize: result.unpackedSize }
+  return packed
+}
+
+/** Packs each staged package of `outDir` once into `<outDir>/tarballs/` and lists them there in the order of `packageNames`. */
+export function packStagedPackages(outDir: string, packageNames: readonly string[]): IPackedTarball[] {
+  const tarballsDir = join(outDir, TARBALLS_DIR)
+
+  mkdirSync(tarballsDir, { recursive: true })
+
+  const packed = packageNames.map((name) => packStagedPackage(join(outDir, stagedDirName(name)), tarballsDir))
+
+  writeFileSync(join(tarballsDir, PUBLISH_ORDER_FILE), `${packed.map(({ name, filename }) => `${name} ${filename}`).join('\n')}\n`)
+
+  return packed
 }
 
 function formatBytes(bytes: number): string {
@@ -860,23 +875,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`
 }
 
-function printSummary(outDir: string): void {
-  const entries = readdirSync(outDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name !== 'smoke')
-    .map((entry) => entry.name)
-    .sort()
-
-  const rows = entries.map((entry) => packDryRun(join(outDir, entry)))
+function printSummary(rows: readonly IPackedTarball[]): void {
   const nameWidth = Math.max(4, ...rows.map((row) => row.name.length))
   const versionWidth = Math.max(7, ...rows.map((row) => row.version.length))
-  const filesWidth = Math.max(5, ...rows.map((row) => String(row.fileCount).length))
+  const filesWidth = Math.max(5, ...rows.map((row) => String(row.entryCount).length))
 
   console.log('')
   console.log(`${'NAME'.padEnd(nameWidth)}  ${'VERSION'.padEnd(versionWidth)}  ${'FILES'.padStart(filesWidth)}  SIZE`)
 
   for (const row of rows) {
     console.log(
-      `${row.name.padEnd(nameWidth)}  ${row.version.padEnd(versionWidth)}  ${String(row.fileCount).padStart(filesWidth)}  ${formatBytes(row.unpackedSize)}`,
+      `${row.name.padEnd(nameWidth)}  ${row.version.padEnd(versionWidth)}  ${String(row.entryCount).padStart(filesWidth)}  ${formatBytes(row.unpackedSize)}`,
     )
   }
 }
@@ -1021,8 +1030,7 @@ async function main(): Promise<void> {
     }
   }
 
-  writePublishOrder(outDir, resolvedBinariesDir !== undefined)
-  printSummary(outDir)
+  printSummary(packStagedPackages(outDir, listPublishOrder(resolvedBinariesDir !== undefined)))
 
   if (smoke) {
     runSmokeTest(outDir, resolvedBinariesDir !== undefined)

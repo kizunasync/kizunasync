@@ -1,6 +1,9 @@
 {
-  "$schema": "https://v2-10-12.turborepo.dev/schema.json",
+  "$schema": "https://v2-11-17.turborepo.dev/schema.json",
   "ui": "tui",
+  "globalDependencies": [
+    "tsconfig.base.json"
+  ],
   "tasks": {
     "build": {
       "dependsOn": [
@@ -8,6 +11,7 @@
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/build-package.ts",
         "$TURBO_ROOT$/.env",
         "$TURBO_ROOT$/.env.local"
       ],
@@ -134,7 +138,6 @@
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
         "$TURBO_ROOT$/packages/protocol/{cases,fixtures,schemas,spec,transcripts,vectors}/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -171,7 +174,6 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -208,7 +210,6 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -239,7 +240,6 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -270,7 +270,6 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -301,7 +300,6 @@
         "$TURBO_ROOT$/Cargo.lock",
         "$TURBO_ROOT$/rust-toolchain.toml",
         "$TURBO_ROOT$/crates/**",
-        "$TURBO_ROOT$/vendor/**",
         "!$TURBO_ROOT$/crates/**/build/**",
         "!$TURBO_ROOT$/crates/**/.gradle/**",
         "!$TURBO_ROOT$/crates/**/.build/**",
@@ -322,7 +320,8 @@
         "CARGO_ENCODED_RUSTFLAGS",
         "RUSTDOCFLAGS",
         "RUSTUP_TOOLCHAIN",
-        "CARGO_BUILD_TARGET"
+        "CARGO_BUILD_TARGET",
+        "KSYNC_SKIP_RUST"
       ]
     }
   }

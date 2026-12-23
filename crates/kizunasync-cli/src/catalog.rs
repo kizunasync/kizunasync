@@ -2,8 +2,12 @@
 //!
 //! Both commands introspect the developer's Postgres to propose synced tables,
 //! and `sync` reads the synced set the project already carries. The reads go
-//! through [`SchemaSource`] so tests inject fakes and production uses a
-//! short-lived [`crate::pg::PgApplier`] per call.
+//! through [`SchemaSource`] so tests inject fakes and production reads of one
+//! database share its [`crate::pg::PgApplier`], so they share a connection
+//! while they follow each other within five seconds.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::applier::Applier;
 use crate::config::{KizunaSyncConfig, load_config_from_db};
@@ -83,7 +87,8 @@ pub trait SchemaSource {
     fn ledger_rows(&self, url: &str) -> Result<Vec<LedgerRow>>;
 
     /// The applier that writes to this database, for a re-apply of the pack.
-    /// Production opens a connection per call; tests hand back a fake.
+    /// Production returns a [`PgApplier`] whose scripts each get a connection
+    /// of their own; tests hand back a fake.
     fn pack_applier(&self, url: &str) -> Box<dyn Applier + '_>;
 
     /// What the database lacks against `expected` once a run's migrations
@@ -96,29 +101,48 @@ pub trait SchemaSource {
     fn provisioning_gaps(&self, url: &str, expected: &Expectation) -> Result<Vec<String>>;
 }
 
-/// Production reads: one connection per call.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PgSchemaSource;
+/// Production reads: the reads of one database share its applier, so they
+/// share a connection too.
+#[derive(Default)]
+pub struct PgSchemaSource {
+    applier: RefCell<Option<(String, Rc<PgApplier>)>>,
+}
+
+impl PgSchemaSource {
+    fn applier(&self, url: &str) -> Rc<PgApplier> {
+        let mut held = self.applier.borrow_mut();
+        if let Some((bound, applier)) = held.as_ref()
+            && bound == url
+        {
+            return Rc::clone(applier);
+        }
+
+        let applier = Rc::new(PgApplier::new(url));
+        *held = Some((url.to_owned(), Rc::clone(&applier)));
+
+        applier
+    }
+}
 
 impl SchemaSource for PgSchemaSource {
     fn probe(&self, url: &str) -> Result<ServerFacts> {
-        read_server_facts(&PgApplier::new(url))
+        read_server_facts(&*self.applier(url))
     }
 
     fn introspect(&self, url: &str, schema: &str) -> Result<SchemaCatalog> {
-        introspect_catalog(&PgApplier::new(url), schema)
+        introspect_catalog(&*self.applier(url), schema)
     }
 
     fn read_config(&self, url: &str) -> Result<KizunaSyncConfig> {
-        load_config_from_db(&PgApplier::new(url) as &dyn Applier)
+        load_config_from_db(&*self.applier(url) as &dyn Applier)
     }
 
     fn pg_cron_present(&self, url: &str) -> Result<bool> {
-        crate::provision::read_pg_cron_present(&PgApplier::new(url))
+        crate::provision::read_pg_cron_present(&*self.applier(url))
     }
 
     fn applied_migrations(&self, url: &str) -> Result<Vec<AppliedMigration>> {
-        read_applied_migrations(&PgApplier::new(url))
+        read_applied_migrations(&*self.applier(url))
     }
 
     fn applied_migrations_owned(&self, url: &str) -> OwnedRead<Vec<AppliedMigration>> {
@@ -128,7 +152,7 @@ impl SchemaSource for PgSchemaSource {
     }
 
     fn ledger_rows(&self, url: &str) -> Result<Vec<LedgerRow>> {
-        read_ledger_rows(&PgApplier::new(url))
+        read_ledger_rows(&*self.applier(url))
     }
 
     fn pack_applier(&self, url: &str) -> Box<dyn Applier + '_> {
@@ -136,6 +160,228 @@ impl SchemaSource for PgSchemaSource {
     }
 
     fn provisioning_gaps(&self, url: &str, expected: &Expectation) -> Result<Vec<String>> {
-        read_provisioning_gaps(&PgApplier::new(url), expected)
+        read_provisioning_gaps(&*self.applier(url), expected)
+    }
+}
+
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) mod fake {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use super::{AppliedMigration, Applier, Expectation, KizunaSyncConfig, LedgerRow};
+    use super::{Result, SchemaCatalog, SchemaSource, ServerFacts, load_config_from_db};
+    use crate::applier::fake::FakeApplier;
+    use crate::error::Error;
+    use crate::migration_history::fake::recorded;
+    use crate::proposals::{GuardRow, PolicyRow, PrimaryKey};
+    use crate::row::Row;
+
+    /// What every fake connection test answers.
+    pub(crate) fn facts() -> ServerFacts {
+        ServerFacts {
+            version: "17.4".to_owned(),
+            database: "postgres".to_owned(),
+            user: "postgres".to_owned(),
+        }
+    }
+
+    /// `tables`, each keyed by a uuid `id`, with an owner-keyed RLS policy on
+    /// `todos`.
+    pub(crate) fn catalog(tables: &[&str]) -> SchemaCatalog {
+        SchemaCatalog {
+            tables: tables.iter().map(|&table| table.to_owned()).collect(),
+            policies: vec![PolicyRow {
+                table: "todos".to_owned(),
+                qual: "(auth.uid() = user_id)".to_owned(),
+            }],
+            ..Default::default()
+        }
+        .keyed_by_uuid_id()
+    }
+
+    /// A database that answers from memory. Until a builder says otherwise it
+    /// answers every probe, has `pg_cron`, an empty migration history and
+    /// ledger, nothing synced, and no provisioning gap.
+    pub(crate) struct FakeSource {
+        probe_errors: RefCell<VecDeque<String>>,
+        catalog: SchemaCatalog,
+        /// Answers the config read, and is the applier a re-apply of the pack
+        /// is sent through unless [`Self::with_applier`] set another, so a test
+        /// reads back what it was sent.
+        pub(crate) config: FakeApplier,
+        applier: Option<FakeApplier>,
+        history: RefCell<Vec<std::result::Result<Vec<AppliedMigration>, String>>>,
+        ledger: Vec<LedgerRow>,
+        /// What the database lacks once a run's migrations applied.
+        pub(crate) gaps: Vec<String>,
+        pg_cron: bool,
+    }
+
+    impl FakeSource {
+        /// A database whose schema reads as `catalog`.
+        pub(crate) fn new(catalog: SchemaCatalog) -> Self {
+            Self {
+                probe_errors: RefCell::new(VecDeque::new()),
+                catalog,
+                config: FakeApplier::new(),
+                applier: None,
+                history: RefCell::new(vec![Ok(Vec::new())]),
+                ledger: Vec::new(),
+                gaps: Vec::new(),
+                pg_cron: true,
+            }
+        }
+
+        /// The first probes fail with `messages`, in order; every later one
+        /// answers.
+        pub(crate) fn failing_probes(self, messages: &[&str]) -> Self {
+            let errors = messages.iter().map(|&message| message.to_owned()).collect();
+
+            Self {
+                probe_errors: RefCell::new(errors),
+                ..self
+            }
+        }
+
+        /// The same database, its config reads answered by `config`.
+        pub(crate) fn with_config(self, config: FakeApplier) -> Self {
+            Self { config, ..self }
+        }
+
+        /// The same database, a re-apply of the pack sent through `applier`
+        /// instead of the one that answers its config reads.
+        pub(crate) fn with_applier(self, applier: FakeApplier) -> Self {
+            Self {
+                applier: Some(applier),
+                ..self
+            }
+        }
+
+        /// The applier a re-apply of the pack is sent through.
+        pub(crate) fn applier(&self) -> &FakeApplier {
+            self.applier.as_ref().unwrap_or(&self.config)
+        }
+
+        /// The same database, without `pg_cron`.
+        pub(crate) fn without_pg_cron(self) -> Self {
+            Self {
+                pg_cron: false,
+                ..self
+            }
+        }
+
+        /// The same database, whose provision ledger holds `ledger`.
+        pub(crate) fn with_ledger(self, ledger: Vec<LedgerRow>) -> Self {
+            Self { ledger, ..self }
+        }
+
+        /// The same database, whose catalog reports `tables` with row level
+        /// security disabled.
+        pub(crate) fn with_rls_disabled(mut self, tables: &[&str]) -> Self {
+            self.catalog.rls_disabled = tables.iter().map(|&table| table.to_owned()).collect();
+
+            self
+        }
+
+        /// The same database, whose catalog holds `guards`.
+        pub(crate) fn with_guards(mut self, guards: Vec<GuardRow>) -> Self {
+            self.catalog.guards = guards;
+
+            self
+        }
+
+        /// The same database, whose catalog keys `table` by `key` instead.
+        pub(crate) fn with_key(mut self, table: &str, key: Option<PrimaryKey>) -> Self {
+            self.catalog.primary_keys.remove(table);
+            if let Some(key) = key {
+                self.catalog.primary_keys.insert(table.to_owned(), key);
+            }
+
+            self
+        }
+
+        /// The same database, its migration history recording `entries`, each
+        /// written as [`recorded`] reads it.
+        pub(crate) fn with_history(self, entries: &[&str]) -> Self {
+            self.with_history_reads(&[Ok(entries)])
+        }
+
+        /// The same database, whose migration history answers `reads` in
+        /// order, the last one repeating. An `Err` is a read that fails with
+        /// that cause.
+        pub(crate) fn with_history_reads(
+            self,
+            reads: &[std::result::Result<&[&str], &str>],
+        ) -> Self {
+            let reads = reads
+                .iter()
+                .map(|read| match read {
+                    Ok(entries) => Ok(recorded(entries)),
+                    Err(cause) => Err((*cause).to_owned()),
+                })
+                .collect();
+
+            Self {
+                history: RefCell::new(reads),
+                ..self
+            }
+        }
+    }
+
+    impl SchemaSource for FakeSource {
+        fn probe(&self, _url: &str) -> Result<ServerFacts> {
+            self.probe_errors
+                .borrow_mut()
+                .pop_front()
+                .map_or_else(|| Ok(facts()), |message| Err(Error::Db(message)))
+        }
+
+        fn introspect(&self, _url: &str, _schema: &str) -> Result<SchemaCatalog> {
+            Ok(self.catalog.clone())
+        }
+
+        fn read_config(&self, _url: &str) -> Result<KizunaSyncConfig> {
+            load_config_from_db(&self.config)
+        }
+
+        fn pg_cron_present(&self, _url: &str) -> Result<bool> {
+            Ok(self.pg_cron)
+        }
+
+        fn applied_migrations(&self, _url: &str) -> Result<Vec<AppliedMigration>> {
+            let mut history = self.history.borrow_mut();
+            let read = if history.len() > 1 {
+                history.remove(0)
+            } else {
+                history[0].clone()
+            };
+
+            read.map_err(Error::Db)
+        }
+
+        fn ledger_rows(&self, _url: &str) -> Result<Vec<LedgerRow>> {
+            Ok(self.ledger.clone())
+        }
+
+        fn pack_applier(&self, _url: &str) -> Box<dyn Applier + '_> {
+            Box::new(Lent(self.applier()))
+        }
+
+        fn provisioning_gaps(&self, _url: &str, _expected: &Expectation) -> Result<Vec<String>> {
+            Ok(self.gaps.clone())
+        }
+    }
+
+    /// The fake's applier, lent to the pack gate.
+    struct Lent<'a>(&'a FakeApplier);
+
+    impl Applier for Lent<'_> {
+        fn run_query(&self, sql: &str) -> Result<Vec<Row>> {
+            self.0.run_query(sql)
+        }
     }
 }

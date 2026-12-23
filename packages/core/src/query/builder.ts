@@ -77,6 +77,9 @@ interface IOneRowModifiers<TSelf> extends TRefusals<'setHeader'> {
 export interface ISelectSingleQuery<TRow = TColumnValues, THead extends boolean = false> extends PromiseLike<ISelectOneResult<TRow, THead>>, IOneRowModifiers<ISelectSingleQuery<TRow, THead>> {
   readonly cardinality: 'single'
 
+  /** The table the query reads, readable before anything runs. */
+  readonly table: string
+
   /** Retype the row; the type is the whole result, one row (postgrest-js `returns`). */
   returns<TResult>(): TResult extends readonly unknown[] ? TRowMismatch : ISelectSingleQuery<TResult, THead>
 
@@ -87,6 +90,10 @@ export interface ISelectSingleQuery<TRow = TColumnValues, THead extends boolean 
 /** What `.maybeSingle()` returns: evaluated only when awaited, to zero or one row (LOCAL_CONSTRAINT on more). */
 export interface ISelectMaybeSingleQuery<TRow = TColumnValues, THead extends boolean = false> extends PromiseLike<ISelectMaybeOneResult<TRow, THead>>, IOneRowModifiers<ISelectMaybeSingleQuery<TRow, THead>> {
   readonly cardinality: 'maybeSingle'
+
+  /** The table the query reads, readable before anything runs. */
+  readonly table: string
+
   returns<TResult>(): TResult extends readonly unknown[] ? TRowMismatch : ISelectMaybeSingleQuery<TResult, THead>
   overrideTypes<TResult, TOptions extends TOverrideOptions = { merge: true }>(): TResult extends readonly unknown[] ? TRowMismatch : ISelectMaybeSingleQuery<TOverride<TRow, TResult, TOptions>, THead>
 }
@@ -112,6 +119,9 @@ export interface ILocalSelectBuilder<TRow = TColumnValues, THead extends boolean
    * `maybeSingle` on the two terminals, so a binding can pick its initial data.
    */
   readonly cardinality: 'many'
+
+  /** The table the query reads, readable before anything runs. */
+  readonly table: string
 
   /**
    * Case-insensitive substring search. With no `columns`, searches every
@@ -362,6 +372,7 @@ function createSingleQuery(state: ISelectBuilderState): ISelectSingleQuery<TColu
   const query: ISelectSingleQuery<TColumnValues, boolean> = {
     ...createRefusals(['setHeader']),
     cardinality: 'single',
+    table: state.table,
     stripNulls() {
       state.stripNulls = true
 
@@ -381,6 +392,7 @@ function createMaybeSingleQuery(state: ISelectBuilderState): ISelectMaybeSingleQ
   const query: ISelectMaybeSingleQuery<TColumnValues, boolean> = {
     ...createRefusals(['setHeader']),
     cardinality: 'maybeSingle',
+    table: state.table,
     stripNulls() {
       state.stripNulls = true
 
@@ -507,6 +519,7 @@ const createSelectBuilder = (options: ICreateSelectBuilderOptions): TRuntimeSele
     ...createModifiers(state, self),
     ...createTransforms(state, self),
     cardinality: 'many',
+    table: state.table,
     csv: () => createCsvQuery(state),
     single: () => asRetyped(createSingleQuery(state)),
     maybeSingle: () => asRetyped(createMaybeSingleQuery(state)),

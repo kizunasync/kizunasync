@@ -5,7 +5,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
-import org.junit.jupiter.api.Assumptions.assumeFalse
 import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
 class KizunaSyncClientAttachmentTest {
@@ -62,8 +61,8 @@ class KizunaSyncClientAttachmentTest {
                 ),
             )
         } catch (error: KizunaSyncError.Engine) {
-            assumeFalse(
-                KSYNC_TEST_REMOTE != null && error.code == "CONFIG_INVALID" && error.detail.contains("remote is required"),
+            skipUnless(
+                !(KSYNC_TEST_REMOTE != null && error.code == "CONFIG_INVALID" && error.detail.contains("remote is required")),
                 "packaged build requires a remote",
             )
             throw error

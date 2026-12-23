@@ -1,7 +1,7 @@
 ---
 title: Verify op-sqlite
 description: Run the five-operation capability gate against a real op-sqlite handle.
-status: alpha
+status: experimental
 docType: reference
 library: expo
 pageKind: method

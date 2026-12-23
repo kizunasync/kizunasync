@@ -1,7 +1,7 @@
 ---
 title: Protocol reference
 description: Every field of the pull and push wire shapes, the closed vocabularies, the cursor grammar, the fencing variants, and the conformance inventory.
-status: alpha
+status: stable
 docType: reference
 audience: driver-author
 ---
@@ -10,7 +10,7 @@ audience: driver-author
 
 This page lists the row-sync wire surface as the current repository implements it: every message field with its type and requirement, every member of every closed vocabulary, the cursor grammar, and what the golden corpus covers. [Protocol overview](../sync/protocol-overview.md) explains how the two calls fit together; this page is the field-by-field lookup that page points at.
 
-[Authenticated SQL surface](#authenticated-sql-surface), [Scalar types](#scalar-types), and [Closed vocabularies](#closed-vocabularies) name the five functions and the value sets every message is built from. [Pull request](#pull-request) through [Rejection reasons](#rejection-reasons) give each field of the two calls and the closed verdict set. [Cursor grammar](#cursor-grammar) through [Attachment boundary](#attachment-boundary) state the rules a client follows around those messages. [Conformance inventory](#conformance-inventory), [Decision registry](#decision-registry), and [Known contract limits](#known-contract-limits) mark what the corpus pins and what stays open.
+[Authenticated SQL surface](#authenticated-sql-surface), [Scalar types](#scalar-types), and [Closed vocabularies](#closed-vocabularies) name the six functions and the value sets every message is built from. [Pull request](#pull-request) through [Rejection reasons](#rejection-reasons) give each field of the two calls and the closed verdict set. [Cursor grammar](#cursor-grammar) through [Attachment boundary](#attachment-boundary) state the rules a client follows around those messages. [Conformance inventory](#conformance-inventory), [Decision registry](#decision-registry), and [Known contract limits](#known-contract-limits) mark what the corpus pins and what stays open.
 
 Four sources are authoritative, each inside its own scope. The JSON Schemas and the selected transcripts fix corpus bytes, `decisions/index.json` fixes decision disposition, `0001_kizuna_init.sql` fixes deployed database behavior, and the Rust engine fixes client reconciliation. Where they differ, the difference is named at the point it appears.
 
@@ -26,7 +26,7 @@ Four sources are authoritative, each inside its own scope. The JSON Schemas and 
 
 ## Authenticated SQL surface
 
-The pack grants five functions to `authenticated`. Only `pull` and `push` carry row synchronization. The three attachment functions move metadata around Storage objects, and they appear in no transcript.
+The pack grants six functions to `authenticated`. Only `pull` and `push` carry row synchronization. The four attachment functions move metadata around Storage objects, and they appear in no transcript.
 
 | Function | Arguments | Returns | Purpose |
 |---|---|---|---|
@@ -34,11 +34,12 @@ The pack grants five functions to `authenticated`. Only `pull` and `push` carry 
 | [`kizunasync.push`](./sql-pack.md#kizunasyncpush) | `batch jsonb, last_mutation_id uuid, schema_version integer, client_id uuid default null` | `jsonb` | Mutation upload and verdicts |
 | [`kizunasync.attachment_confirm`](./sql-pack.md#kizunasyncattachment_confirm) | `p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text default null` | `void` | Attachment integrity metadata |
 | [`kizunasync.attachment_metadata`](./sql-pack.md#kizunasyncattachment_metadata) | `p_bucket_id text, p_object_path text` | table of integrity columns | Peer-visible integrity metadata |
+| [`kizunasync.attachment_removable`](./sql-pack.md#kizunasyncattachment_removable) | `p_bucket text, p_path text` | `boolean` | Whether the caller's device may delete a Storage object |
 | [`kizunasync.attachment_vacuum`](./sql-pack.md#kizunasyncattachment_vacuum) | `p_bucket text, p_path text` | `void` | Caller-owned attachment metadata cleanup |
 
-All five wrappers are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), the mode Supabase contrasts with invoker rights, because they read and write private bookkeeping the caller holds no privilege on. The wrappers delegate application-row access to a second set of `SECURITY DEFINER` helpers owned by `kizunasync_rls`, a `NOBYPASSRLS` role that inherits the request [JWT](https://grokipedia.com/page/JSON_Web_Token) claims. The [policies on the application table](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) therefore stay the authorization boundary, and nothing bypasses them. Describing the public wrappers themselves as `SECURITY INVOKER` is wrong.
+All six wrappers are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), the mode Supabase contrasts with invoker rights, because they read and write private bookkeeping the caller holds no privilege on. The wrappers delegate application-row access to a second set of `SECURITY DEFINER` helpers owned by `kizunasync_rls`, a `NOBYPASSRLS` role that inherits the request [JWT](https://grokipedia.com/page/JSON_Web_Token) claims. The [policies on the application table](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) therefore stay the authorization boundary, and nothing bypasses them. Describing the public wrappers themselves as `SECURITY INVOKER` is wrong.
 
-A client reaches all five as ordinary [Postgres](https://grokipedia.com/page/PostgreSQL) functions through the [Data API](https://supabase.com/docs/guides/api#rest-api-overview), which exposes the `kizunasync` schema alongside `public`. The request bodies below are the [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) argument maps, and their top-level keys are the SQL argument names. [Buckets](../resources/glossary.md#bucket) scope selection under [Row Level Security](https://grokipedia.com/page/Row-level_security) and never widen it.
+A client reaches all six as ordinary [Postgres](https://grokipedia.com/page/PostgreSQL) functions through the [Data API](https://supabase.com/docs/guides/api#rest-api-overview), which exposes the `kizunasync` schema alongside `public`. The request bodies below are the [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) argument maps, and their top-level keys are the SQL argument names. [Buckets](../resources/glossary.md#bucket) scope selection under [Row Level Security](https://grokipedia.com/page/Row-level_security) and never widen it.
 
 ## Scalar types
 
@@ -47,7 +48,7 @@ A client reaches all five as ordinary [Postgres](https://grokipedia.com/page/Pos
 | `TCursor` | string | `^((0\|[1-9][0-9]*):)?(0\|[1-9][0-9]*)(~[1-9][0-9]*(\.[1-9][0-9]*)*)?$` | Opaque resume token. `"0"` is the bootstrap value. See [Cursor grammar](#cursor-grammar). |
 | `TSeq` | string | `^(0\|[1-9][0-9]*)$` | Position in the one global server change sequence. Always decimal text, never a JSON number. |
 | `TUuid` | string | Corpus: `00000000-0000-4000-8000-(a1\|c1\|d1\|e1\|f1)[0-9]{10}` | Runtime values are RFC 4122 UUIDs. The pattern above is the corpus placeholder grammar, with kind codes `a1` user, `c1` client, `d1` attachment (reserved and unused), `e1` row primary key, and `f1` mutation. |
-| `TRowKey` | string | Non-empty | A row's key text, decided by D-row-key. A one-column key carries that column's value as Postgres renders it as text, such as a lowercase uuid or a plain decimal integer. A composite key carries the JSON array of those texts, so the pair `(1, 3456)` is `["1", "3456"]`. The engine derives it from the row's key columns, and hosts never compute it. A uuid key in the corpus follows the `TUuid` placeholder grammar. |
+| `TRowKey` | string | Non-empty | A row's key text, decided by D-row-key. A one-column key carries that column's value as Postgres renders it as text, such as a lowercase uuid or a plain decimal integer. A composite key carries the JSON array of those texts, so the pair `(1, 3456)` is `["1", "3456"]`. The engine derives it from the row's key columns, and hosts never compute it. A pushed key is at most 2600 bytes of UTF-8. A uuid key in the corpus follows the `TUuid` placeholder grammar. |
 | `TIsoTimestamp` | string | Corpus: `^2026-01-01T00:00:[0-5][0-9]\.000Z$` | Runtime values are real timestamps. The pattern above encodes logical steps for deterministic fixtures. |
 | `TColumnValue` | string, integer, boolean, null, or an array of strings, integers, and booleans | Corpus: integers are non-negative and below 2^31 | One column value. Every int64-class value rides as a decimal string. Floats and exponents never appear in the corpus. Postgres array columns encode as JSON arrays of scalars. |
 | `TColumnValues` | object | Values are `TColumnValue` | A column-to-value map. Its key set is the mutation mask wherever a mask applies. |
@@ -161,7 +162,7 @@ A page also ends once the server has examined its scan cap of candidates, the ro
 
 A signal response carries empty `rows`, empty `tombstones`, `has_more: false`, and the incoming [cursor](../resources/glossary.md#cursor) echoed back.
 
-Row Level Security cannot be replayed against a row that is gone, so tombstone scope comes from the bucket snapshot stored at delete time and from what the caller has already received. A deleted key rides the page when the snapshot's bucket value matches the request params (the other params of a bucket filter live rows only), when an earlier pull delivered this caller a live row of that table and bucket value, which the SQL pack records as a grant, and when the row's current state is not deliverable to the caller. Tables without a bucket column stay table-scoped, and a policy stricter than the bucket is not applied a second time. An unscoped pull of a table provisioned with a bucket column is refused with `KZL01` before any page is built. A write that moves a row to another bucket value leaves the old value a tombstone at a lower `seq` than the write, and tombstones are keyed by `(table, pk, bucket value)`, so a move-out and a later delete keep one each. A pull withholds a tombstone while the row is still deliverable to the caller, so a device that pulls both values keeps the row and a device that received the row from the old value and pulls only that value drops it. D-bucket-move-out and D-tombstone-delivery decided this, and `tombstones/004-bucket-move-out` pins the move-out. Members of the same bucket value still receive the deleted keys of rows they never saw, and a member removed from a bucket keeps receiving its deletions, so a table whose policies are finer than its bucket should mark removals with a soft-delete column instead. Supabase documents the write side of that boundary in [DELETE policies](https://supabase.com/docs/guides/database/postgres/row-level-security#delete-policies). Kizuna adds only the snapshot and grant filters above them.
+Row Level Security cannot be replayed against a row that is gone, so tombstone scope comes from the bucket snapshot stored at delete time and from what the caller has already received. A deleted key rides the page when the snapshot's bucket value matches the request params (the other params of a bucket filter live rows only), when an earlier pull delivered the caller a live row of that table and bucket value, or the server accepted the caller's insert of one the caller can read, which the SQL pack records as a grant, and when the row's current state is not deliverable to the caller. Tables without a bucket column stay table-scoped, and a policy stricter than the bucket is not applied a second time. An unscoped pull of a table provisioned with a bucket column is refused with `KZL01` before any page is built. A write that moves a row to another bucket value leaves the old value a tombstone at a lower `seq` than the write, and tombstones are keyed by `(table, pk, bucket value)`, so a move-out and a later delete keep one each. A pull withholds a tombstone while the row is still deliverable to the caller, so a device that pulls both values keeps the row and a device that received the row from the old value and pulls only that value drops it. D-bucket-move-out and D-tombstone-delivery decided this, and `tombstones/004-bucket-move-out` pins the move-out. Members of the same bucket value still receive the deleted keys of rows they never saw, and a member removed from a bucket keeps receiving its deletions, so a table whose policies are finer than its bucket should mark removals with a soft-delete column instead. Supabase documents the write side of that boundary in [DELETE policies](https://supabase.com/docs/guides/database/postgres/row-level-security#delete-policies). Kizuna adds only the snapshot and grant filters above them.
 
 ## Push request
 
@@ -204,9 +205,9 @@ Each element of `batch.mutations`:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `mutation_id` | `TUuid` | Yes | Idempotency key and the correlation key for the verdict. A repeat applies nothing: the user who pushed it gets the recorded verdict, with any `server_row` rendered again, and any other user gets `RLS_DENIED` with a null `server_row`. |
+| `mutation_id` | `TUuid` | Yes | Idempotency key and the correlation key for the verdict. A repeat applies nothing: the user who pushed it gets the recorded kind and reason with `server_row` rendered from the row as it stands, which an applied answer carries whenever the user can still read the row, and any other user gets `RLS_DENIED` with a null `server_row`. |
 | `table` | `string` | Yes | A synced table name. A table without a [`_config`](./sql-pack.md#kizunasync_config) row raises `feature_not_supported`. |
-| `pk` | `TRowKey` | Yes | The row's key text, derived from the table's primary-key columns. The push guard refuses the whole batch with SQLSTATE `22023` when it is not the canonical key text of its table. |
+| `pk` | `TRowKey` | Yes | The row's key text, derived from the table's primary-key columns. The push guard refuses the whole batch with SQLSTATE `22023` when it is longer than 2600 bytes of UTF-8 or is not the canonical key text of its table. |
 | `op` | `TOp` | Yes | `insert`, `update`, or `delete`. |
 | `columns` | `TColumnValues` | Yes | The values to apply. The key set is the conflict mask. On an insert the server fills a key column `columns` leaves out from `pk`, and a key column `columns` names must equal it or the mutation is rejected `CONSTRAINT`. An update that names a key column is rejected `COLUMN_DENIED`, because key columns are immutable. Empty for a delete. |
 | `precondition` | `TColumnValues` | No | Expected values for visible columns, compared against the current server row before the apply. A mismatch yields the `PRECONDITION` verdict. |
@@ -268,7 +269,7 @@ The three `TPushResponse` arms are exclusive. Which one arrives depends on `batc
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `verdicts` | `TVerdict[]` | Yes on the success arm | One verdict per request mutation, in request order. The `mutation_id` values form a bijection with the request, which is the correlation D-verdict-correlation ratified. A non-atomic batch and an atomic batch with no rejection both use this arm. |
-| `verdicts[].server_row` | `TColumnValues \| null` | Optional on `applied`, required on `rejected` | The row for a compensating revert, rendered under the caller's SELECT policy and `null` when the row is deleted or invisible. On `applied` it appears only when a transform ran. A rejection can therefore never become a privileged read. |
+| `verdicts[].server_row` | `TColumnValues \| null` | Optional on `applied`, required on `rejected` | The row for a compensating revert, rendered under the caller's SELECT policy and `null` when the row is deleted or invisible. On `applied` it appears when a transform ran, and on every replay of an applied mutation whose row the caller can still read. A rejection can therefore never become a privileged read. |
 | `batch` | `TBatchAbort` | Yes on the abort arm | Returned instead of member verdicts when an atomic batch hits its first rejection. It names the offender, the reason, and the offender's server row; every sibling effect rolls back. |
 | `signal` | `{ type: 'RESET_REQUIRED' }` | Yes on the schema arm | Returned before any mutation runs when `schema_version` is below the highest configured minimum across the mutations' tables. `CHECKPOINT_EXPIRED` is a cursor concept and never appears on a push. |
 
@@ -280,9 +281,9 @@ A rejection is a decision the server made about one write. A network failure is 
 
 | Reason | Server condition | `server_row` |
 |---|---|---|
-| `DELETE_WINS` | The row's latest change is a removal the caller may know about: a delete earlier in the same push, or a tombstone for this `(table, pk)` newer than every write of it, of a bucket value an earlier pull delivered the caller a live row of. Checked after the table's configuration and before row validation. The tombstone a bucket move-out leaves is followed by the write that moved the row, so it does not count. | `null` |
+| `DELETE_WINS` | The row's latest change is a removal the caller may know about: a delete earlier in the same push, or a tombstone for this `(table, pk)` newer than every write of it, of a bucket value the caller holds a grant for: an earlier pull delivered the caller a live row of that table and bucket value, or the server accepted the caller's insert of one the caller can read. Checked after the table's configuration and before row validation. The tombstone a bucket move-out leaves is followed by the write that moved the row, so it does not count. | `null` |
 | `PRECONDITION` | One or more `precondition` values do not match the current server row. | The current row, or `null` when the caller may not read it |
-| `RLS_DENIED` | The write is not permitted: an insert fails the table's `WITH CHECK`, or an update or delete matches no row the caller may write. An absent row and a policy-hidden row are deliberately indistinguishable, so the reason leaks neither. A deleted row whose bucket value the caller never received a live row of is refused this way too, with no row. An update carrying neither columns nor transforms is refused this way as well. | The current row only when SELECT permits it, otherwise `null` |
+| `RLS_DENIED` | The write is not permitted: an insert fails the table's `WITH CHECK`, or an update or delete matches no row the caller may write. An absent row and a policy-hidden row are deliberately indistinguishable, so the reason leaks neither. A deleted row is refused this way too, with no row, when the caller neither received a live row of its bucket value nor had an insert of a readable one accepted. An update carrying neither columns nor transforms is refused this way as well. | The current row only when SELECT permits it, otherwise `null` |
 | `COLUMN_DENIED` | The mutation writes a column the caller may not UPDATE, under the [column-level privileges](./sql-pack.md#column-level-privileges) a project grants by hand. | The current row narrowed to the columns the caller may read |
 | `CONSTRAINT` | A genuine class-23 integrity failure caught around this one mutation: a user `CHECK`, a foreign key, a not-null column, a validation trigger raising in that class, or a transform against a column of the wrong type. | The pre-write row, or `null` |
 | `SUPERSEDED` | HLC mode only. Every masked column lost the comparison against the stored winner, and the mutation carried no transform. | The current row, or `null` when the caller may not read it |
@@ -340,7 +341,7 @@ The SQL pack installs [`_conflict_journal`](./sql-pack.md#kizunasync_conflict_jo
 
 For an enabled table, a successful arrival-mode or HLC-mode apply records one row per column that landed over a different, non-null previous value. Each row carries that previous value, the winning mutation ID, and the conflict mode. Nothing else produces an entry: not a first write, not a column absent from the pre-image, not an unchanged value, not a value whose prior value was null, not `id`, not a losing HLC column, not a delete, not a rejected mutation, and not either transform family. A transform's values never travel in the `columns` map the journal reads.
 
-D-conflict-journal-visibility fixes what a client sees of the journal on the wire. Pull attaches a `conflicts` array, and each entry joins a `_conflict_journal` row to the delivered page by `winner_seq`. An entry appears only when the winning row's primary key is already in `rows`, so the array never reveals a row the page withheld. Only `service_role` holds `SELECT` on `_conflict_journal` itself. The `conflict/004` case pins those bytes, and the engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN` for each entry, except one its own write won.
+D-conflict-journal-visibility fixes what a client sees of the journal on the wire. Pull attaches a `conflicts` array, and each entry joins a `_conflict_journal` row to the delivered page by `winner_seq`. An entry appears only when the winning row's primary key is already in `rows`, so the array never reveals a row the page withheld. An entry also reaches only a caller whose own earlier write to that row was accepted, because the overwritten value belongs to a version of the row the caller's policies may have hidden. Only `service_role` holds `SELECT` on `_conflict_journal` itself. The `conflict/004` case pins those bytes, and the engine persists `_kizunasync_overwrites` and emits `COLUMN_OVERWRITTEN` for each entry, except one its own write won.
 
 ## Lifecycle signals
 
@@ -365,15 +366,15 @@ The current Supabase transfer adapter uses a [standard upload](https://supabase.
 
 ## Conformance inventory
 
-`cases/manifest.json` registers 50 entries.
+`cases/manifest.json` registers 51 entries.
 
 | Group | Entries | What it is |
 |---|---|---|
-| Shared transcripts | 46 | One canonical request and response file per case |
+| Shared transcripts | 47 | One canonical request and response file per case |
 | Fencing transcripts | 3 | Cases exercising the visibility-horizon reference oracle, under `transcripts/fencing/` |
 | Blocked entry | 1 | `wakeup/002-wakeup-payload`, which has no bytes while D-wakeup-channel stays open |
 
-The TypeScript executor and the Rust conformance runner resolve the same 49 executable runs and 1 skip. That skip is the blocked entry `wakeup/002-wakeup-payload`, which carries no bytes to replay.
+The TypeScript executor and the Rust conformance runner resolve the same 50 executable runs and 1 skip. That skip is the blocked entry `wakeup/002-wakeup-payload`, which carries no bytes to replay.
 
 | Corpus area | Cases |
 |---|---|
@@ -384,7 +385,7 @@ The TypeScript executor and the Rust conformance runner resolve the same 49 exec
 | Rebase | Cursor advances with a non-empty outbox, a different column stays visible, a tombstone does not resurrect, rehydration replays |
 | Lifecycle | Expired checkpoint, pull reset, push stale schema, soft-delete refusal, a paged bootstrap that completes after a reap, a continuation that expires once a reap passes its start |
 | Pull | Empty bootstrap, keyset pagination, a tombstone at the head of a continuation page, an exact fit that closes the checkpoint, a page the scan cap ends below the limit |
-| Push | Insert applied, RLS denial without a wedge, replay returns recorded verdicts, precondition rejected, atomic batch revert, absent-row denial, a replayed rejection carries the row as it stands now |
+| Push | Insert applied, RLS denial without a wedge, replay returns recorded verdicts, precondition rejected, atomic batch revert, absent-row denial, a replayed rejection carries the row as it stands now, a composite-key table, a replayed applied mutation carries the newer row |
 | Tombstones | Delete propagates, an offline edit does not resurrect, bucket-scoped delete, a row that moves to another bucket leaves its old bucket a tombstone |
 | Wake-up | Missed hint converges; the payload case is blocked |
 

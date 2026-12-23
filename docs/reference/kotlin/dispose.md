@@ -1,7 +1,7 @@
 ---
 title: Dispose
 description: Close the engine and its store, and fail every later call loudly.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

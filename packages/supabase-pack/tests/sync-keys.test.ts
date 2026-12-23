@@ -14,14 +14,19 @@
  * seeded shapes hold rows from before their triggers existed. One more table
  * carries the capture triggers and no `_config` row, which makes it unsynced.
  * Writes commit; the tables go at the end with every bookkeeping row and user
- * they produced. Skips loudly when Postgres is unreachable.
+ * they produced. The generated cases call the key functions alone and touch no
+ * table. Skips loudly when Postgres is unreachable.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { connectOrSkip } from './support/pg'
+import { asUser, beginAs, createSessionPool, purgeBookkeeping, sequenceTop } from './support/session'
+import { actAs, closeAfterAll, sqlstateOf, type TConn } from './support/transaction'
+import { attachCaptureTriggers, captureTriggersSql } from './support/triggers'
 
 const FEED = '_keys_feed'
 const COUNTER = '_keys_counter'
@@ -56,7 +61,6 @@ type TTombstone = { deleted_at: string; pk: string; seq: string; table: string }
 type TConflict = { column_name: string; pk: string; table: string; loser_value: unknown }
 type TPullResp = { conflicts?: TConflict[]; cursor: string; has_more: boolean; rows: TRow[]; signal: unknown; tombstones: TTombstone[] }
 type TVerdict = { mutation_id: string; verdict: string; reason?: string; server_row?: TColumns | null }
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 interface IMutation {
   table: TTable
@@ -74,7 +78,6 @@ type TOutcome = { raised: false; verdicts: TVerdict[] } | { raised: true; sqlsta
 // MARK: - Fixture
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 
 /** The R2 pk text of a composite key: the JSON array of its component texts, comma and space between them. */
 const compositePk = (...components: string[]): string => `[${components.map((component) => JSON.stringify(component)).join(', ')}]`
@@ -86,7 +89,7 @@ const ESCAPED_LABEL = 'say "hi"\\now\nthen'
 const OWNER_A = uid()
 const OWNER_B = uid()
 const minted = { users: new Set<string>(), mutationIds: new Set<string>() }
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 const seeded: Record<TTable, string> = { [FEED]: '', [COUNTER]: '', [SLUG]: '', [PAIR]: '', [LABEL]: '', [CARD]: '', [MINTED]: '' }
 let seedBase = '0'
 
@@ -111,10 +114,7 @@ const CREATE_TABLES = `
   create table public.${CARD} (id uuid primary key, title text not null);
   create table public.${MINTED} (id bigint generated always as identity primary key, title text not null);
   create table public.${UNSYNCED} (code text primary key, title text not null);
-  create trigger kizunasync_track_change after insert or update on public.${UNSYNCED}
-    for each row execute function kizunasync.track_change();
-  create trigger kizunasync_track_delete after delete on public.${UNSYNCED}
-    for each row execute function kizunasync.track_delete();
+  ${captureTriggersSql(UNSYNCED)}
 `
 
 async function createTables(): Promise<void> {
@@ -144,7 +144,7 @@ async function insertUnsynced(): Promise<void> {
 
 /** One transaction, as a provisioning migration runs: config rows with their key columns, triggers, then the seed. */
 async function provision(): Promise<void> {
-  seedBase = await sequenceTop()
+  seedBase = await sequenceTop(db!)
   await db!.begin(async (tx) => {
     await tx.unsafe(`
       insert into kizunasync._config (table_name, sync_mode, bucket_column, key_columns, min_schema_version, register_clients)
@@ -159,12 +159,7 @@ async function provision(): Promise<void> {
     `)
 
     for (const table of TABLES) {
-      await tx.unsafe(`
-        create trigger kizunasync_track_change after insert or update on public.${table}
-          for each row execute function kizunasync.track_change();
-        create trigger kizunasync_track_delete after delete on public.${table}
-          for each row execute function kizunasync.track_delete();
-      `)
+      await attachCaptureTriggers(tx as unknown as SQL, table)
       const [queued] = await tx`select kizunasync._seed_changelog(${table})::text as queued`
 
       seeded[table] = queued.queued as string
@@ -177,22 +172,14 @@ async function cleanup(): Promise<void> {
 
   await db!.unsafe(`drop table if exists ${[...TABLES, UNSYNCED].map((table) => `public.${table}`).join(', ')} cascade`)
 
-  for (const ledger of ['_changelog', '_tombstones', '_bucket_grants', '_row_hlc', '_conflict_journal', '_config']) {
-    await db!.unsafe(`delete from kizunasync.${ledger} where table_name = any($1::text[])`, [tables])
-  }
+  await db!.unsafe('delete from kizunasync._conflict_journal where table_name = any($1::text[])', [tables])
+  await purgeBookkeeping(db!, TABLES)
+
   if (minted.mutationIds.size > 0) {
     await db!.unsafe('delete from kizunasync._verdicts where mutation_id = any($1::uuid[])', [textArray([...minted.mutationIds])])
   }
   if (minted.users.size > 0) {
     await db!.unsafe('delete from auth.users where id = any($1::uuid[])', [textArray([...minted.users])])
-  }
-}
-
-async function closeSessions(): Promise<void> {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
   }
 }
 
@@ -206,36 +193,11 @@ beforeAll(async () => {
   await provision()
 })
 
-afterEach(async () => {
-  await closeSessions()
-})
+afterEach(closeAll)
 
-afterAll(async () => {
-  if (db !== null) {
-    if (reachable) {
-      await cleanup()
-    }
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
-
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`. */
-const sqlstateOf = (error: unknown): string | null => {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  return typeof error.errno === 'string' ? error.errno : null
-}
-
-async function sequenceTop(): Promise<string> {
-  const [top] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return top.seq as string
-}
 
 async function newUser(): Promise<string> {
   const [row] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id::text as id`
@@ -244,33 +206,6 @@ async function newUser(): Promise<string> {
   minted.users.add(id)
 
   return id
-}
-
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
-
-async function beginAs(conn: TConn, sub: string): Promise<void> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-  await conn`set local role authenticated`
-}
-
-/** Runs `fn` under the caller's JWT and role in a transaction of its own, which it commits. */
-async function asUser<T>(sub: string, fn: (conn: TConn) => Promise<T>): Promise<T> {
-  const conn = await connect()
-
-  await beginAs(conn, sub)
-  const out = await fn(conn)
-
-  await conn`commit`
-
-  return out
 }
 
 /** Runs `fn` as the table owner in a transaction it always rolls back. */
@@ -396,11 +331,6 @@ describe.skipIf(!reachable)('the row key text', () => {
     })
   }
 
-  test('_pk_text_sql quotes each key column name as a literal', async () => {
-    expect(await inlinePk(["it's"], { "it's": 'v' })).toEqual({ inline: 'v', same: true })
-    expect(await inlinePk(["it's", 'back\\slash'], { "it's": 1, 'back\\slash': 'x' })).toEqual({ inline: '["1", "x"]', same: true })
-  })
-
   test('_pk_text_sql renders one key column as ->> and several as a jsonb array cast to text', async () => {
     const [row] = await db!`select kizunasync._pk_text_sql('{id}'::text[], 'd.doc') as one, kizunasync._pk_text_sql('{a,b}'::text[], 'd.doc') as two`
 
@@ -438,13 +368,217 @@ describe.skipIf(!reachable)('the row key text', () => {
     expect(failure?.sqlstate).toBe('0A000')
     expect(failure?.message).toContain('_keys_not_configured')
   })
+})
 
-  test('_pk_object decodes a pk into its key columns, the inverse of _pk_text', async () => {
-    const [single] = await db!`select kizunasync._pk_object('{id}'::text[], '42') as decoded`
-    const [composite] = await db!`select kizunasync._pk_object('{label,n}'::text[], ${compositePk(ESCAPED_LABEL, '1')}) as decoded`
+// MARK: - Generated keys
 
-    expect(single.decoded).toEqual({ id: '42' })
-    expect(composite.decoded).toEqual({ label: ESCAPED_LABEL, n: '1' })
+type TKeyType = 'uuid' | 'text' | 'smallint' | 'integer' | 'bigint'
+
+interface IKey {
+  names: string[]
+  types: TKeyType[]
+  values: string[]
+}
+
+const INTEGER_RANGES = {
+  smallint: [-32_768n, 32_767n],
+  integer: [-2_147_483_648n, 2_147_483_647n],
+  bigint: [-9_223_372_036_854_775_808n, 9_223_372_036_854_775_807n],
+} as const
+
+type TIntegerType = keyof typeof INTEGER_RANGES
+
+/** Names whose alphabetical order is not their key order. */
+const KEY_NAMES = ['z', 'a', 'm']
+
+const TEXT_CHARACTERS = ['"', '\\', ',', ' ', '[', ']', ...Array.from({ length: 31 }, (_, code) => String.fromCharCode(code + 1)), '\u007F', '\u2028', '\u{1F600}']
+
+const textComponent = fc.oneof(
+  { weight: 8, arbitrary: fc.string({ unit: fc.constantFrom(...TEXT_CHARACTERS), maxLength: 12, size: 'max' }) },
+  { weight: 1, arbitrary: fc.constantFrom('["a", "b"]', 'null') },
+)
+
+const integerComponent = (type: TIntegerType): fc.Arbitrary<string> => {
+  const [min, max] = INTEGER_RANGES[type]
+
+  return fc.oneof(fc.constantFrom(min, max, 0n, 1n, -1n), fc.bigInt({ min, max })).map(String)
+}
+
+const COMPONENTS: Record<TKeyType, fc.Arbitrary<string>> = {
+  uuid: fc.uuid(),
+  text: textComponent,
+  smallint: integerComponent('smallint'),
+  integer: integerComponent('integer'),
+  bigint: integerComponent('bigint'),
+}
+
+const keyType = fc.constantFrom<TKeyType>('uuid', 'text', 'smallint', 'integer', 'bigint')
+
+const generatedKey: fc.Arbitrary<IKey> = fc.array(keyType, { minLength: 1, maxLength: 3 }).chain((types) => fc.record({
+  names: fc.constant(KEY_NAMES.slice(0, types.length)),
+  types: fc.constant(types),
+  values: fc.tuple(...types.map((type) => COMPONENTS[type])),
+}))
+
+const PINNED_KEYS: IKey[] = [
+  { names: ['id'], types: ['text'], values: [''] },
+  { names: ['id'], types: ['text'], values: ['["a", "b"]'] },
+  { names: ['id'], types: ['text'], values: ['null'] },
+  { names: ['id'], types: ['bigint'], values: ['42'] },
+  { names: ['label', 'n'], types: ['text', 'smallint'], values: [ESCAPED_LABEL, '1'] },
+  { names: ["it's"], types: ['text'], values: ['v'] },
+  { names: ["it's", 'back\\slash'], types: ['integer', 'text'], values: ['1', 'x'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a, b', 'c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a', 'b, c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a", "b', 'c'] },
+  { names: ['z', 'a'], types: ['text', 'text'], values: ['a', 'b", "c'] },
+]
+
+/** The key text rule of `$defs/rowKey`: one component is itself, several are the JSON array of their texts. */
+const expectedPk = (values: readonly string[]): string => (values.length === 1 ? (values[0] as string) : compositePk(...values))
+
+/** Renders, reads back and checks every key in one statement, keying its row by the typed values as a synced table holds them. */
+async function renderKeys(keys: readonly IKey[]): Promise<unknown[]> {
+  const shapes = [...new Set(keys.map((key) => JSON.stringify(key.names)))]
+  const inline: string[] = []
+
+  for (const [index, shape] of shapes.entries()) {
+    const columns = 'array(select jsonb_array_elements_text($1::jsonb))'
+    const [built] = await db!.unsafe(`select kizunasync._pk_text_sql(${columns}, 'd.doc') as expr`, [JSON.parse(shape) as string[]])
+
+    inline.push(`when ${index} then ${built.expr as string}`)
+  }
+  const input = keys.map((key) => ({ ...key, shape: shapes.indexOf(JSON.stringify(key.names)) }))
+  const rows = await db!.unsafe(`
+    select d.text, case d.shape ${inline.join(' ')} end as inline, kizunasync._pk_object(d.names, d.text) as object,
+      kizunasync._is_canonical_pk(d.text, d.names, d.types) as canonical
+    from (
+      select k.ord, k.shape, k.names, k.types, k.doc, kizunasync._pk_text(k.names, k.doc) as text
+      from (
+        select i.ord, (i.value ->> 'shape')::int as shape,
+          array(select jsonb_array_elements_text(i.value -> 'names')) as names,
+          array(select jsonb_array_elements_text(i.value -> 'types')) as types,
+          (select jsonb_object_agg(c.name, case c.type
+              when 'uuid' then to_jsonb(c.value::uuid)
+              when 'smallint' then to_jsonb(c.value::smallint)
+              when 'integer' then to_jsonb(c.value::integer)
+              when 'bigint' then to_jsonb(c.value::bigint)
+              else to_jsonb(c.value)
+            end)
+          from rows from (jsonb_array_elements_text(i.value -> 'names'), jsonb_array_elements_text(i.value -> 'types'), jsonb_array_elements_text(i.value -> 'values')) as c(name, type, value)) as doc
+        from jsonb_array_elements($1::jsonb) with ordinality as i(value, ord)
+      ) k
+    ) d
+    order by d.ord`, [input])
+
+  return [...rows]
+}
+
+/** How each spelling writes one integer; only the plain one is the key text. */
+const SPELLINGS = {
+  plain: (digits: string) => digits,
+  'leading-zero': (digits: string) => digits.replace(/^(-?)/, '$10'),
+  plus: (digits: string) => `+${digits}`,
+  'minus-zero': (digits: string) => `-0${digits.replace(/^-|^0$/g, '')}`,
+  'space-before': (digits: string) => ` ${digits}`,
+  'space-after': (digits: string) => `${digits} `,
+  exponent: (digits: string) => `${digits}e0`,
+  point: (digits: string) => `${digits}.0`,
+  underscore: (digits: string) => digits.replace(/(\d)(\d{3})$/, '$1_$2'),
+  hexadecimal: (digits: string) => `${digits.startsWith('-') ? '-' : ''}0x${BigInt(digits.replace('-', '')).toString(16)}`,
+  empty: () => '',
+} as const
+
+type TEdge = 'zero' | 'one' | 'minus-one' | 'min' | 'max' | 'below-min' | 'above-max' | 'thousand'
+
+interface ISpelledInteger {
+  type: TIntegerType
+
+  /** The pk alone, or the component at this position of a two-column key. */
+  place: 'alone' | 'first' | 'second'
+
+  value: TEdge | bigint
+  spelling: keyof typeof SPELLINGS
+}
+
+const EDGES: TEdge[] = ['zero', 'one', 'minus-one', 'min', 'max', 'below-min', 'above-max', 'thousand']
+
+const resolveInteger = ({ type, value }: ISpelledInteger): bigint => {
+  const [min, max] = INTEGER_RANGES[type]
+
+  if (typeof value === 'bigint') {
+    return value
+  }
+  return { zero: 0n, one: 1n, 'minus-one': -1n, min, max, 'below-min': min - 1n, 'above-max': max + 1n, thousand: 1_000n }[value]
+}
+
+const spelledInteger: fc.Arbitrary<ISpelledInteger> = fc.record({
+  type: fc.constantFrom<TIntegerType>('smallint', 'integer', 'bigint'),
+  place: fc.constantFrom<ISpelledInteger['place']>('alone', 'first', 'second'),
+  value: fc.oneof({ weight: 4, arbitrary: fc.constantFrom(...EDGES) }, { weight: 1, arbitrary: fc.bigInt({ min: -(2n ** 65n), max: 2n ** 65n }) }),
+  spelling: fc.constantFrom(...(Object.keys(SPELLINGS) as (keyof typeof SPELLINGS)[])),
+})
+
+/** Every edge of every type in plain spelling, and the spellings Postgres would read as a key it prints otherwise. */
+const PINNED_INTEGERS: ISpelledInteger[] = (['smallint', 'integer', 'bigint'] as const).flatMap((type) => [
+  ...EDGES.map((value): ISpelledInteger => ({ type, place: 'alone', value, spelling: 'plain' })),
+  { type, place: 'alone', value: 'one', spelling: 'leading-zero' },
+  { type, place: 'first', value: 'one', spelling: 'plus' },
+  { type, place: 'second', value: 'zero', spelling: 'minus-zero' },
+  { type, place: 'alone', value: 'thousand', spelling: 'underscore' },
+])
+
+const spelledPk = (integer: ISpelledInteger, spelled: string): string => {
+  if (integer.place === 'alone') {
+    return spelled
+  }
+  return integer.place === 'first' ? compositePk(spelled, '1') : compositePk('1', spelled)
+}
+
+describe.skipIf(!reachable)('the row key text over generated keys', () => {
+  test('the key text matches the documented form, reads back to its components, and is one per key', async () => {
+    const keys = [...PINNED_KEYS, ...(await fc.sample(generatedKey, { seed: 7103, numRuns: 400 }))]
+
+    expect(await renderKeys(keys)).toEqual(keys.map((key) => ({
+      text: expectedPk(key.values),
+      inline: expectedPk(key.values),
+      object: Object.fromEntries(key.names.map((name, index) => [name, key.values[index]])),
+      canonical: true,
+    })))
+
+    const owners = new Map<string, string>()
+
+    for (const key of keys) {
+      const table = JSON.stringify([key.names, key.types, expectedPk(key.values)])
+      const components = JSON.stringify(key.values)
+
+      expect(owners.get(table) ?? components).toBe(components)
+      owners.set(table, components)
+    }
+  })
+
+  test('an integer key text is canonical exactly when it is the decimal Postgres prints, in range', async () => {
+    const integers = [...PINNED_INTEGERS, ...(await fc.sample(spelledInteger, { seed: 7104, numRuns: 500 }))]
+    const shapes = Map.groupBy(integers, (integer) => `${integer.type} ${integer.place}`)
+
+    for (const group of shapes.values()) {
+      const { type, place } = group[0] as ISpelledInteger
+      const columns = place === 'alone' ? ['k'] : ['a', 'b']
+      const types = place === 'alone' ? [type] : place === 'first' ? [type, 'integer'] : ['integer', type]
+      const spelled = group.map((integer) => SPELLINGS[integer.spelling](String(resolveInteger(integer))))
+      const pks = group.map((integer, index) => spelledPk(integer, spelled[index] as string))
+      const rows = await db!.unsafe(
+        'select p.pk, kizunasync._is_canonical_pk(p.pk, $2::text[], $3::text[]) as canonical from jsonb_array_elements_text($1::jsonb) with ordinality as p(pk, ord) order by p.ord',
+        [pks, textArray(columns), textArray(types)],
+      )
+      const [min, max] = INTEGER_RANGES[type]
+
+      expect([...rows]).toEqual(pks.map((pk, index) => {
+        const component = spelled[index] as string
+
+        return { pk, canonical: /^(0|-?[1-9][0-9]*)$/.test(component) && BigInt(component) >= min && BigInt(component) <= max }
+      }))
+    }
   })
 })
 
@@ -640,7 +774,7 @@ describe.skipIf(!reachable)('a delete leaves a tombstone keyed by the pk text', 
     const owner = await newUser()
 
     await db!.unsafe(`insert into public.${PAIR} (a, b, owner_id, title) values (20, 1, $1, 'doomed')`, [owner])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await pullAs(owner, [{ table: PAIR, params: { owner_id: owner } }], seedBase)
     const deleted = await pushAs(owner, [{ table: PAIR, op: 'delete', pk: compositePk('20', '1') }])
@@ -660,7 +794,7 @@ describe.skipIf(!reachable)('a delete leaves a tombstone keyed by the pk text', 
 
     await db!.unsafe(`insert into public.${SLUG} (slug, title) values ('ephemeral', 'short-lived')`)
     await pullAs(reader, [{ table: FEED, params: {} }, { table: SLUG, params: {} }])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(`delete from public.${FEED} where id = $1`, [fed.id])
     await db!.unsafe(`delete from public.${SLUG} where slug = 'ephemeral'`)
@@ -680,7 +814,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
   test('an insert, an update, and a delete as authenticated reach a pull as a row, then a tombstone', async () => {
     const writer = await newUser()
     const reader = await newUser()
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await asUser(writer, async (conn) => {
       await conn.unsafe(`insert into public.${PAIR} (a, b, owner_id, title) values (30, 3, $1, 'direct')`, [OWNER_B])
@@ -688,7 +822,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
       await conn.unsafe(`update public.${PAIR} set title = 'direct edit' where a = 30 and b = 3`)
     })
     const first = await pullAs(reader, [{ table: PAIR, params: { owner_id: OWNER_B } }, { table: COUNTER, params: { owner_id: OWNER_B } }], base)
-    const middle = await sequenceTop()
+    const middle = await sequenceTop(db!)
 
     await asUser(writer, (conn) => conn.unsafe(`delete from public.${PAIR} where a = 30 and b = 3`))
     const second = await pullAs(reader, [{ table: PAIR, params: { owner_id: OWNER_B } }], middle)
@@ -707,7 +841,7 @@ describe.skipIf(!reachable)('direct writes through the Data API role fire the tr
 
     await db!.unsafe(`insert into public.${LABEL} (label, n, title) values ($1, 9, 'escaped')`, [label])
     const received = await pullAs(reader, [{ table: LABEL, params: {} }])
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await db!.unsafe(`delete from public.${LABEL} where label = $1 and n = 9`, [label])
     const removed = await pullAs(reader, [{ table: LABEL, params: {} }], base)
@@ -758,7 +892,7 @@ describe.skipIf(!reachable)('the conflict journal on the composite table', () =>
 
     try {
       await pushAs(writer, [{ table: PAIR, op: 'insert', pk, columns: { owner_id: writer, title: 'before' } }])
-      const base = await sequenceTop()
+      const base = await sequenceTop(db!)
 
       await pushAs(writer, [{ table: PAIR, op: 'update', pk, columns: { title: 'after' } }])
       const page = await pullAs(writer, [{ table: PAIR, params: { owner_id: writer } }], base)
@@ -822,8 +956,7 @@ describe.skipIf(!reachable)('every key column must be readable', () => {
     const refusal = await rolledBack(async (conn) => {
       await conn.unsafe(`revoke select on public.${PAIR} from authenticated`)
       await conn.unsafe(`grant select (a, owner_id, title, likes) on public.${PAIR} to authenticated`)
-      await conn`select set_config('request.jwt.claims', ${claims(reader)}, true)`
-      await conn`set local role authenticated`
+      await actAs(conn, reader)
 
       try {
         await conn`select kizunasync.pull(${[{ table: PAIR, params: { owner_id: OWNER_A } }]}::jsonb, '0', 1, 500)`

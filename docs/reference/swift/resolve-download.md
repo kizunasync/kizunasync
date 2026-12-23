@@ -1,7 +1,7 @@
 ---
 title: Resolve a download
 description: Get the local path of an attachment, fetching the bytes once if they are missing.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

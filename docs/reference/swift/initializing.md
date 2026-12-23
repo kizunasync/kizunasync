@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Open the Swift client against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: initializing
@@ -77,19 +77,23 @@ import KizunaSync
 import XCTest
 
 final class TodoClientTests: XCTestCase {
-  func testOpensWithoutARemote() async throws {
-    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("todos-test.sqlite")
+  func testWritesOffline() async throws {
+    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).sqlite")
     let client = KizunaSyncClient()
     try await client.create(KizunaSyncClientConfig(
       tables: ["todos": KizunaSyncTableConfig()],
-      databasePath: databaseURL.path
+      databasePath: databaseURL.path,
+      remote: KizunaSyncRemoteConfig(url: "http://127.0.0.1:9", publishableKey: "test")
     ))
+    try await client.from("todos").insert(["title": "works on a plane", "done": false])
+    let rows = try await client.from("todos").select().execute() as? [[String: Any]]
+    XCTAssertEqual(rows?.count, 1)
     await client.dispose()
   }
 }
 ```
 
-`clientId` is left unset here, so the client mints its own uuid for the device. A packaged build of `KizunaSync` (the xcframework an app links) refuses a missing `remote` with `CONFIG_INVALID`; only a build without the `http` feature, such as this package's own test target, falls back to an offline scripted remote.
+`clientId` is left unset here, so the client mints its own uuid for the device. `remote` is required, so the test names an address where nothing listens. Opening a client, writing, and reading send no request, and the test never calls [Sync](./sync.md).
 
 ## Parameters
 
@@ -128,7 +132,9 @@ final class TodoClientTests: XCTestCase {
 |---|---|
 | `ATTACHMENT_PORTS_MISSING` | A table declares `attachments` and `attachmentRoot` is `nil`. The client raises this before the configuration reaches the engine. |
 | `CONFIG_INVALID` | `clientId` is not a uuid. The client raises this before the configuration reaches the engine. |
-| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `databasePath` that cannot be opened, a `remote` that is `nil` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `.byOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `remote` that is `nil` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `.byOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `STORE_BUSY` | Another process holds the database file. The message says so, and the open can be tried again. |
+| `STORE` | The database at `databasePath` cannot be opened or migrated. |
 
 Errors arrive as `KizunaSyncError.engine(code:message:)`; `description` reads `"CODE: message"`, but a caller switches on `code` directly.
 

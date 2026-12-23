@@ -12,7 +12,7 @@ Start in the app that owns the Supabase project. Find its `supabase/` directory,
 
 Confirm the target before running a command that connects to Supabase. Environment variables can take precedence over the local configuration. Keep database credentials, access tokens and service keys out of client code and reports.
 
-Check the [Supabase config format](https://supabase.com/docs/guides/local-development/cli/config-formats) before editing a project. KizunaSync 0.3.0-alpha.1 reads `supabase/config.jsonc` or `supabase/config.json` in preference to `supabase/config.toml`. If both JSON files exist, stop and have the project owner identify the intended one. If an older Kizuna CLI reports missing TOML in a JSONC project, preserve the existing file and upgrade the CLI. Check the selected path with `kizunasync init --dry-run --local-only` before writing migrations.
+Check the [Supabase config format](https://supabase.com/docs/guides/local-development/cli/config-formats) before editing a project. KizunaSync 1.0.0-rc.1 reads `supabase/config.jsonc` or `supabase/config.json` in preference to `supabase/config.toml`. If both JSON files exist, stop and have the project owner identify the intended one. If an older Kizuna CLI reports missing TOML in a JSONC project, preserve the existing file and upgrade the CLI. Check the selected path with `kizunasync init --dry-run --local-only` before writing migrations.
 
 - Use `kizunasync status --json` to read the installed pack and table configuration as one JSON object.
 - Use `kizunasync doctor --ci` to get one JSON object per check on stdout. Parse the records even if the command exits with an error. Read each record’s `level` and `message`, and keep stderr separate. A skipped probe leaves that check unverified.

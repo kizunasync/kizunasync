@@ -16,26 +16,19 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
+import { createManualTimers } from '../fakes/manual-timers'
+import { EMPTY_PULL } from '../fakes/remotes'
+import { openScriptedEngine } from '../fakes/scripted-engine'
 import { WAKE_DEBOUNCE_MS } from '../host/sync-scheduler'
-import { noopLogger } from '../util/logger'
-import type { INapiAddon, INapiEngine } from './napi-loader'
 import type { IAppClientEngine } from './select-engine'
 import type { IConnectivity } from '../ports/connectivity'
 import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
-import { EEngineEventType, ERejectReason, type TEngineConfig, type TEngineDeps } from '../wire/types'
-
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
-
-const NOW = '2024-01-01T00:00:00.000Z'
+import { EEngineEventType, ERejectReason, type TEngineDeps } from '../wire/types'
 
 const idleRemote: IProtocolRemote = {
-  pull: async () => ({ cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }),
+  pull: async () => EMPTY_PULL,
   push: async () => ({ verdicts: [] }),
 }
 
@@ -71,90 +64,54 @@ type TQueueWakeHarness = {
  */
 const openHarness = (callOutcome: (method: string) => 'ok' | 'fail', ports: Pick<TEngineDeps, 'fileStore' | 'transfer'>): TQueueWakeHarness => {
   const calls: string[] = []
-  const armedDelays: number[] = []
-  const pending = new Map<number, () => void>()
-  let nextHandle = 0
+  const timers = createManualTimers()
   let online = true
-  let emitEvent: (eventJson: string) => void = () => undefined
-
-  const KizunaSyncEngine = function KizunaSyncEngine(
-    this: INapiEngine,
-    _configJson: string,
-    _databasePath: string | null,
-    _pull: (requestJson: string) => Promise<string>,
-    _push: (requestJson: string) => Promise<string>,
-    onEvent: (eventJson: string) => void,
-  ): void {
-    emitEvent = onEvent
-    this.call = (method: string) => {
-      // The checkpoint read the adapter makes as it opens is not an attempt of the loop under test.
-      if (method === 'checkpoint') {
-        return JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } })
-      }
-      calls.push(method)
-
-      if (callOutcome(method) === 'fail') {
-        return JSON.stringify({ ok: false, error: { kind: 'remote', message: 'remote unreachable' } })
-      }
-      return JSON.stringify({ ok: true, value: null })
+  const answer = (method: string): string => {
+    // The checkpoint read the adapter makes as it opens is not an attempt of the loop under test.
+    if (method === 'checkpoint') {
+      return JSON.stringify({ ok: true, value: { cursor: '0', soft_blocked: false } })
     }
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
+    calls.push(method)
 
+    if (callOutcome(method) === 'fail') {
+      return JSON.stringify({ ok: false, error: { kind: 'remote', message: 'remote unreachable' } })
+    }
+
+    return JSON.stringify({ ok: true, value: null })
+  }
   const connectivity: IConnectivity = {
     isOnline: () => online,
     subscribe: () => () => undefined,
   }
-
-  const engine = createRustEngine({
-    addon: { ping: () => 'pong', KizunaSyncEngine },
-    databasePath: null,
+  const opened = openScriptedEngine({
+    answer,
     remote: idleRemote,
-    config: CONFIG,
-    clientId: '00000000-0000-4000-8000-000000000001',
-    now: () => NOW,
-    uuid: () => '00000000-0000-4000-8000-000000000002',
-    logger: noopLogger,
     deps: {
       ...ports,
       connectivity,
       pollIntervalMs: 0,
-      setTimer: (callback, delayMs) => {
-        armedDelays.push(delayMs)
-        nextHandle += 1
-        pending.set(nextHandle, callback)
-
-        return nextHandle
-      },
-      clearTimer: (handle) => {
-        pending.delete(handle as number)
-      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
     },
   })
 
   return {
-    engine,
+    engine: opened.engine,
     emit: (event) => {
-      emitEvent(JSON.stringify(event))
+      opened.emit(JSON.stringify(event))
     },
     calls,
     fire: async () => {
-      const due = [...pending.values()]
-
-      pending.clear()
-
-      for (const callback of due) {
-        callback()
-      }
+      timers.fireAll()
       // A network call waits for the local calls issued before it, the open-time checkpoint read included, so the attempt reaches the engine a task later.
       await new Promise((resolve) => setTimeout(resolve, 0))
     },
-    armedDelays,
+    armedDelays: timers.armedDelays,
     setOnline: (value) => {
       online = value
     },
     dispose: () => {
-      engine.dispose?.()
+      opened.engine.dispose?.()
     },
   }
 }

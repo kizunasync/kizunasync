@@ -14,19 +14,25 @@
  *
  * The fixture is a team-scoped table whose read policy admits members of the
  * row's team, minus rows marked private to another member, plus an unbucketed
- * table everyone reads. Every pull commits, so its grants persist. Both tables
+ * table everyone reads and a table bucketed on a nullable text column that only
+ * a row's owner reads. Every pull commits, so its grants persist. The tables
  * are dropped with every bookkeeping row they produced. Skips loudly when
  * Postgres is unreachable.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { beforeAll, describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
+import { connectOrSkip } from './support/pg'
+import { asUser, mintMember as mintMemberIn, purgeBookkeeping, sequenceTop } from './support/session'
+import { closeAfterAll } from './support/transaction'
+import { attachCaptureTriggers } from './support/triggers'
 
 const TEAMS = '_grant_teams'
 const MEMBERS = '_grant_members'
 const OPEN = '_grant_open'
-const TABLES = [TEAMS, OPEN] as const
+const SHADOW = '_grant_shadow'
+const OWNED = '_grant_owned'
+const TABLES = [TEAMS, OPEN, SHADOW, OWNED] as const
 
 const { db, reachable } = await connectOrSkip('pull-tombstone-grants')
 
@@ -37,13 +43,12 @@ type TRow = { pk: string; row: Record<string, unknown>; seq: string; table: stri
 type TTombstone = { deleted_at: string; pk: string; seq: string; table: string }
 type TPullResp = { cursor: string; has_more: boolean; rows: TRow[]; signal: unknown; tombstones: TTombstone[] }
 type TVerdict = { mutation_id: string; verdict: string; reason?: string; server_row?: Record<string, unknown> | null }
-type TMutation = { op: 'insert' | 'update' | 'delete'; pk: string; columns?: Record<string, unknown> }
+type TMutation = { op: 'insert' | 'update' | 'delete'; pk: string; columns?: Record<string, unknown>; table?: string }
 type TGrant = { table_name: string; bucket_value: string }
 
 // MARK: - Fixture
 
 const uid = (): string => crypto.randomUUID()
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
 const mintedUsers: string[] = []
 
 async function provision(): Promise<void> {
@@ -52,6 +57,8 @@ async function provision(): Promise<void> {
   await conn.unsafe(`
     drop table if exists public.${TEAMS} cascade;
     drop table if exists public.${OPEN} cascade;
+    drop table if exists public.${SHADOW} cascade;
+    drop table if exists public.${OWNED} cascade;
     drop table if exists public.${MEMBERS} cascade;
     create table public.${MEMBERS} (
       user_id uuid not null,
@@ -89,21 +96,52 @@ async function provision(): Promise<void> {
     alter table public.${OPEN} enable row level security;
     grant select, insert, update, delete on public.${OPEN} to authenticated;
     create policy o_all on public.${OPEN} for all to authenticated using (true) with check (true);
+
+    create table public.${SHADOW} (
+      id uuid primary key,
+      team_id uuid not null,
+      title text not null,
+      private_to uuid
+    );
+    alter table public.${SHADOW} enable row level security;
+    grant select, insert, update, delete on public.${SHADOW} to authenticated;
+    create policy s_all on public.${SHADOW} for all to authenticated
+      using (public._grant_is_member(team_id) and (private_to is null or private_to = (select auth.uid())))
+      with check (public._grant_is_member(team_id));
+
+    create table public.${OWNED} (
+      id uuid primary key,
+      owner uuid not null,
+      b text
+    );
+    alter table public.${OWNED} enable row level security;
+    grant select, insert, update, delete on public.${OWNED} to authenticated;
+    create policy w_all on public.${OWNED} for all to authenticated
+      using (owner = (select auth.uid()))
+      with check (owner = (select auth.uid()));
+
+    create or replace function public._grant_hide() returns trigger
+      language plpgsql security definer set search_path = '' as $$
+      begin
+        if new.title like 'hidden%' then
+          update public.${SHADOW} set private_to = gen_random_uuid() where id = new.id;
+        end if;
+        return null;
+      end $$;
+    create trigger _grant_hide after insert on public.${SHADOW}
+      for each row execute function public._grant_hide();
   `)
 
   for (const table of TABLES) {
-    await conn.unsafe(`
-      create trigger kizunasync_track_change after insert or update on public.${table}
-        for each row execute function kizunasync.track_change();
-      create trigger kizunasync_track_delete after delete on public.${table}
-        for each row execute function kizunasync.track_delete();
-    `)
+    await attachCaptureTriggers(conn, table)
   }
   await conn`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
     values
       (${TEAMS}, 'read-write', 'team_id', 1, false),
-      (${OPEN}, 'read-write', null, 1, false)
+      (${OPEN}, 'read-write', null, 1, false),
+      (${SHADOW}, 'read-write', 'team_id', 1, false),
+      (${OWNED}, 'read-write', 'b', 1, false)
     on conflict (table_name) do update
       set sync_mode = excluded.sync_mode, bucket_column = excluded.bucket_column`
 }
@@ -113,15 +151,14 @@ async function cleanup(): Promise<void> {
 
   await conn.unsafe(`drop table if exists public.${TEAMS} cascade`)
   await conn.unsafe(`drop table if exists public.${OPEN} cascade`)
+  await conn.unsafe(`drop table if exists public.${SHADOW} cascade`)
+  await conn.unsafe(`drop table if exists public.${OWNED} cascade`)
+  await conn.unsafe(`drop function if exists public._grant_hide()`)
   await conn.unsafe(`drop table if exists public.${MEMBERS} cascade`)
   await conn.unsafe(`drop function if exists public._grant_is_member(uuid)`)
 
-  for (const table of TABLES) {
-    await conn`delete from kizunasync._changelog where table_name = ${table}`
-    await conn`delete from kizunasync._tombstones where table_name = ${table}`
-    await conn`delete from kizunasync._bucket_grants where table_name = ${table}`
-    await conn`delete from kizunasync._config where table_name = ${table}`
-  }
+  await purgeBookkeeping(conn, TABLES)
+
   if (mintedUsers.length > 0) {
     await conn`delete from kizunasync._verdicts where user_id::text in ${conn(mintedUsers)}`
     await conn`delete from auth.users where id::text in ${conn(mintedUsers)}`
@@ -134,24 +171,14 @@ beforeAll(async () => {
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await cleanup()
-    await db.end()
-  }
-})
+closeAfterAll(db, cleanup)
 
 // MARK: - Helpers
 
 async function mintMember(...teams: string[]): Promise<string> {
-  const [user] = await db!`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), false) returning id::text as id`
-  const id = user.id as string
+  const id = await mintMemberIn(db!, MEMBERS, ...teams)
 
   mintedUsers.push(id)
-
-  for (const team of teams) {
-    await db!.unsafe(`insert into public.${MEMBERS} (user_id, team_id) values ($1, $2)`, [id, team])
-  }
 
   return id
 }
@@ -178,46 +205,10 @@ async function deleteRow(table: string, pk: string): Promise<void> {
   await db!.unsafe(`delete from public.${table} where id = $1`, [pk])
 }
 
-/** The highest seq on either ledger: a cursor below every change a test writes next. */
-async function sequenceTop(): Promise<string> {
-  const [top] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return top.seq as string
-}
-
 async function grantsOf(user: string): Promise<TGrant[]> {
   return db!<TGrant[]>`
     select table_name, bucket_value from kizunasync._bucket_grants
     where user_id = ${user}::uuid order by table_name, bucket_value`
-}
-
-/** Runs `fn` under the caller's JWT and role in a transaction of its own, which it commits, so a pull's grants persist. */
-async function asUser<T>(sub: string, fn: (w: SQL) => Promise<T>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const w = await pool.reserve()
-
-  try {
-    await w`begin`
-
-    try {
-      await w`select set_config('request.jwt.claims', ${claims(sub)}, true)`
-      await w`set local role authenticated`
-      const out = await fn(w as unknown as SQL)
-
-      await w`commit`
-
-      return out
-    } catch (error) {
-      await w`rollback`.catch(() => {})
-
-      throw error
-    }
-  } finally {
-    w.release()
-    await pool.end()
-  }
 }
 
 const teamBucket = (team: string, extra: Record<string, string> = {}): TBucket => ({ table: TEAMS, params: { team_id: team, ...extra } })
@@ -256,7 +247,7 @@ describe.skipIf(!reachable)('a pull records a grant for every bucket value it de
   test('a delivered row grants its bucket value, an unbucketed one the empty string, and a withheld row nothing', async () => {
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await insertRow(teamA, 'mine')
     await insertRow(teamB, 'hidden from alice')
@@ -273,7 +264,7 @@ describe.skipIf(!reachable)('a pull records a grant for every bucket value it de
   test('a page that stops at its limit grants only the rows it carries', async () => {
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA, teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const first = await insertRow(teamA, 'first')
 
     await insertRow(teamB, 'past the limit')
@@ -290,11 +281,11 @@ describe.skipIf(!reachable)('a tombstone reaches only a caller who holds a grant
   test('a first pull that never received a live row of the bucket receives no tombstone, and the cursor still passes it', async () => {
     const team = uid()
     const alice = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'gone before alice pulled')
 
     await deleteRow(TEAMS, pk)
-    const top = await sequenceTop()
+    const top = await sequenceTop(db!)
     const response = await pullAs(alice, [teamBucket(team)], base)
 
     expect(page(response)).toEqual({ rows: [], tombstones: [] })
@@ -304,7 +295,7 @@ describe.skipIf(!reachable)('a tombstone reaches only a caller who holds a grant
   test('a member who received a live row receives its delete', async () => {
     const team = uid()
     const alice = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'doomed')
     const first = await pullAs(alice, [teamBucket(team)], base)
 
@@ -319,7 +310,7 @@ describe.skipIf(!reachable)('a tombstone reaches only a caller who holds a grant
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
     const bob = await mintMember(teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(teamA, 'tenant a')
 
     await insertRow(teamB, 'tenant b')
@@ -337,7 +328,7 @@ describe.skipIf(!reachable)('a tombstone reaches only a caller who holds a grant
 
   test('an unbucketed table delivers a delete to a caller who received any live row of it, and to no one else', async () => {
     const [alice, bob] = [await mintMember(), await mintMember()]
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
 
     await insertOpen('seen by alice')
     const aliceFirst = await pullAs(alice, [openBucket], base)
@@ -354,7 +345,7 @@ describe.skipIf(!reachable)('a tombstone reaches only a caller who holds a grant
   test('a bucket that names extra params receives deletes, since tombstones match the bucket column alone', async () => {
     const team = uid()
     const alice = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'open item')
     const bucket = teamBucket(team, { status: 'open' })
     const first = await pullAs(alice, [bucket], base)
@@ -374,7 +365,7 @@ describe.skipIf(!reachable)('a tombstone is withheld while the row is deliverabl
     const [teamA, teamB] = [uid(), uid()]
     const alice = await mintMember(teamA)
     const carol = await mintMember(teamA, teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(teamA, 'moving')
     const aliceFirst = await pullAs(alice, [teamBucket(teamA)], base)
     const carolFirst = await pullAs(carol, [teamBucket(teamA), teamBucket(teamB)], base)
@@ -391,7 +382,7 @@ describe.skipIf(!reachable)('a tombstone is withheld while the row is deliverabl
     const team = uid()
     const alice = await mintMember(team)
     const bob = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'first life')
     const aliceFirst = await pullAs(alice, [teamBucket(team)], base)
     const bobFirst = await pullAs(bob, [teamBucket(team)], base)
@@ -413,7 +404,7 @@ describe.skipIf(!reachable)('a committed tombstone answers DELETE_WINS only to a
     const team = uid()
     const carol = await mintMember(team)
     const dave = await mintMember(team)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(team, 'deleted under both')
 
     await pullAs(carol, [teamBucket(team)], base)
@@ -451,7 +442,7 @@ describe.skipIf(!reachable)('a committed tombstone answers DELETE_WINS only to a
     const [teamA, teamB] = [uid(), uid()]
     const carol = await mintMember(teamA, teamB)
     const erin = await mintMember(teamA, teamB)
-    const base = await sequenceTop()
+    const base = await sequenceTop(db!)
     const pk = await insertRow(teamA, 'moved then deleted')
 
     await pullAs(carol, [teamBucket(teamA)], base)
@@ -463,5 +454,94 @@ describe.skipIf(!reachable)('a committed tombstone answers DELETE_WINS only to a
 
     expect({ reason: fromA?.reason, server_row: fromA?.server_row }).toEqual({ reason: 'RLS_DENIED', server_row: null })
     expect({ reason: fromB?.reason, server_row: fromB?.server_row }).toEqual({ reason: 'DELETE_WINS', server_row: null })
+  })
+})
+
+const GRANT_SEED = 55011
+
+describe.skipIf(!reachable)('an accepted insert the caller can read grants its bucket value, and one it cannot read does not', () => {
+  test('an accepted insert the caller can read grants its bucket value, and one it cannot read does not', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.record({
+            kind: fc.constantFrom('readable' as const, 'unreadable' as const, 'foreign' as const, 'missing' as const),
+            open: fc.boolean(),
+          }),
+          { minLength: 1, maxLength: 4 },
+        ),
+        fc.array(fc.boolean(), { minLength: 1, maxLength: 4 }),
+        async (inserts, deletions) => {
+          const team = uid()
+          const other = uid()
+          const shadow = uid()
+          const alice = await mintMember(team, shadow)
+          const checkpoint = await sequenceTop(db!)
+          const applied: Array<{ table: string; pk: string; readable: boolean }> = []
+
+          for (const [index, insert] of inserts.entries()) {
+            const pk = uid()
+            const open = insert.open && (insert.kind === 'readable' || insert.kind === 'missing')
+            const table = insert.kind === 'unreadable' ? SHADOW : open ? OPEN : TEAMS
+            const columns = {
+              readable: open ? { title: `open-${index}` } : { team_id: team, title: `row-${index}` },
+              unreadable: { team_id: shadow, title: `hidden-${index}` },
+              foreign: { team_id: other, title: `foreign-${index}` },
+              missing: open ? { title: `open-${index}` } : { team_id: team, title: `row-${index}` },
+            }[insert.kind]
+            const verdicts = await asUser(alice, async (w) => {
+              const batch = {
+                atomic: false,
+                mutations: [{ mutation_id: uid(), table, pk, op: insert.kind === 'missing' ? 'update' : 'insert', columns }],
+              }
+              const [r] = await w<{ resp: { verdicts: TVerdict[] } }[]>`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+
+              return r.resp.verdicts
+            })
+
+            const accepted = insert.kind === 'readable' || insert.kind === 'unreadable'
+
+            expect(verdicts[0]?.verdict).toBe(accepted ? 'applied' : 'rejected')
+
+            if (accepted) {
+              applied.push({ table, pk, readable: insert.kind === 'readable' })
+            }
+          }
+          const deleted: string[] = []
+
+          for (const [index, row] of applied.entries()) {
+            if (deletions[index] === true) {
+              await deleteRow(row.table, row.pk)
+              deleted.push(row.pk)
+            }
+          }
+          const shadowBucket: TBucket = { table: SHADOW, params: { team_id: shadow } }
+          const page = await pullAs(alice, [teamBucket(team), openBucket, shadowBucket], checkpoint)
+          const expected = applied.filter((row, index) => deletions[index] === true && row.readable).map((row) => row.pk).sort()
+
+          expect(tombstonePks(page).sort()).toEqual(expected)
+          const grants = await grantsOf(alice)
+
+          expect(grants.filter((grant) => grant.bucket_value === other || grant.bucket_value === shadow)).toEqual([])
+        },
+      ),
+      { seed: GRANT_SEED, numRuns: 40 },
+    )
+  }, 120_000)
+
+  test('an accepted insert with a null bucket value grants nothing, the empty string included', async () => {
+    const [alice, bob] = [await mintMember(), await mintMember()]
+    const theirs = uid()
+
+    await db!.unsafe(`insert into public.${OWNED} (id, owner, b) values ($1, $2, '')`, [theirs, bob])
+    const checkpoint = await sequenceTop(db!)
+    const [verdict] = await pushAs(alice, [{ table: OWNED, op: 'insert', pk: uid(), columns: { owner: alice, b: null } }])
+
+    await deleteRow(OWNED, theirs)
+    const response = await pullAs(alice, [{ table: OWNED, params: { b: '' } }], checkpoint)
+
+    expect(verdict?.verdict).toBe('applied')
+    expect(await grantsOf(alice)).toEqual([])
+    expect(page(response)).toEqual({ rows: [], tombstones: [] })
   })
 })

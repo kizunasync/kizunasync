@@ -1,7 +1,17 @@
 use crate::error::StoreError;
+use crate::store::memory::Memory;
 use kizunasync_db::Connection;
 
-/// A `BEGIN IMMEDIATE` scope that rolls back unless it is committed.
+/// Takes the write lock up front rather than at the first write.
+#[cfg(not(target_arch = "wasm32"))]
+const BEGIN: &str = "BEGIN IMMEDIATE";
+/// Turso backs an immediate transaction with a temporary database whose clock
+/// panics on `wasm32-unknown-unknown`. A browser store has one connection, so
+/// nothing can take the lock before its first write.
+#[cfg(target_arch = "wasm32")]
+const BEGIN: &str = "BEGIN";
+
+/// A write scope that rolls back unless it is committed.
 ///
 /// `kizunasync_db::Connection::transaction` needs `&mut Connection` while every store
 /// method takes `&self`, so the scope is driven by raw statements instead. `Drop`
@@ -9,21 +19,22 @@ use kizunasync_db::Connection;
 /// the partial write is undone.
 pub(crate) struct TransactionScope<'a> {
     conn: &'a Connection,
+    memory: &'a Memory,
     committed: bool,
 }
 
 impl<'a> TransactionScope<'a> {
-    /// Opens the scope with `BEGIN IMMEDIATE`, taking the write lock up front
-    /// rather than at the first write.
+    /// Opens the scope with [`BEGIN`].
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sqlite`] when the transaction cannot begin, which includes
-    /// another connection already holding the write lock.
-    pub(crate) fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
-        conn.execute("BEGIN IMMEDIATE", [])?;
+    /// [`StoreError::Busy`] when another connection already holds the write lock, or [`StoreError::Sqlite`] when the transaction cannot begin for another reason.
+    pub(crate) fn begin(conn: &'a Connection, memory: &'a Memory) -> Result<Self, StoreError> {
+        conn.execute(BEGIN, [])?;
+        memory.begin();
         Ok(Self {
             conn,
+            memory,
             committed: false,
         })
     }
@@ -50,5 +61,6 @@ impl Drop for TransactionScope<'_> {
             // carrying the original error.
             let _ = self.conn.execute("ROLLBACK", []);
         }
+        self.memory.end(self.committed);
     }
 }

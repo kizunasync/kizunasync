@@ -7,7 +7,6 @@
 
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useCopyToClipboard } from '@/lib/use-copy-to-clipboard'
-import { StatusChip } from '@/components/status-chip'
 import { INIT_PREVIEW_ARGS, PACKAGE_MANAGER_TABS, kizunasyncCommand, type TPackageManager } from '@/lib/site'
 import { useSyncedTab } from '@/lib/use-synced-tab'
 
@@ -17,7 +16,7 @@ const LINES: { text: ReactNode; dim?: boolean }[] = [
   {
     text: (
       <>
-        <span className="text-site-accent font-display">絆</span>{' '}
+        <span className="text-site-accent font-[family-name:var(--font-geist-sans),serif] font-semibold">絆</span>{' '}
         <span className="font-bold">kizunasync</span>
  <span className="text-site-faint"> · illustrative dry-run plan</span>
       </>
@@ -117,7 +116,6 @@ export function TerminalShowcase() {
           <span className="bg-site-ok/70 h-3 w-3 rounded-full" />
         </span>
  <span className="text-site-faint ml-2 font-mono text-xs">Kizuna Sync » terminal</span>
-        <StatusChip />
         <span className="text-site-faint font-mono text-[10px] tracking-wide uppercase">illustration</span>
         <button
           type="button"

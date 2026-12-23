@@ -80,7 +80,7 @@ Full bootstrap: [Vue guide](../../docs/getting-started/vue.md). Working app: [`e
 | `createKizunaSyncPlugin(client)` | Vue plugin | App-level form: `app.use(createKizunaSyncPlugin(client))` |
 | `useKizunaSync(opts?)` | `IKizunaSync` | Active client; `opts.client` wins, else `inject`. Throws if neither is present |
 | `kizunasyncInjectionKey` | `InjectionKey<IKizunaSync>` | Injection key for manual `provide` / `inject` |
-| `useQuery(build, opts?)` | `{ data, error, isLoading }` | Reactive local read. Re-runs, coalesced per microtask, on every event that can change a row (a committed write or pull, or a reset/rehydration signal) and on `opts.deps` |
+| `useQuery(build, opts?)` | `{ data, error, isLoading }` | Reactive local read. Re-runs, coalesced per microtask, on every event that can change its table (a committed write or pull, or a reset/rehydration signal) and on `opts.deps` |
 | `useMutation(opts?)` | `{ mutate, isPending, error }` | `mutate(fn)` runs `fn(kizunasync)` and tracks pending / error |
 | `useSyncStatus(opts?)` | `{ outboxDepth, isSyncing, lastError, checkpoint, isOnline, syncNow, health, isStalled, nextRetryAt, needsReset, softBlockReason }` | Reactive sync state. `isOnline` follows the app client's `connectivity`, or `opts.connectivity` when you pass one. `needsReset` is `checkpoint.softBlocked` and `softBlockReason` is `health.softBlockReason` |
 | `useAttachment(ref, opts?)` | `{ state, progress, localUri, error, permanent, attempts, retry, cancel, remove, prefetch }` | Per-ref attachment status for a `MaybeRefOrGetter`. On an app client built without attachment ports, `error` carries `ATTACHMENT_PORTS_MISSING` once a ref is set |

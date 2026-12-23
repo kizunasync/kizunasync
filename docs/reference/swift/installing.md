@@ -1,7 +1,7 @@
 ---
 title: Installing
 description: Add the Swift packages to an iOS or macOS app.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: installing
@@ -19,7 +19,7 @@ In Xcode choose File → Add Package Dependencies and enter `https://github.com/
 ```swift
 // Package.swift
 dependencies: [
-  .package(url: "https://github.com/kizunasync/kizunasync-swift", exact: "0.3.0-alpha.1"),
+  .package(url: "https://github.com/kizunasync/kizunasync-swift", exact: "1.0.0-rc.1"),
   .package(url: "https://github.com/supabase/supabase-swift.git", from: "2.0.0"),
 ],
 targets: [

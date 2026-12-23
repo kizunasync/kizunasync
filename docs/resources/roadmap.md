@@ -1,16 +1,16 @@
 ---
 title: Roadmap
-description: Implemented Alpha surfaces, the release gaps that remain, and later Kizuna work without presenting plans as shipped features.
-status: alpha
+description: What Kizuna Sync does today, the work that comes next, and what it does not promise.
+status: stable
 docType: concept
 audience: app-developer
 ---
 
 # Roadmap
 
-This page separates implementation, verification, and public distribution. Dates are absent on purpose: a milestone advances when its evidence and release criteria are met. [Project status](../getting-started/status.md#surface-matrix) records implementation and verification for each surface that exists.
+This page lists what Kizuna Sync does today and the work that comes next. The later work has no dates. [Project status](../getting-started/status.md#surface-matrix) records how each surface that exists is tested.
 
-## Implemented in the current Alpha
+## Implemented
 
 ### Synchronization and local APIs
 
@@ -38,9 +38,8 @@ Direct Swift and Kotlin hosts opt in to attachment bytes with `attachmentRoot` o
 - `kizunasync/web` runs the Rust engine in a dedicated worker. [Turso](../operations/turso-migration.md#existing-browser-databases) stores each replica in OPFS or IndexedDB. One tab leads each database and the others send it requests over a [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API).
 - Generated Swift and Kotlin bindings expose typed `KizunaSyncClient` app clients, with fluent select and write builders, `inspect()`/`dispose()`, and a host `KizunaSyncScheduler` that publishes `health()`/`onHealth`.
 - Native iOS and Android example projects build against those bindings.
-- CI defines jobs for the Rust workspace, the wasm build with a 1.5 MiB [Brotli](https://grokipedia.com/page/Brotli) budget, the browser conformance lane, the generated Swift and Kotlin binding tests, the core-on-rust lane, and N-API prebuilds. It also builds the XCFramework and the Android AAR artifacts, and it runs simulator smoke, an iOS simulator launch, the Android host tests, and Android APK assembly. The Android wrapper is at [Gradle](https://gradle.org) 8.7 and AGP 8.6.1.
+- CI defines jobs for the Rust workspace, the wasm build with a 2.2 MB [Brotli](https://grokipedia.com/page/Brotli) budget, the browser conformance lane, the generated Swift and Kotlin binding tests, the `js` lane, and N-API prebuilds. It also builds the XCFramework and the Android AAR artifacts, and it runs simulator smoke, an iOS simulator launch, the Android host tests, and Android APK assembly. A full run also runs the Kotlin client tests on Android emulators and the Swift client tests in an iOS simulator, and starts both Android example apps on an emulator. The Android wrapper is at [Gradle](https://gradle.org) 9.9.4 and AGP 9.5.3.
 
-Physical-device release evidence remains future work.
 
 ### Provisioning and server pack
 
@@ -57,10 +56,10 @@ Physical-device release evidence remains future work.
 
 ### Protocol evidence
 
-- The corpus manifest holds 50 entries, of which 49 execute and 1 is skipped, blocked on an open [protocol decision](./protocol-decisions.md#blocked-decisions).
+- The corpus manifest holds 51 entries, of which 50 execute and 1 is skipped, blocked on an open [protocol decision](./protocol-decisions.md#blocked-decisions).
 - Six [TLA+](https://grokipedia.com/page/TLA%2B) property models check the protocol itself. They cover cursor monotonicity, no lost committed change, exactly-once effect, session guarantees, atomic checkpoint, and no resurrection.
 - The protocol oracle executor, the Rust conformance runner, the N-API transport lane, and the browser lane all replay the corpus. The browser lane also records the open-to-first-query time.
-- The [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) is pinned at 46 replayable transcript families: 45 pass, 1 is unsupported by a single-connection replay, and none diverge or error.
+- The [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) is pinned at 47 replayable transcript families: 46 pass, 1 is unsupported by a single-connection replay, and none diverge or error.
 
 ### Examples and tooling
 
@@ -70,56 +69,32 @@ Physical-device release evidence remains future work.
 
 ### Distribution
 
-A `v*` tag on `main` publishes the regular packages below. The [Turso prerelease channel](../operations/ci-cd.md#turso-prereleases) uses the npm tag `turso`, the Swift `turso` branch and [separate Maven coordinates](./native-packaging.md#kotlin-release).
+A `v*` tag on `main` publishes the packages below.
 
 - npm publishes `kizunasync` and the five per-platform `@kizunasync/<platform>` packages through the lane described in [npm release](./native-packaging.md#npm-release).
 - The Swift package `kizunasync/kizunasync-swift` ships with the `KizunaSyncFfi` [XCFramework](./native-packaging.md#xcframework) attached to a GitHub Release and pinned by checksum, and exports the `KizunaSync`, `KizunaSyncFfi` and `KizunaSyncEngine` products.
 - Kotlin `com.kizunasync:kizunasync` goes to Maven Central as an [AAR](./native-packaging.md#android-aar) that depends on `com.kizunasync:kizunasync-engine`, the AAR bundling the native library for each ABI.
 - The Expo host links the typed `KizunaSyncFfi` Swift product and the Kotlin client. The separate React Native Turbo Module links `KizunaSyncEngine` and the matching Android engine AAR. Both depend on native artifacts at the version npm publishes, so the npm release waits for both registries.
 
-## Remaining Alpha release work
+## Next
 
-### Release contract
+### Runs on physical devices
 
-- Decide whether the Rust crates go to crates.io as part of the release contract.
-- Define upgrade notes and rollback behavior for each channel.
+Status: planned.
 
-A CI artifact is build evidence rather than a supported distribution channel.
+CI runs the native clients on Android emulators and an iOS simulator. These runs are missing:
 
-### Complete environment evidence
+- the op-sqlite driver on a phone, which has only its [verification helper](../reference/expo/verify-op-sqlite-driver.md) today
+- persistence, auth token refresh, reconnect, process restart, and large datasets on iOS and Android phones
+- [TUS](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) uploads to a hosted Supabase project, with interruptions and expired sessions, from each client platform
 
-- Record physical-device runs for the op-sqlite driver instead of relying only on its verification helper.
-- Record native iOS and Android device behavior for persistence, auth token refresh, reconnect, process restart, and large datasets.
-- Add a hosted Supabase [TUS](https://supabase.com/docs/guides/storage/uploads/resumable-uploads#upload-url) matrix for interruption, expired sessions, and resume on the supported client platforms.
-- Keep browser worker/OPFS deployment checks aligned with each supported bundler.
+### Open contracts
 
-### Freeze the remaining public contracts
+Status: planned.
 
-- Resolve or explicitly defer the wakeup channel/payload decision without making correctness depend on it.
-- Turn the current Alpha query subset and error codes into a versioned compatibility contract.
-- Define supported runtime, database, Expo/React Native, Swift, Kotlin, and Android Gradle ranges for the first stable release.
-- Document migration compatibility and public upgrade support once installations must be preserved across upgrades instead of discarded.
-- Expose which bridge `createKizunaSync` selected: `kizunasync.engine` reports `'rust'`, and the bridge shows only in diagnostics, and only for the transport and UniFFI paths.
-
-### Prove installation outside the monorepo
-
-A release candidate must be tested in clean consumer projects that install exactly the coordinates the docs show (npm `kizunasync`, the Swift package `kizunasync/kizunasync-swift`, and Maven `com.kizunasync:kizunasync`) with no `workspace:*` or local path dependencies.
-
-## Beta milestone
-
-Beta should mean that an external developer can install supported artifacts, provision a new or existing Supabase project, run a documented example, upgrade the pack, and recover from common failures without reading repository internals.
-
-The Beta gate includes:
-
-- Published, versioned artifacts ship with release notes.
-- Clean-room install tests pass on every supported platform.
-- The protocol and live SQL conformance gates stay in CI.
-- Physical-device evidence is recorded for the supported mobile paths.
-- A compatibility matrix and a deprecation policy are published.
-- A security review covers SQL grants, [RLS](https://grokipedia.com/page/Row-level_security) interaction, auth token handling, and the artifact supply chain.
-- The documentation deployment is active, with link and registry completeness checks.
-
-[Status taxonomy](../reference/status-taxonomy.md) defines the exact vocabulary behind Alpha, Beta, and Production.
+- Decide the channel name and payload of a Realtime wake-up. Until then both are `experimental`, and sync does not depend on them.
+- Decide whether the Rust crates go to crates.io.
+- Show in the public API which bridge `createKizunaSync` selected. `kizunasync.engine` reports `'rust'`, and only diagnostics name the bridge, for the transport and UniFFI paths.
 
 ## Later work
 
@@ -169,12 +144,6 @@ Status: planned.
 
 The `kizunasync init` wizard will ask one consent question in the spirit of "help Kizuna grow": whether to send a single anonymous registration event when a project is provisioned. [Governance](../../GOVERNANCE.md#3-the-local-database-is-the-users) binds its constraints ahead of any implementation. Those constraints are an explicit prompt with a visible default, and a closed, published field list. That list holds the tool and pack versions, the operating system and architecture, and a random locally minted identifier. The receiving side retains no request address, and a non-interactive session sends nothing. A `kizunasync telemetry status|enable|disable` command and `KSYNC_TELEMETRY_DISABLED=1` give explicit control. The synced clients send no telemetry at all, and that guarantee stays unconditional. Download counts for published packages remain the only other adoption signal.
 
-### Expo Module over the UniFFI bindings
-
-Status: implemented in source; native release verification pending.
-
-The Expo SDK 58 integration uses annotated Swift and Kotlin classes over the UniFFI engine through Expo Modules API 2.0. The JavaScript `kizunasync/expo` API is unchanged. The typed Swift `KizunaSyncFfi` product and Android client AAR host the shared Turso engine. The bare React Native integration remains available separately. See [Turso migration and recovery](../operations/turso-migration.md) for the verification and matching-artifact release requirements.
-
 ### Local projects started with `supabase stack`
 
 Status: planned.
@@ -195,7 +164,7 @@ Status: planned.
 
 [OrioleDB](https://supabase.com/blog/supabase-select-2026-recap#orioledb) is a Supabase storage engine in public beta, chosen when a project is created, that replaces the Postgres heap with an undo log and avoids table bloat and `VACUUM`. [Multigres](https://supabase.com/blog/supabase-select-2026-recap#multigres), in private alpha, gives Postgres multi-node high availability: it promotes a replica in seconds, and committed writes survive the failover.
 
-The pack's cursor guarantee rests on how heap Postgres publishes a commit. A committing transaction becomes visible to new snapshots before it releases its locks. The pack numbers each transaction's changes at commit while it holds one advisory lock, so any snapshot sees the drawn numbers as a prefix, apart from numbers an aborted transaction consumed, and no later commit lands below a pull's cursor. [The live SQL horizon](../sync/fencing-and-horizons.md#the-live-sql-horizon) walks through that argument. OrioleDB replaces the heap that argument assumes, and a Multigres failover hands the primary role to a replica. Neither enters the supported database range that [Freeze the remaining public contracts](#freeze-the-remaining-public-contracts) calls for until the [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) and the pack's pull-fencing suites (`packages/supabase-pack/tests/pull-fencing-*.test.ts`) pass on an OrioleDB project and across a Multigres failover.
+The pack's cursor guarantee rests on how heap Postgres publishes a commit. A committing transaction becomes visible to new snapshots before it releases its locks. The pack numbers each transaction's changes at commit while it holds one advisory lock, so any snapshot sees the drawn numbers as a prefix, apart from numbers an aborted transaction consumed, and no later commit lands below a pull's cursor. [The live SQL horizon](../sync/fencing-and-horizons.md#the-live-sql-horizon) walks through that argument. OrioleDB replaces the heap that argument assumes, and a Multigres failover hands the primary role to a replica. Neither enters the [supported versions](./compatibility.md#supported-versions) until the [live SQL conformance gate](../operations/ci-cd.md#live-sql-conformance-gate) and the pack's pull-fencing suites (`packages/supabase-pack/tests/pull-fencing-*.test.ts`) pass on an OrioleDB project and across a Multigres failover.
 
 ## Explicitly not promised
 
@@ -204,6 +173,7 @@ The roadmap does not promise a hosted Kizuna data plane, a non-Postgres backend,
 ## Related pages
 
 - [Project status](../getting-started/status.md)
+- [Versions and compatibility](./compatibility.md)
 - [Swift and Kotlin](../getting-started/native-clients.md)
 - [CI and CD](../operations/ci-cd.md)
 - [Consistency model](../sync/consistency-model.md)

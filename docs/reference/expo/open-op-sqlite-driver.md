@@ -1,7 +1,7 @@
 ---
 title: op-sqlite driver
 description: Open op-sqlite as the local store on device, and verify it before a release.
-status: alpha
+status: experimental
 docType: reference
 library: expo
 pageKind: method

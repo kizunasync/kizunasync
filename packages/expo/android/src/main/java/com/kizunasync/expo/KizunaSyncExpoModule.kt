@@ -11,6 +11,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.kizunasync_ffi.EventObserver
 import uniffi.kizunasync_ffi.FfiEngineEvent
@@ -123,7 +124,7 @@ class KizunaSyncExpoModule : Module() {
   private fun encode(event: FfiEngineEvent): JSONObject {
     val inner = JSONObject()
     val tag = when (event) {
-      is FfiEngineEvent.LocalChanged -> "LocalChanged"
+      is FfiEngineEvent.LocalChanged -> { event.tables?.let { inner.put("tables", JSONArray(it)) }; "LocalChanged" }
       is FfiEngineEvent.CheckpointExpired -> "CheckpointExpired"
       is FfiEngineEvent.MutationRejected -> { inner.put("mutationId", event.mutationId).put("reason", event.reason); "MutationRejected" }
       is FfiEngineEvent.QueueDepth -> { inner.put("depth", event.depth.toLong()); "QueueDepth" }
@@ -135,6 +136,7 @@ class KizunaSyncExpoModule : Module() {
           .put("loserValueJson", event.loserValueJson).put("winnerMutationId", event.winnerMutationId).put("conflictMode", event.conflictMode)
         "ColumnOverwritten"
       }
+      is FfiEngineEvent.RowUnreadable -> { inner.put("table", event.table).put("pk", event.pk).put("reason", event.reason); "RowUnreadable" }
     }
     return JSONObject().put("tag", tag).put("inner", inner)
   }

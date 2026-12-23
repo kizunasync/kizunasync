@@ -1,8 +1,7 @@
 use crate::commands::panel::equivalent::Reach;
 use crate::commands::reconcile::{Gated, PackGate, ReapplyVia, ask_pack_gate, gate_pack};
 use crate::commands::table_checks::{
-    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys,
-    warn_unscoped_proposals,
+    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys, warn_proposals,
 };
 use crate::commands::{FAILURE, OK, UNUSABLE, refuse_newer_ledger};
 use crate::config::{KizunaSyncConfig, ProjectSettings, load_synced_tables};
@@ -332,7 +331,7 @@ fn decide_unasked<T: crate::management::HttpTransport>(
     ui: &mut Ui,
 ) -> crate::error::Result<std::result::Result<(Decided, String), i32>> {
     let catalog = introspect_catalog(api, &flags.schema)?;
-    let mut decided = decide_from_flags(flags, &catalog);
+    let mut decided = decide_from_flags(flags, &catalog, synced);
     describe_config_plan(&decided, ui);
     let tables = || {
         decided
@@ -352,7 +351,7 @@ fn decide_unasked<T: crate::management::HttpTransport>(
     };
     let config_sql = remote_config_sql(&decided);
 
-    warn_unscoped_proposals(&decided.proposals, ui);
+    warn_proposals(&decided.proposals, &catalog.guards, ui);
 
     if flags.dry_run {
         ui.log("  --- generated project-config SQL ---");

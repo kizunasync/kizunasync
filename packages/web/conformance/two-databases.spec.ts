@@ -14,7 +14,7 @@
  * back in one directory.
  */
 
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './browser-test'
 import { insertRow, openEngine, PAGE_PATH, readPoolDirectories, readRowIds, readStoreKindOn } from './harness'
 
 // MARK: - Two databases in one page

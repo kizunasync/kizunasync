@@ -7,9 +7,9 @@
 -- The example's todos fixtures live in
 -- the single DEMO migration 0002_example.sql.
 --
--- This file installs the kizunasync schema: its tables, the five public RPCs
--- (pull, push, attachment_confirm, attachment_metadata, attachment_vacuum), the
--- internal helper functions they call, the change-capture trigger functions, the
+-- This file installs the kizunasync schema: its tables, the six public RPCs
+-- (pull, push, attachment_confirm, attachment_metadata, attachment_removable,
+-- attachment_vacuum), the internal helper functions they call, the change-capture trigger functions, the
 -- once-per-transaction commit-time stamp (kizunasync._stamp_marker and its
 -- triggers), the changelog seed
 -- provisioning runs once it has attached the capture triggers, the relabel it
@@ -218,8 +218,10 @@ create index if not exists _tombstones_bucket_idx on kizunasync._tombstones (tab
 
 -- MARK: - Bucket grants
 --
--- One row per (user, table, bucket value) a pull page delivered a live row
--- from, '' on an unbucketed table, written by _record_bucket_grants. A tombstone
+-- One row per (user, table, bucket value) the user holds, because an earlier
+-- pull delivered that caller a live row of the pair or the server accepted the
+-- caller's insert of one the caller can read, '' on an unbucketed table, written
+-- by _record_bucket_grants. A tombstone
 -- reaches a caller only for a pair that caller holds, and a committed tombstone
 -- answers DELETE_WINS only to such a caller (D-tombstone-delivery). Grants never
 -- expire by age: one older than the tombstone TTL cannot be proven unneeded,
@@ -332,6 +334,7 @@ create table if not exists kizunasync._verdicts (
 );
 
 create index if not exists _verdicts_recorded_at_idx on kizunasync._verdicts (recorded_at);
+create index if not exists _verdicts_user_table_idx on kizunasync._verdicts (user_id, table_name);
 
 -- MARK: - Row-key columns
 --
@@ -474,7 +477,8 @@ comment on column kizunasync._settings.hlc_max_skew_ms is
 comment on column kizunasync._settings.tombstone_ttl_days is
   'Project default tombstone lifetime. kizunasync.reap_tombstones() applies it to '
   'a _config row whose own tombstone_ttl_days is null and to every tombstone of a '
-  'table that has no _config row at all.';
+  'table that has no _config row at all. kizunasync.compact_changelog() deletes a '
+  'superseded changelog row older than it, whatever any client cursor holds.';
 
 insert into kizunasync._settings (id, max_batch_size, require_atomic)
 values (true, 500, false)
@@ -757,9 +761,9 @@ end $$;
 --
 -- SECURITY DEFINER so triggers can write bookkeeping tables without granting
 -- INSERT on them to `authenticated` (clients must never write those tables
--- directly via the Data API). track_change and track_delete queue each change in
--- _change_pending instead of numbering it, and emit a contentless realtime
--- doorbell (table name only, never row data) once per table per transaction: the
+-- directly via the Data API). track_change, track_delete, and track_truncate queue
+-- each change in _change_pending instead of numbering it, and emit a contentless
+-- realtime doorbell (table name only, never row data) once per table per transaction: the
 -- first write of a table sets a transaction-local flag, and later writes of that
 -- table in the same transaction find it and send nothing, so a batch of N rows is
 -- one realtime message, not N. The flag is named by the table's oid because a
@@ -780,6 +784,8 @@ declare
   v_old  jsonb;
   v_col  text;
   v_keys text[];
+  v_pk   text;
+  v_prev text;
 begin
   -- An update that changes no column is not a change to replicate. Without this
   -- guard an idempotent upsert on every app boot fans out a changelog row, a
@@ -800,15 +806,26 @@ begin
     return new;
   end if;
 
+  v_pk := kizunasync._pk_text(v_keys, v_new);
+  v_prev := coalesce(kizunasync._pk_text(v_keys, v_old), v_pk);
+
   -- MARK: - bucket-move-out
-  -- A write that moves the row to another bucket value leaves the old value a
-  -- tombstone, queued first so it takes the lower seq in the same commit.
-  if v_col is not null and v_old is not null and (v_new ->> v_col) is distinct from (v_old ->> v_col) then
+  -- A write that moves the row to another bucket value, or a direct SQL write
+  -- that gives it another key, leaves the old value or the old key a tombstone,
+  -- queued first so it takes the lower seq in the same commit.
+  if v_prev <> v_pk or (v_col is not null and v_old is not null and (v_new ->> v_col) is distinct from (v_old ->> v_col)) then
     insert into kizunasync._change_pending (table_name, pk, op, bucket_snapshot, bucket_value)
-    values (tg_table_name, kizunasync._pk_text(v_keys, v_old), 'delete', jsonb_build_object(v_col, v_old -> v_col), v_old ->> v_col);
+    values (
+      tg_table_name, v_prev, 'delete',
+      case when v_col is null then '{}'::jsonb else jsonb_build_object(v_col, v_old -> v_col) end,
+      v_old ->> v_col
+    );
+  end if;
+  if v_prev <> v_pk then
+    delete from kizunasync._row_hlc where table_name = tg_table_name and pk = v_prev;
   end if;
   insert into kizunasync._change_pending (table_name, pk, op, bucket_value)
-  values (tg_table_name, kizunasync._pk_text(v_keys, v_new), 'upsert', v_new ->> v_col);
+  values (tg_table_name, v_pk, 'upsert', v_new ->> v_col);
   if current_setting('kizunasync.doorbell_' || tg_relid, true) is distinct from '1' then
     perform set_config('kizunasync.doorbell_' || tg_relid, '1', true);
     perform realtime.send(jsonb_build_object('t', tg_table_name), 'changed', 'kizunasync:' || tg_table_name, true);
@@ -847,6 +864,35 @@ begin
   end if;
   return old;
 end $$;
+
+-- MARK: - truncate-trigger
+-- TRUNCATE fires no row trigger. Before it runs, every row the table still
+-- holds is queued as a delete, labeled the way track_delete labels one.
+create or replace function kizunasync.track_truncate() returns trigger
+language plpgsql security definer set search_path to '' set timezone to 'UTC' as $_$
+declare
+  v_col  text;
+  v_keys text[];
+begin
+  select c.bucket_column, c.key_columns into v_col, v_keys
+  from kizunasync._config c
+  where c.table_name = tg_table_name;
+  if not found then
+    return null;
+  end if;
+  execute format(
+    'insert into kizunasync._change_pending (table_name, pk, op, bucket_snapshot, bucket_value) '
+    || 'select $1, %s, ''delete'', case when $2 is null then ''{}''::jsonb else jsonb_build_object($2, d.doc -> $2) end, d.doc ->> $2 '
+    || 'from %I.%I t cross join lateral (select to_jsonb(t) as doc) d',
+    kizunasync._pk_text_sql(v_keys, 'd.doc'), 'public', tg_table_name
+  ) using tg_table_name, v_col;
+  delete from kizunasync._row_hlc where table_name = tg_table_name;
+  if current_setting('kizunasync.doorbell_' || tg_relid, true) is distinct from '1' then
+    perform set_config('kizunasync.doorbell_' || tg_relid, '1', true);
+    perform realtime.send(jsonb_build_object('t', tg_table_name), 'changed', 'kizunasync:' || tg_table_name, true);
+  end if;
+  return null;
+end $_$;
 
 -- The commit-time stamp, once per transaction. Only this function and
 -- _seed_changelog draw from kizunasync._change_seq, and only while they hold
@@ -938,7 +984,12 @@ begin
   buried as (
     insert into kizunasync._tombstones (seq, table_name, pk, bucket_snapshot, bucket_value)
     select distinct on (n.table_name, n.pk, coalesce(n.bucket_value, ''))
-           n.seq, n.table_name, n.pk, n.bucket_snapshot, coalesce(n.bucket_value, '')
+           n.seq, n.table_name, n.pk,
+           first_value(n.bucket_snapshot) over (
+             partition by n.table_name, n.pk, coalesce(n.bucket_value, '')
+             order by (n.bucket_value is null), n.seq desc
+           ),
+           coalesce(n.bucket_value, '')
       from numbered n
      where n.op = 'delete'
      order by n.table_name, n.pk, coalesce(n.bucket_value, ''), n.seq desc
@@ -946,7 +997,13 @@ begin
       set seq = excluded.seq,
           deleted_at = now(),
           xid = pg_current_xact_id(),
-          bucket_snapshot = excluded.bucket_snapshot
+          -- No pull ever delivers a row whose bucket value is null, so a null never
+          -- replaces the '' a device did pull the row from.
+          bucket_snapshot = case
+            when excluded.bucket_snapshot <> '{}'::jsonb and jsonb_strip_nulls(excluded.bucket_snapshot) = '{}'::jsonb
+              then _tombstones.bucket_snapshot
+            else excluded.bucket_snapshot
+          end
   ),
   journaled as (
     update kizunasync._conflict_journal j
@@ -1001,9 +1058,11 @@ create constraint trigger kizunasync_stamp_transaction
 create or replace function kizunasync._seed_changelog(p_table text) returns bigint
 language plpgsql security definer set search_path to '' set timezone to 'UTC' as $_$
 declare
-  v_col    text;
-  v_keys   text[];
-  v_logged bigint;
+  v_col     text;
+  v_keys    text[];
+  v_created timestamptz;
+  v_logged  bigint;
+  v_seq     bigint;
 begin
   if nullif(current_setting('request.jwt.claims', true), '') is not null
      and current_setting('kizunasync.rpc', true) is distinct from '1' then
@@ -1011,7 +1070,7 @@ begin
       using errcode = '42501';
   end if;
 
-  select c.bucket_column, c.key_columns into v_col, v_keys
+  select c.bucket_column, c.key_columns, c.created_at into v_col, v_keys, v_created
     from kizunasync._config c
    where c.table_name = p_table;
   if not found then
@@ -1020,6 +1079,22 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(1264210777, 1);
+  -- A table synced again after it was removed carries history older than its
+  -- _config row, and no trigger captured what was written in between. That
+  -- history goes with the grants recorded before that row, every row is logged
+  -- again, and every checkpoint taken before now expires, so a device that held
+  -- the table rehydrates.
+  delete from kizunasync._changelog cl
+   where cl.table_name = p_table and cl.arrived_at < v_created;
+  if found or exists (
+    select 1 from kizunasync._bucket_grants g where g.table_name = p_table and g.granted_at < v_created
+  ) then
+    delete from kizunasync._bucket_grants g where g.table_name = p_table and g.granted_at < v_created;
+    v_seq := nextval('kizunasync._change_seq');
+    update kizunasync._reap_state
+       set reaped_seq = greatest(reaped_seq, v_seq)
+     where id;
+  end if;
   execute format(
     'insert into kizunasync._changelog (seq, table_name, pk, op, bucket_value) '
     || 'select nextval(''kizunasync._change_seq''), $1, k.pk, ''upsert'', d.doc ->> $2 from %I.%I t '
@@ -1606,20 +1681,22 @@ set search_path to ''
 as $$
 begin
   perform kizunasync._require_rpc_context();
-  insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk)
+  insert into kizunasync._verdicts (mutation_id, verdict, user_id, table_name, pk, recorded_at)
   values (
     p_mutation_id,
     case when p_verdict ? 'server_row' then p_verdict || jsonb_build_object('server_row', null) else p_verdict end,
     auth.uid(),
     p_table,
-    p_pk
+    p_pk,
+    clock_timestamp()
   );
 end;
 $$;
 
 -- Records the caller's grant for each (table, bucket value) pair a pull page
--- delivered a live row from; a pair already granted keeps its first time. A
--- caller with no auth.uid() holds no grant, so it receives no tombstone.
+-- delivered a live row from, or of an accepted insert the caller can read; a
+-- pair already granted keeps its first time. A caller with no auth.uid() holds
+-- no grant, so it receives no tombstone.
 create or replace function kizunasync._record_bucket_grants(p_tables text[], p_bucket_values text[])
 returns void
 language plpgsql
@@ -1897,23 +1974,18 @@ begin
     from jsonb_array_elements_text(p_values) as elem;
   execute format(
     $q$
-    update %I.%I as t set %I = (
-      select coalesce(array_agg(e order by ord), array[]::text[])
+    update %I.%I as t set %I = coalesce(t.%I, array[]::text[]) || (
+      select coalesce(array_agg(added.e order by added.ord), array[]::text[])
       from (
-        select distinct on (e) e, ord
-        from (
-          select e, ordinality as ord
-            from unnest(coalesce(%I, array[]::text[])) with ordinality as t(e, ordinality)
-          union all
-          select e, 1000000000 + ordinality
-            from unnest($1) with ordinality as t(e, ordinality)
-        ) src
-        order by e, ord
-      ) deduped
+        select distinct on (u.e) u.e, u.ord
+          from unnest($1) with ordinality as u(e, ord)
+         order by u.e, u.ord
+      ) added
+      where not exists (select 1 from unnest(t.%I) as held(e) where held.e is not distinct from added.e)
     )
     where %s
     $q$,
-    'public', p_table, p_column, p_column, kizunasync._pk_locator(p_table, 't', 2)
+    'public', p_table, p_column, p_column, p_column, kizunasync._pk_locator(p_table, 't', 2)
   ) using v_elems, p_pk;
   get diagnostics v_affected = row_count;
   return v_affected;
@@ -2087,7 +2159,12 @@ begin
   for v_col, v_val in select key, value from jsonb_each(p_columns)
   loop
     v_prior := v_stored ->> v_col;
-    if v_prior is null or kizunasync._compare_hlc(v_hlc, v_prior) > 0 then
+    -- A clamped stamp from the node that already holds the ceiling is the later write, because a device pushes in issue order.
+    if v_prior is null
+       or kizunasync._compare_hlc(v_hlc, v_prior) > 0
+       or (v_hlc <> p_hlc
+           and split_part(v_hlc, '|', 1) = split_part(v_prior, '|', 1)
+           and split_part(v_hlc, '|', 3) = split_part(v_prior, '|', 3)) then
       v_winners := v_winners || jsonb_build_object(v_col, v_val);
       v_win_hlc := v_win_hlc || jsonb_build_object(v_col, v_hlc);
     end if;
@@ -2249,7 +2326,7 @@ begin
   -- row is decided like any other. A committed removal answers DELETE_WINS only to
   -- a caller who holds a grant for the bucket value it removed the row from
   -- (D-tombstone-delivery); to anyone else the pk is RLS_DENIED, so a verdict
-  -- never confirms a deleted pk the caller never received.
+  -- never confirms a deleted pk to a caller without that grant.
   select p.op = 'delete' into v_queued_delete
     from kizunasync._change_pending p
    where p.table_name = v_table and p.pk = v_pk
@@ -2430,11 +2507,12 @@ end $_$;
 --
 -- A replay never applies. Another user gets RLS_DENIED with no row and records
 -- nothing, so a mutation id read from a pulled conflict reveals no verdict. The
--- owner gets the recorded kind and reason, and a server_row the verdict carried
--- is rendered again under the owner's current RLS, since the ledger keeps no row
--- copy; a table without a _config row renders no row. A rejection carries the
--- missing row as null, while an applied verdict leaves server_row out, since the
--- wire's applied verdict carries a server_row only as column values.
+-- owner gets the recorded kind and reason, and an applied verdict always carries
+-- the row as the owner's current RLS renders it, because the row may have changed
+-- between the first answer and the retry and the device has no other way to hear
+-- of it. A table without a _config row renders no row. A rejection carries the
+-- missing row as null, and an applied verdict leaves server_row out only when the
+-- owner cannot read the row or the row is gone.
 create or replace function kizunasync._process_mutation(p_mutation jsonb)
 returns jsonb language plpgsql security definer set search_path to '' as $$
 declare
@@ -2442,6 +2520,8 @@ declare
   v_recorded    record;
   v_row         jsonb;
   v_verdict     jsonb;
+  v_label       text;
+  v_zone        text := current_setting('TimeZone');
 begin
   perform kizunasync._require_rpc_context();
   select * into v_recorded from kizunasync._lookup_verdict(v_mutation_id);
@@ -2450,7 +2530,7 @@ begin
       return kizunasync._rejected(v_mutation_id, 'RLS_DENIED', null);
     end if;
 
-    if not v_recorded.verdict ? 'server_row' then
+    if v_recorded.verdict ->> 'verdict' = 'rejected' and not v_recorded.verdict ? 'server_row' then
       return v_recorded.verdict;
     end if;
 
@@ -2464,6 +2544,26 @@ begin
   end if;
 
   v_verdict := kizunasync._decide_mutation(p_mutation);
+
+  -- The device keeps the row it pushed, so it must hear of its delete before a
+  -- pull ever delivered it: a row the caller can read grants its bucket value.
+  if v_verdict ->> 'verdict' = 'applied' and p_mutation ->> 'op' = 'insert' then
+    v_row := kizunasync._render_user_row(p_mutation ->> 'table', p_mutation ->> 'pk');
+    if v_row is not null then
+      perform set_config('TimeZone', 'UTC', true);
+      select case
+          when c.bucket_column is null then ''
+          else kizunasync._normalize_cell(c.table_name, c.bucket_column, v_row -> c.bucket_column) #>> '{}'
+        end
+        into v_label
+        from kizunasync._config c
+       where c.table_name = p_mutation ->> 'table';
+      if v_label is not null then
+        perform kizunasync._record_bucket_grants(array[p_mutation ->> 'table'], array[v_label]);
+      end if;
+      perform set_config('TimeZone', v_zone, true);
+    end if;
+  end if;
 
   perform kizunasync._record_verdict(v_mutation_id, p_mutation ->> 'table', p_mutation ->> 'pk', v_verdict);
 
@@ -2552,6 +2652,12 @@ end $$;
 -- A journal entry names a column, and loser_value is that column's overwritten
 -- value, so an entry for a column the delivered row does not carry is dropped: the
 -- conflict channel never reveals what the projection withheld.
+--
+-- loser_value comes from a version of the row the caller's policies may have
+-- hidden, so an entry also needs an applied write of the caller's to that row. The
+-- winning write qualifies by its mutation id. Any other verdict must have been
+-- recorded before the journal row, on the clock read when each is inserted: a push
+-- opened before the overwrite can still write the row after it.
 create or replace function kizunasync._conflicts_for_page(p_rows jsonb)
 returns jsonb language sql stable security definer set search_path to '' as $$
   select case
@@ -2580,6 +2686,15 @@ returns jsonb language sql stable security definer set search_path to '' as $$
               and r ->> 'table' = j.table_name
               and r ->> 'pk' = j.pk
               and (r -> 'row') ? j.column_name
+          )
+          and exists (
+            select 1
+            from kizunasync._verdicts v
+            where v.user_id = auth.uid()
+              and v.table_name = j.table_name
+              and v.pk = j.pk
+              and v.verdict ->> 'verdict' = 'applied'
+              and (v.mutation_id = j.winner_mutation_id or v.recorded_at < j.recorded_at)
           )
       ) matched
     )
@@ -2999,6 +3114,7 @@ declare
   v_bucket_tables   text[];
   v_buckets         jsonb;
   v_new_high_water  bigint;
+  v_page            jsonb;
 begin
   perform kizunasync._require_rpc_context();
   -- The request schema requires limit >= 1: a page that holds no entry
@@ -3038,7 +3154,7 @@ begin
 
   v_new_high_water := kizunasync._pull_horizon(v_high_water, v_snap);
 
-  return kizunasync._pull_page(
+  v_page := kizunasync._pull_page(
     p_buckets => v_buckets,
     p_bucket_tables => v_bucket_tables,
     p_snap => v_snap,
@@ -3046,6 +3162,14 @@ begin
     p_new_high_water => v_new_high_water,
     p_limit => v_limit
   );
+
+  -- A reap that committed after the gate read the horizon can have removed a
+  -- tombstone before the page read it, so the gate answers once more: it sees
+  -- the horizon of every reap the page could have seen.
+  select g.envelope into v_signal
+  from kizunasync._pull_gate(buckets, cursor, schema_version) as g;
+
+  return coalesce(v_signal, v_page);
 end $$;
 
 -- MARK: - Push engine
@@ -3121,6 +3245,8 @@ begin
       when not coalesce((v_mutation ->> 'op') in ('insert', 'update', 'delete'), false) then 'op is not insert, update, or delete'
       when jsonb_typeof(v_mutation -> 'table') is distinct from 'string' then 'table is not a string'
       when jsonb_typeof(v_mutation -> 'pk') is distinct from 'string' or (v_mutation ->> 'pk') = '' then 'pk is not a non-empty string'
+      -- Ahead of the canonical check, so an oversized key is never parsed.
+      when octet_length(v_mutation ->> 'pk') > 2600 then 'pk is longer than 2600 bytes'
       when v_keys ? (v_mutation ->> 'table') and not kizunasync._is_canonical_pk(
           v_mutation ->> 'pk',
           array(select jsonb_array_elements_text(v_keys -> (v_mutation ->> 'table') -> 'columns')),
@@ -3132,6 +3258,9 @@ begin
         then 'transforms ride only an update'
       when (v_mutation ->> 'table') = any(v_hlc_tables) and jsonb_typeof(v_mutation -> 'hlc') is distinct from 'string'
         then format('table "%s" resolves by hlc and the mutation carries no hlc', v_mutation ->> 'table')
+      when (v_mutation ->> 'table') = any(v_hlc_tables)
+           and (v_mutation ->> 'hlc') !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|\d{1,18}\|.+$'
+        then 'hlc is not <rfc3339 milliseconds>|<counter>|<node>'
     end;
 
     if v_problem is null and jsonb_typeof(v_mutation -> 'transforms') = 'object' then
@@ -3416,6 +3545,11 @@ end $$;
 -- sits below the reap horizon: a checkpoint under it answers CHECKPOINT_EXPIRED
 -- and rehydrates, so it needs none of that history.
 --
+-- A superseded row goes when it is at or below the floor, or older than
+-- _settings.tombstone_ttl_days, so no client holds it back longer than that. A
+-- client below it still receives the newest version of the row, because pull
+-- delivers only the latest entry of each key.
+--
 -- A row is superseded by a newer changelog row of its (table, pk), or by a newer
 -- tombstone: the row is gone, and its changelog entry could only be withheld.
 -- A conflict-journal row whose winning changelog row is gone goes as well,
@@ -3426,6 +3560,7 @@ language plpgsql security definer set search_path to '' as $$
 declare
   v_claims  jsonb := nullif(current_setting('request.jwt.claims', true), '')::jsonb;
   v_floor   bigint;
+  v_expired timestamptz;
   v_deleted bigint;
 begin
   if v_claims is not null
@@ -3443,13 +3578,14 @@ begin
         (select last_value from kizunasync._change_seq)
       ),
       kizunasync._reap_horizon()
-    )
-    into v_floor
+    ),
+    now() - make_interval(days => s.tombstone_ttl_days)
+    into v_floor, v_expired
   from kizunasync._settings s;
 
   with superseded as (
     delete from kizunasync._changelog cl
-    where cl.seq <= v_floor
+    where (cl.seq <= v_floor or cl.arrived_at < v_expired)
       and (
         exists (
           select 1 from kizunasync._changelog newer
@@ -3792,6 +3928,81 @@ begin
     where a.bucket_id = p_bucket_id and a.object_path = p_object_path;
 end $$;
 
+-- MARK: - attachment-removable
+--
+-- Whether the caller's device may delete a Storage object. Another row can carry
+-- the path too, so what a device holds only nominates an object and this answers
+-- for it. Only an object under the caller's own folder qualifies. One the server
+-- recorded qualifies when the caller confirmed it and the row the path names, in
+-- the table the confirm recorded, is gone or carries the path in no column. The
+-- row is read as the definer, so a row the caller's policies hide still counts,
+-- and every answer that cannot be verified is false. An object with no metadata
+-- row qualifies, because no peer can verify or download it.
+create or replace function kizunasync.attachment_removable(p_bucket text, p_path text)
+returns boolean
+language plpgsql stable security definer set search_path to '' as $$
+declare
+  v_folders text[];
+  v_owner   uuid;
+  v_pk      uuid;
+  v_record  kizunasync.attachments;
+  v_keys    text[];
+  v_types   text[];
+  v_row     jsonb;
+begin
+  begin
+    v_folders := storage.foldername(p_path);
+    v_owner := v_folders[1]::uuid;
+  exception when others then
+    return false;
+  end;
+  if auth.uid() is null or v_owner is distinct from auth.uid() then
+    return false;
+  end if;
+
+  select * into v_record
+  from kizunasync.attachments a
+  where a.bucket_id = p_bucket and a.object_path = p_path;
+  if not found then
+    return true;
+  end if;
+  if v_record.created_by is distinct from auth.uid() then
+    return false;
+  end if;
+
+  select c.key_columns into v_keys
+  from kizunasync._config c
+  where c.table_name = v_record.table_name;
+  -- The object key is owner/pk/upload, and its one pk segment cannot name a row
+  -- of a composite key.
+  if not found or cardinality(v_folders) <> 2 or cardinality(v_keys) <> 1 then
+    return false;
+  end if;
+
+  begin
+    v_pk := v_folders[2]::uuid;
+    v_types := kizunasync._key_types(v_record.table_name, v_keys);
+    -- A key that is not a uuid compares as spelled, and the cast's lower-case text may name no stored row.
+    if v_types[1] <> 'uuid' and v_folders[2] <> v_pk::text then
+      return false;
+    end if;
+    execute format(
+      'select to_jsonb(t) from %I.%I t where %s',
+      'public',
+      v_record.table_name,
+      kizunasync._pk_predicate('t', v_keys, v_types, 1)
+    ) into v_row using v_pk::text;
+  exception when others then
+    return false;
+  end;
+
+  return v_row is null or not exists (
+    select 1
+    from jsonb_each_text(v_row) as carried(column_name, column_value)
+    where carried.column_value = p_path
+  );
+end $$;
+
 -- MARK: - Grants
 --
 -- Bookkeeping tables: no SELECT/DML for authenticated (privacy + integrity).
@@ -3799,9 +4010,9 @@ end $$;
 -- Direct INSERT into _changelog/_tombstones stays revoked (triggers DEFINER).
 -- Sequence USAGE revoked so clients cannot burn or forge seq numbers.
 --
--- EXECUTE: only the five public RPCs (pull, push, attachment_confirm,
--- attachment_metadata, attachment_vacuum). Internals are not executable by
--- authenticated even with the GUC set via set_config: the GUC remains
+-- EXECUTE: only the six public RPCs (pull, push, attachment_confirm,
+-- attachment_metadata, attachment_removable, attachment_vacuum). Internals are not
+-- executable by authenticated even with the GUC set via set_config: the GUC remains
 -- defense-in-depth for roles that may hold EXECUTE. attachment_* authorize the
 -- caller themselves.
 
@@ -3868,6 +4079,7 @@ grant execute on function kizunasync.pull(jsonb, text, integer, integer, uuid) t
 grant execute on function kizunasync.push(jsonb, uuid, integer, uuid) to authenticated;
 grant execute on function kizunasync.attachment_confirm(text, text, text, bigint, text, text) to authenticated;
 grant execute on function kizunasync.attachment_metadata(text, text) to authenticated;
+grant execute on function kizunasync.attachment_removable(text, text) to authenticated;
 grant execute on function kizunasync.attachment_vacuum(text, text) to authenticated;
 
 -- Maintenance is an operator action: `kizunasync jobs` runs these on a service or
@@ -3965,92 +4177,143 @@ end $$;
 
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version, object_args)
 values
-  ('function', 'kizunasync._is_cron_schedule',     md5('_is_cron_schedule'),     '0.3.0-alpha.1', 'p_schedule text'),
-  ('function', 'kizunasync.track_change',          md5('track_change'),          '0.3.0-alpha.1', null),
-  ('function', 'kizunasync.track_delete',          md5('track_delete'),          '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._arm_stamp',            md5('_arm_stamp'),            '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._stamp_transaction',    md5('_stamp_transaction'),    '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._pk_text',              md5('_pk_text'),              '0.3.0-alpha.1', 'p_key_columns text[], p_row jsonb'),
-  ('function', 'kizunasync._pk_text_sql',          md5('_pk_text_sql'),          '0.3.0-alpha.1', 'p_key_columns text[], p_doc text'),
-  ('function', 'kizunasync._pk_object',            md5('_pk_object'),            '0.3.0-alpha.1', 'p_key_columns text[], p_pk text'),
-  ('function', 'kizunasync._key_columns',          md5('_key_columns'),          '0.3.0-alpha.1', 'p_table text'),
-  ('function', 'kizunasync._row_pk',               md5('_row_pk'),               '0.3.0-alpha.1', 'p_table text, p_row jsonb'),
-  ('function', 'kizunasync._is_key_type',          md5('_is_key_type'),          '0.3.0-alpha.1', 'p_type text'),
-  ('function', 'kizunasync._key_types',            md5('_key_types'),            '0.3.0-alpha.1', 'p_table text, p_key_columns text[]'),
-  ('function', 'kizunasync._pk_predicate',         md5('_pk_predicate'),         '0.3.0-alpha.1', 'p_alias text, p_key_columns text[], p_key_types text[], p_param integer'),
-  ('function', 'kizunasync._pk_locator',           md5('_pk_locator'),           '0.3.0-alpha.1', 'p_table text, p_alias text, p_param integer'),
-  ('function', 'kizunasync._is_canonical_pk',      md5('_is_canonical_pk'),      '0.3.0-alpha.1', 'p_pk text, p_key_columns text[], p_key_types text[]'),
-  ('function', 'kizunasync._seed_changelog',       md5('_seed_changelog'),       '0.3.0-alpha.1', 'p_table text'),
-  ('function', 'kizunasync._relabel_changelog',    md5('_relabel_changelog'),    '0.3.0-alpha.1', 'p_table text'),
-  ('function', 'kizunasync._rekey_changelog',      md5('_rekey_changelog'),      '0.3.0-alpha.1', 'p_table text'),
-  ('function', 'kizunasync._clamp_hlc',            md5('_clamp_hlc'),            '0.3.0-alpha.1', 'p_hlc text, p_now timestamp with time zone, p_max_skew_ms integer'),
-  ('function', 'kizunasync._compare_hlc',          md5('_compare_hlc'),          '0.3.0-alpha.1', 'p_a text, p_b text'),
-  ('function', 'kizunasync._cursor_high_water',    md5('_cursor_high_water'),    '0.3.0-alpha.1', 'p_cursor text'),
-  ('function', 'kizunasync._cursor_holes',         md5('_cursor_holes'),         '0.3.0-alpha.1', 'p_cursor text'),
-  ('function', 'kizunasync._cursor_start',         md5('_cursor_start'),         '0.3.0-alpha.1', 'p_cursor text'),
-  ('function', 'kizunasync._encode_cursor',        md5('_encode_cursor'),        '0.3.0-alpha.1', 'p_high_water bigint, p_holes bigint[]'),
-  ('function', 'kizunasync._encode_continuation',  md5('_encode_continuation'),  '0.3.0-alpha.1', 'p_start bigint, p_high_water bigint'),
-  ('function', 'kizunasync._jwt_session_id',       md5('_jwt_session_id'),       '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._min_schema_version',   md5('_min_schema_version'),   '0.3.0-alpha.1', 'p_tables text[]'),
-  ('function', 'kizunasync._reap_horizon',         md5('_reap_horizon'),         '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._caller_role',          md5('_caller_role'),          '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._readable_columns',     md5('_readable_columns'),     '0.3.0-alpha.1', 'p_table text'),
-  ('function', 'kizunasync._writable_columns',     md5('_writable_columns'),     '0.3.0-alpha.1', 'p_table text, p_privilege text'),
-  ('function', 'kizunasync._normalize_cell',       md5('_normalize_cell'),       '0.3.0-alpha.1', 'p_table text, p_column text, p_value jsonb'),
-  ('function', 'kizunasync._render_user_row',      md5('_render_user_row'),      '0.3.0-alpha.1', 'p_table text, p_pk text'),
-  ('function', 'kizunasync._render_user_row_projected', md5('_render_user_row_projected'), '0.3.0-alpha.1', 'p_table text, p_pk text, p_columns text[], p_key_columns text[], p_key_types text[]'),
-  ('function', 'kizunasync._lock_user_row',        md5('_lock_user_row'),        '0.3.0-alpha.1', 'p_table text, p_pk text'),
-  ('function', 'kizunasync._row_matches_params',   md5('_row_matches_params'),   '0.3.0-alpha.1', 'p_row jsonb, p_params jsonb'),
-  ('function', 'kizunasync._tombstone_in_buckets', md5('_tombstone_in_buckets'), '0.3.0-alpha.1', 'p_table text, p_snapshot jsonb, p_buckets jsonb'),
-  ('function', 'kizunasync._require_rpc_context',  md5('_require_rpc_context'),  '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._lookup_verdict',       md5('_lookup_verdict'),       '0.3.0-alpha.1', 'p_mutation_id uuid, OUT verdict jsonb, OUT user_id uuid, OUT table_name text, OUT pk text'),
-  ('function', 'kizunasync._record_verdict',       md5('_record_verdict'),       '0.3.0-alpha.1', 'p_mutation_id uuid, p_table text, p_pk text, p_verdict jsonb'),
-  ('function', 'kizunasync._record_bucket_grants', md5('_record_bucket_grants'), '0.3.0-alpha.1', 'p_tables text[], p_bucket_values text[]'),
-  ('function', 'kizunasync._row_hlc_lock',         md5('_row_hlc_lock'),         '0.3.0-alpha.1', 'p_table text, p_pk text'),
-  ('function', 'kizunasync._row_hlc_merge',        md5('_row_hlc_merge'),        '0.3.0-alpha.1', 'p_table text, p_pk text, p_column_hlc jsonb'),
-  ('function', 'kizunasync._journal_overwrites',   md5('_journal_overwrites'),   '0.3.0-alpha.1', 'p_table text, p_pk text, p_mutation_id uuid, p_applied jsonb, p_prior jsonb, p_conflict_mode text'),
-  ('function', 'kizunasync._apply_upsert',         md5('_apply_upsert'),         '0.3.0-alpha.1', 'p_table text, p_pk text, p_columns jsonb'),
-  ('function', 'kizunasync._apply_update_masked',  md5('_apply_update_masked'),  '0.3.0-alpha.1', 'p_table text, p_pk text, p_columns jsonb'),
-  ('function', 'kizunasync._apply_increment',      md5('_apply_increment'),      '0.3.0-alpha.1', 'p_table text, p_pk text, p_column text, p_by numeric'),
-  ('function', 'kizunasync._apply_array_union',    md5('_apply_array_union'),    '0.3.0-alpha.1', 'p_table text, p_pk text, p_column text, p_values jsonb'),
-  ('function', 'kizunasync._apply_array_remove',   md5('_apply_array_remove'),   '0.3.0-alpha.1', 'p_table text, p_pk text, p_column text, p_values jsonb'),
-  ('function', 'kizunasync._apply_transforms',     md5('_apply_transforms'),     '0.3.0-alpha.1', 'p_table text, p_pk text, p_transforms jsonb'),
-  ('function', 'kizunasync._conflicts_for_page',   md5('_conflicts_for_page'),   '0.3.0-alpha.1', 'p_rows jsonb'),
-  ('function', 'kizunasync._pull_envelope',        md5('_pull_envelope'),        '0.3.0-alpha.1', 'p_cursor text, p_has_more boolean, p_rows jsonb, p_tombstones jsonb'),
-  ('function', 'kizunasync._apply_delete',         md5('_apply_delete'),         '0.3.0-alpha.1', 'p_table text, p_pk text, p_precondition jsonb'),
-  ('function', 'kizunasync._rejected',             md5('_rejected'),             '0.3.0-alpha.1', 'p_mutation_id uuid, p_reason text, p_server_row jsonb'),
-  ('function', 'kizunasync._apply_hlc',            md5('_apply_hlc'),            '0.3.0-alpha.1', 'p_mutation_id uuid, p_op text, p_table text, p_pk text, p_columns jsonb, p_hlc text'),
-  ('function', 'kizunasync._column_write_denied',  md5('_column_write_denied'),  '0.3.0-alpha.1', 'p_table text, p_op text, p_columns jsonb, p_transforms jsonb'),
-  ('function', 'kizunasync._decide_mutation',      md5('_decide_mutation'),      '0.3.0-alpha.1', 'p_mutation jsonb'),
-  ('function', 'kizunasync._process_mutation',     md5('_process_mutation'),     '0.3.0-alpha.1', 'p_mutation jsonb'),
-  ('function', 'kizunasync._register_client',      md5('_register_client'),      '0.3.0-alpha.1', 'p_session uuid, p_user uuid, p_schema_version integer, p_cursor text, p_last_mutation_id uuid, p_client_id uuid'),
-  ('function', 'kizunasync._pull_gate',            md5('_pull_gate'),            '0.3.0-alpha.1', 'p_buckets jsonb, p_cursor text, p_schema_version integer, OUT envelope jsonb, OUT bucket_tables text[]'),
-  ('function', 'kizunasync._pull_horizon',         md5('_pull_horizon'),         '0.3.0-alpha.1', 'p_high_water bigint, p_snap pg_snapshot'),
-  ('function', 'kizunasync._pull_candidates',      md5('_pull_candidates'),      '0.3.0-alpha.1', 'p_buckets jsonb, p_bucket_tables text[], p_snap pg_snapshot, p_cursor text, p_new_high_water bigint'),
-  ('function', 'kizunasync._pull_page',            md5('_pull_page'),            '0.3.0-alpha.1', 'p_buckets jsonb, p_bucket_tables text[], p_snap pg_snapshot, p_cursor text, p_new_high_water bigint, p_limit integer'),
-  ('function', 'kizunasync._pull_impl',            md5('_pull_impl'),            '0.3.0-alpha.1', 'buckets jsonb, cursor text, schema_version integer, "limit" integer'),
-  ('function', 'kizunasync._push_guard',           md5('_push_guard'),           '0.3.0-alpha.1', 'batch jsonb, schema_version integer'),
-  ('function', 'kizunasync._push_impl',            md5('_push_impl'),            '0.3.0-alpha.1', 'batch jsonb, last_mutation_id uuid, schema_version integer'),
-  ('function', 'kizunasync.pull',                  md5('pull'),                  '0.3.0-alpha.1', 'buckets jsonb, cursor text, schema_version integer, "limit" integer, client_id uuid'),
-  ('function', 'kizunasync.push',                  md5('push'),                  '0.3.0-alpha.1', 'batch jsonb, last_mutation_id uuid, schema_version integer, client_id uuid'),
-  ('function', 'kizunasync.reap_tombstones',       md5('reap_tombstones'),       '0.3.0-alpha.1', null),
-  ('function', 'kizunasync.compact_changelog',     md5('compact_changelog'),     '0.3.0-alpha.1', null),
-  ('function', 'kizunasync.prune_clients',         md5('prune_clients'),         '0.3.0-alpha.1', null),
-  ('function', 'kizunasync._schedule_jobs',        md5('_schedule_jobs'),        '0.3.0-alpha.1', null),
-  ('function', 'kizunasync.jobs_status',           md5('jobs_status'),           '0.3.0-alpha.1', null),
-  ('function', 'kizunasync.attachment_confirm',    md5('attachment_confirm'),    '0.3.0-alpha.1', 'p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text'),
-  ('function', 'kizunasync.attachment_metadata',   md5('attachment_metadata'),   '0.3.0-alpha.1', 'p_bucket_id text, p_object_path text'),
-  ('function', 'kizunasync.attachment_vacuum',     md5('attachment_vacuum'),     '0.3.0-alpha.1', 'p_bucket text, p_path text'),
-  ('policy',   'realtime.messages.kizunasync wakeup receive', md5('kizunasync wakeup receive'), '0.3.0-alpha.1', null),
-  ('cron',     'kizunasync-reap-tombstones',       md5('reap-cron'),             '0.3.0-alpha.1', null),
+  ('function', 'kizunasync._is_cron_schedule',     md5('_is_cron_schedule'),     '1.0.0-rc.1', 'p_schedule text'),
+  ('function', 'kizunasync.track_change',          md5('track_change'),          '1.0.0-rc.1', null),
+  ('function', 'kizunasync.track_delete',          md5('track_delete'),          '1.0.0-rc.1', null),
+  ('function', 'kizunasync.track_truncate',        md5('track_truncate'),        '1.0.0-rc.1', null),
+  ('function', 'kizunasync._arm_stamp',            md5('_arm_stamp'),            '1.0.0-rc.1', null),
+  ('function', 'kizunasync._stamp_transaction',    md5('_stamp_transaction'),    '1.0.0-rc.1', null),
+  ('function', 'kizunasync._pk_text',              md5('_pk_text'),              '1.0.0-rc.1', 'p_key_columns text[], p_row jsonb'),
+  ('function', 'kizunasync._pk_text_sql',          md5('_pk_text_sql'),          '1.0.0-rc.1', 'p_key_columns text[], p_doc text'),
+  ('function', 'kizunasync._pk_object',            md5('_pk_object'),            '1.0.0-rc.1', 'p_key_columns text[], p_pk text'),
+  ('function', 'kizunasync._key_columns',          md5('_key_columns'),          '1.0.0-rc.1', 'p_table text'),
+  ('function', 'kizunasync._row_pk',               md5('_row_pk'),               '1.0.0-rc.1', 'p_table text, p_row jsonb'),
+  ('function', 'kizunasync._is_key_type',          md5('_is_key_type'),          '1.0.0-rc.1', 'p_type text'),
+  ('function', 'kizunasync._key_types',            md5('_key_types'),            '1.0.0-rc.1', 'p_table text, p_key_columns text[]'),
+  ('function', 'kizunasync._pk_predicate',         md5('_pk_predicate'),         '1.0.0-rc.1', 'p_alias text, p_key_columns text[], p_key_types text[], p_param integer'),
+  ('function', 'kizunasync._pk_locator',           md5('_pk_locator'),           '1.0.0-rc.1', 'p_table text, p_alias text, p_param integer'),
+  ('function', 'kizunasync._is_canonical_pk',      md5('_is_canonical_pk'),      '1.0.0-rc.1', 'p_pk text, p_key_columns text[], p_key_types text[]'),
+  ('function', 'kizunasync._seed_changelog',       md5('_seed_changelog'),       '1.0.0-rc.1', 'p_table text'),
+  ('function', 'kizunasync._relabel_changelog',    md5('_relabel_changelog'),    '1.0.0-rc.1', 'p_table text'),
+  ('function', 'kizunasync._rekey_changelog',      md5('_rekey_changelog'),      '1.0.0-rc.1', 'p_table text'),
+  ('function', 'kizunasync._clamp_hlc',            md5('_clamp_hlc'),            '1.0.0-rc.1', 'p_hlc text, p_now timestamp with time zone, p_max_skew_ms integer'),
+  ('function', 'kizunasync._compare_hlc',          md5('_compare_hlc'),          '1.0.0-rc.1', 'p_a text, p_b text'),
+  ('function', 'kizunasync._cursor_high_water',    md5('_cursor_high_water'),    '1.0.0-rc.1', 'p_cursor text'),
+  ('function', 'kizunasync._cursor_holes',         md5('_cursor_holes'),         '1.0.0-rc.1', 'p_cursor text'),
+  ('function', 'kizunasync._cursor_start',         md5('_cursor_start'),         '1.0.0-rc.1', 'p_cursor text'),
+  ('function', 'kizunasync._encode_cursor',        md5('_encode_cursor'),        '1.0.0-rc.1', 'p_high_water bigint, p_holes bigint[]'),
+  ('function', 'kizunasync._encode_continuation',  md5('_encode_continuation'),  '1.0.0-rc.1', 'p_start bigint, p_high_water bigint'),
+  ('function', 'kizunasync._jwt_session_id',       md5('_jwt_session_id'),       '1.0.0-rc.1', null),
+  ('function', 'kizunasync._min_schema_version',   md5('_min_schema_version'),   '1.0.0-rc.1', 'p_tables text[]'),
+  ('function', 'kizunasync._reap_horizon',         md5('_reap_horizon'),         '1.0.0-rc.1', null),
+  ('function', 'kizunasync._caller_role',          md5('_caller_role'),          '1.0.0-rc.1', null),
+  ('function', 'kizunasync._readable_columns',     md5('_readable_columns'),     '1.0.0-rc.1', 'p_table text'),
+  ('function', 'kizunasync._writable_columns',     md5('_writable_columns'),     '1.0.0-rc.1', 'p_table text, p_privilege text'),
+  ('function', 'kizunasync._normalize_cell',       md5('_normalize_cell'),       '1.0.0-rc.1', 'p_table text, p_column text, p_value jsonb'),
+  ('function', 'kizunasync._render_user_row',      md5('_render_user_row'),      '1.0.0-rc.1', 'p_table text, p_pk text'),
+  ('function', 'kizunasync._render_user_row_projected', md5('_render_user_row_projected'), '1.0.0-rc.1', 'p_table text, p_pk text, p_columns text[], p_key_columns text[], p_key_types text[]'),
+  ('function', 'kizunasync._lock_user_row',        md5('_lock_user_row'),        '1.0.0-rc.1', 'p_table text, p_pk text'),
+  ('function', 'kizunasync._row_matches_params',   md5('_row_matches_params'),   '1.0.0-rc.1', 'p_row jsonb, p_params jsonb'),
+  ('function', 'kizunasync._tombstone_in_buckets', md5('_tombstone_in_buckets'), '1.0.0-rc.1', 'p_table text, p_snapshot jsonb, p_buckets jsonb'),
+  ('function', 'kizunasync._require_rpc_context',  md5('_require_rpc_context'),  '1.0.0-rc.1', null),
+  ('function', 'kizunasync._lookup_verdict',       md5('_lookup_verdict'),       '1.0.0-rc.1', 'p_mutation_id uuid, OUT verdict jsonb, OUT user_id uuid, OUT table_name text, OUT pk text'),
+  ('function', 'kizunasync._record_verdict',       md5('_record_verdict'),       '1.0.0-rc.1', 'p_mutation_id uuid, p_table text, p_pk text, p_verdict jsonb'),
+  ('function', 'kizunasync._record_bucket_grants', md5('_record_bucket_grants'), '1.0.0-rc.1', 'p_tables text[], p_bucket_values text[]'),
+  ('function', 'kizunasync._row_hlc_lock',         md5('_row_hlc_lock'),         '1.0.0-rc.1', 'p_table text, p_pk text'),
+  ('function', 'kizunasync._row_hlc_merge',        md5('_row_hlc_merge'),        '1.0.0-rc.1', 'p_table text, p_pk text, p_column_hlc jsonb'),
+  ('function', 'kizunasync._journal_overwrites',   md5('_journal_overwrites'),   '1.0.0-rc.1', 'p_table text, p_pk text, p_mutation_id uuid, p_applied jsonb, p_prior jsonb, p_conflict_mode text'),
+  ('function', 'kizunasync._apply_upsert',         md5('_apply_upsert'),         '1.0.0-rc.1', 'p_table text, p_pk text, p_columns jsonb'),
+  ('function', 'kizunasync._apply_update_masked',  md5('_apply_update_masked'),  '1.0.0-rc.1', 'p_table text, p_pk text, p_columns jsonb'),
+  ('function', 'kizunasync._apply_increment',      md5('_apply_increment'),      '1.0.0-rc.1', 'p_table text, p_pk text, p_column text, p_by numeric'),
+  ('function', 'kizunasync._apply_array_union',    md5('_apply_array_union'),    '1.0.0-rc.1', 'p_table text, p_pk text, p_column text, p_values jsonb'),
+  ('function', 'kizunasync._apply_array_remove',   md5('_apply_array_remove'),   '1.0.0-rc.1', 'p_table text, p_pk text, p_column text, p_values jsonb'),
+  ('function', 'kizunasync._apply_transforms',     md5('_apply_transforms'),     '1.0.0-rc.1', 'p_table text, p_pk text, p_transforms jsonb'),
+  ('function', 'kizunasync._conflicts_for_page',   md5('_conflicts_for_page'),   '1.0.0-rc.1', 'p_rows jsonb'),
+  ('function', 'kizunasync._pull_envelope',        md5('_pull_envelope'),        '1.0.0-rc.1', 'p_cursor text, p_has_more boolean, p_rows jsonb, p_tombstones jsonb'),
+  ('function', 'kizunasync._apply_delete',         md5('_apply_delete'),         '1.0.0-rc.1', 'p_table text, p_pk text, p_precondition jsonb'),
+  ('function', 'kizunasync._rejected',             md5('_rejected'),             '1.0.0-rc.1', 'p_mutation_id uuid, p_reason text, p_server_row jsonb'),
+  ('function', 'kizunasync._apply_hlc',            md5('_apply_hlc'),            '1.0.0-rc.1', 'p_mutation_id uuid, p_op text, p_table text, p_pk text, p_columns jsonb, p_hlc text'),
+  ('function', 'kizunasync._column_write_denied',  md5('_column_write_denied'),  '1.0.0-rc.1', 'p_table text, p_op text, p_columns jsonb, p_transforms jsonb'),
+  ('function', 'kizunasync._decide_mutation',      md5('_decide_mutation'),      '1.0.0-rc.1', 'p_mutation jsonb'),
+  ('function', 'kizunasync._process_mutation',     md5('_process_mutation'),     '1.0.0-rc.1', 'p_mutation jsonb'),
+  ('function', 'kizunasync._register_client',      md5('_register_client'),      '1.0.0-rc.1', 'p_session uuid, p_user uuid, p_schema_version integer, p_cursor text, p_last_mutation_id uuid, p_client_id uuid'),
+  ('function', 'kizunasync._pull_gate',            md5('_pull_gate'),            '1.0.0-rc.1', 'p_buckets jsonb, p_cursor text, p_schema_version integer, OUT envelope jsonb, OUT bucket_tables text[]'),
+  ('function', 'kizunasync._pull_horizon',         md5('_pull_horizon'),         '1.0.0-rc.1', 'p_high_water bigint, p_snap pg_snapshot'),
+  ('function', 'kizunasync._pull_candidates',      md5('_pull_candidates'),      '1.0.0-rc.1', 'p_buckets jsonb, p_bucket_tables text[], p_snap pg_snapshot, p_cursor text, p_new_high_water bigint'),
+  ('function', 'kizunasync._pull_page',            md5('_pull_page'),            '1.0.0-rc.1', 'p_buckets jsonb, p_bucket_tables text[], p_snap pg_snapshot, p_cursor text, p_new_high_water bigint, p_limit integer'),
+  ('function', 'kizunasync._pull_impl',            md5('_pull_impl'),            '1.0.0-rc.1', 'buckets jsonb, cursor text, schema_version integer, "limit" integer'),
+  ('function', 'kizunasync._push_guard',           md5('_push_guard'),           '1.0.0-rc.1', 'batch jsonb, schema_version integer'),
+  ('function', 'kizunasync._push_impl',            md5('_push_impl'),            '1.0.0-rc.1', 'batch jsonb, last_mutation_id uuid, schema_version integer'),
+  ('function', 'kizunasync.pull',                  md5('pull'),                  '1.0.0-rc.1', 'buckets jsonb, cursor text, schema_version integer, "limit" integer, client_id uuid'),
+  ('function', 'kizunasync.push',                  md5('push'),                  '1.0.0-rc.1', 'batch jsonb, last_mutation_id uuid, schema_version integer, client_id uuid'),
+  ('function', 'kizunasync.reap_tombstones',       md5('reap_tombstones'),       '1.0.0-rc.1', null),
+  ('function', 'kizunasync.compact_changelog',     md5('compact_changelog'),     '1.0.0-rc.1', null),
+  ('function', 'kizunasync.prune_clients',         md5('prune_clients'),         '1.0.0-rc.1', null),
+  ('function', 'kizunasync._schedule_jobs',        md5('_schedule_jobs'),        '1.0.0-rc.1', null),
+  ('function', 'kizunasync.jobs_status',           md5('jobs_status'),           '1.0.0-rc.1', null),
+  ('function', 'kizunasync.attachment_confirm',    md5('attachment_confirm'),    '1.0.0-rc.1', 'p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text'),
+  ('function', 'kizunasync.attachment_metadata',   md5('attachment_metadata'),   '1.0.0-rc.1', 'p_bucket_id text, p_object_path text'),
+  ('function', 'kizunasync.attachment_removable',  md5('attachment_removable'),  '1.0.0-rc.1', 'p_bucket text, p_path text'),
+  ('function', 'kizunasync.attachment_vacuum',     md5('attachment_vacuum'),     '1.0.0-rc.1', 'p_bucket text, p_path text'),
+  ('policy',   'realtime.messages.kizunasync wakeup receive', md5('kizunasync wakeup receive'), '1.0.0-rc.1', null),
+  ('cron',     'kizunasync-reap-tombstones',       md5('reap-cron'),             '1.0.0-rc.1', null),
   -- Intentionally no default-privileges grant to authenticated: new functions
   -- must not become Data-API-callable. Deprovision has nothing to unwind here.
-  ('cron',     'kizunasync-compact-changelog',     md5('compact-cron'),          '0.3.0-alpha.1', null),
-  ('cron',     'kizunasync-prune-clients',         md5('prune-cron'),            '0.3.0-alpha.1', null),
+  ('cron',     'kizunasync-compact-changelog',     md5('compact-cron'),          '1.0.0-rc.1', null),
+  ('cron',     'kizunasync-prune-clients',         md5('prune-cron'),            '1.0.0-rc.1', null),
   -- The RLS-enforcing owner role. deprovision drops it AFTER the functions it owns
   -- (the ledger's kind order places 'role' after 'function'); the DROP first runs
   -- `drop owned by` so the EXECUTE grants the role holds are cleared.
-  ('role',     'kizunasync_rls',                   md5('kizunasync_rls'),        '0.3.0-alpha.1', null)
+  ('role',     'kizunasync_rls',                   md5('kizunasync_rls'),        '1.0.0-rc.1', null)
 on conflict (object_kind, object_name) do update
   set object_args = excluded.object_args,
       pack_version = excluded.pack_version;
+
+-- MARK: - truncate-upgrade
+-- An installed table that already carries the delete trigger receives the truncate trigger here, so a project that upgrades captures TRUNCATE without waiting for its next config migration.
+do $$
+declare
+  v_table text;
+begin
+  for v_table in
+    select c.table_name
+      from kizunasync._config c
+  loop
+    if to_regclass(format('%I.%I', 'public', v_table)) is null then
+      continue;
+    end if;
+    if exists (
+      select 1
+        from pg_trigger t
+        join pg_class r on r.oid = t.tgrelid
+        join pg_namespace n on n.oid = r.relnamespace
+       where n.nspname = 'public'
+         and r.relname = v_table
+         and t.tgname = 'kizunasync_track_delete'
+         and not t.tgisinternal
+    ) and not exists (
+      select 1
+        from pg_trigger t
+        join pg_class r on r.oid = t.tgrelid
+        join pg_namespace n on n.oid = r.relnamespace
+       where n.nspname = 'public'
+         and r.relname = v_table
+         and t.tgname = 'kizunasync_track_truncate'
+         and not t.tgisinternal
+    ) then
+      execute format(
+        'create trigger kizunasync_track_truncate before truncate on %I.%I for each statement execute function kizunasync.track_truncate()',
+        'public',
+        v_table
+      );
+      insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
+      values (
+        'trigger',
+        format('public.%s.kizunasync_track_truncate', v_table),
+        md5('track_truncate'),
+        '1.0.0-rc.1'
+      )
+      on conflict (object_kind, object_name) do nothing;
+    end if;
+  end loop;
+end $$;

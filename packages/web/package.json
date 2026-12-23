@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/web",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Kizuna web driver: the Rust sync engine (kizunasync-wasm) in a dedicated worker over OPFS, with an IndexedDB fallback; no SharedArrayBuffer, COOP or COEP required.",
@@ -18,23 +18,23 @@
     ".": "./src/index.ts",
     "./wasm/kizunasync_wasm_bg.wasm": "./src/wasm/kizunasync_wasm_bg.wasm"
   },
-  "files": ["src", "!src/**/*.test.ts", "README.md"],
+  "files": ["src", "!src/**/*.test.ts", "!src/test-helpers.ts", "README.md"],
   "scripts": {
-    "test": "bun test src",
-    "test:browser": "playwright test --project=conformance",
-    "test:browser:demo": "KSYNC_DEMO_LANE=1 playwright test --project=demo",
+    "test": "bun test --timeout 30000 src",
+    "test:browser": "playwright test",
+    "test:browser:demo": "KSYNC_DEMO_LANE=1 playwright test",
     "type-check": "tsc -p tsconfig.json && tsc -p conformance/tsconfig.json"
   },
   "dependencies": {
     "@kizunasync/core": "workspace:*"
   },
   "devDependencies": {
-    "fast-check": "^4.11.0",
+    "fast-check": "^5.0.1",
     "@kizunasync/protocol": "workspace:*",
-    "@playwright/test": "^1.66.0",
-    "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.5",
-    "typescript": "~7.0.2",
-    "vite": "^8.4.2"
+    "@playwright/test": "^1.66.1",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5"
   }
 }

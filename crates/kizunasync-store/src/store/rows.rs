@@ -3,6 +3,7 @@ use crate::error::StoreError;
 use crate::types::{LocalMutation, LocalRow, OutboxEntry, op_as_str};
 use kizunasync_db::{OptionalExtension, params};
 use kizunasync_protocol::{ColumnValues, Op};
+use kizunasync_query::TableImage;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -24,15 +25,13 @@ impl LocalStore {
     /// [`StoreError::Sqlite`] when the row cannot be read, or
     /// [`StoreError::Json`] when its stored payload will not decode.
     pub fn read(&self, table: &str, pk: &str) -> Result<Option<LocalRow>, StoreError> {
-        let row: Option<String> = self
-            .conn
+        self.conn
             .query_row(
                 "SELECT row_json FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2 AND deleted = 0",
                 params![table, pk],
-                |r| r.get(0),
+                |r| Ok(decode_row(table, pk.to_string(), r.text(0)?)),
             )
-            .optional()?;
-        row.map(|json_str| decode_row(table, pk.to_string(), &json_str))
+            .optional()?
             .transpose()
     }
 
@@ -69,6 +68,20 @@ impl LocalStore {
     where
         E: From<StoreError>,
     {
+        self.for_each_payload(table, |pk, json_str| {
+            visit(decode_row(table, pk, json_str)?)
+        })
+    }
+
+    /// The walk of [`Self::for_each_row`] over the stored JSON of each row.
+    fn for_each_payload<E>(
+        &self,
+        table: &str,
+        mut visit: impl FnMut(String, &str) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<StoreError>,
+    {
         let mut stmt = self
             .conn
             .prepare(
@@ -80,13 +93,49 @@ impl LocalStore {
         let mut rows = stmt.query(params![table]).map_err(StoreError::from)?;
         while let Some(row) = rows.next().map_err(StoreError::from)? {
             let pk: String = row.get(0).map_err(StoreError::from)?;
-            let json_str: String = row.get(1).map_err(StoreError::from)?;
-            let decoded = decode_row(table, pk, &json_str)?;
-            if visit(decoded)?.is_break() {
+            let json_str = row.text(1).map_err(StoreError::from)?;
+            if visit(pk, json_str)?.is_break() {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Whether `table` is decoded in memory already, so a read of it costs no
+    /// scan of the database.
+    #[must_use]
+    pub fn holds_image(&self, table: &str) -> bool {
+        self.memory.holds(table)
+    }
+
+    /// The answer `read` gives over the live rows of `table` decoded in
+    /// memory, loading them on the first read. `key_column` names the column of
+    /// a single-column key, which a row that lacks it reads from its pk.
+    /// `None` when the table is too large to keep in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when a row cannot be read, or
+    /// [`StoreError::Json`] when a stored payload will not decode.
+    pub fn with_image<R>(
+        &self,
+        table: &str,
+        key_column: Option<&str>,
+        read: impl FnOnce(&TableImage) -> R,
+    ) -> Result<Option<R>, StoreError> {
+        let load = |budget: usize| {
+            let mut image = TableImage::new(key_column);
+            self.for_each_payload(table, |pk, json_str| {
+                image.put(&pk, json_str)?;
+                Ok::<_, StoreError>(if image.bytes() > budget {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })?;
+            Ok((image.bytes() <= budget).then_some(image))
+        };
+        self.memory.with(table, load, read)
     }
 
     /// The committed rows of `table` whose pk is in `pks`, each once, in the pk
@@ -110,11 +159,13 @@ impl LocalStore {
         )?;
         let mut out = Vec::with_capacity(pks.len());
         for pk in pks {
-            let json_str: Option<String> = stmt
-                .query_row(params![table, pk], |r| r.get(0))
+            let row = stmt
+                .query_row(params![table, pk], |r| {
+                    Ok(decode_row(table, pk.to_string(), r.text(0)?))
+                })
                 .optional()?;
-            if let Some(json_str) = json_str {
-                out.push(decode_row(table, pk.to_string(), &json_str)?);
+            if let Some(row) = row {
+                out.push(row?);
             }
         }
         Ok(out)
@@ -128,7 +179,8 @@ impl LocalStore {
     /// # Errors
     ///
     /// [`StoreError::Constraint`] when `mutation_id` is already queued, an
-    /// insert targets an existing row, or a transform does not fit its cell,
+    /// insert targets an existing row, or a transform is one the server would
+    /// refuse,
     /// [`StoreError::Json`] when a payload will not encode, or
     /// [`StoreError::Sqlite`] when a write fails.
     pub fn apply(
@@ -144,13 +196,15 @@ impl LocalStore {
         })
     }
 
-    fn apply_inner(
+    pub(super) fn apply_inner(
         &self,
         mutation: &LocalMutation,
         mutation_id: &str,
         now: &str,
     ) -> Result<(), StoreError> {
         self.refuse_queued_mutation_id(mutation_id)?;
+        crate::transforms::refuse_unsendable(mutation.op, mutation.transforms.as_ref())
+            .map_err(|err| StoreError::Constraint(err.to_string()))?;
         let pre_image = self.read(&mutation.table, &mutation.pk)?;
 
         match mutation.op {
@@ -189,6 +243,7 @@ impl LocalStore {
                 now,
             ],
         )?;
+        self.memory.enqueued();
         Ok(())
     }
 
@@ -221,16 +276,7 @@ impl LocalStore {
                 mutation.table, mutation.pk
             )));
         }
-        self.conn.execute(
-            "INSERT INTO _kizunasync_rows(table_name, pk, row_json, deleted, updated_seq)
-             VALUES (?1, ?2, ?3, 0, '0')",
-            params![
-                mutation.table,
-                mutation.pk,
-                serde_json::to_string(&mutation.columns)?
-            ],
-        )?;
-        Ok(())
+        self.write_row(&mutation.table, &mutation.pk, &mutation.columns, "0")
     }
 
     // An update PATCHES the committed column map when a row exists, and makes
@@ -255,24 +301,20 @@ impl LocalStore {
     }
 
     fn apply_delete_row(&self, mutation: &LocalMutation, now: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2",
-            params![mutation.table, mutation.pk],
-        )?;
-        self.conn.execute(
-            "INSERT INTO _kizunasync_tombstones(table_name, pk, seq, deleted_at)
-             VALUES (?1, ?2, '0', ?3)
-             ON CONFLICT(table_name, pk) DO UPDATE SET deleted_at = excluded.deleted_at",
-            params![mutation.table, mutation.pk, now],
-        )?;
-        Ok(())
+        self.remove_row(&mutation.table, &mutation.pk)?;
+        self.write_shadow(&mutation.table, &mutation.pk, "0", Some(now))
     }
 
-    /// Replay every queued mutation, oldest first, onto the rows `reset` names
-    /// (D-outbox-rebase). `reset` is every `(table, pk)` whose local row the
-    /// caller just replaced: a pulled row or tombstone, an installed server row,
-    /// a compensating revert. A row the caller did not replace already holds
-    /// each queued write, so replaying onto it would apply a transform twice.
+    /// Replay every queued mutation, oldest first for each row, onto the rows
+    /// `reset` names. `reset` is every `(table, pk)` whose local row the caller
+    /// just replaced: a pulled row or tombstone, an installed server row, a
+    /// compensating revert. A row the caller did not replace already holds each
+    /// queued write, so replaying onto it would apply a transform twice.
+    ///
+    /// A delete the device queued itself does not hide the insert queued after
+    /// it. A tombstone the server sent does. Before each write is replayed, its
+    /// pre-image is stored as the row stands then, so a dropped or refused
+    /// write goes back to the newest row the server sent.
     ///
     /// Runs inside the caller's transaction, after the caller has written
     /// every replacement (a reverse walk included), so the replay is part of
@@ -280,7 +322,7 @@ impl LocalStore {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Constraint`] when a transform does not fit its cell,
+    /// [`StoreError::Constraint`] when a queued transform is malformed,
     /// [`StoreError::Json`] when a row will not encode or a queued payload will
     /// not decode, [`StoreError::UnknownVocabulary`] for a queued `op` outside
     /// the closed union, or [`StoreError::Sqlite`] when a read or a write fails.
@@ -289,34 +331,80 @@ impl LocalStore {
         reset: &BTreeSet<(String, String)>,
         now: &str,
     ) -> Result<(), StoreError> {
-        for entry in self.list_outbox(usize::MAX)? {
-            self.overlay_entry(&entry, reset, now)?;
+        let mut own_deletes = BTreeSet::new();
+        for entry in self.queued_on(reset)? {
+            self.refresh_pre_image(&entry)?;
+            let row = (entry.table.clone(), entry.pk.clone());
+            if entry.op != Op::Delete && own_deletes.contains(&row) {
+                self.overlay_local(&entry)?;
+                continue;
+            }
+            if entry.op == Op::Delete && !self.has_tombstone(&entry.table, &entry.pk)? {
+                own_deletes.insert(row);
+            }
+            self.overlay_entry(&entry, now)?;
         }
+        Ok(())
+    }
+
+    /// The queued writes to the rows `reset` names, oldest first for each row.
+    /// An empty queue costs no statement. When the queue is no longer than
+    /// `reset`, the whole queue is read and the writes `reset` names are kept;
+    /// when it is longer, each named row is looked up.
+    fn queued_on(
+        &self,
+        reset: &BTreeSet<(String, String)>,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        if reset.is_empty() {
+            return Ok(Vec::new());
+        }
+        let queued = self.outbox_depth()?;
+        if queued == 0 {
+            return Ok(Vec::new());
+        }
+        if queued <= reset.len() {
+            return Ok(self
+                .list_outbox(usize::MAX)?
+                .into_iter()
+                .filter(|entry| reset.contains(&(entry.table.clone(), entry.pk.clone())))
+                .collect());
+        }
+        let mut entries = Vec::new();
+        for (table, pk) in reset {
+            entries.extend(self.list_outbox_of(table, pk)?);
+        }
+        Ok(entries)
+    }
+
+    /// Store the row as it stands just before `entry` is replayed.
+    fn refresh_pre_image(&self, entry: &OutboxEntry) -> Result<(), StoreError> {
+        let pre_image = self
+            .read(&entry.table, &entry.pk)?
+            .map(|row| serde_json::to_string(&row.columns))
+            .transpose()?;
+        self.conn.execute(
+            "UPDATE _kizunasync_outbox SET pre_image_json = ?1 WHERE seq = ?2",
+            params![pre_image, entry.seq],
+        )?;
         Ok(())
     }
 
     /// One mutation of [`Self::overlay_pending`]'s replay, for a caller that
     /// holds a write outside the queued outbox (a verdict the server applied
     /// without returning its row). A delete always replays as a tombstone; an
-    /// insert or update replays only onto a row `reset` names and never over a
-    /// tombstone, so a pending write cannot resurrect a deleted row.
+    /// insert or update never overlays a tombstone, so a pending write cannot
+    /// resurrect a deleted row.
+    ///
+    /// Runs inside the caller's transaction.
     ///
     /// # Errors
     ///
     /// The faults [`Self::overlay_pending`] reports for one write.
-    pub fn overlay_entry(
-        &self,
-        entry: &OutboxEntry,
-        reset: &BTreeSet<(String, String)>,
-        now: &str,
-    ) -> Result<(), StoreError> {
+    pub fn overlay_entry(&self, entry: &OutboxEntry, now: &str) -> Result<(), StoreError> {
         match entry.op {
             Op::Delete => self.apply_tombstone(&entry.table, &entry.pk, "0", now),
             Op::Insert | Op::Update => {
-                if reset.is_empty()
-                    || !reset.contains(&(entry.table.clone(), entry.pk.clone()))
-                    || self.has_tombstone(&entry.table, &entry.pk)?
-                {
+                if self.has_tombstone(&entry.table, &entry.pk)? {
                     return Ok(());
                 }
                 self.overlay_local(entry)
@@ -325,28 +413,76 @@ impl LocalStore {
     }
 
     /// Overlay a pending local mutation onto the committed snapshot without
-    /// enqueueing a new outbox row (D-outbox-rebase rebase). Mirrors `upsertRowLocal`.
+    /// enqueueing a new outbox row. Insert and update both lay the write's
+    /// columns over the row that is there, so columns the server filled stay
+    /// visible under a queued insert.
+    ///
+    /// Runs inside the caller's transaction.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Constraint`] when a transform does not fit its cell,
+    /// [`StoreError::Constraint`] when a queued transform is malformed,
     /// [`StoreError::Json`] when the merged row will not encode, or
     /// [`StoreError::Sqlite`] when the write fails.
     pub fn overlay_local(&self, entry: &OutboxEntry) -> Result<(), StoreError> {
         let existing = self.read(&entry.table, &entry.pk)?;
-        let next = if entry.op == Op::Update {
-            let mut merged = match existing {
-                Some(row) => row.columns,
-                None => ColumnValues::new(),
-            };
-            for (k, v) in &entry.columns {
-                merged.insert(k.clone(), v.clone());
-            }
-            merged
-        } else {
-            entry.columns.clone()
-        };
+        let mut next = existing.map_or_else(ColumnValues::new, |row| row.columns);
+        for (column, cell) in &entry.columns {
+            next.insert(column.clone(), cell.clone());
+        }
         self.upsert_transformed_row(&entry.table, &entry.pk, &next, &entry.transforms)
+    }
+
+    /// Encode `columns` once, upsert the live row, then put the same JSON in
+    /// memory. Nothing reads `updated_seq`, so a local write stores `'0'` there.
+    pub(super) fn write_row(
+        &self,
+        table: &str,
+        pk: &str,
+        columns: &ColumnValues,
+        seq: &str,
+    ) -> Result<(), StoreError> {
+        let row_json = serde_json::to_string(columns)?;
+        self.conn.execute(
+            "INSERT INTO _kizunasync_rows(table_name, pk, row_json, deleted, updated_seq)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(table_name, pk) DO UPDATE SET
+               row_json = excluded.row_json,
+               deleted = 0,
+               updated_seq = excluded.updated_seq",
+            params![table, pk, row_json, seq],
+        )?;
+        self.memory.put(table, pk, &row_json)
+    }
+
+    /// Delete the live row, then drop it from memory.
+    pub(super) fn remove_row(&self, table: &str, pk: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM _kizunasync_rows WHERE table_name = ?1 AND pk = ?2",
+            params![table, pk],
+        )?;
+        self.memory.remove(table, pk);
+        Ok(())
+    }
+
+    /// Upsert the tombstone of `table`/`pk`, setting both `seq` and `deleted_at`.
+    /// Nothing reads the tombstone's `seq`.
+    pub(super) fn write_shadow(
+        &self,
+        table: &str,
+        pk: &str,
+        seq: &str,
+        deleted_at: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO _kizunasync_tombstones(table_name, pk, seq, deleted_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(table_name, pk) DO UPDATE SET
+               seq = excluded.seq,
+               deleted_at = excluded.deleted_at",
+            params![table, pk, seq, deleted_at],
+        )?;
+        Ok(())
     }
 
     /// Write `columns`, with `transforms` applied, as the live row of `table`/`pk`:
@@ -364,15 +500,7 @@ impl LocalStore {
     ) -> Result<(), StoreError> {
         let row = crate::transforms::apply_transforms(columns, transforms)
             .map_err(|err| StoreError::Constraint(err.to_string()))?;
-        self.conn.execute(
-            "INSERT INTO _kizunasync_rows(table_name, pk, row_json, deleted, updated_seq)
-             VALUES (?1, ?2, ?3, 0, '0')
-             ON CONFLICT(table_name, pk) DO UPDATE SET
-               row_json = excluded.row_json,
-               deleted = 0",
-            params![table, pk, serde_json::to_string(&row)?],
-        )?;
-        Ok(())
+        self.write_row(table, pk, &row, "0")
     }
 }
 

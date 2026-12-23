@@ -16,9 +16,10 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
 import type { ILogger } from '@kizunasync/core'
+import { FakeWorker, flush, grantAtOnce, noRemote, withBrowserGlobals } from './test-helpers'
 import { createEngineTransport, createWebWorkerDriver } from './worker-driver'
 import type { TWorkerRequest, TWorkerResponse } from './worker-protocol'
 
@@ -26,40 +27,12 @@ type TResultOutcome = { ok: true; value: string } | { ok: false; error: string }
 
 const CLOSED_MESSAGE = 'the kizunasync/web engine transport is closed'
 
-class ScriptedWorker {
+class ScriptedWorker extends FakeWorker {
   static last: ScriptedWorker | undefined
-  readonly posted: TWorkerRequest[] = []
-  readonly listeners: Record<string, Array<(event: { data: unknown }) => void>> = {
-    message: [],
-    error: [],
-  }
-  terminated = false
-  constructor(_url: unknown, _options: unknown) {
-    ScriptedWorker.last = this
-  }
-  addEventListener(type: string, callback: (event: { data: unknown }) => void): void {
-    ;(this.listeners[type] ??= []).push(callback)
-  }
-  postMessage(message: TWorkerRequest): void {
-    this.posted.push(message)
-  }
-  terminate(): void {
-    this.terminated = true
-  }
-  emit(type: string, data: unknown): void {
-    for (const callback of this.listeners[type] ?? []) {
-      callback({ data })
-    }
-  }
 
-  /**
-   * An `error` event carries its text on `message`, not on `data`; the driver
-   * reads that field, so the fake has to deliver the real shape.
-   */
-  crash(message: string): void {
-    for (const callback of this.listeners.error ?? []) {
-      ;(callback as unknown as (event: { message: string }) => void)({ message })
-    }
+  constructor() {
+    super()
+    ScriptedWorker.last = this
   }
 
   /** Answer the request of `type` the page posted, as the worker would. */
@@ -75,28 +48,9 @@ class ScriptedWorker {
   }
 }
 
-/** Web Locks for a lone tab: every request is granted in the caller's own tick. */
-const grantAtOnce = {
-  request: (_name: string, _options: unknown, callback: () => unknown): Promise<unknown> =>
-    Promise.resolve(callback()),
-}
-
 /** `locks` is what `navigator.locks` holds for the body; `null` leaves the browser without Web Locks. */
-const withScriptedWorker = async <T>(body: () => Promise<T>, locks: unknown = grantAtOnce): Promise<T> => {
-  const previous = (globalThis as { Worker?: unknown }).Worker
-
-  ;(globalThis as { Worker?: unknown }).Worker = ScriptedWorker as unknown
-
-  if (locks !== null) {
-    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
-  }
-  try {
-    return await body()
-  } finally {
-    ;(globalThis as { Worker?: unknown }).Worker = previous
-    delete (navigator as { locks?: unknown }).locks
-  }
-}
+const withScriptedWorker = <T>(body: () => Promise<T>, locks: unknown = grantAtOnce): Promise<T> =>
+  withBrowserGlobals({ Worker: ScriptedWorker, locks }, body)
 
 type TLogged = [level: string, message: string, meta: unknown]
 
@@ -111,10 +65,6 @@ const recordingLogger = (logged: TLogged[]): ILogger => {
 
   return logger
 }
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
-const noRemote = async (): Promise<string> => '{"ok":true,"data":{}}'
 
 const openTransport = (name = 'todos.db') => {
   const driver = createWebWorkerDriver(name)
@@ -159,6 +109,24 @@ describe('web worker driver', () => {
           configJson: '{"client_id":"c1","database_path":"todos.db"}',
         },
       ])
+    })
+  })
+
+  test('a worker remote round trip reaches the page callback with the owner beside the request', async () => {
+    await withScriptedWorker(async () => {
+      const seen: Array<[string, string | null | undefined]> = []
+      const pull = async (requestJson: string, owner?: string | null): Promise<string> => {
+        seen.push([requestJson, owner])
+
+        return '{"ok":true}'
+      }
+
+      createWebWorkerDriver('todos.db').engineTransport('{"client_id":"c1"}', 'todos.db', pull, noRemote, () => {})
+      ScriptedWorker.last?.emit('message', { type: 'remote', id: 7, kind: 'pull', requestJson: '{"cursor":"0"}', owner: 'user-a' })
+      await flush()
+
+      expect(seen).toEqual([['{"cursor":"0"}', 'user-a']])
+      expect(ScriptedWorker.last?.posted.at(-1)).toEqual({ type: 'remote-result', id: 7, ok: true, value: '{"ok":true}' })
     })
   })
 
@@ -293,7 +261,7 @@ describe('web worker driver', () => {
             expect(worker.posted.length).toBe(sent)
           })
         }),
-        { numRuns: 32, examples: [[0, 1], [1, 1]] },
+        { seed: 41016, numRuns: 32, examples: [[0, 1], [1, 1]] },
       )
     })
   }

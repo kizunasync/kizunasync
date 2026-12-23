@@ -1,7 +1,7 @@
 ---
 title: Push once
 description: Make exactly one push request and reconcile its verdicts, without pulling.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

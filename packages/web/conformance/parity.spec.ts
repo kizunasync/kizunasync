@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './browser-test'
 import { PAGE_PATH, waitForParity } from './harness'
 
 // MARK: - The query parity vectors, in a browser

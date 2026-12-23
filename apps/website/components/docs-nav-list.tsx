@@ -50,7 +50,7 @@ export function DocsNavList({
                 <ul className="space-y-0.5">
                   {section.docs.map((doc) => {
                     const active = pathname === doc.href
-                    const showStatus = doc.status === 'alpha' || doc.status === 'beta'
+                    const showStatus = doc.status === 'experimental'
 
                     return (
                       <li key={doc.slug}>

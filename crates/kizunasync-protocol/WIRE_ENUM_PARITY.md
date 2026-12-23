@@ -62,4 +62,4 @@ These gaps mean the crate should not be described as a fully schema-generated wi
 - `bun run check:gen-rust` in `packages/protocol` regenerates `src/generated.rs` and fails on a diff.
 - `cargo test -p kizunasync-protocol` runs cursor-codec, structural, vocabulary, and serde-stability tests.
 
-The Rust conformance runner is a separate layer. It resolves the 44 executable cases of the 45 in the manifest and excludes the D-wakeup-channel wake-up payload entry because that case has no bytes.
+The Rust conformance runner is a separate layer. It resolves the 50 executable cases of the 51 in the manifest and excludes the D-wakeup-channel wake-up payload entry because that case has no bytes.

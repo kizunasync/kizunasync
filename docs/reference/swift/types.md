@@ -1,7 +1,7 @@
 ---
 title: Types
 description: Every public Swift type the KizunaSync module exports.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: type
@@ -54,7 +54,7 @@ Kotlin's `eq`, `neq`, `isValue`, and `inValues` take `Any?` and accept `null` di
 | `KizunaSyncOverwrite` | `struct` | — | `id`, `table`, `pk`, `column`, `loserValueJson`, `winnerMutationId`, `conflictMode`, `winnerSeq`, `at`, `dismissed`. See [List overwrites](./overwrites.md#returns). |
 | `KizunaSyncAttachmentStatus` | `struct` | — | `state`, `progress`, `error`, `localPath`, `permanent`, `errorCode`. `state` is `queued`, `uploading`, `downloading`, `synced`, `failed`, `orphaned`, `evicted` (this device dropped its copy and the object stays in Storage), or `missing`. `errorCode` (`String?`) is the catalog code of the last recorded failure, and nil while the row records none. See [Get attachment status](./get-status.md#returns). |
 | `KizunaSyncFromFileResult` | `struct` | — | `reference`, `sha256`, `size`, `mediaType`, `localPath`. See [Attach a file](./from-file.md#returns). |
-| `KizunaSyncEngineEvent` | `enum` | — | `.localChanged`, `.queueDepth`, `.mutationRejected`, `.batchAborted`, `.deadLetter`, `.columnOverwritten`, `.checkpointExpired`, `.resetRequired`. See [Subscribe to events](./on.md#parameters). |
+| `KizunaSyncEngineEvent` | `enum` | — | `.localChanged`, `.queueDepth`, `.mutationRejected`, `.batchAborted`, `.deadLetter`, `.columnOverwritten`, `.checkpointExpired`, `.resetRequired`, `.rowUnreadable`. See [Subscribe to events](./on.md#parameters). |
 
 ## Inspector
 

@@ -130,7 +130,8 @@ public final class KizunaSyncExpoModule: Module, @unchecked Sendable {
     let tag: String
     var inner: [String: Any] = [:]
     switch event {
-    case .localChanged: tag = "LocalChanged"
+    case let .localChanged(tables):
+      tag = "LocalChanged"; inner = tables.map { ["tables": $0] } ?? [:]
     case .checkpointExpired: tag = "CheckpointExpired"
     case let .mutationRejected(mutationId, reason):
       tag = "MutationRejected"; inner = ["mutationId": mutationId, "reason": reason]
@@ -146,6 +147,8 @@ public final class KizunaSyncExpoModule: Module, @unchecked Sendable {
       tag = "ColumnOverwritten"
       inner = ["table": table, "pk": pk, "column": column, "loserValueJson": loserValueJson,
         "winnerMutationId": winnerMutationId, "conflictMode": conflictMode]
+    case let .rowUnreadable(table, pk, reason):
+      tag = "RowUnreadable"; inner = ["table": table, "pk": pk, "reason": reason]
     }
     guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "event": ["tag": tag, "inner": inner]]),
       let payload = String(data: data, encoding: .utf8) else { return }

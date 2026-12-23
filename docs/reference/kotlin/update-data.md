@@ -1,7 +1,7 @@
 ---
 title: Update data
 description: Update rows with the write builder or the low-level apply call.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method
@@ -91,7 +91,7 @@ kizunasync.apply(
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `columns` | `Map<String, Any?>` | Yes | Columns to assign to every matched row. Unlike `insert`, the builder requires this argument; pass `emptyMap()` for a transform-only update. |
+| `columns` | `Map<String, Any?>` | Yes | Columns to assign to every matched row. The builder requires this argument; pass `emptyMap()` for a transform-only update. |
 | `transforms` | `Map<String, Any?>?` | No | Field transforms, keyed by column, applied to each matched row on top of the assigned columns. See [Using transforms](./using-transforms.md#supported-transforms). Default: `null`. |
 | `precondition` | `Map<String, Any?>?` | No | Column values the server compares per row before it applies that row's mutation. Default: `null`. |
 
@@ -124,7 +124,7 @@ The returned `KizunaSyncWriteBuilder` then chains every filter [Using filters](.
 | Code | Condition |
 |---|---|
 | `UNKNOWN_TABLE` | `table` is not one of the tables the client was created with. |
-| `LOCAL_CONSTRAINT` | `columns` or `transforms` name a key column, which the engine refuses before it matches any row, or a transform is malformed: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a `values` array. |
+| `LOCAL_CONSTRAINT` | `columns` or `transforms` name a key column, which the engine refuses before it matches any row, or a transform is malformed: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a non-empty `values` array of strings, integers or booleans. |
 | `LOCAL_UNSUPPORTED` | The write builder's `execute()` ran with no filter chained, because an unfiltered update would rewrite the whole table. Also thrown, before anything is written, for a negative `maxAffected(value)`, an embed or a rename in `select(columns)`, and the refusals [Using filters](./using-filters.md#unsupported-operators) lists. |
 | `LOCAL_CONSTRAINT` (write builder) | The filters match more rows than `maxAffected(value)` allows, or a match count breaks `single()` or `maybeSingle()` after `select(columns)`; nothing is written. |
 | `JSON` | The engine cannot parse the encoded mutation. |

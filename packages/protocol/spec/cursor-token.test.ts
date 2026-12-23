@@ -1,9 +1,9 @@
 /**
  * Cursor token codec tests (D-cursor-opaque-token).
  *
- * Shared accept/reject vectors plus encode-side guards. Parse of a wire string
- * that is not already canonical is invalid; encode may still sort a hole set
- * it is building.
+ * Acceptance over every short string and generated cursors, the shared vectors
+ * included, plus encode-side guards. Parse of a wire string that is not already
+ * canonical is invalid; encode may still sort a hole set it is building.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -11,27 +11,62 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as fc from 'fast-check'
 import { CURSOR_TOKEN, decodeCursor, encodeCursor, parseCursorToken } from './cursor-token'
+import { ACCEPTED_TOKENS, REFUSED_TOKENS, cursorTokenArbitrary, listStrings } from './cursor-token-cases'
 
-const vectors = JSON.parse(
-  readFileSync(join(import.meta.dir, 'cursor-token-vectors.json'), 'utf8'),
-) as { accept: string[]; reject: string[] }
+/** The nine characters every string of up to five is spelled from. */
+const SHORT_ALPHABET = ['0', '1', '9', ':', '~', '.', '+', ' ', '\n']
+
+const TOKEN_SEED = 22061
+
+/** A decimal with no leading zero. */
+const isDecimal = (part: string): boolean => part.length > 0 && [...part].every((char) => '0123456789'.includes(char)) && (part === '0' || !part.startsWith('0'))
+
+/** Order of two such decimals, by length and then by text. */
+const isBelow = (a: string, b: string): boolean => (a.length === b.length ? a < b : a.length < b.length)
+
+/** The parts of a canonical token, or null: the grammar read without a pattern or a number type. */
+function readCursor(token: string): { start: string | null; highWater: string; holes: string[] } | null {
+  const colon = token.indexOf(':')
+  const start = colon === -1 ? null : token.slice(0, colon)
+  const position = token.slice(colon + 1)
+  const tilde = position.indexOf('~')
+  const highWater = tilde === -1 ? position : position.slice(0, tilde)
+  const holes = tilde === -1 ? [] : position.slice(tilde + 1).split('.')
+  const numbers = [start ?? '0', highWater, ...holes].every(isDecimal)
+  const ordered = holes.every((hole, index) => hole !== '0' && isBelow(hole, highWater) && (index === 0 || isBelow(holes[index - 1]!, hole)))
+
+  return numbers && ordered ? { start, highWater, holes } : null
+}
 
 describe('cursor codec', () => {
-  test('accepts every shared canonical token and round-trips it', () => {
-    for (const token of vectors.accept) {
-      expect(CURSOR_TOKEN.test(token)).toBe(true)
-      const decoded = decodeCursor(token)
+  test('every short string is judged by the grammar alone and re-encodes unchanged', () => {
+    const wrong: string[] = []
 
-      expect(parseCursorToken(token)).toEqual(decoded)
-      expect(encodeCursor(decoded)).toBe(token)
+    for (const token of [...listStrings(SHORT_ALPHABET, 5), ...ACCEPTED_TOKENS, ...REFUSED_TOKENS]) {
+      const parsed = parseCursorToken(token)
+
+      if ((parsed !== null) !== (readCursor(token) !== null) || (parsed !== null && encodeCursor(parsed) !== token)) {
+        wrong.push(token)
+      }
     }
+
+    expect(wrong.slice(0, 5)).toEqual([])
   })
 
-  test('rejects every shared non-canonical token', () => {
-    for (const token of vectors.reject) {
-      expect(parseCursorToken(token)).toBeNull()
-      expect(() => decodeCursor(token)).toThrow(`decodeCursor: invalid cursor token: ${token}`)
-    }
+  test('a token is accepted exactly when it is the canonical text of a cursor', async () => {
+    expect(ACCEPTED_TOKENS.filter((token) => readCursor(token) === null)).toEqual([])
+    expect(REFUSED_TOKENS.filter((token) => readCursor(token) !== null)).toEqual([])
+
+    await fc.assert(
+      fc.property(cursorTokenArbitrary, (token) => {
+        if (readCursor(token) === null) {
+          expect(() => decodeCursor(token)).toThrow(`decodeCursor: invalid cursor token: ${token}`)
+        } else {
+          expect(encodeCursor(decodeCursor(token))).toBe(token)
+        }
+      }),
+      { seed: TOKEN_SEED, numRuns: 2000, examples: [...ACCEPTED_TOKENS, ...REFUSED_TOKENS].map((token): [string] => [token]) },
+    )
   })
 
   test('decodes every server-authored form', () => {
@@ -44,12 +79,6 @@ describe('cursor codec', () => {
 
   test('a start above the high-water is a valid continuation', () => {
     expect(decodeCursor('12:3')).toEqual({ start: 12n, highWater: 3n, holes: [] })
-  })
-
-  test('rejects a malformed start', () => {
-    for (const token of [':6', '-1:6', '+1:6', '1:2:3', '04:6', '4:']) {
-      expect(parseCursorToken(token)).toBeNull()
-    }
   })
 
   test('encodes empty holes to the bare decimal', () => {
@@ -93,8 +122,8 @@ describe('cursor codec', () => {
   const position = fc.bigInt({ min: 0n, max: 2n ** 80n })
   const holes = fc.uniqueArray(fc.bigInt({ min: 1n, max: 2n ** 64n }), { maxLength: 12 })
 
-  test('accepted encodings round-trip with sorted holes without mutating the input', () => {
-    fc.assert(
+  test('accepted encodings round-trip with sorted holes without mutating the input', async () => {
+    await fc.assert(
       fc.property(fc.option(position), position, holes, (start, gap, input) => {
         const sorted = [...input].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
         const highWater = (sorted.at(-1) ?? 0n) + gap + 1n
@@ -108,8 +137,8 @@ describe('cursor codec', () => {
     )
   })
 
-  test('encode rejects negative positions and invalid or repeated holes', () => {
-    fc.assert(
+  test('encode rejects negative positions and invalid or repeated holes', async () => {
+    await fc.assert(
       fc.property(position, position, (a, b) => {
         const start = a
         const highWater = b + 3n

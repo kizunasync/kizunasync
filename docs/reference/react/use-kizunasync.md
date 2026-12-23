@@ -1,7 +1,7 @@
 ---
 title: useKizunaSync
 description: Resolve the IKizunaSync client from the nearest KizunaSyncProvider, or from an explicit override.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method
@@ -68,7 +68,7 @@ Hooks in this package, and the client members each one wraps:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `useQuery` | `(build, opts?) => IQueryResult<T>` | — | Wraps `from(table).select(...)` and re-reads on every engine event. See [useQuery](./use-query.md). |
+| `useQuery` | `(build, opts?) => IQueryResult<T>` | — | Wraps `from(table).select(...)` and re-reads when the table changes. See [useQuery](./use-query.md). |
 | `useMutation` | `(opts?) => IMutationResult` | — | Wraps any write run against `from(table)`. See [useMutation](./use-mutation.md). |
 | `useSyncStatus` | `(opts?) => ISyncStatusResult` | — | Wraps `getOutboxDepth`, `getCheckpoint`, `getSyncHealth`, `onSyncHealth`, and `sync`. See [useSyncStatus](./use-sync-status.md). |
 | `useAttachment` | `(ref, opts?) => IUseAttachmentResult` | — | Wraps `attachments.getStatus`, `attachments.watch`, and `attachments.resolveDownload`. See [useAttachment](./use-attachment.md). |

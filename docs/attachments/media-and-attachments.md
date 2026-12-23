@@ -1,7 +1,7 @@
 ---
 title: Media attachments
 description: Add photos, documents, and other files to synced rows with offline-first upload and lazy peer downloads.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -107,7 +107,7 @@ export async function attachImage(todoId: string, pickedUri: string): Promise<st
 }
 ```
 
-`fromFile` copies the picked file into a local content-addressed sandbox, computes a SHA-256 digest, mints a per-upload key of the form `${owner}/${pk}/${uploadId}.${ext}`, enqueues the upload, and writes the key into `image_path` as an ordinary synced column update. Both writes commit locally, so neither needs the network. That is the same optimistic path every write takes, described in [Offline writes](../sync/offline-writes.md#1-write-locally).
+`fromFile` copies the picked file into a local content-addressed sandbox, computes a SHA-256 digest, mints a per-upload key of the form `${owner}/${pk}/${uploadId}.${ext}`, enqueues the upload, and writes the key into `image_path` as an ordinary synced column update. Swift and Kotlin never request a key with a `.` or `..` segment, because a URL parser would turn it into another key, and the transfer fails with `TRANSFER`. Both writes commit locally, so neither needs the network. That is the same optimistic path every write takes, described in [Offline writes](../sync/offline-writes.md#1-write-locally).
 
 The queue row comes first and the column update right after it, so each drive checks that the row still carries the reference before it uploads. A row that is gone, tombstoned, carries a different reference, or has not received this one yet is released back to `queued` instead of being orphaned, and a later run picks the upload back up once the row names it.
 
@@ -129,7 +129,7 @@ You should now see `result.localUri` render the picked file before any upload st
 
 The Supabase transfer chooses by byte size. A file of at most 6 MiB takes a single-shot [standard upload](https://supabase.com/docs/guides/storage/uploads/standard-uploads#uploading). Kizuna issues that call from the queue rather than from your component. The upload therefore happens on a sync run, not at the moment the user picked the file. A larger file takes a [resumable TUS upload](https://supabase.com/docs/guides/storage/uploads/resumable-uploads) in 6 MiB chunks. Kizuna persists the session URL before the first chunk. A later attempt reuses that URL and asks the server for its authoritative offset. A single-shot attempt restarts from zero. The adapter reads the whole sandbox file into memory before it picks a path, so resumability does not make a large file cheap in memory, whichever direction moves the bytes. Mocked unit tests cover both paths and the resume. The live Storage suite runs only when you set `KSYNC_TUS_E2E=1` and supply credentials. A default test run is therefore not evidence of a live upload. Apply a client-side size and type check to enforce your own maximum, and set the Storage bucket's [`file_size_limit`](https://supabase.com/docs/guides/storage/uploads/file-limits#per-bucket-restrictions) and [`allowed_mime_types`](https://supabase.com/docs/guides/storage/uploads/file-limits#per-bucket-restrictions) as well. Kizuna does not cap the size or the media type of the file it hands to Storage.
 
-Every network wait carries a deadline, so one hung request cannot hold the scheduler forever. Control requests use [`controlTimeoutMs`](../reference/javascript/create-supabase-transfer.md#parameters), 30000 by default. That deadline covers the [session lookup](https://supabase.com/docs/guides/auth/sessions#what-is-a-session), which Kizuna bounds rather than awaiting indefinitely. It also covers the TUS create and offset probe, the signed URL, and [`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm). It covers [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum), the Storage remove, and the metadata lookup as well. Requests that carry bytes use `bytesTimeoutMs`, 120000 by default: the single-shot upload, each TUS chunk, and the download. Pass `0` for either to disable that deadline.
+Every network wait carries a deadline, so one hung request cannot hold the scheduler forever. Control requests use [`controlTimeoutMs`](../reference/javascript/create-supabase-transfer.md#parameters), 30000 by default. That deadline covers the [session lookup](https://supabase.com/docs/guides/auth/sessions#what-is-a-session), which Kizuna bounds rather than awaiting indefinitely. It also covers the TUS create and offset probe, the signed URL, and [`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm). It covers [`attachment_vacuum`](../reference/sql-pack.md#kizunasyncattachment_vacuum), the Storage remove, the metadata lookup, and the `attachment_removable` question as well. Requests that carry bytes use `bytesTimeoutMs`, 120000 by default: the single-shot upload, each TUS chunk, and the download. Pass `0` for either to disable that deadline.
 
 ```ts
 // src/kizunasync.ts (excerpt)
@@ -198,6 +198,10 @@ function TodoThumb({ imageRef }: { imageRef: string | null }) {
 You should now see a row that keeps failing stop after the configured number of attempts, `permanent` turn `true`, and `retry()` put it back in the queue.
 
 ## 7. Display the attachment with useAttachment
+
+> **Caution**: opening `localUri` as a page can run code in your app, because it holds bytes another user may have chosen. Hand it to media elements (`<img>`, `<audio>`, `<video>`, the React Native `Image`) and to downloads, not to `window.open`, a navigation, or an `iframe`.
+
+The browser file store gives the URI one of these content types: `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/heic`, `image/heif`, `image/x-icon`, `audio/mpeg`, `audio/mp4`, `audio/x-m4a`, `audio/aac`, `audio/wav`, `audio/x-wav`, `audio/webm`, `audio/ogg`, `audio/flac`, `video/mp4`, `video/webm`, `video/quicktime`, `video/3gpp`, `video/mpeg`, or `application/pdf`. Every other type, HTML, SVG, and a missing type included, opens as `text/plain`. The type comes from the media type recorded with the object, or else from the extension of the reference.
 
 [`useAttachment`](../reference/react/use-attachment.md) subscribes to one ref's status in the queue. The uploading device has `localUri` from the sandbox right away. For a peer, the hook prefetches the bytes once on first view through [`resolveDownload`](../reference/javascript/resolve-download.md). The transfer verifies the downloaded bytes' SHA-256 against the [`attachment_confirm`](../reference/sql-pack.md#kizunasyncattachment_confirm) metadata when the server already holds it, or against this device's own recorded hash otherwise. With neither hash known, the download fails closed with `ATTACHMENT_UNVERIFIED` and fetches nothing, retryable through [`retry(ref)`](../reference/javascript/attachment-retry.md). A mismatch between the downloaded bytes and the expected hash fails with `ATTACHMENT_HASH_MISMATCH` instead, and nothing is written to the sandbox.
 
@@ -347,8 +351,8 @@ Vue wraps `state`, `progress`, `localUri`, `error`, `permanent`, and `attempts` 
 | `synced` | The upload was confirmed, or a download landed in the local sandbox. |
 | `downloading` | Bytes are being fetched from Storage. |
 | `failed` | The last attempt failed. While `permanent` is `false`, the next sync retries an upload and `retry` retries a download; once the transfer budget is spent, `permanent` turns `true` and only `retry` moves the row again. |
-| `orphaned` | Server evidence, an applied push or a pulled row or [tombstone](../resources/glossary.md#tombstone), says this device's own object no longer belongs to any row, and no local row or queued write still names it. [`vacuum`](../reference/javascript/vacuum.md) removes the object. |
-| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or gave up on an `orphaned` removal Storage refused or that spent its attempt budget. `vacuum` deletes only the cached bytes; the Storage object is left as it is. |
+| `orphaned` | Server evidence, an applied push or a pulled row or [tombstone](../resources/glossary.md#tombstone), says the row that carried this device's own object dropped it, and no local row or queued write still names it. [`vacuum`](../reference/javascript/vacuum.md) asks the project whether the object is removable before it removes it. |
+| `evicted` | This device dropped the reference with no such evidence, another user's object or one that only left this device, or the project answered that an `orphaned` object stays, or the removal was refused or spent its attempt budget. `vacuum` deletes only the cached bytes; the Storage object is left as it is. |
 
 `'idle'` is not part of the union. The hooks return it when the ref is null or the queue has no row for it.
 
@@ -425,5 +429,5 @@ Declaring `attachments` without `attachmentRoot` throws `ATTACHMENT_PORTS_MISSIN
 - [Create the Storage transfer](../reference/javascript/create-supabase-transfer.md): every option `createSupabaseTransfer` takes.
 - [Attach a file](../reference/javascript/from-file.md), [Get attachment status](../reference/javascript/get-status.md), and [Resolve a download](../reference/javascript/resolve-download.md): the three queue entry points, parameter by parameter.
 - [Retry an attachment](../reference/javascript/attachment-retry.md), [Cancel an attachment](../reference/javascript/attachment-cancel.md), and [Remove an attachment](../reference/javascript/attachment-remove.md): the three controls over a row already in the queue.
-- [SQL pack](../reference/sql-pack.md#kizunasyncattachments): the metadata table and the three attachment RPCs the transfer calls.
+- [SQL pack](../reference/sql-pack.md#kizunasyncattachments): the metadata table and the four attachment RPCs the transfer calls. [`attachment_removable`](../reference/sql-pack.md#kizunasyncattachment_removable) is the one `vacuum` asks.
 - [CLI](../cli/cli.md): `kizunasync init` and `kizunasync doctor` for provisioning and checking your project.

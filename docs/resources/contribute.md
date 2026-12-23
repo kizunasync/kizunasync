@@ -1,7 +1,7 @@
 ---
 title: Contribute
 description: How to build, test, document, and license a change to Kizuna.
-status: alpha
+status: stable
 docType: how-to
 audience: contributor
 ---
@@ -14,11 +14,11 @@ If you are new to the project or to sync engines, or you are unsure whether a ch
 
 ## Before you begin
 
-- Install [Bun](https://bun.sh/docs/installation) `1.4.5`, the version the root `packageManager` field pins.
+- Install [Bun](https://bun.sh/docs/installation) `1.5.0`, the version the root `packageManager` field pins.
 - Install a [Rust toolchain](https://www.rust-lang.org/tools/install) compatible with `rust-version = 1.90`.
 - Install a clang with a [WebAssembly](https://grokipedia.com/page/WebAssembly) backend to build the browser engine for the `wasm32-unknown-unknown` target, export it as `CC_wasm32_unknown_unknown`, and read the platform package names from the toolchain table in [CI and CD](../operations/ci-cd.md#toolchain-recorded-by-the-repository).
 - Install [Docker](https://docs.docker.com/get-started/get-docker/), which the local Supabase stack runs on.
-- Install [Git](https://git-scm.com/downloads), and on Linux add the `libdbus-1-dev` and `pkg-config` packages that the Rust `kizunasync` CLI links against.
+- Install [Git](https://git-scm.com/downloads).
 
 ## Licenses
 
@@ -86,7 +86,7 @@ You should now see the page at its `/docs/<slug>` route in the running dev serve
 
 ## 3. Open the pull request
 
-Branch from `develop` and open small, focused pull requests against it. Every pull request runs the Linux test lanes of `ci.yml` and `rust-ci.yml`, which [CI and CD](../operations/ci-cd.md#workflows) lists. A good description says why the change exists rather than only what it touches, and it calls out a change to a wire format, a protocol behavior, or an operational default explicitly. For anything larger than a bug fix, such as a new app client, a protocol decision, or a change to the SQL pack shape, open an issue or a Discussion first so the design can be settled before the code arrives.
+Branch from `develop` and open small, focused pull requests against it. Every pull request runs the Linux test lanes of `ci.yml`, which [CI and CD](../operations/ci-cd.md#workflows) lists. A good description says why the change exists rather than only what it touches, and it calls out a change to a wire format, a protocol behavior, or an operational default explicitly. For anything larger than a bug fix, such as a new app client, a protocol decision, or a change to the SQL pack shape, open an issue or a Discussion first so the design can be settled before the code arrives.
 
 A maintainer periodically merges `develop` into `main` and pushes a `v*` tag. That tag is the only thing that releases a package: it runs the full test suite, then builds and publishes npm, Swift, and Kotlin together under the one version the tag names, so every package stays in lockstep, and then deploys the website and the public demo. [Releases](../../CONTRIBUTING.md#releases) has the full sequence.
 

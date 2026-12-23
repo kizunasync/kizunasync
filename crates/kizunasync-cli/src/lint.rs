@@ -35,17 +35,6 @@ pub enum Severity {
     Breaking,
 }
 
-impl Severity {
-    /// The label printed in the report.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Additive => "additive",
-            Self::Breaking => "BREAKING",
-        }
-    }
-}
-
 /// One classified statement, without the file it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
@@ -167,14 +156,14 @@ fn patterns() -> Result<&'static Patterns> {
                 // function` are how every migration kizunasync emits replaces an
                 // object, and they take nothing away from a client.
                 drop_column: Regex::new(
-                    r#"(?i)\balter\s+table\b[\s\S]*?\bdrop\s+(?!constraint\b|default\b|not\s+null\b|identity\b|expression\b)(?:column\s+)?(?:if\s+exists\s+)?["a-z_]"#,
+                    r#"(?i)\balter\s+table\b(?s:.)*?\bdrop\s+(?!constraint\b|default\b|not\s+null\b|identity\b|expression\b)(?:column\s+)?(?:if\s+exists\s+)?["a-z_]"#,
                 )
                 .ok()?,
                 rename_direct: Regex::new(r"(?i)\brename\s+(?:column\s+|to\b)").ok()?,
-                rename_alter_table: Regex::new(r"(?i)\balter\s+table\b[\s\S]*\brename\b").ok()?,
-                type_change: Regex::new(r"(?i)\balter\s+column\b[\s\S]*?\b(?:set\s+data\s+)?type\b").ok()?,
-                set_not_null: Regex::new(r"(?i)\balter\s+column\b[\s\S]*?\bset\s+not\s+null\b").ok()?,
-                drop_default: Regex::new(r"(?i)\balter\s+column\b[\s\S]*?\bdrop\s+default\b").ok()?,
+                rename_alter_table: Regex::new(r"(?i)\balter\s+table\b(?s:.)*\brename\b").ok()?,
+                type_change: Regex::new(r"(?i)\balter\s+column\b(?s:.)*?\b(?:set\s+data\s+)?type\b").ok()?,
+                set_not_null: Regex::new(r"(?i)\balter\s+column\b(?s:.)*?\bset\s+not\s+null\b").ok()?,
+                drop_default: Regex::new(r"(?i)\balter\s+column\b(?s:.)*?\bdrop\s+default\b").ok()?,
                 // Anchored on the add action, so a defaulted column carrying a
                 // CHECK in its own definition is not read as a table-level one.
                 add_constraint: Regex::new(
@@ -183,7 +172,7 @@ fn patterns() -> Result<&'static Patterns> {
                 .ok()?,
                 drop_constraint: Regex::new(r"(?i)\bdrop\s+constraint\b").ok()?,
                 add_column_action: Regex::new(
-                    r"(?i)\badd\s+(?!constraint\b|primary\b|foreign\b|unique\b|check\b|exclude\b)(?:column\s+)?(?:if\s+not\s+exists\s+)?[\s\S]*?(?=,\s*\b(?:add|drop|alter|rename)\b|$)",
+                    r"(?i)\badd\s+(?!constraint\b|primary\b|foreign\b|unique\b|check\b|exclude\b)(?:column\s+)?(?:if\s+not\s+exists\s+)?(?s:.)*?(?=,\s*\b(?:add|drop|alter|rename)\b|$)",
                 )
                 .ok()?,
                 add_column_not_null: Regex::new(r"(?i)\bnot\s+null\b").ok()?,
@@ -370,16 +359,67 @@ pub fn classify_sql(sql: &str, synced_tables: &[String]) -> Result<Vec<Hit>> {
     TableMatchers::new(synced_tables).classify(sql)
 }
 
+/// Every rule needs one of these words, so a statement without them classifies
+/// as nothing without running a pattern.
+const SCHEMA_VERBS: [&str; 4] = ["drop", "rename", "alter", "add"];
+
+/// One synced table: its name, folded when the cheap path can answer, and its
+/// pattern, compiled the first time a statement needs it.
+struct TableMatcher<'a> {
+    table: &'a str,
+    /// Set only for a name made of word characters: `(?i)` folds more than
+    /// ASCII, and a name with another character can overlap itself.
+    folded: Option<String>,
+    pattern: Option<Regex>,
+}
+
+impl TableMatcher<'_> {
+    /// Whether the statement names the table. The substring path answers when
+    /// the statement is ASCII and the name is made of word characters; any
+    /// other pair compiles and runs the table's pattern.
+    fn touches(&mut self, statement: &str, folded: Option<&str>) -> Result<bool> {
+        if let (Some(statement), Some(table)) = (folded, self.folded.as_deref()) {
+            return Ok(names_whole_word(statement, table));
+        }
+        if self.pattern.is_none() {
+            self.pattern = Some(table_pattern(self.table)?);
+        }
+
+        self.pattern
+            .as_ref()
+            .map_or(Ok(false), |pattern| is_match(pattern, statement))
+    }
+}
+
+const fn is_word(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+/// Whether ASCII `word` occurs in ASCII `text` with no word character beside it.
+fn names_whole_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
+    })
+}
+
 struct TableMatchers<'a> {
-    tables: &'a [String],
-    patterns: Vec<Regex>,
+    tables: Vec<TableMatcher<'a>>,
 }
 
 impl<'a> TableMatchers<'a> {
     fn new(tables: &'a [String]) -> Self {
         Self {
-            tables,
-            patterns: Vec::new(),
+            tables: tables
+                .iter()
+                .map(|table| TableMatcher {
+                    table,
+                    folded: table
+                        .chars()
+                        .all(is_word)
+                        .then(|| table.to_ascii_lowercase()),
+                    pattern: None,
+                })
+                .collect(),
         }
     }
 
@@ -391,15 +431,31 @@ impl<'a> TableMatchers<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            for (index, table) in self.tables.iter().enumerate() {
-                if self.patterns.len() == index {
-                    self.patterns.push(table_pattern(table)?);
+            let folded = statement.is_ascii().then(|| statement.to_ascii_lowercase());
+            if folded
+                .as_deref()
+                .is_some_and(|folded| !SCHEMA_VERBS.iter().any(|verb| folded.contains(verb)))
+            {
+                continue;
+            }
+            let mut touched = Vec::new();
+            for matcher in &mut self.tables {
+                if matcher.touches(statement, folded.as_deref())? {
+                    touched.push(matcher.table);
                 }
-                if is_match(&self.patterns[index], statement)?
-                    && let Some(hit) = classify_hit(statement, table)?
-                {
-                    hits.push(hit);
-                }
+            }
+            let Some(&first) = touched.first() else {
+                continue;
+            };
+            // The rule a statement breaks does not depend on the table it names.
+            let Some(hit) = classify_hit(statement, first)? else {
+                continue;
+            };
+            for table in touched {
+                hits.push(Hit {
+                    table: table.to_owned(),
+                    ..hit.clone()
+                });
             }
         }
 
