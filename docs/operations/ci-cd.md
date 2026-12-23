@@ -197,12 +197,12 @@ A maintainer finishes a stopped release from the same workflow:
 | Where it stopped | What to do |
 |---|---|
 | A runner was lost, or `ci` failed by chance | Use **Re-run failed jobs**. Finished jobs keep their artifacts |
-| `ci` found a real defect | Nothing is public. Fix on `develop` and release `1.0.1` |
+| `ci` found a real defect | Nothing is public. Fix on `develop` and release the next patch version |
 | `stage` failed, or any publisher failed for an outside reason | Use **Re-run failed jobs**. Each publisher asks its registry first and skips what exists |
 | Only one Maven module appeared | Wait until Central shows it, then re-run. The job publishes only the missing one |
 | The original run cannot be re-run | Dispatch `release.yml` from the tag `v1.0.0` with `tag: v1.0.0` and the `run_id` whose `ci` passed. `stage` then checks that the run is the `release.yml` run of that tag push at the commit `guard` approved, and that `ci / ok` concluded `success` |
-| A published file is wrong | Release `1.0.1`, then `npm deprecate` `1.0.0`. Never move a tag or replace a release file |
-| Someone used **Re-run all jobs** after the GitHub release existed | The files are rebuilt, so `stage` compares them with the published ones and stops if they differ. If no earlier run still holds the original files, release `1.0.1` |
+| A published file is wrong | Release the next patch version, then run `npm deprecate` on the broken one. Never move a tag or replace a release file |
+| Someone used **Re-run all jobs** after the GitHub release existed | The files are rebuilt, so `stage` compares them with the published ones and stops if they differ. If no earlier run still holds the original files, release the next patch version |
 
 | Job | Builds | Publishes to | Secrets |
 |---|---|---|---|

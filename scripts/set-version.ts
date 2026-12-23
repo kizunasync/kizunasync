@@ -35,6 +35,7 @@ const LEFTOVER_SKIP = new Set([
   'scripts/release-guard.test.ts',
   'scripts/check-maven.test.ts',
   'scripts/set-version.test.ts',
+  'scripts/test-compatibility.test.ts',
 ])
 
 interface IPlan {

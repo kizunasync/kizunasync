@@ -130,6 +130,7 @@ describe('set-version', () => {
     write(repo, 'scripts/release-guard.test.ts', "const VERSION = '1.0.0'\n")
     write(repo, 'scripts/check-maven.test.ts', "const VERSION = '1.0.0'\n")
     write(repo, 'scripts/set-version.test.ts', "const VERSION = '1.0.0'\n")
+    write(repo, 'scripts/test-compatibility.test.ts', "const VERSION = '1.0.0'\n")
     write(repo, 'README.md', 'Licensed under PolyForm Shield 1.0.0.\n')
     git(repo, ['add', '.'])
     git(repo, ['commit', '-qm', 'exempt literals'])
