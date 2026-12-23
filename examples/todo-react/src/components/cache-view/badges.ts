@@ -32,6 +32,7 @@ export const ENGINE_EVENT_BADGE_CLASS: Record<TEngineEvent['type'], string> = {
   [EEngineEventType.DEAD_LETTER]: 'op-badge is-delete',
   [EEngineEventType.QUEUE_DEPTH]: 'op-badge is-select',
   [EEngineEventType.COLUMN_OVERWRITTEN]: 'op-badge is-update',
+  [EEngineEventType.ROW_UNREADABLE]: 'op-badge is-delete',
 }
 
 // MARK: - Key handler factory

@@ -353,14 +353,19 @@ export function watchSyncEvents(notify: (message: string) => void): () => void {
       case 'CHECKPOINT_EXPIRED':
         // The stored cursor is too old to resume from, so the client re-hydrates from scratch.
         break
+      case 'ROW_UNREADABLE':
+        // event.table, event.pk, event.reason
+        // The server holds a value in this row that the client cannot read; an older local copy stays.
+        notify(`A row in ${event.table} could not be read`)
+        break
     }
   })
 }
 ```
 
-`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, `COLUMN_OVERWRITTEN`, and `QUEUE_DEPTH` report what became of a queued write. `CHECKPOINT_EXPIRED` is a different kind of news: the cursor the client saved is older than the oldest tombstone the server keeps, so the local database is filled again from the start.
+`MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, `COLUMN_OVERWRITTEN`, and `QUEUE_DEPTH` report what became of a queued write. `CHECKPOINT_EXPIRED` is a different kind of news: the cursor the client saved is older than the oldest tombstone the server keeps, so the local database is filled again from the start. `ROW_UNREADABLE` is about the server's data: one row holds a value the client cannot read, and every other row syncs.
 
-`useSyncStatus` subscribes internally and surfaces `MUTATION_REJECTED`, `BATCH_ABORTED`, and `DEAD_LETTER` through `lastError`, so reach for `kizunasync.on` when that one field is not enough. `COLUMN_OVERWRITTEN` has its own durable read instead: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md), or [useOverwrites](../reference/react/use-overwrites.md) in React and Vue, so a component that missed the event can still show what a peer replaced.
+`useSyncStatus` subscribes internally and surfaces `MUTATION_REJECTED`, `BATCH_ABORTED`, `DEAD_LETTER`, and `ROW_UNREADABLE` through `lastError`, so reach for `kizunasync.on` when that one field is not enough. `COLUMN_OVERWRITTEN` has its own durable read instead: [`kizunasync.overwrites()`](../reference/javascript/overwrites.md), or [useOverwrites](../reference/react/use-overwrites.md) in React and Vue, so a component that missed the event can still show what a peer replaced.
 
 You should now see one handler call per event while you take the device offline and back.
 

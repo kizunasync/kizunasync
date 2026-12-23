@@ -44,6 +44,8 @@ fn empty_pull() -> PullResponse {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -86,6 +88,7 @@ impl ProtocolRemote for EmptyVerdictRemote {
             verdicts: Some(vec![]),
             signal: None,
             batch: None,
+            unreadable: vec![],
         })
     }
 }
@@ -184,6 +187,7 @@ impl ProtocolRemote for RuleRemote {
             ),
             signal: None,
             batch: None,
+            unreadable: vec![],
         })
     }
 }
@@ -424,6 +428,7 @@ async fn a_successful_push_resets_the_streak() {
                 ),
                 signal: None,
                 batch: None,
+                unreadable: vec![],
             })
         }
     }

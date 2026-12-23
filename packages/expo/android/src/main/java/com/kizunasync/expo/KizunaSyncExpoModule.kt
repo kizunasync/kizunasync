@@ -136,6 +136,7 @@ class KizunaSyncExpoModule : Module() {
           .put("loserValueJson", event.loserValueJson).put("winnerMutationId", event.winnerMutationId).put("conflictMode", event.conflictMode)
         "ColumnOverwritten"
       }
+      is FfiEngineEvent.RowUnreadable -> { inner.put("table", event.table).put("pk", event.pk).put("reason", event.reason); "RowUnreadable" }
     }
     return JSONObject().put("tag", tag).put("inner", inner)
   }

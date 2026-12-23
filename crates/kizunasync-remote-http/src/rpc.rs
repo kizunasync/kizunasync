@@ -9,7 +9,7 @@
 //! applies.
 
 use async_trait::async_trait;
-use kizunasync_engine::{EngineError, ProtocolRemote};
+use kizunasync_engine::{EngineError, ProtocolRemote, remote_reply};
 use kizunasync_protocol::{ColumnValues, PullRequest, PullResponse, PushRequest, PushResponse};
 use serde::Deserialize;
 use serde_json::Value;
@@ -219,9 +219,9 @@ impl HttpProtocolRemote {
         )
     }
 
-    /// POST the RPC arguments and return the raw JSON the fenced transaction
+    /// POST the RPC arguments and return the body the fenced transaction
     /// answered with.
-    async fn call(&self, function: &str, args: &Value) -> Result<Value, EngineError> {
+    async fn call(&self, function: &str, args: &Value) -> Result<Vec<u8>, EngineError> {
         let prefix = format!("{}.{function} failed", self.config.schema);
         let bearer = self.require_user_bearer()?;
         let mut headers =
@@ -252,7 +252,7 @@ impl HttpProtocolRemote {
             return Err(classify(&prefix, &response));
         }
 
-        Ok(serde_json::from_slice(&response.body)?)
+        Ok(response.body)
     }
 
     fn strip_local_columns(&self, columns: &ColumnValues) -> ColumnValues {
@@ -276,8 +276,8 @@ impl ProtocolRemote for HttpProtocolRemote {
     /// `session_id` claim (D-client-identity).
     async fn pull(&self, req: PullRequest) -> Result<PullResponse, EngineError> {
         let args = serde_json::to_value(&req)?;
-        let data = self.call("pull", &args).await?;
-        Ok(serde_json::from_value(data)?)
+        let body = self.call("pull", &args).await?;
+        remote_reply::decode(&body)
     }
 
     /// Same envelope rule as [`Self::pull`], after masking the columns the app
@@ -288,8 +288,8 @@ impl ProtocolRemote for HttpProtocolRemote {
             mutation.columns = self.strip_local_columns(&mutation.columns);
         }
         let args = serde_json::to_value(&wire)?;
-        let data = self.call("push", &args).await?;
-        Ok(serde_json::from_value(data)?)
+        let body = self.call("push", &args).await?;
+        remote_reply::decode(&body)
     }
 
     fn set_access_token(&self, token: Option<String>) {

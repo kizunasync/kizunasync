@@ -57,6 +57,8 @@ impl ProtocolRemote for AbortingRemote {
             tombstones: vec![],
             signal: None,
             conflicts: None,
+            unreadable: vec![],
+            unreadable_conflicts: vec![],
         })
     }
 
@@ -165,6 +167,7 @@ async fn a_batch_abort_answering_a_non_atomic_push_fails_loud_and_reverts_nothin
         verdicts: None,
         signal: None,
         batch: Some(abort_naming(&second_mutation_id(req))),
+        unreadable: vec![],
     }));
     let engine = engine_with(remote);
     // No batch_id, so the request goes out atomic:false and cannot legally abort.
@@ -185,6 +188,7 @@ async fn a_batch_outcome_outside_the_closed_union_fails_loud() {
             outcome: "applied".into(),
             ..abort_naming(&second_mutation_id(req))
         }),
+        unreadable: vec![],
     }));
     let engine = engine_with(remote);
     apply_pair(&engine, Some("B"));
@@ -204,6 +208,7 @@ async fn a_batch_reply_carrying_no_outcome_at_all_fails_loud() {
             outcome: String::new(),
             ..abort_naming(&second_mutation_id(req))
         }),
+        unreadable: vec![],
     }));
     let engine = engine_with(remote);
     apply_pair(&engine, Some("B"));
@@ -222,6 +227,7 @@ async fn a_reply_with_neither_verdicts_nor_a_batch_fails_loud() {
         verdicts: None,
         signal: None,
         batch: None,
+        unreadable: vec![],
     }));
     let engine = engine_with(remote);
     apply_pair(&engine, Some("B"));
@@ -242,6 +248,7 @@ async fn an_abort_naming_an_offender_outside_the_batch_fails_loud_never_a_half_r
         verdicts: None,
         signal: None,
         batch: Some(abort_naming("00000000-0000-4000-8000-not-in-batch")),
+        unreadable: vec![],
     }));
     let engine = engine_with(remote);
     apply_pair(&engine, Some("B"));

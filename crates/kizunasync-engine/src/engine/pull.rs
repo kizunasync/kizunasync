@@ -4,11 +4,12 @@ use super::{PAGE_CURSOR_KEY, SyncEngine, UNKNOWN_SIGNAL};
 use crate::attachment_queue::name_refs;
 use crate::config::{EngineEvent, SoftBlockReason};
 use crate::error::EngineError;
+use crate::remote_reply::WireReply;
 use kizunasync_protocol::{
     Bucket, Conflict, PullRequest, PullResponse, RowChange, SignalType, parse_wire_member,
 };
 use kizunasync_store::NewOverwrite;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const REGISTRATION_KEY: &str = "pull_registration_v1";
 
@@ -45,6 +46,7 @@ impl SyncEngine {
             return Ok(());
         }
 
+        let owner = self.owner_subject()?;
         self.fill_unset_owner_buckets()?;
         let (buckets, generation) = self.pull_buckets()?;
         self.ensure_registration()?;
@@ -62,7 +64,7 @@ impl SyncEngine {
             buckets,
         };
 
-        let answer = self.remote.pull(req).await;
+        let answer = self.remote.pull_for(owner.as_deref(), req).await;
         if self.with_buckets(|routing| routing.generation) != generation {
             // The scope was replaced while the request was out, and its arm
             // already dropped the staged pages and restarted the sequence from
@@ -205,7 +207,7 @@ impl SyncEngine {
         self.store
             .list_pull_pages()?
             .iter()
-            .map(|body| serde_json::from_str(body).map_err(EngineError::from))
+            .map(|body| read_staged_page(body))
             .collect()
     }
 
@@ -237,6 +239,13 @@ impl SyncEngine {
                 loser_value: conflict.loser_value,
                 winner_mutation_id: conflict.winner_mutation_id,
                 conflict_mode: conflict.conflict_mode,
+            });
+        }
+        for ((table, pk), reason) in unreadable_reports(&staged) {
+            self.emit(&EngineEvent::RowUnreadable {
+                table: table.to_owned(),
+                pk: pk.to_owned(),
+                reason: reason.to_owned(),
             });
         }
         Ok(())
@@ -416,13 +425,37 @@ impl SyncEngine {
     }
 }
 
-/// The rows a rehydration's fresh snapshot carries: every staged change that
-/// is not a deletion, by `(table, pk)`.
+/// The rows a rehydration's fresh snapshot carries, by `(table, pk)`: every
+/// staged change that is not a deletion, and every row whose columns this client
+/// cannot read. Such a row keeps its local copy, unless its own change is a
+/// deletion, which removes it when its page is applied.
 fn snapshot_survivors(staged: &[PullResponse]) -> BTreeSet<(String, String)> {
-    staged
+    let readable = staged
         .iter()
         .flat_map(|resp| &resp.rows)
         .filter(|row| !row.deleted)
-        .map(|row| (row.table.clone(), row.pk.clone()))
+        .map(|row| (row.table.clone(), row.pk.clone()));
+    let unreadable = staged
+        .iter()
+        .flat_map(|resp| &resp.unreadable)
+        .map(|row| (row.table.clone(), row.pk.clone()));
+
+    readable.chain(unreadable).collect()
+}
+
+/// What a checkpoint could not read, once per row, by `(table, pk)`.
+fn unreadable_reports(staged: &[PullResponse]) -> BTreeMap<(&str, &str), &str> {
+    staged
+        .iter()
+        .flat_map(|resp| resp.unreadable.iter().chain(&resp.unreadable_conflicts))
+        .map(|row| ((row.table.as_str(), row.pk.as_str()), row.reason.as_str()))
         .collect()
+}
+
+/// One staged page. It nests its rows deeper than a row read on its own, so it
+/// is decoded as a reply is: see [`crate::remote_reply`].
+fn read_staged_page(body: &str) -> Result<PullResponse, EngineError> {
+    serde_json::from_str(body)
+        .or_else(|error| PullResponse::decode_rows(body.as_bytes()).ok_or(error))
+        .map_err(EngineError::from)
 }

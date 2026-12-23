@@ -112,6 +112,24 @@ describe('web worker driver', () => {
     })
   })
 
+  test('a worker remote round trip reaches the page callback with the owner beside the request', async () => {
+    await withScriptedWorker(async () => {
+      const seen: Array<[string, string | null | undefined]> = []
+      const pull = async (requestJson: string, owner?: string | null): Promise<string> => {
+        seen.push([requestJson, owner])
+
+        return '{"ok":true}'
+      }
+
+      createWebWorkerDriver('todos.db').engineTransport('{"client_id":"c1"}', 'todos.db', pull, noRemote, () => {})
+      ScriptedWorker.last?.emit('message', { type: 'remote', id: 7, kind: 'pull', requestJson: '{"cursor":"0"}', owner: 'user-a' })
+      await flush()
+
+      expect(seen).toEqual([['{"cursor":"0"}', 'user-a']])
+      expect(ScriptedWorker.last?.posted.at(-1)).toEqual({ type: 'remote-result', id: 7, ok: true, value: '{"ok":true}' })
+    })
+  })
+
   test('a call waits for the open handshake before it is posted', async () => {
     await withScriptedWorker(async () => {
       const { transport, worker } = openTransport()

@@ -100,6 +100,8 @@ fn page_with_a_conflict() -> PullResponse {
             conflict_mode: "arrival".into(),
             winner_seq: WINNER_SEQ.into(),
         }]),
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -264,6 +266,7 @@ async fn a_write_the_server_rejected_is_not_remembered_as_won() {
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     push_title(&engine, OWN_WINNER).await;
     remote.enqueue_pull(page_with_conflicts_won_by(&[OWN_WINNER]));

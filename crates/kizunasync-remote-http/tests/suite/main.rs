@@ -5,3 +5,4 @@ mod durable_resume;
 mod host_runtime_io;
 mod live_e2e;
 mod local_stack_download;
+mod unreadable_values;

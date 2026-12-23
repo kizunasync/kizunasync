@@ -62,7 +62,7 @@ const stop = kizunasync.on((event) => {
 
 ## Returns
 
-`() => void`, the unsubscribe function. Call it when the component or screen goes away, or the handler keeps running for the life of the client. The handler receives one of the eight events below.
+`() => void`, the unsubscribe function. Call it when the component or screen goes away, or the handler keeps running for the life of the client. The handler receives one of the nine events below.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
@@ -72,6 +72,7 @@ const stop = kizunasync.on((event) => {
 | `BATCH_ABORTED` | `{ type: 'BATCH_ABORTED'; offenderMutationId: TUuid; reason: TRejectReason }` | — | An atomic batch was refused, naming the offender. The other members reverted as a consequence. |
 | `DEAD_LETTER` | `{ type: 'DEAD_LETTER'; mutationId: TUuid; reason: string }` | — | A queued write was dropped: after five consecutive permanent failures naming it (a lone write, or an atomic batch), with reason `PERMANENT_TRANSPORT`; or at once when the server refuses an atomic batch's size (`KZP02`), with the server's own message. [Sync](./sync.md#errors) covers how an unbatched run of several writes narrows before either one applies. |
 | `COLUMN_OVERWRITTEN` | `{ type: 'COLUMN_OVERWRITTEN'; table: string; pk: TRowKey; column: string; loserValue: unknown; winnerMutationId: TUuid; conflictMode: 'arrival' \| 'hlc' }` | — | A pull delivered a journalled overwrite for a table whose `conflict_journal` column is on, carrying the value that lost. |
+| `ROW_UNREADABLE` | `{ type: 'ROW_UNREADABLE'; table: string; pk: TRowKey; reason: string }` | — | A pull or push reply held a value this client cannot read, such as JSON nested past the parser's depth limit of 128, or a number too large for a 64-bit float. Raised once per row. The rest of the reply applies and the cursor moves past the row. An older local copy of it stays, also when the reply refused a write to it: the row goes back to the copy it had before that write, and a refused insert leaves no row. A change that deletes the row still applies. The next change to it on the server that the client can read delivers it again. `reason` is the parser's message and never quotes the value. |
 | `CHECKPOINT_EXPIRED` | `{ type: 'CHECKPOINT_EXPIRED' }` | — | The server invalidated the pull token, so the next sequence restarts from the beginning and replaces local rows. |
 | `RESET_REQUIRED` | `{ type: 'RESET_REQUIRED'; reason?: 'reset_required' \| 'identity_changed' }` | — | Sync is soft-blocked until [Reset](./reset.md) clears it. `reason` is `reset_required` when the client's schema version is below the server minimum, and `identity_changed` when a token of another user than the one the local database belongs to reached the engine. [Sync health](./sync-health.md#returns) keeps the same value as `softBlockReason`. |
 

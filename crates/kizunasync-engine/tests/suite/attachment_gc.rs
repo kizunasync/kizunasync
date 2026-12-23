@@ -469,6 +469,7 @@ async fn a_rejected_write_hands_the_object_it_introduced_to_the_vacuum() {
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
 
     engine.push_once().await.expect("push");

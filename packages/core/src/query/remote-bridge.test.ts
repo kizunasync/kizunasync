@@ -83,6 +83,21 @@ describe('bridgeRemote: the request boundary', () => {
     expect(remote.received).toEqual([PUSH])
     expect(JSON.parse(answer)).toEqual({ ok: true, data: { verdicts: [] } })
   })
+
+  test('the owner handed beside the request reaches the remote in its context, never in the request', async () => {
+    const seen: Array<[TPullRequest, unknown]> = []
+    const bridge = bridgeRemote(async (request: TPullRequest, context) => seen.push([request, context]), isPullRequest)
+
+    await bridge(JSON.stringify(PULL), 'user-a')
+    await bridge(JSON.stringify(PULL), null)
+    await bridge(JSON.stringify(PULL))
+
+    expect(seen).toEqual([
+      [PULL, { owner: 'user-a' }],
+      [PULL, { owner: null }],
+      [PULL, { owner: null }],
+    ])
+  })
 })
 
 describe('the wire request guards', () => {

@@ -59,6 +59,8 @@ impl ProtocolRemote for HeldRemote {
             tombstones: vec![],
             signal: None,
             conflicts: None,
+            unreadable: vec![],
+            unreadable_conflicts: vec![],
         })
     }
 
@@ -67,6 +69,7 @@ impl ProtocolRemote for HeldRemote {
             verdicts: Some(vec![]),
             signal: None,
             batch: None,
+            unreadable: vec![],
         })
     }
 }

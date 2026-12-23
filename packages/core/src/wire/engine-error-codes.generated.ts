@@ -34,6 +34,8 @@ export const ENGINE_ERROR_CODES = {
   PERMANENT_TRANSPORT: 'PERMANENT_TRANSPORT',
   /** a transient remote or transport fault */
   REMOTE: 'REMOTE',
+  /** a row, verdict or conflict value nests past the JSON parser's depth limit or holds a number outside its range, so it is left out and the rest of the reply applies */
+  ROW_UNREADABLE: 'ROW_UNREADABLE',
   /** delete refused on a soft-delete table */
   SOFT_DELETE_VIOLATION: 'SOFT_DELETE_VIOLATION',
   /** a local store operation failed */
@@ -83,6 +85,7 @@ export const ENGINE_ERROR_RETRYABLE: Record<TEngineErrorCode, boolean> = {
   MALFORMED_PUSH_RESPONSE: false,
   PERMANENT_TRANSPORT: false,
   REMOTE: true,
+  ROW_UNREADABLE: false,
   SOFT_DELETE_VIOLATION: false,
   STORE: false,
   STORE_BUSY: true,

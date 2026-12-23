@@ -178,6 +178,8 @@ fn empty_pull(cursor: String) -> PullResponse {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }
 
@@ -209,6 +211,7 @@ impl ProtocolRemote for Server {
                     reason: Some("CONSTRAINT".into()),
                     server_row: None,
                 }),
+                unreadable: vec![],
             });
         }
         let verdicts = req
@@ -222,6 +225,7 @@ impl ProtocolRemote for Server {
             verdicts: Some(verdicts),
             signal: None,
             batch: None,
+            unreadable: vec![],
         })
     }
 }

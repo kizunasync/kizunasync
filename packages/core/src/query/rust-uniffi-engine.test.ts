@@ -440,6 +440,10 @@ describe('the UniFFI observer', () => {
         conflictMode: EConflictMode.hlc,
       },
     })
+    fake.emit({
+      tag: EUniffiEngineEventTag.RowUnreadable,
+      inner: { table: 'todos', pk: 'p1', reason: 'recursion limit exceeded' },
+    })
 
     expect(seen).toEqual([
       { type: EEngineEventType.LOCAL_CHANGED },
@@ -454,11 +458,12 @@ describe('the UniFFI observer', () => {
         winnerMutationId: 'm2',
         conflictMode: EConflictMode.hlc,
       },
+      { type: EEngineEventType.ROW_UNREADABLE, table: 'todos', pk: 'p1', reason: 'recursion limit exceeded' },
     ])
 
     off()
     fake.emit({ tag: EUniffiEngineEventTag.LocalChanged, inner: {} })
-    expect(seen).toHaveLength(4)
+    expect(seen).toHaveLength(5)
     kizunasync.dispose()
   })
 

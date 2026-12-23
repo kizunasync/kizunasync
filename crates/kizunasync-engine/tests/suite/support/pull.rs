@@ -27,5 +27,7 @@ pub fn page(cursor: &str, has_more: bool, rows: &[(&str, &str)]) -> PullResponse
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     }
 }

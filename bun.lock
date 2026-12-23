@@ -240,7 +240,7 @@
       "peerDependencies": {
         "@op-engineering/op-sqlite": "*",
         "@react-native-community/netinfo": ">=11",
-        "@supabase/supabase-js": "^2.0.0",
+        "@supabase/supabase-js": "^2.45.4",
         "expo": ">=58.0.13 <60",
         "expo-asset": "~58.0.16 || ~59.0.0",
         "expo-file-system": "~58.0.9 || ~59.0.0",
@@ -336,7 +336,7 @@
         "typescript": "~7.1.2",
       },
       "peerDependencies": {
-        "@supabase/supabase-js": "^2.0.0",
+        "@supabase/supabase-js": "^2.45.4",
       },
     },
     "packages/supabase-pack": {

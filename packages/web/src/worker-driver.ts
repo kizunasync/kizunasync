@@ -165,8 +165,8 @@ interface IWorkerOptions {
   databasePath: string | null
   wasmUrl?: TWasmUrl
 
-  pull: (requestJson: string) => Promise<string>
-  push: (requestJson: string) => Promise<string>
+  pull: (requestJson: string, owner?: string | null) => Promise<string>
+  push: (requestJson: string, owner?: string | null) => Promise<string>
   onEvent: (eventJson: string) => void
   onDurability: (durability: TStoreDurability) => void
 
@@ -331,7 +331,7 @@ async function answerRemote(
   let value: string
 
   try {
-    value = await (message.kind === 'pull' ? pull : push)(message.requestJson)
+    value = await (message.kind === 'pull' ? pull : push)(message.requestJson, message.owner)
   } catch (error) {
     value = remoteFailureEnvelope(error)
   }
@@ -401,8 +401,8 @@ interface IRoleOptions {
   configJson: string
   databasePath: string | null
   wasmUrl?: TWasmUrl
-  pull: (requestJson: string) => Promise<string>
-  push: (requestJson: string) => Promise<string>
+  pull: (requestJson: string, owner?: string | null) => Promise<string>
+  push: (requestJson: string, owner?: string | null) => Promise<string>
   onEvent: (eventJson: string) => void
   onDurability: (durability: TStoreDurability) => void
   closeTimeoutMs: number

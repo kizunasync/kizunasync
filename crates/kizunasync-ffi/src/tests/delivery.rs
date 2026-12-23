@@ -334,6 +334,8 @@ fn a_reset_signal_names_its_reason_on_the_event_and_the_checkpoint() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     let engine = handle_over(remote);
     let heard: Arc<Heard<FfiEngineEvent>> = Heard::new();

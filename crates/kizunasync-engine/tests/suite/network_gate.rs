@@ -116,6 +116,7 @@ impl ProtocolRemote for HeldRemote {
             verdicts: Some(verdicts),
             signal: None,
             batch: None,
+            unreadable: vec![],
         })
     }
 }

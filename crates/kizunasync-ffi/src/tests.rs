@@ -135,6 +135,7 @@ fn a_reopened_journal_keeps_the_draft_separate_from_the_server_row_until_dismiss
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     let first = KizunaSyncEngine::new();
     first.create_over(&config, remote).unwrap();

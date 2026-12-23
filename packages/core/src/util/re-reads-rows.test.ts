@@ -22,6 +22,7 @@ const EVERY_EVENT: Record<TEngineEvent['type'], TEngineEvent> = {
     winnerMutationId: 'm2',
     conflictMode: EConflictMode.hlc,
   },
+  [EEngineEventType.ROW_UNREADABLE]: { type: EEngineEventType.ROW_UNREADABLE, table: 'todos', pk: 'p1', reason: 'number out of range' },
 }
 
 /** The table a subscriber asks about: none, one the event may name, and one it never names. */

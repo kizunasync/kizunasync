@@ -30,7 +30,7 @@
     "@kizunasync/core": "workspace:*"
   },
   "peerDependencies": {
-    "@supabase/supabase-js": "^2.0.0"
+    "@supabase/supabase-js": "^2.45.4"
   },
   "devDependencies": {
     "@supabase/supabase-js": "^2.121.0",
