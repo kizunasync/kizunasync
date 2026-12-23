@@ -103,6 +103,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed the offline test example for Swift and Kotlin, which left out the required remote.
 - Warned about deleted row keys on pull-only tables too.
 - Finished a purge when a `kizunasync` role belongs to another login.
+- Shipped the R8 rules JNA needs, without which a shrunk Android app failed to build or to open its database.
 
 ### Security
 
