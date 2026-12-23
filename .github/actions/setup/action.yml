@@ -25,6 +25,9 @@ runs:
     - if: inputs.bun == 'true'
       shell: bash
       run: bun install --frozen-lockfile
+    - if: inputs.rust != '' && runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libdbus-1-dev pkg-config
     - if: inputs.rust != ''
       uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       with:
