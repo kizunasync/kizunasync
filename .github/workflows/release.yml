@@ -29,7 +29,7 @@ jobs:
   ci:
     needs: guard
     if: inputs.run_id == ''
-    permissions: { contents: read, pull-requests: read }
+    permissions: { contents: read, pull-requests: read, actions: read }
     uses: ./.github/workflows/ci.yml
     with:
       full: true
@@ -43,7 +43,11 @@ jobs:
     env: { VERSION: '${{ needs.guard.outputs.version }}', GH_TOKEN: '${{ github.token }}' }
     steps:
       - &tag { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: '${{ needs.guard.outputs.commit }}' } } # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: inputs.run_id != ''
+        with: { bun-version-file: package.json }
       - if: inputs.run_id != ''
+        shell: bash
         env: { RUN_ID: '${{ inputs.run_id }}', COMMIT: '${{ needs.guard.outputs.commit }}' }
         # Another workflow, or a pull request run of the same commit, can carry a job named `ci / ok` and artifacts of the same names.
         run: |
@@ -53,11 +57,7 @@ jobs:
             echo "::error::run $RUN_ID is not the release.yml run of the $TAG push at $COMMIT"
             exit 1
           fi
-          ok_conclusion="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "ci / ok") | .conclusion')"
-          if ! grep -qx success <<< "$ok_conclusion"; then
-            echo "::error::ci / ok of run $RUN_ID did not succeed"
-            exit 1
-          fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" | bun scripts/check-ci-results.ts --recovery
       - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { path: dist/run, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
       - run: |
           mkdir -p dist/binaries && cp -R dist/run/binaries-*/. dist/binaries/

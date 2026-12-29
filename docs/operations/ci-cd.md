@@ -18,7 +18,7 @@ The repository has seven GitHub Actions workflows. Every pull request and every 
 |---|---|---|
 | `ci.yml` | Push to `develop`, pull request to any branch, reusable `workflow_call` from `release.yml` with `full: true`, manual dispatch with a `full` boolean input | `changes`, `js-engine`, `js`, `browser`, `db`, `rust-lint`, `rust-test`, `msrv`, `bindings`, `android-engine`, `android`, `android-device`, `expo-android`, `apple-host`, `apple-expo`, `apple-xcframework`, `binaries`, `package`, `installed`, `ok` |
 | `release.yml` | `v*` tag push, manual dispatch with `tag` and `run_id` | `guard`, `ci`, `stage`, `swift`, `kotlin`, `npm`, `demo`, `website` |
-| `rerun.yml` | `workflow_run` of `ci` and `release` when the run completes | Re-runs failed jobs when every failed or cancelled job except `ok` lost its runner, up to the fourth attempt |
+| `rerun.yml` | `workflow_run` of `ci` and `release` when the run completes | Retries lost runners through the fourth attempt, including a lost `ok` runner. A separate job failure or manual cancellation stops the retry |
 | `proofs.yml` | Pull requests that change `crates/**`, `Cargo.*`, `rust-toolchain.toml` or the workflow itself, and manual dispatch | Kani checks cursor holes, clock progress, push retry limits, SQLite file lengths and read windows |
 | `explore.yml` | Weekly, Monday at 03:17 UTC, and manual dispatch | `rust-test`: the workspace nextest suite ten times, each on a new property seed |
 | `deploy-demo.yml` | Reusable `workflow_call` from `release.yml`, manual dispatch | `deploy-demo`: builds `apps/demo` and uploads it to Vercel |
@@ -26,7 +26,7 @@ The repository has seven GitHub Actions workflows. Every pull request and every 
 
 `ci.yml` cancels an in-progress run when a new commit lands on the same ref, except for a manual dispatch and a `full` run. `release.yml` never cancels an in-progress release.
 
-A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `pack`, `db`, `browser`, `engine`, and `expo`. A `full` input sets every one of those outputs. Jobs that need an artifact download it. `ok` needs every other job and fails when any needed job failed or was cancelled.
+A `changes` job runs `dorny/paths-filter` against `develop` and emits `rust`, `pack`, `db`, `browser`, `engine`, and `expo`. A `full` input sets every one of those outputs. Jobs that need an artifact download it. `ok` checks the latest result of every selected job and every entry in its matrix through the Actions API. A missing, cancelled or skipped job fails the check if it was selected. A retry keeps earlier successes.
 
 ## Toolchain recorded by the repository
 
@@ -160,7 +160,7 @@ On a `full` run, `android-device` runs the Kotlin client tests on API 26 and API
 
 The `expo-android` job installs a release APK of todo-expo on an API 35 emulator and checks that the app reports the Rust engine.
 
-This table lists what each job proves. Android jobs use JDK 17 and the committed [Gradle](https://gradle.org) wrapper. `android-engine` builds one ABI of `libkizunasync_ffi.so` on `ubuntu-24.04`. `js-engine` and Linux `binaries` stay on `ubuntu-22.04` so the addon and the published Linux binaries keep a glibc 2.35 baseline. `db` also uses `ubuntu-22.04` because its Cargo cache must match that baseline. Other Linux jobs use `ubuntu-24.04`. Explicit image versions are used rather than the floating `ubuntu-latest` tag. The Expo iOS job builds the arm64 simulator app on `macos-26` and boots the simulator after compilation. The Swift host tests, XCFramework and macOS binaries use `macos-26-intel`. The `installed` job runs the packed npm packages on both architectures.
+This table lists what each job proves. Android jobs use JDK 17 and the committed [Gradle](https://gradle.org) wrapper. `android-engine` builds one ABI of `libkizunasync_ffi.so` on `ubuntu-24.04`. `js-engine` and Linux `binaries` stay on `ubuntu-22.04` so the addon and the published Linux binaries keep a glibc 2.35 baseline. `db` also uses `ubuntu-22.04` because its Cargo cache must match that baseline. Other Linux jobs use `ubuntu-24.04`. Explicit image versions are used rather than the floating `ubuntu-latest` tag. The Expo iOS job starts on `macos-26`. A retry builds the x86_64 simulator app on `macos-26-intel` so a shortage of Apple silicon runners does not prevent the simulator test. The installation matrix still requires both Mac architectures. The Swift host tests, XCFramework and macOS binaries use `macos-26-intel`. The `installed` job runs the packed npm packages on both architectures.
 
 | Job | Intended check or artifact |
 |---|---|
@@ -182,7 +182,7 @@ This table lists what each job proves. Android jobs use JDK 17 and the committed
 | `binaries` | Release N-API and CLI binaries for the five platform triples, plus native store tests |
 | `package` | The six npm packages, packed once from the `binaries` and `js-engine` artifacts and uploaded as `npm-packages` |
 | `installed` | Those tarballs installed and run on Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows |
-| `ok` | Fails when any other job failed or was cancelled |
+| `ok` | Requires one completed success per selected job and matrix entry |
 
 ### Published npm packages
 
@@ -206,7 +206,7 @@ A maintainer finishes a stopped release from the same workflow:
 | `ci` found a real defect | Nothing is public. Fix on `develop` and release the next patch version |
 | `stage` failed, or any publisher failed for an outside reason | Use **Re-run failed jobs**. Each publisher asks its registry first and skips what exists |
 | Only one Maven module appeared | Wait until Central shows it, then re-run. The job publishes only the missing one |
-| The original run cannot be re-run | Dispatch `release.yml` from the tag `v1.0.0` with `tag: v1.0.0` and the `run_id` whose `ci` passed. `stage` then checks that the run is the `release.yml` run of that tag push at the commit `guard` approved, and that `ci / ok` concluded `success` |
+| The original run cannot be re-run | Dispatch `release.yml` from the tag `v1.0.0` with `tag: v1.0.0` and the `run_id` whose `ci` passed. `stage` then checks that the run is the `release.yml` run of that tag push at the commit `guard` approved, and that every job in the full CI run, including `ci / ok`, succeeded |
 | A published file is wrong | Release the next patch version, then run `npm deprecate` on the broken one. Never move a tag or replace a release file |
 | Someone used **Re-run all jobs** after the GitHub release existed | The files are rebuilt, so `stage` compares them with the published ones and stops if they differ. If no earlier run still holds the original files, release the next patch version |
 

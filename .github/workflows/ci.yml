@@ -618,8 +618,8 @@ jobs:
   apple-expo:
     needs: [changes, js-engine]
     if: needs.changes.outputs.expo == 'true'
-    runs-on: macos-26
-    timeout-minutes: 110
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
+    timeout-minutes: 165
     env:
       # The smoke checks only which engine the app selects, so placeholder Supabase values are enough and failing sync calls are expected.
       EXPO_PUBLIC_TODO_EXPO_SUPABASE_URL: http://127.0.0.1:55321
@@ -629,7 +629,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: kizunasync-ios-sim
-          targets: aarch64-apple-ios-sim
+          targets: ${{ runner.arch == 'ARM64' && 'aarch64-apple-ios-sim' || 'x86_64-apple-ios' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: js-engine
@@ -904,9 +904,23 @@ jobs:
       - installed
     if: always()
     runs-on: ubuntu-24.04
+    permissions: { contents: read, actions: read }
     timeout-minutes: 5
     steps:
-      - run: |
-          if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then
-            exit 1
-          fi
+      - *checkout
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with: { bun-version-file: package.json }
+      - name: Verify each selected job, including every matrix entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGE_FLAGS: ${{ toJSON(needs.changes.outputs) }}
+          FULL_CI: ${{ inputs.full == true }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" | bun scripts/check-ci-results.ts; then
+              exit 0
+            fi
+            if [ "$attempt" != 3 ]; then sleep 5; fi
+          done
+          exit 1

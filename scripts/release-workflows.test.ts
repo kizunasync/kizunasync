@@ -9,6 +9,7 @@ import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { afterAll, describe, expect, test } from 'bun:test'
+import { requiredChecks } from './check-ci-results'
 import { parseWorkflow, type IWorkflowJob } from './lib/workflows'
 
 const ROOT = resolve(import.meta.dir, '..')
@@ -99,12 +100,19 @@ afterAll(() => {
 
 const TAG_RUN = { event: 'push', path: '.github/workflows/release.yml', head_branch: 'v1.0.0', head_sha: APPROVED_SHA }
 
-const checkRun = (run: Partial<typeof TAG_RUN>, ciOk = 'success', runId = '1'): number | null => {
-  const script = readJob('release.yml', 'stage').steps?.find((step) => step.if === "inputs.run_id != ''")?.run ?? 'exit 99'
-  const fakes = { FAKE_RUN: JSON.stringify({ ...TAG_RUN, ...run }), FAKE_OK: ciOk }
+const RECOVERY_JOBS = requiredChecks({ full: true, release: true, recovery: true, changes: {} })
+
+const checkRun = (run: Partial<typeof TAG_RUN>, ciOk = 'success', runId = '1', lost?: string): number | null => {
+  const script = readJob('release.yml', 'stage').steps?.find((step) => step.if === "inputs.run_id != ''" && step.run !== undefined)?.run ?? 'exit 99'
+  const jobs = RECOVERY_JOBS.map((name) => ({
+    name,
+    status: 'completed',
+    conclusion: name === lost ? 'cancelled' : name === 'ci / ok' ? ciOk : 'success',
+  }))
+  const fakes = { FAKE_RUN: JSON.stringify({ ...TAG_RUN, ...run }), FAKE_OK: JSON.stringify([{ jobs }]) }
   const env = { ...process.env, ...fakes, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`, GITHUB_REPOSITORY: 'owner/repo', RUN_ID: runId, TAG: 'v1.0.0', COMMIT: APPROVED_SHA }
 
-  return spawnSync('bash', ['-e', '-c', script], { env, encoding: 'utf8' }).status
+  return spawnSync('bash', ['-eo', 'pipefail', '-c', script], { cwd: ROOT, env, encoding: 'utf8' }).status
 }
 
 describe('the run a manual release takes its files from', () => {
@@ -136,10 +144,62 @@ describe('the run a manual release takes its files from', () => {
     expect(checkRun({ head_sha: 'b'.repeat(40) })).toBe(1)
   })
 
+  test('a green ci / ok cannot mask a cancelled simulator or installation check', () => {
+    expect(RECOVERY_JOBS).toContain('ci / ok')
+    expect(checkRun({}, 'success', '1', 'ci / apple-expo')).toBe(1)
+    expect(checkRun({}, 'success', '1', 'ci / installed (macos-latest)')).toBe(1)
+  })
+
   test('a run whose ci / ok did not succeed is refused', () => {
     expect(checkRun({}, 'failure')).toBe(1)
   })
 })
+
+// MARK: - Lost runners
+
+interface ICompletedJob {
+  name: string
+  conclusion: string
+  lost?: boolean
+}
+
+const shouldRetry = (results: ICompletedJob[], attempt = 1): boolean => {
+  const source = readJob('rerun.yml', 'rerun').steps?.[0]?.run ?? ''
+  const decision = source.split('fetch_annotations() {')[0]
+  const jobs = results.map(({ name, conclusion, lost }, i) => ({ name, conclusion, id: i, check_run_url: lost ? 'checks/lost' : 'checks/other' }))
+  const env = { ...process.env, RUN_ATTEMPT: String(attempt), JOBS: JSON.stringify(jobs) }
+  const script = `${decision}
+    annotations() {
+      if [ "$1" = lost ]; then
+        echo '[{"message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]'
+      else
+        echo '[]'
+      fi
+    }
+    if decide_rerun "$JOBS" annotations; then echo retry; else echo stop; fi`
+  const result = spawnSync('bash', ['-c', script], { env, encoding: 'utf8' })
+
+  expect(result.status).toBe(0)
+
+  return result.stdout.trim().endsWith('retry')
+}
+
+test('only a lost runner merits a retry, including when the final check itself lost the runner', () => {
+  const lost = { name: 'apple-expo', conclusion: 'cancelled', lost: true }
+
+  for (const name of ['ok', 'ci / ok']) {
+    const aggregate = { name, conclusion: 'failure' }
+
+    expect(shouldRetry([{ ...lost, name }])).toBe(true)
+    expect(shouldRetry([lost, aggregate], 3)).toBe(true)
+    expect(shouldRetry([lost, aggregate], 4)).toBe(false)
+    expect(shouldRetry([aggregate])).toBe(false)
+  }
+
+  for (const conclusion of ['cancelled', 'failure', 'timed_out']) {
+    expect(shouldRetry([lost, { name: 'rust-test', conclusion }])).toBe(false)
+  }
+}, 15_000)
 
 // MARK: - Downloads
 

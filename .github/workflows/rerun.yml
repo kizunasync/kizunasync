@@ -33,15 +33,17 @@ jobs:
               conclusion="$(printf '%s' "$job" | jq -r '.conclusion')"
               job_id="$(printf '%s' "$job" | jq -r '.id')"
               check_id="$(printf '%s' "$job" | jq -r '.check_run_url' | awk -F/ '{print $NF}')"
-              if [ "$name" = "ok" ] || [ "$name" = "ci / ok" ]; then
-                continue
-              fi
-              if [ "$conclusion" != "failure" ] && [ "$conclusion" != "cancelled" ]; then
-                continue
-              fi
-              annotations="$("$annotations_for" "$check_id")"
+              case "$conclusion" in
+                success|skipped) continue ;;
+                failure|cancelled) ;;
+                *) real=$((real + 1)); continue ;;
+              esac
+              annotations="$("$annotations_for" "$check_id")" || return 1
               if printf '%s' "$annotations" | jq -e 'map(.message) | join("\n") | contains("not acquired by Runner")' >/dev/null; then
                 lost=$((lost + 1))
+              elif [ "$conclusion" = failure ] && { [ "$name" = ok ] || [ "$name" = "ci / ok" ]; }; then
+                # A lost upstream runner makes the closing check fail too.
+                continue
               else
                 echo "job ${name} (${job_id}) failed without a lost-runner annotation"
                 real=$((real + 1))
