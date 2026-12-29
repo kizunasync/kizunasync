@@ -1181,7 +1181,7 @@ describe('hook and CLI surfaces stay pinned to their owners', () => {
       ['Gradle', '.github/workflows/ci.yml', /gradle-version: "([^"]+)"/],
       ['Android Gradle Plugin', 'crates/kizunasync-ffi/bindings/kotlin/settings.gradle.kts', /"com\.android\.library"\) version "([^"]+)"/],
       ['Android NDK', '.github/workflows/ci.yml', /ndk-version: (\S+)/],
-      ['cargo-ndk', '.github/workflows/ci.yml', /cargo-ndk@(\S+)/],
+      ['cargo-ndk', '.github/workflows/ci.yml', /cargo_ndk_version=([\d.]+)/],
       ['JDK', '.github/workflows/ci.yml', /java-version: "([^"]+)"/],
       ['Kani', '.github/workflows/proofs.yml', /kani-verifier --version (\S+)/],
     ]

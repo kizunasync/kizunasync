@@ -36,7 +36,7 @@ impl From<&turso_core::Value> for Value {
             turso_core::Value::Numeric(Numeric::Integer(value)) => Self::Integer(*value),
             turso_core::Value::Numeric(Numeric::Float(value)) => Self::Real(f64::from(*value)),
             turso_core::Value::Text(text) => Self::Text(text.as_str().to_owned()),
-            turso_core::Value::Blob(bytes) => Self::Blob(bytes.as_slice().to_vec()),
+            turso_core::Value::Blob(bytes) => Self::Blob(Vec::from(bytes.as_slice())),
         }
     }
 }

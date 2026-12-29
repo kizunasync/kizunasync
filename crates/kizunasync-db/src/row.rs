@@ -34,7 +34,7 @@ impl FromValue for String {
 impl FromValue for Vec<u8> {
     fn from_value(value: &turso_core::Value) -> Result<Self> {
         if let turso_core::Value::Blob(bytes) = value {
-            Ok(bytes.as_slice().to_vec())
+            Ok(Vec::from(bytes.as_slice()))
         } else {
             Err(wrong_type())
         }

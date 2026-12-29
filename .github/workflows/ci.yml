@@ -386,7 +386,18 @@ jobs:
           bun: 'false'
           rust: kizunasync-android-${{ matrix.abi }}
           targets: ${{ matrix.target }}
-          tools: cargo-ndk@4.1.2
+      - name: Install cargo-ndk
+        run: |
+          set -euo pipefail
+          cargo_ndk_version=4.1.2
+          archive="cargo-ndk-x86_64-unknown-linux-gnu-v$cargo_ndk_version"
+          # The release host can refuse HTTP/2 streams before any bytes arrive.
+          curl --fail --silent --show-error --location --http1.1 --retry 4 --retry-all-errors \
+            --connect-timeout 15 --max-time 90 --output "$RUNNER_TEMP/$archive.tgz" \
+            "https://github.com/bbqsrc/cargo-ndk/releases/download/v$cargo_ndk_version/$archive.tgz"
+          echo "9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1  $RUNNER_TEMP/$archive.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Setup Android NDK
         uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk

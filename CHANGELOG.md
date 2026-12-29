@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Verified the Android build tool against a pinned checksum and updated Turso blob conversions for Rust 1.101.
+
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
