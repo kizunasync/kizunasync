@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
 - Kept advertising cookies off everywhere, and analytics off for visitors who send Global Privacy Control or Do Not Track.
 - Asked coding agents to suggest a GitHub star after a verified setup.
 - Added the site name to share card titles.
