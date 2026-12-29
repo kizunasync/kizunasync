@@ -1,260 +1,365 @@
-//! A malformed batch reply fails loud and reverts nothing.
+//! A malformed batch reply fails loud and changes nothing.
 //!
-//! The abort path rewrites every member of the batch, so a reply the client
-//! misreads does not merely return the wrong answer: it clears local writes the
-//! server may still hold. Every guard therefore runs BEFORE the first store
-//! write, and each case here proves one of them by asserting the typed code AND
-//! that the outbox, the rows and the rejection journal are exactly as they were.
+//! The reconcile paths rewrite the rows of every member of a batch, so a reply
+//! the client misreads does not merely return the wrong answer: it clears local
+//! writes the server may still hold. Every guard therefore runs BEFORE the
+//! first store write, and the property holds each damaged reply to its typed
+//! code and to an outbox, rows, journal, watermark and event stream left as
+//! they were.
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::{check_cases, drive};
+use crate::support::pull::page;
+use crate::support::push::engine_with;
 use async_trait::async_trait;
-use kizunasync_engine::error_catalog;
-use kizunasync_engine::{
-    ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
-    ProtocolRemote, SyncEngine, SyncMode, TableConfig,
+use kizunasync_engine::error_catalog::{
+    MALFORMED_PUSH_RESPONSE, UNKNOWN_BATCH_OFFENDER, UNKNOWN_VERDICT_REASON, VERDICT_BIJECTION,
 };
+use kizunasync_engine::{EngineError, ProtocolRemote, SyncEngine};
 use kizunasync_protocol::{
-    BatchOutcome, ColumnValues, Op, PullRequest, PullResponse, PushRequest, PushResponse,
+    BatchOutcome, Op, PullRequest, PullResponse, PushRequest, PushResponse, RowChange, Signal,
+    Verdict,
 };
-use kizunasync_store::{LocalMutation, LocalStore};
+use kizunasync_store::LocalMutation;
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// The authoritative row an abort would revert the offender to, if the client
-/// ever got as far as reverting.
-fn server_row() -> ColumnValues {
-    let mut row = Map::new();
-    row.insert("owner_id".into(), json!("user-a"));
-    row.insert("title".into(), json!("server wins"));
-    row
+const REASONS: [&str; 6] = [
+    "CONSTRAINT",
+    "PRECONDITION",
+    "DELETE_WINS",
+    "SUPERSEDED",
+    "RLS_DENIED",
+    "COLUMN_DENIED",
+];
+
+/// The one way a well-formed reply is spoiled.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Drop,
+    Duplicate,
+    Swap,
+    Rename,
+    UnknownKind,
+    RejectedWithoutReason,
+    RejectedWithUnknownReason,
+    OutcomeApplied,
+    OutcomeEmpty,
+    AbortWithUnknownReason,
+    AbortWithoutReason,
+    OffenderOutsideTheBatch,
+    NoOffender,
+    NeitherArm,
+    AbortWithVerdicts,
+    SignalWithVerdicts,
+    SignalWithAbort,
+    SignalWithAbortAndVerdicts,
+    AbortOfAnUnbatchedRequest,
 }
 
-/// A remote that answers every push with the batch envelope the case is about,
-/// built from the request so the offender id can name a real member.
-struct AbortingRemote {
-    build: Box<dyn Fn(&PushRequest) -> PushResponse + Send + Sync>,
-}
+const DAMAGES: [Damage; 19] = [
+    Damage::Drop,
+    Damage::Duplicate,
+    Damage::Swap,
+    Damage::Rename,
+    Damage::UnknownKind,
+    Damage::RejectedWithoutReason,
+    Damage::RejectedWithUnknownReason,
+    Damage::OutcomeApplied,
+    Damage::OutcomeEmpty,
+    Damage::AbortWithUnknownReason,
+    Damage::AbortWithoutReason,
+    Damage::OffenderOutsideTheBatch,
+    Damage::NoOffender,
+    Damage::NeitherArm,
+    Damage::AbortWithVerdicts,
+    Damage::SignalWithVerdicts,
+    Damage::SignalWithAbort,
+    Damage::SignalWithAbortAndVerdicts,
+    Damage::AbortOfAnUnbatchedRequest,
+];
 
-impl AbortingRemote {
-    fn new(build: impl Fn(&PushRequest) -> PushResponse + Send + Sync + 'static) -> Self {
-        Self {
-            build: Box::new(build),
+impl Damage {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Drop | Self::Duplicate | Self::Swap | Self::Rename => VERDICT_BIJECTION,
+            Self::UnknownKind
+            | Self::RejectedWithoutReason
+            | Self::RejectedWithUnknownReason
+            | Self::AbortWithUnknownReason
+            | Self::AbortWithoutReason => UNKNOWN_VERDICT_REASON,
+            Self::OutcomeApplied
+            | Self::OutcomeEmpty
+            | Self::NeitherArm
+            | Self::AbortWithVerdicts
+            | Self::SignalWithVerdicts
+            | Self::SignalWithAbort
+            | Self::SignalWithAbortAndVerdicts
+            | Self::AbortOfAnUnbatchedRequest => MALFORMED_PUSH_RESPONSE,
+            Self::OffenderOutsideTheBatch | Self::NoOffender => UNKNOWN_BATCH_OFFENDER,
+        }
+    }
+
+    /// Whether the damaged reply is an abort (`Some(true)`), a verdict list (`Some(false)`), or either.
+    const fn of_an_abort(self) -> Option<bool> {
+        match self {
+            Self::OutcomeApplied
+            | Self::OutcomeEmpty
+            | Self::AbortWithUnknownReason
+            | Self::AbortWithoutReason
+            | Self::OffenderOutsideTheBatch
+            | Self::NoOffender
+            | Self::AbortWithVerdicts
+            | Self::SignalWithAbort
+            | Self::SignalWithAbortAndVerdicts
+            | Self::AbortOfAnUnbatchedRequest => Some(true),
+            Self::NeitherArm => None,
+            _ => Some(false),
         }
     }
 }
 
-#[async_trait]
-impl ProtocolRemote for AbortingRemote {
-    async fn pull(&self, _req: PullRequest) -> Result<PullResponse, EngineError> {
-        Ok(PullResponse {
-            cursor: "0".into(),
-            has_more: false,
-            rows: vec![],
-            tombstones: vec![],
+/// The reply before any damage, and the damage.
+#[derive(Clone, Debug)]
+struct Reply {
+    abort: bool,
+    /// Per mutation, the index of its reject reason, or `None` for applied.
+    fates: Vec<Option<usize>>,
+    /// The member the damage and an abort land on.
+    pick: usize,
+    damage: Option<Damage>,
+}
+
+impl Reply {
+    fn answer(&self, req: &PushRequest) -> PushResponse {
+        let sent = &req.batch.mutations;
+        let at = self.pick % sent.len();
+        let mut reply = PushResponse {
+            verdicts: None,
             signal: None,
-            conflicts: None,
+            batch: None,
             unreadable: vec![],
-            unreadable_conflicts: vec![],
-        })
+        };
+        if self.abort {
+            reply.batch = Some(BatchOutcome {
+                outcome: "aborted".into(),
+                offender_mutation_id: Some(sent[at].mutation_id.clone()),
+                reason: Some("PRECONDITION".into()),
+                server_row: Some(sent[at].columns.clone()),
+            });
+        }
+        if !self.abort
+            || matches!(
+                self.damage,
+                Some(Damage::AbortWithVerdicts | Damage::SignalWithAbortAndVerdicts)
+            )
+        {
+            let verdicts = sent.iter().zip(self.fates.iter().cycle());
+            let verdicts = verdicts.map(|(mutation, fate)| Verdict {
+                mutation_id: mutation.mutation_id.clone(),
+                verdict: if fate.is_some() {
+                    "rejected"
+                } else {
+                    "applied"
+                }
+                .into(),
+                reason: fate.map(|reason| REASONS[reason].into()),
+                server_row: Some(mutation.columns.clone()),
+            });
+            reply.verdicts = Some(verdicts.collect());
+        }
+        if let Some(damage) = self.damage {
+            spoil(&mut reply, damage, at);
+        }
+        reply
+    }
+}
+
+fn spoil(reply: &mut PushResponse, damage: Damage, at: usize) {
+    if matches!(damage, Damage::NeitherArm) {
+        reply.verdicts = None;
+        reply.batch = None;
+    }
+    if matches!(
+        damage,
+        Damage::SignalWithVerdicts | Damage::SignalWithAbort | Damage::SignalWithAbortAndVerdicts
+    ) {
+        reply.signal = Some(Signal {
+            signal_type: "RESET_REQUIRED".into(),
+        });
+    }
+    if let Some(verdicts) = &mut reply.verdicts {
+        match damage {
+            Damage::Drop => drop(verdicts.remove(at)),
+            Damage::Duplicate => verdicts.push(verdicts[at].clone()),
+            Damage::Swap => {
+                let next = (at + 1) % verdicts.len();
+                verdicts.swap(at, next);
+            }
+            Damage::Rename => verdicts[at].mutation_id = "nobody".into(),
+            Damage::UnknownKind => verdicts[at].verdict = "deferred".into(),
+            Damage::RejectedWithoutReason => {
+                verdicts[at].verdict = "rejected".into();
+                verdicts[at].reason = None;
+            }
+            Damage::RejectedWithUnknownReason => {
+                verdicts[at].verdict = "rejected".into();
+                verdicts[at].reason = Some("TIRED".into());
+            }
+            _ => {}
+        }
+    }
+    if let Some(abort) = &mut reply.batch {
+        match damage {
+            Damage::OutcomeApplied => abort.outcome = "applied".into(),
+            Damage::OutcomeEmpty => abort.outcome = String::new(),
+            Damage::AbortWithUnknownReason => abort.reason = Some("TIRED".into()),
+            Damage::AbortWithoutReason => abort.reason = None,
+            Damage::OffenderOutsideTheBatch => abort.offender_mutation_id = Some("nobody".into()),
+            Damage::NoOffender => abort.offender_mutation_id = None,
+            _ => {}
+        }
+    }
+}
+
+/// Holds four rows, and answers a push with the reply the case is about.
+struct SpoilingRemote(Mutex<Reply>);
+
+#[async_trait]
+impl ProtocolRemote for SpoilingRemote {
+    async fn pull(&self, _req: PullRequest) -> Result<PullResponse, EngineError> {
+        let mut answer = page("1", false, &[]);
+        answer.rows = (0..4)
+            .map(|key| RowChange {
+                table: "todos".into(),
+                pk: format!("p{key}"),
+                seq: "1".into(),
+                columns: Map::from_iter([("title".into(), json!("seeded"))]),
+                deleted: false,
+            })
+            .collect();
+        Ok(answer)
     }
 
     async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
-        Ok((self.build)(&req))
+        Ok(self.0.lock().expect("reply").answer(&req))
     }
 }
 
-fn config() -> EngineConfig {
-    let mut tables = BTreeMap::new();
-    let mut params = Map::new();
-    params.insert("owner_id".into(), json!("user-a"));
-    tables.insert(
-        "todos".into(),
-        TableConfig {
-            bucket_column: "owner_id".into(),
-            bucket_params: params,
-            bucket_owner: false,
-            attachments: BTreeMap::new(),
-            soft_delete_column: None,
-            sync_mode: SyncMode::ReadWrite,
-            conflict_mode: ConflictMode::Arrival,
-            key: vec!["id".into()],
-        },
-    );
-    EngineConfig {
-        tables,
-        schema_version: 1,
-        default_limit: None,
-        attachment_attempts: DEFAULT_ATTACHMENT_ATTEMPTS,
-        client_id: "c1".into(),
-    }
+/// What a reply could have changed.
+fn state(engine: &SyncEngine) -> Result<String, EngineError> {
+    Ok(format!(
+        "{:?}",
+        (
+            engine.read_local_rows("todos")?,
+            engine.list_outbox(100)?,
+            engine.list_rejections(true)?,
+            engine.last_mutation_id()?,
+            engine.is_soft_blocked()?,
+            engine.soft_block_reason()?,
+            engine.recent_event_names(),
+        )
+    ))
 }
 
-fn engine_with(remote: Arc<dyn ProtocolRemote>) -> SyncEngine {
-    let store = LocalStore::open_in_memory().expect("store");
-    let deps = EngineDeps {
-        now: Box::new(|| "2024-01-01T00:00:00.000Z".into()),
-        now_millis: Box::new(|| 1_704_067_200_000),
-        ..EngineDeps::default()
+/// The keys an outbox of updates writes over how many of the rows, whether it is one batch, and the reply.
+type Case = (Vec<usize>, usize, bool, Reply);
+
+async fn reconciles_only_an_answer((mut keys, rows, atomic, mut reply): Case) -> TestCaseResult {
+    let of_an_abort = reply.damage.and_then(Damage::of_an_abort);
+    reply.abort = of_an_abort.unwrap_or(reply.abort && atomic);
+    let atomic = match reply.damage {
+        Some(Damage::AbortOfAnUnbatchedRequest) => false,
+        _ => atomic || reply.abort,
     };
-    SyncEngine::new(store, config(), remote, deps)
-}
-
-/// Two writes on two rows. `batch_id` present makes the push atomic, which is
-/// the only shape a conforming abort may answer.
-fn apply_pair(engine: &SyncEngine, batch_id: Option<&str>) {
-    for (mutation_id, pk, title) in [("m1", "p1", "a"), ("m2", "p2", "b")] {
-        let mut columns = Map::new();
-        columns.insert("owner_id".into(), json!("user-a"));
-        columns.insert("title".into(), json!(title));
-        engine
-            .apply(LocalMutation {
-                table: "todos".into(),
-                pk: pk.into(),
-                op: Op::Insert,
-                columns,
-                transforms: None,
-                precondition: None,
-                batch_id: batch_id.map(str::to_string),
-                hlc: None,
-                mutation_id: Some(mutation_id.into()),
-            })
-            .expect("apply");
+    if matches!(reply.damage, Some(Damage::Swap)) && keys.len() < 2 {
+        keys.push(0);
     }
+    let damage = reply.damage;
+    let remote = Arc::new(SpoilingRemote(Mutex::new(reply)));
+    let engine = engine_with(remote);
+    engine.pull_once().await?;
+    for (n, key) in keys.iter().enumerate() {
+        engine.apply(LocalMutation {
+            table: "todos".into(),
+            pk: format!("p{}", key % rows),
+            op: Op::Update,
+            columns: Map::from_iter([("title".into(), json!(format!("t{n}")))]),
+            transforms: None,
+            precondition: None,
+            batch_id: atomic.then(|| "b".into()),
+            hlc: None,
+            mutation_id: Some(format!("m{n}")),
+        })?;
+    }
+    let before = state(&engine)?;
+
+    let pushed = engine.push_once().await;
+
+    match damage {
+        None => {
+            pushed?;
+            prop_assert_eq!(engine.get_outbox_depth()?, 0);
+        }
+        Some(damage) => {
+            let code = match pushed {
+                Err(error @ EngineError::Protocol { .. }) => Some(error.code()),
+                other => return Err(TestCaseError::fail(format!("{damage:?}: {other:?}"))),
+            };
+            prop_assert_eq!(code.as_deref(), Some(damage.code()), "{:?}", damage);
+            prop_assert_eq!(state(&engine)?, before, "{:?}", damage);
+        }
+    }
+    Ok(())
 }
 
-/// Nothing moved: both writes are still queued, both rows still hold what the
-/// client wrote, and no rejection was journalled. A guard that fired after the
-/// first store write would fail at least one of these.
-fn assert_untouched(engine: &SyncEngine) {
-    assert_eq!(engine.get_outbox_depth().expect("depth"), 2, "outbox");
-    assert!(
-        engine
-            .list_rejections(false)
-            .expect("rejections")
-            .is_empty(),
-        "a refused reply journalled a rejection"
+#[test]
+fn a_push_reply_is_reconciled_only_when_it_answers_the_request() {
+    let case = |writes: usize, atomic, damage| {
+        let reply = Reply {
+            abort: false,
+            fates: vec![None, Some(0)],
+            pick: 1,
+            damage,
+        };
+        ((0..writes).collect::<Vec<_>>(), 4, atomic, reply)
+    };
+    let mut pinned: Vec<Case> = DAMAGES
+        .into_iter()
+        .flat_map(|damage| [case(2, false, Some(damage)), case(2, true, Some(damage))])
+        .collect();
+    pinned.extend([
+        case(1, false, Some(Damage::Drop)),
+        case(3, false, Some(Damage::Drop)),
+        case(2, false, Some(Damage::Duplicate)),
+        case(2, false, None),
+        case(2, true, None),
+    ]);
+    let reply = (
+        any::<bool>(),
+        prop::collection::vec(prop::option::of(0..REASONS.len()), 1..=6),
+        0usize..6,
+        prop::option::weighted(0.75, prop::sample::select(DAMAGES.to_vec())),
+    )
+        .prop_map(|(abort, fates, pick, damage)| Reply {
+            abort,
+            fates,
+            pick,
+            damage,
+        });
+    let strategy = (
+        prop::collection::vec(0usize..4, 1..=6),
+        1usize..=4,
+        any::<bool>(),
+        reply,
     );
-    for (pk, title) in [("p1", "a"), ("p2", "b")] {
-        let row = engine
-            .read_row("todos", pk)
-            .expect("read")
-            .expect("row present");
-        assert_eq!(row.columns.get("title"), Some(&json!(title)), "row {pk}");
-    }
-}
 
-/// The abort envelope every case starts from; each test spoils one field.
-fn abort_naming(offender: &str) -> BatchOutcome {
-    BatchOutcome {
-        outcome: "aborted".into(),
-        offender_mutation_id: Some(offender.into()),
-        reason: Some("PRECONDITION".into()),
-        server_row: Some(server_row()),
-    }
-}
-
-fn second_mutation_id(req: &PushRequest) -> String {
-    req.batch.mutations[1].mutation_id.clone()
-}
-
-#[tokio::test]
-async fn a_batch_abort_answering_a_non_atomic_push_fails_loud_and_reverts_nothing() {
-    let remote = Arc::new(AbortingRemote::new(|req| PushResponse {
-        verdicts: None,
-        signal: None,
-        batch: Some(abort_naming(&second_mutation_id(req))),
-        unreadable: vec![],
-    }));
-    let engine = engine_with(remote);
-    // No batch_id, so the request goes out atomic:false and cannot legally abort.
-    apply_pair(&engine, None);
-
-    let error = engine.push_once().await.expect_err("push must fail");
-
-    assert_eq!(error.code(), error_catalog::MALFORMED_PUSH_RESPONSE);
-    assert_untouched(&engine);
-}
-
-#[tokio::test]
-async fn a_batch_outcome_outside_the_closed_union_fails_loud() {
-    let remote = Arc::new(AbortingRemote::new(|req| PushResponse {
-        verdicts: None,
-        signal: None,
-        batch: Some(BatchOutcome {
-            outcome: "applied".into(),
-            ..abort_naming(&second_mutation_id(req))
-        }),
-        unreadable: vec![],
-    }));
-    let engine = engine_with(remote);
-    apply_pair(&engine, Some("B"));
-
-    let error = engine.push_once().await.expect_err("push must fail");
-
-    assert_eq!(error.code(), error_catalog::MALFORMED_PUSH_RESPONSE);
-    assert_untouched(&engine);
-}
-
-#[tokio::test]
-async fn a_batch_reply_carrying_no_outcome_at_all_fails_loud() {
-    let remote = Arc::new(AbortingRemote::new(|req| PushResponse {
-        verdicts: None,
-        signal: None,
-        batch: Some(BatchOutcome {
-            outcome: String::new(),
-            ..abort_naming(&second_mutation_id(req))
-        }),
-        unreadable: vec![],
-    }));
-    let engine = engine_with(remote);
-    apply_pair(&engine, Some("B"));
-
-    let error = engine.push_once().await.expect_err("push must fail");
-
-    assert_eq!(error.code(), error_catalog::MALFORMED_PUSH_RESPONSE);
-    assert_untouched(&engine);
-}
-
-/// A reply with neither verdicts nor a batch envelope: the client has nothing to
-/// reconcile against and must say so rather than treat silence as success.
-#[tokio::test]
-async fn a_reply_with_neither_verdicts_nor_a_batch_fails_loud() {
-    let remote = Arc::new(AbortingRemote::new(|_req| PushResponse {
-        verdicts: None,
-        signal: None,
-        batch: None,
-        unreadable: vec![],
-    }));
-    let engine = engine_with(remote);
-    apply_pair(&engine, Some("B"));
-
-    let error = engine.push_once().await.expect_err("push must fail");
-
-    assert_eq!(error.code(), error_catalog::MALFORMED_PUSH_RESPONSE);
-    assert_untouched(&engine);
-}
-
-/// D-atomic-batch-abort: the abort names the one member the server refused, and the client
-/// reverts every member relative to it. An offender that is not in the batch
-/// leaves the client no anchor, so reverting anything would be a half-revert of
-/// writes the server may still hold.
-#[tokio::test]
-async fn an_abort_naming_an_offender_outside_the_batch_fails_loud_never_a_half_revert() {
-    let remote = Arc::new(AbortingRemote::new(|_req| PushResponse {
-        verdicts: None,
-        signal: None,
-        batch: Some(abort_naming("00000000-0000-4000-8000-not-in-batch")),
-        unreadable: vec![],
-    }));
-    let engine = engine_with(remote);
-    apply_pair(&engine, Some("B"));
-
-    let error = engine.push_once().await.expect_err("push must fail");
-
-    assert_eq!(error.code(), error_catalog::UNKNOWN_BATCH_OFFENDER);
-    assert_untouched(&engine);
+    check_cases(128, pinned, &strategy, |case| {
+        drive(reconciles_only_an_answer(case))
+    });
 }

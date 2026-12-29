@@ -111,37 +111,40 @@ impl SyncEngine {
         };
 
         let resp = self.remote.push_for(owner.as_deref(), req).await?;
-        if let Some(signal) = &resp.signal {
-            match parse_wire_member::<SignalType>(&signal.signal_type) {
-                Some(SignalType::ResetRequired) => {
-                    // Schema handshake refused the push: soft-block, leave the outbox
-                    // and the cursor untouched (the queued write is not at fault).
-                    let announcement = self
-                        .store
-                        .transaction(|| self.latch_soft_block(SoftBlockReason::ResetRequired))?;
-                    self.emit(&announcement);
-                    return Ok(());
-                }
-                Some(SignalType::CheckpointExpired) | None => {
-                    return Err(EngineError::protocol(
-                        UNKNOWN_SIGNAL,
-                        format!("unknown push signal \"{}\"", signal.signal_type),
-                    ));
-                }
+        match (&resp.signal, &resp.batch, &resp.verdicts) {
+            (Some(signal), None, None) => return self.apply_push_signal(&signal.signal_type),
+            (None, Some(batch), None) => {
+                self.reconcile_abort(entries, batch, atomic, &resp.unreadable)?;
             }
-        }
-        if let Some(batch) = &resp.batch {
-            self.reconcile_abort(entries, batch, atomic, &resp.unreadable)?;
-        } else if let Some(verdicts) = &resp.verdicts {
-            self.reconcile_verdicts(verdicts, entries, &resp.unreadable)?;
-        } else {
-            return Err(EngineError::protocol(
-                MALFORMED_PUSH_RESPONSE,
-                "push response carries neither verdicts nor a batch outcome",
-            ));
+            (None, None, Some(verdicts)) => {
+                self.reconcile_verdicts(verdicts, entries, &resp.unreadable)?;
+            }
+            _ => {
+                return Err(EngineError::protocol(
+                    MALFORMED_PUSH_RESPONSE,
+                    "push response must carry exactly one of signal, batch or verdicts",
+                ));
+            }
         }
         self.announce_unreadable_server_rows(&resp.unreadable, entries);
         Ok(())
+    }
+
+    fn apply_push_signal(&self, signal: &str) -> Result<(), EngineError> {
+        match parse_wire_member::<SignalType>(signal) {
+            Some(SignalType::ResetRequired) => {
+                // The schema handshake precedes every write, so the whole outbox stays queued.
+                let announcement = self
+                    .store
+                    .transaction(|| self.latch_soft_block(SoftBlockReason::ResetRequired))?;
+                self.emit(&announcement);
+                Ok(())
+            }
+            Some(SignalType::CheckpointExpired) | None => Err(EngineError::protocol(
+                UNKNOWN_SIGNAL,
+                format!("unknown push signal \"{signal}\""),
+            )),
+        }
     }
 
     /// One `ROW_UNREADABLE` per row whose server copy the reply carried and this
