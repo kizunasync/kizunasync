@@ -497,6 +497,8 @@ class KizunaSyncScheduler(
                 try {
                     sync()
                 } catch (cancelled: CancellationException) {
+                    // Cancellation has no sync result. Keep the previous success and failure streak.
+                    attempted = false
                     throw cancelled
                 } catch (error: Throwable) {
                     failure = healthError(error)

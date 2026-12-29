@@ -3,6 +3,7 @@ package com.kizunasync.kizunasync
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.fail
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -324,6 +325,46 @@ private class Loop(private val steps: List<Step>) {
 }
 
 class KizunaSyncSchedulerPropertyTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cancellingSyncPreservesTheLastResultAndFreesTheSlot() = runTest {
+        for (failures in 0..3) {
+            var runs = 0
+            val scheduler =
+                KizunaSyncScheduler(
+                    client = KizunaSyncClient(SilentEngine()),
+                    refreshSession = { true },
+                    sync = {
+                        runs += 1
+                        when {
+                            runs <= failures -> error("offline")
+                            runs <= failures + 3 -> throw CancellationException("sync cancelled")
+                            else -> Unit
+                        }
+                    },
+                    pollIntervalMs = 0,
+                    scope = this,
+                )
+            repeat(failures) {
+                scheduler.wake(KizunaSyncWakeReason.Poll)
+                runCurrent()
+            }
+            val before = scheduler.health()
+            assertEquals(failures, before.consecutiveFailures)
+            repeat(3) { index ->
+                scheduler.wake(KizunaSyncWakeReason.Poll)
+                runCurrent()
+                assertEquals(before, scheduler.health(), "cancellation $index after $failures failures")
+                assertEquals(failures + index + 1, runs)
+            }
+            scheduler.wake(KizunaSyncWakeReason.Poll)
+            runCurrent()
+            assertEquals(failures + 4, runs)
+            assertEquals(KizunaSyncSyncPhase.Idle, scheduler.health().phase)
+            assertNotNull(scheduler.health().lastSuccessAt)
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun cancellingACheckpointReadAlwaysReleasesTheAttempt() = runTest {
