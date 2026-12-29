@@ -10,7 +10,7 @@ Vue 3 composables for the Kizuna app client. Wire one `IKizunaSync`, provide it 
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/vue`.
 
 ```bash
-npm install kizunasync @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 Vue 3.5 or later is an optional peer dependency.

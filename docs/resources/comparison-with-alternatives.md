@@ -28,7 +28,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 ### Choose PowerSync when
 
-- You want a product with a longer record of stable releases. PowerSync lists its Postgres connector, Sync Streams, and main client SDKs as GA, and Kizuna's first stable release is from December 2026 ([Project status](../getting-started/status.md)).
+- You want a product with a longer record of stable releases. PowerSync lists its Postgres connector, Sync Streams, and main client SDKs as GA. Kizuna Sync 1.0 is a [release candidate](../getting-started/status.md).
 - Your data lives outside Supabase, in another Postgres host, MongoDB, MySQL, or SQL Server, or you want the choice between a managed sync service and a self-hosted one.
 - The rows a user receives depend on more than one equality column. Sync Streams select rows with SQL queries, while a Kizuna bucket is one equality column per table ([Sync rules & buckets](../sync/sync-rules-and-buckets.md#1-understand-the-two-layers)).
 - You want server changes streamed to connected clients over HTTP or a WebSocket. Kizuna pulls when an optional Realtime wake-up arrives and polls every 15 seconds by default ([How Kizuna works](../getting-started/how-kizuna-works.md#5-wakeups-and-polling)).
@@ -65,7 +65,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 - Your app is mostly online, and you want query-driven partial sync with live updates over a WebSocket.
 - You want each write to be a mutator: several changes in one function that commits or rolls back as a unit on the client and the server, with raw SQL available on the server side.
-- You want a product with a longer record of stable releases. Zero has been GA since March 2026, and Kizuna's first stable release is from December 2026.
+- You want a product with a longer record of stable releases. Zero has been GA since March 2026. Kizuna Sync 1.0 is a [release candidate](../getting-started/status.md).
 - Your Postgres runs outside Supabase, on RDS, Aurora, Neon, Cloud SQL, or in Docker.
 
 ## Legend-State
@@ -101,7 +101,7 @@ The [capability matrix](https://kizunasync.com/compare) puts Kizuna and these el
 
 - You want a document model, a choice of storage engines and plugins, and replication to backends other than Supabase.
 - Your app runs in Electron, Capacitor, or Node.js as well as in the browser and React Native.
-- You want a library with a long record that syncs to Supabase with no server in between. RxDB has been developed since 2016 and reports production use, and Kizuna's first stable release is from December 2026.
+- You want a library with a long record that syncs to Supabase with no server in between. RxDB has been developed since 2016 and reports production use. Kizuna Sync 1.0 is a [release candidate](../getting-started/status.md).
 
 ## WatermelonDB
 

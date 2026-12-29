@@ -12,7 +12,7 @@ Pass `createWebWorkerDriver(name)` to `createKizunaSync` from `kizunasync`. Expo
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/web`.
 
 ```bash
-npm install kizunasync
+npm install kizunasync@1.0.0-rc.1 --save-exact
 ```
 
 `kizunasync/web` depends only on `kizunasync`. The published package carries the wasm-bindgen output under `src/wasm/`. In this checkout `bun run cargo:wasm` generates all four files; the two committed ones are `src/wasm/kizunasync_wasm.d.ts` and `src/wasm/kizunasync_wasm_bg.wasm.d.ts`. `kizunasync_wasm.js` and `kizunasync_wasm_bg.wasm` are build output, ignored by `.gitignore` and rebuilt by the `js-engine` job. Your bundler has to handle `new URL('./worker.ts', import.meta.url)` and the worker's own wasm URL. Vite does this automatically; no `optimizeDeps` entry is needed. Where the bundler leaves the wasm URL alone, pass `wasmUrl` to `createWebWorkerDriver`: a URL, or a function the driver calls when the worker spawns, so a driver built during a static render never resolves it.

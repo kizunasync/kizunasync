@@ -211,7 +211,7 @@ A maintainer finishes a stopped release from the same workflow:
 | `kotlin` | The client and engine AARs through `scripts/build-android-aar.sh --prebuilt` | Maven Central as `com.kizunasync:kizunasync`, which is the coordinate [Kotlin: Installing](../reference/kotlin/installing.md) gives readers, and `com.kizunasync:kizunasync-engine`, which it depends on | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_SIGNING_KEY`, `MAVEN_SIGNING_KEY_ID`, `MAVEN_SIGNING_PASSWORD` |
 | `npm` | Nothing. It takes the tarballs `package` packed | npm for the five `@kizunasync/<platform>` packages and then `kizunasync`, the coordinate [JavaScript: Installing](../reference/javascript/installing.md) and [Install](../cli/install.md) give readers | none |
 
-`swift`, `kotlin`, and `npm` run in the GitHub Environment `release`, and the secrets in the table above are secrets of that environment. `bun run release:secrets` writes them there from a local env file and creates the environment when it is missing. A maintainer keeps these settings:
+`swift`, `kotlin` and `npm` run in the GitHub environment `release`. To restrict the credentials in the table to that environment, a maintainer runs `bun run release:secrets` from a checkout with the local credentials, verifies publication and removes the repository copies. The command creates the environment if needed. Check these settings before publishing.
 
 - the environment `release` accepts deployments from `v*` tags only;
 - a tag ruleset limits who can create `v*` tags;

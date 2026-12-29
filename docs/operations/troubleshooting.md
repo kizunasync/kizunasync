@@ -324,19 +324,19 @@ For a database whose certificate comes from another certificate authority, such 
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
+npx kizunasync@1.0.0-rc.1 doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
+pnpm dlx kizunasync@1.0.0-rc.1 doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
+yarn dlx kizunasync@1.0.0-rc.1 doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
+bunx kizunasync@1.0.0-rc.1 doctor --db-url "postgresql://postgres:<password>@db.example.com:5432/postgres?sslrootcert=/path/to/ca.pem"
 ```
 :::
 
@@ -352,19 +352,19 @@ On a project whose ledger is up to date with the pack, re-apply the pack. [`kizu
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync upgrade --reapply --yes
+npx kizunasync@1.0.0-rc.1 upgrade --reapply --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync upgrade --reapply --yes
+pnpm dlx kizunasync@1.0.0-rc.1 upgrade --reapply --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync upgrade --reapply --yes
+yarn dlx kizunasync@1.0.0-rc.1 upgrade --reapply --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync upgrade --reapply --yes
+bunx kizunasync@1.0.0-rc.1 upgrade --reapply --yes
 ```
 :::
 

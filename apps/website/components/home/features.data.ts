@@ -1,4 +1,5 @@
 import { ICONS } from '@kizunasync/ui'
+import { INIT_PREVIEW_ARGS, kizunasyncCommand } from '@/lib/site'
 
 export const FEATURES = [
   {
@@ -56,7 +57,7 @@ export const FEATURES = [
     icon: ICONS.terminal,
     title: 'Workspace provisioning CLI',
     body: [
-      'The product CLI is the Rust kizunasync binary. Invoke it with npx kizunasync, pnpm dlx kizunasync, yarn dlx kizunasync, or bunx kizunasync, then preview init before applying with --yes.',
+      `Run ${kizunasyncCommand('npm', INIT_PREVIEW_ARGS)} in your Supabase project to preview what the CLI will install. Review the plan before applying it.`,
       'deprovision removes understood ledgered objects and by default leaves the schema, bookkeeping tables, indexes, and sequence in place; --purge continues into the schema itself. Your application tables and their data are never dropped, on either path.',
     ],
     href: '/docs/cli',

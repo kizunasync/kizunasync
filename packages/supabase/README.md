@@ -10,7 +10,7 @@ Supabase integration for Kizuna: the RPC remote, Realtime wakeup, Storage transf
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/supabase`.
 
 ```bash
-npm install kizunasync @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 ## Exports

@@ -329,23 +329,23 @@ Run [`kizunasync sync`](../cli/cli.md#kizunasync-sync) to move the server, then 
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor
-npx kizunasync doctor --ci
+npx kizunasync@1.0.0-rc.1 doctor
+npx kizunasync@1.0.0-rc.1 doctor --ci
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor
-pnpm dlx kizunasync doctor --ci
+pnpm dlx kizunasync@1.0.0-rc.1 doctor
+pnpm dlx kizunasync@1.0.0-rc.1 doctor --ci
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor
-yarn dlx kizunasync doctor --ci
+yarn dlx kizunasync@1.0.0-rc.1 doctor
+yarn dlx kizunasync@1.0.0-rc.1 doctor --ci
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor
-bunx kizunasync doctor --ci
+bunx kizunasync@1.0.0-rc.1 doctor
+bunx kizunasync@1.0.0-rc.1 doctor --ci
 ```
 :::
 

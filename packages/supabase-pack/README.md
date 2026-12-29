@@ -3,14 +3,14 @@
   <span style="margin: 0; font-size: 1.2em;">@kizunasync/supabase-pack</span>
 </h1>
 
-Private monorepo workspace for Kizuna's SQL pack and local Supabase project. No runtime export. Private workspace.
+This private workspace contains the SQL pack and the local Supabase project. The `kizunasync` CLI installs the pack.
 
 ## What this is
 
 `pack.manifest.json` classifies migrations:
 
 - `0001_kizuna_init.sql`: the only installable pack file
-- Object-ledger rows use `pack_version = '1.0.0-rc.1'`, matching this workspace's private pre-release version
+- The object ledger records `pack_version = '1.0.0-rc.1'` to match the CLI and client packages.
 - `0002_example.sql`: the local demo fixture
 
 The base pack creates the `kizunasync` schema, its bookkeeping tables and sequence, and the `kizunasync_rls` role. It also creates trigger functions, sync and attachment RPCs, least-privilege grants, Realtime policies, and guarded `pg_cron` jobs. Bookkeeping includes the opt-in server-side `_conflict_journal`. Pull may attach matching journal rows as an optional `conflicts` array (D-conflict-journal-visibility), omitted when empty. Authenticated clients have no `SELECT` on that table. The Rust `kizunasync` CLI generates per-project `_config` rows and application-table triggers separately.

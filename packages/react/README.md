@@ -10,7 +10,7 @@ React bindings for the Kizuna app client. A context `Provider` and hooks over an
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/react`.
 
 ```bash
-npm install kizunasync @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 `react >= 19` is an optional peer dependency. You also need a [driver](../../docs/resources/glossary.md#driver) (`kizunasync/web` in the browser, `kizunasync/expo` on React Native) and a remote (`createRpcRemote` or `createSupabaseKizunaSync` from `kizunasync/supabase`). Build the client with `createKizunaSync` / `createSupabaseKizunaSync`, then pass it to the Provider.

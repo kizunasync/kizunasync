@@ -10,7 +10,7 @@ audience: app-developer
 
 An app built with any release from `0.2.6-alpha.3` on syncs with a project provisioned by any other release from `0.2.6-alpha.3` on. Installed apps update on their users' schedule, so the database and the apps will run different versions for a while. Every release is tested against the earlier ones in both directions.
 
-The npm package, the CLI, the SQL pack, the Swift package, and the Maven artifacts of one release carry the same version number.
+The npm package, the CLI, the SQL pack, the Swift package and the Maven artifacts share one version number. For the [release candidate](../getting-started/status.md), pin `1.0.0-rc.1` on each platform. An unversioned npm command can select a different release.
 
 ## What a major version keeps stable
 

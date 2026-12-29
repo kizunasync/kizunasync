@@ -80,7 +80,7 @@ The outbox is the local table of mutations awaiting push. A row mutation and its
 
 ## Product CLI (`kizunasync`)
 
-The product CLI is the Rust binary built from `crates/kizunasync-cli`, and it provisions the SQL pack into a Supabase project. Readers invoke it as `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`, and `packages/kizunasync` is the published package, whose Node shim execs the binary. It is not an app sync client and never touches application rows on a device. [CLI](../cli/cli.md#commands) documents each command.
+The product CLI is the Rust binary built from `crates/kizunasync-cli`, and it provisions the SQL pack into a Supabase project. Readers invoke it as `npx kizunasync@1.0.0-rc.1`, `pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, or `bunx kizunasync@1.0.0-rc.1`, and `packages/kizunasync` is the published package, whose Node shim execs the binary. It is not an app sync client and never touches application rows on a device. [CLI](../cli/cli.md#commands) documents each command.
 
 ## Public RPC surface
 

@@ -10,7 +10,7 @@ audience: app-developer
 
 Kizuna carries several independent status vocabularies. Some describe how mature a surface is, some describe what a running client is doing right now, and some describe how settled a protocol choice is. They do not translate into each other: a stable API can work next to a protocol decision that is still open, a decided wire encoding can lack a run on a physical phone, and a green protocol case promotes no driver.
 
-Each label describes one named surface. A `stable` page can mention an `experimental` API, and it names the API when it does.
+The `stable` label describes the compatibility policy for an API. Check [Project status](../getting-started/status.md) to see whether the package itself is a prerelease. A `stable` page can mention an `experimental` API, and it names the API when it does.
 
 ## Maturity labels
 

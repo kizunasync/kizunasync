@@ -20,19 +20,19 @@ Compare an already-provisioned project's ledger against the pack the CLI ships, 
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync upgrade --dry-run --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 upgrade --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync upgrade --dry-run --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 upgrade --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync upgrade --dry-run --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 upgrade --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync upgrade --dry-run --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 upgrade --dry-run --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -42,22 +42,22 @@ You should now see the release the project moves from and to, or the pending fil
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync upgrade --dry-run \
+npx kizunasync@1.0.0-rc.1 upgrade --dry-run \
   --project-ref <project-ref>
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync upgrade --dry-run \
+pnpm dlx kizunasync@1.0.0-rc.1 upgrade --dry-run \
   --project-ref <project-ref>
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync upgrade --dry-run \
+yarn dlx kizunasync@1.0.0-rc.1 upgrade --dry-run \
   --project-ref <project-ref>
 ```
 
 ```bash tab=bun
-bunx kizunasync upgrade --dry-run \
+bunx kizunasync@1.0.0-rc.1 upgrade --dry-run \
   --project-ref <project-ref>
 ```
 :::
@@ -82,19 +82,19 @@ The current manifest contains one installable pack file, so the states you can r
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync upgrade --yes --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 upgrade --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync upgrade --yes --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 upgrade --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync upgrade --yes --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 upgrade --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync upgrade --yes --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 upgrade --yes --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -108,19 +108,19 @@ You should now see the ledger reported as up to date, and [`kizunasync status`](
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 upgrade --reapply --yes --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -130,27 +130,27 @@ A re-apply does not reshape a `kizunasync` table that an earlier build of the pa
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --purge --yes \
+npx kizunasync@1.0.0-rc.1 deprovision --purge --yes \
   --confirm <project-ref> --project-ref <project-ref>
-npx kizunasync init --project-ref <project-ref>
+npx kizunasync@1.0.0-rc.1 init --project-ref <project-ref>
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --purge --yes \
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes \
   --confirm <project-ref> --project-ref <project-ref>
-pnpm dlx kizunasync init --project-ref <project-ref>
+pnpm dlx kizunasync@1.0.0-rc.1 init --project-ref <project-ref>
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --purge --yes \
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes \
   --confirm <project-ref> --project-ref <project-ref>
-yarn dlx kizunasync init --project-ref <project-ref>
+yarn dlx kizunasync@1.0.0-rc.1 init --project-ref <project-ref>
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --purge --yes \
+bunx kizunasync@1.0.0-rc.1 deprovision --purge --yes \
   --confirm <project-ref> --project-ref <project-ref>
-bunx kizunasync init --project-ref <project-ref>
+bunx kizunasync@1.0.0-rc.1 init --project-ref <project-ref>
 ```
 :::
 

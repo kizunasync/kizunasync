@@ -73,19 +73,19 @@ Create the app client once, at module scope, in `src/kizunasync.ts`. Every other
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync status
+npx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync status
+pnpm dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync status
+yarn dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=bun
-bunx kizunasync status
+bunx kizunasync@1.0.0-rc.1 status
 ```
 :::
 

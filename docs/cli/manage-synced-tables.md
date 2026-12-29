@@ -24,19 +24,19 @@ Add a table to the synced set, drop another, and review the single migration tha
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync sync
+npx kizunasync@1.0.0-rc.1 sync
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync sync
+pnpm dlx kizunasync@1.0.0-rc.1 sync
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync sync
+yarn dlx kizunasync@1.0.0-rc.1 sync
 ```
 
 ```bash tab=bun
-bunx kizunasync sync
+bunx kizunasync@1.0.0-rc.1 sync
 ```
 :::
 
@@ -52,28 +52,28 @@ You should now see the checkbox reflecting your current synced set. The confirma
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync sync \
+npx kizunasync@1.0.0-rc.1 sync \
   --add comments \
   --remove drafts \
   --dry-run
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync sync \
+pnpm dlx kizunasync@1.0.0-rc.1 sync \
   --add comments \
   --remove drafts \
   --dry-run
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync sync \
+yarn dlx kizunasync@1.0.0-rc.1 sync \
   --add comments \
   --remove drafts \
   --dry-run
 ```
 
 ```bash tab=bun
-bunx kizunasync sync \
+bunx kizunasync@1.0.0-rc.1 sync \
   --add comments \
   --remove drafts \
   --dry-run
@@ -92,19 +92,19 @@ When a migration of your own changes the primary key of a synced table, `kizunas
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync sync --add todo_tags --min-schema-version 2 --yes
+npx kizunasync@1.0.0-rc.1 sync --add todo_tags --min-schema-version 2 --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync sync --add todo_tags --min-schema-version 2 --yes
+pnpm dlx kizunasync@1.0.0-rc.1 sync --add todo_tags --min-schema-version 2 --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync sync --add todo_tags --min-schema-version 2 --yes
+yarn dlx kizunasync@1.0.0-rc.1 sync --add todo_tags --min-schema-version 2 --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync sync --add todo_tags --min-schema-version 2 --yes
+bunx kizunasync@1.0.0-rc.1 sync --add todo_tags --min-schema-version 2 --yes
 ```
 :::
 
@@ -116,19 +116,19 @@ Ten more flags are global rather than per table, and they rewrite `kizunasync._s
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync sync --add comments --sync read-write --bucket-column post_id --yes
+npx kizunasync@1.0.0-rc.1 sync --add comments --sync read-write --bucket-column post_id --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync sync --add comments --sync read-write --bucket-column post_id --yes
+pnpm dlx kizunasync@1.0.0-rc.1 sync --add comments --sync read-write --bucket-column post_id --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync sync --add comments --sync read-write --bucket-column post_id --yes
+yarn dlx kizunasync@1.0.0-rc.1 sync --add comments --sync read-write --bucket-column post_id --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync sync --add comments --sync read-write --bucket-column post_id --yes
+bunx kizunasync@1.0.0-rc.1 sync --add comments --sync read-write --bucket-column post_id --yes
 ```
 :::
 

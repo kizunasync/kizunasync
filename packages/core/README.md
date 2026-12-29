@@ -10,7 +10,7 @@ Kizuna sync client for SQLite-backed local-first apps. `createKizunaSync` runs t
 This workspace is private. Apps install the `kizunasync` package, which exposes it as the entry points below.
 
 ```bash
-npm install kizunasync @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 Import `kizunasync/expo` instead of `kizunasync/web` on Expo and React Native.

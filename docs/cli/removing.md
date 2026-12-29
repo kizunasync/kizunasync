@@ -20,19 +20,19 @@ Remove Kizuna from a Supabase project without putting your application data at r
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --dry-run
+npx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --dry-run
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --dry-run
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --dry-run
+bunx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 :::
 
@@ -48,19 +48,19 @@ You should now see one line per object the command plans to drop, and no change 
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --yes
+npx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --yes
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --yes
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --yes
+bunx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 :::
 
@@ -82,23 +82,23 @@ You should now see the `kizunasync` schema present, holding its bookkeeping tabl
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --purge --dry-run
-npx kizunasync deprovision --purge --yes --confirm local
+npx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+npx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --purge --dry-run
-pnpm dlx kizunasync deprovision --purge --yes --confirm local
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --purge --dry-run
-yarn dlx kizunasync deprovision --purge --yes --confirm local
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --purge --dry-run
-bunx kizunasync deprovision --purge --yes --confirm local
+bunx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+bunx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 :::
 
@@ -114,41 +114,41 @@ Set `SUPABASE_ACCESS_TOKEN` in the environment first. `kizunasync` reads it ther
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision \
+npx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-npx kizunasync deprovision \
+npx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision \
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-pnpm dlx kizunasync deprovision \
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision \
+yarn dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-yarn dlx kizunasync deprovision \
+yarn dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision \
+bunx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-bunx kizunasync deprovision \
+bunx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```

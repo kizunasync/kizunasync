@@ -198,19 +198,19 @@ Do not copy the demo fixture migrations into production. Provision the installab
 
 :::tabs{group=pm}
 ```bash tab=npm
-SUPABASE_ACCESS_TOKEN=... npx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... npx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=pnpm
-SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=yarn
-SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=bun
-SUPABASE_ACCESS_TOKEN=... bunx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... bunx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 :::
 

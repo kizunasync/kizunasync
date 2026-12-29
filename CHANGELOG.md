@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Pinned the CLI and client install examples to the same release and identified the candidate on the website and in the agent guide.
 - Moved the Expo iOS release build to Apple silicon and delayed simulator startup until compilation finished.
 - Used direct row lookups for integer keys beyond the exact range of JavaScript numbers.
 

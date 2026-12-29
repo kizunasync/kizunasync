@@ -20,19 +20,19 @@ Preview what [`kizunasync init`](./cli.md#kizunasync-init) would write, then pro
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 
@@ -42,19 +42,19 @@ You should now see the command list, with `init`, `sync`, `status`, `doctor`, `l
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -66,19 +66,19 @@ Any host that is not loopback connects over TLS, with the certificate and the ho
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -92,19 +92,19 @@ A config migration already in the folder is skipped rather than emitted twice. K
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init
+npx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init
+pnpm dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init
+yarn dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=bun
-bunx kizunasync init
+bunx kizunasync@1.0.0-rc.1 init
 ```
 :::
 
@@ -124,41 +124,41 @@ Set `SUPABASE_ACCESS_TOKEN` in the environment first. `kizunasync` reads it ther
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init \
+npx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-npx kizunasync init \
+npx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init \
+pnpm dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-pnpm dlx kizunasync init \
+pnpm dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init \
+yarn dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-yarn dlx kizunasync init \
+yarn dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync init \
+bunx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-bunx kizunasync init \
+bunx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
@@ -172,23 +172,23 @@ You should now see the exposure outcome and the pack plan from the dry run, then
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor
-npx kizunasync status --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 doctor
+npx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor
-pnpm dlx kizunasync status --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 doctor
+pnpm dlx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor
-yarn dlx kizunasync status --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 doctor
+yarn dlx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor
-bunx kizunasync status --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 doctor
+bunx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 :::
 

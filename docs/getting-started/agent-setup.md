@@ -17,7 +17,7 @@ Kizuna has no product account, API token, dashboard signup, or hosted sync endpo
 - Every JavaScript workspace and Rust crate is version `1.0.0-rc.1`.
 - The CLI reports the workspace version `1.0.0-rc.1` (`kizunasync --version`, read from the crate version at build time), and the SQL pack ledger records the same string as `pack_version`.
 - For this release, use the exact `kizunasync@1.0.0-rc.1` package. Keep the existing database path, account and origin. Read [Upgrade and recover local data](../operations/turso-migration.md) before upgrading.
-- Invoke the product [CLI](../cli/cli.md) through the user's package manager: `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`. Do not tell the user to run a Cargo debug binary.
+- Invoke the product [CLI](../cli/cli.md) through the user's package manager: `npx kizunasync@1.0.0-rc.1`, `pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, or `bunx kizunasync@1.0.0-rc.1`. Do not tell the user to run a Cargo debug binary.
 - The CLI implementation is the Rust binary in `crates/kizunasync-cli`; `packages/kizunasync` is the published npm package, with a resolver shim for that binary.
 - Product topology: Rust kernel (`kizunasync-engine`), [UniFFI](https://mozilla.github.io/uniffi-rs/)/[N-API](https://nodejs.org/api/n-api.html)/[WebAssembly](https://grokipedia.com/page/WebAssembly) bridges, peer app clients (`createKizunaSync`, Swift/Kotlin `KizunaSyncClient`). Do not put `selectEngine` at the root. There is no public Rust app SDK. Read [Repository layout](../resources/repository-layout.md).
 - Never place a Supabase [secret key](https://supabase.com/docs/guides/getting-started/api-keys#secret-keys-and-elevated-access) such as the service-role key in client code or a public environment variable; it bypasses [Row Level Security](https://grokipedia.com/page/Row-level_security).
@@ -60,23 +60,23 @@ The postinstall script attempts to build `kizunasync-napi` when Cargo exists. Ve
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --version
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --version
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --version
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --version
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --version
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --version
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --version
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --version
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 
@@ -103,19 +103,19 @@ Plan first:
 
 :::tabs{group=pm}
 ```bash tab=npm
-SUPABASE_ACCESS_TOKEN=... npx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... npx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=pnpm
-SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=yarn
-SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=bun
-SUPABASE_ACCESS_TOKEN=... bunx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... bunx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 :::
 

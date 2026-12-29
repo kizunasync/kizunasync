@@ -1,3 +1,4 @@
+import { INIT_PREVIEW_ARGS, kizunasyncCommand } from '@/lib/site'
 import { CodePanel } from '@/components/code-panel'
 import { JourneyNav } from '@/components/journey-nav'
 import { RevealOnScroll } from '@/components/motion/reveal-on-scroll'
@@ -83,7 +84,7 @@ function JourneyCliStep() {
             <span className="text-site-accent" aria-hidden="true">
               ›{' '}
             </span>
- npx kizunasync, pnpm dlx kizunasync, yarn dlx kizunasync, or bunx kizunasync in your Supabase app project
+            Run <code>{kizunasyncCommand('npm', INIT_PREVIEW_ARGS)}</code> in your Supabase app project to preview the changes.
           </li>
         </ul>
       </RevealOnScroll>

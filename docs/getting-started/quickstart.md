@@ -29,19 +29,19 @@ From any directory:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 
@@ -61,19 +61,19 @@ From your app tree, in a real terminal:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init
+npx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init
+pnpm dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init
+yarn dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=bun
-bunx kizunasync init
+bunx kizunasync@1.0.0-rc.1 init
 ```
 :::
 
@@ -96,23 +96,23 @@ Still from your app tree:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor
-npx kizunasync status
+npx kizunasync@1.0.0-rc.1 doctor
+npx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor
-pnpm dlx kizunasync status
+pnpm dlx kizunasync@1.0.0-rc.1 doctor
+pnpm dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor
-yarn dlx kizunasync status
+yarn dlx kizunasync@1.0.0-rc.1 doctor
+yarn dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor
-bunx kizunasync status
+bunx kizunasync@1.0.0-rc.1 doctor
+bunx kizunasync@1.0.0-rc.1 status
 ```
 :::
 

@@ -46,14 +46,14 @@ Whether the outbox survives an abrupt kill depends on the durability of the loca
 
 ## Get started
 
-Run `kizunasync` inside your own Supabase application project.
+Run `kizunasync` from your Supabase application project. These commands pin the CLI to the same version as the client packages.
 
 ```bash
 cd /path/to/your-supabase-app
-npx kizunasync init
+npx kizunasync@1.0.0-rc.1 init
 ```
 
-`pnpm dlx kizunasync`, `yarn dlx kizunasync`, and `bunx kizunasync` work the same way.
+`pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, and `bunx kizunasync@1.0.0-rc.1` work the same way.
 
 The [Quick start](./docs/getting-started/quickstart.md) walks through the dry run, the apply, `doctor`, and `status`. Against a local stack `kizunasync` writes migrations for the [Supabase CLI](https://supabase.com/docs/guides/local-development#cli) to apply. Against a hosted project it uses the Management API. [Install](./docs/cli/install.md) documents every transport and credential.
 

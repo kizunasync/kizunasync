@@ -14,19 +14,19 @@ This page has four groups of sections. [Commands](#commands), [Global options](#
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 

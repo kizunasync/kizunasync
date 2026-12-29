@@ -55,7 +55,7 @@ The kernel owns the local [SQLite](https://grokipedia.com/page/SQLite) store thr
 
 One kernel answers every app client, and the native clients are peers of the JavaScript one rather than descendants of it. The browser is no exception: `kizunasync-wasm` compiles the kernel to [WebAssembly](https://grokipedia.com/page/WebAssembly) and `kizunasync/web` runs it in a dedicated worker, which is what Vite apps and Expo web both open.
 
-The product [`kizunasync`](../cli/cli.md) CLI is a sibling surface: it provisions the SQL pack and never sits on the app-client path. Readers invoke it with `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`, and [`packages/kizunasync`](../../packages/kizunasync) is the Node shim that execs that binary.
+The product [`kizunasync`](../cli/cli.md) CLI is a sibling surface: it provisions the SQL pack and never sits on the app-client path. Readers invoke it with `npx kizunasync@1.0.0-rc.1`, `pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, or `bunx kizunasync@1.0.0-rc.1`, and [`packages/kizunasync`](../../packages/kizunasync) is the Node shim that execs that binary.
 
 ## Tree
 
