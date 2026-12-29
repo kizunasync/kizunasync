@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Pinned the CLI in the npm guide, Expo example and website preview to the matching package version.
+
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added

@@ -110,10 +110,10 @@ Deterministic client flows over in-memory SQLite and fake remotes. They do not l
 For a hosted application, set `SUPABASE_ACCESS_TOKEN` in the environment, then review a dry run and provision the pack plus your own table configuration and RLS:
 
 ```bash
-npx kizunasync init --project-ref your-project-ref --dry-run
+npx kizunasync@1.0.0-rc.1 init --project-ref your-project-ref --dry-run
 ```
 
-`pnpm dlx kizunasync`, `yarn dlx kizunasync`, and `bunx kizunasync` work the same way. Read [Install Kizuna](../../docs/cli/install.md) before you apply anything.
+`pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, and `bunx kizunasync@1.0.0-rc.1` work the same way. Read [Install Kizuna](../../docs/cli/install.md) before you apply anything.
 
 Changing this example's URL and key alone does not create its todo table, policies, Storage bucket, or demo identities in a hosted project.
 

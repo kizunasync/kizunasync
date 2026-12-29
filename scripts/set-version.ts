@@ -242,7 +242,7 @@ const RULES: IRule[] = [
   { files: ['package.json', '**/package.json'], rewrite: (text, context) => replacePackageJson(text, context.current, context.next) },
   { files: ['bun.lock'], rewrite: (text, context) => replaceBunLock(text, context.current, context.next) },
   { files: ['packages/supabase-pack/supabase/migrations/*.sql', 'crates/kizunasync-cli/tests/golden/*'], rewrite: (text, context) => replaceWholeWord(text, context.current, context.next) },
-  { files: ['README.md', 'docs/**/*.md', 'skills/**/*.md', 'packages/*/README.md', 'crates/**/README.md'], rewrite: (text, context) => replaceWholeWord(text, context.current, context.next) },
+  { files: ['README.md', 'docs/**/*.md', 'skills/**/*.md', 'packages/*/README.md', 'crates/**/README.md', 'examples/*/README.md'], rewrite: (text, context) => replaceWholeWord(text, context.current, context.next) },
 ]
 
 function rewriteTracked(path: string, text: string, context: IRewriteContext): string {

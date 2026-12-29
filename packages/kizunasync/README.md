@@ -40,8 +40,8 @@ Install the framework peers your app uses. For [Expo SDK 58 or 59](https://kizun
 ## CLI
 
 ```bash
-npx kizunasync init
-npx kizunasync doctor
+npx kizunasync@1.0.0-rc.1 init
+npx kizunasync@1.0.0-rc.1 doctor
 ```
 
 `init` reports the project, proposes the synced tables from your Row Level Security policies, and provisions the SQL pack. `doctor` checks the provisioned server and the engine the app installed.
