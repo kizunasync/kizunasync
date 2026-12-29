@@ -58,7 +58,7 @@ const stop = kizunasync.on((event) => {
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `handler` | `(event: TEngineEvent) => void` | Yes | Called once per event, delivered through the bridge after the operation that raised it completes. A handler that throws is isolated: the failure is swallowed so it cannot reject an already-committed write or block the other handlers. |
+| `handler` | `(event: TEngineEvent) => void` | Yes | The bridge calls the handler once per event. A local write event reports a committed change. It can arrive before or after the write promise settles. An exception in one handler cannot undo a write or prevent other handlers from running. |
 
 ## Returns
 

@@ -67,7 +67,7 @@ The same tests run on a device or an emulator, against the native library packag
 | Source set | Backend | Coverage |
 | --- | --- | --- |
 | `src/testGenerated/kotlin` | Generated API through JNA | Shared scenarios, builders, inspector, typed error mapping |
-| `src/test/kotlin` | None | Scheduler, query-plan helpers, scenario oracle structure |
+| `src/test/kotlin` | None | Scheduler, query plans, configuration serialization, row keys, sync modes and scenario checks |
 | `src/testFixtures/kotlin` | None | Scenario runner helpers (test-only; AAR ships the app client alone) |
 
 With the Android SDK present, `./gradlew :android:testDebugUnitTest` runs connectivity and foreground unit tests under Robolectric. The CI `android` job runs it after assembling the AARs.
