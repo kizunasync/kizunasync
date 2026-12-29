@@ -10,6 +10,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::{check_cases, drive};
 use async_trait::async_trait;
 use kizunasync_db::Connection;
 use kizunasync_engine::{
@@ -17,9 +18,12 @@ use kizunasync_engine::{
     EngineError, EngineEvent, EnqueueUpload, MapAttachmentBytes, ProtocolRemote, ScriptedRemote,
     SyncEngine, SyncMode, TableConfig, rpc,
 };
-use kizunasync_protocol::{Op, PullRequest, PullResponse, PushRequest, PushResponse, Signal};
+use kizunasync_protocol::{
+    Op, PullRequest, PullResponse, PushRequest, PushResponse, Signal, Verdict,
+};
 use kizunasync_store::{AttachmentState, LocalMutation, LocalStore};
 use kizunasync_transfer::FakeTransfer;
+use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -357,6 +361,31 @@ async fn a_blocked_store_sends_nothing_and_keeps_the_writes_of_the_previous_user
         engine.list_rejections(true).unwrap(),
         Vec::<kizunasync_store::RejectionRecord>::new()
     );
+}
+
+#[tokio::test]
+async fn changing_user_between_pages_stops_the_pull_and_preserves_its_position() {
+    let remote = Arc::new(ScriptedRemote::new());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.db");
+    let engine = file_engine(&path, &remote);
+    sign_in(&engine, USER_A);
+    remote.enqueue_pull(crate::support::pull::page("next", true, &[]));
+    engine.pull_once().await.unwrap();
+    forget_calls(&remote);
+
+    sign_in(&engine, USER_B);
+    engine.sync_pull().await.unwrap();
+
+    assert!(!remote_was_called(&remote));
+    assert_eq!(
+        checkpoint(&engine).await["soft_block_reason"],
+        json!("identity_changed")
+    );
+    drop(engine);
+    let store = LocalStore::open_path(path).unwrap();
+    assert_eq!(store.meta_get("page_cursor").unwrap(), "next");
+    assert_eq!(store.get_cursor().unwrap(), "0");
 }
 
 #[tokio::test]
@@ -858,5 +887,235 @@ async fn every_request_carries_the_owner_the_engine_checked() {
     assert_eq!(
         *remote.owners.lock().unwrap_or_else(PoisonError::into_inner),
         [None, owner.clone(), owner]
+    );
+}
+
+// MARK: - A store told to reset
+
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Sync,
+    PushOnce,
+    PullOnce,
+    SyncPush,
+    SyncPull,
+    Insert,
+    Reset,
+}
+
+fn call() -> impl Strategy<Value = Call> {
+    prop_oneof![
+        Just(Call::Sync),
+        Just(Call::PushOnce),
+        Just(Call::PullOnce),
+        Just(Call::SyncPush),
+        Just(Call::SyncPull),
+        Just(Call::Insert),
+        Just(Call::Reset),
+    ]
+}
+
+/// The calls, and how many requests are answered normally before each signal.
+type Told = (Vec<Call>, Vec<usize>);
+
+#[derive(Default)]
+struct Server {
+    requests: usize,
+    told: bool,
+    before_signal: Vec<usize>,
+    acknowledged: Vec<String>,
+    signalled_push: bool,
+    signalled_second_page: bool,
+}
+
+impl Server {
+    /// Count one request and say whether it is answered with the signal.
+    fn signals(&mut self) -> bool {
+        self.requests += 1;
+        match self.before_signal.first_mut() {
+            Some(0) => {
+                self.before_signal.remove(0);
+                self.told = true;
+                true
+            }
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Every pull sequence is two pages long, and every push applies.
+#[derive(Default)]
+struct CountingRemote {
+    server: Mutex<Server>,
+}
+
+impl CountingRemote {
+    fn server(&self) -> std::sync::MutexGuard<'_, Server> {
+        self.server.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn reset_signal() -> Signal {
+    Signal {
+        signal_type: "RESET_REQUIRED".into(),
+    }
+}
+
+#[async_trait]
+impl ProtocolRemote for CountingRemote {
+    async fn pull(&self, req: PullRequest) -> Result<PullResponse, EngineError> {
+        let mut server = self.server();
+        let second_page = req.cursor.starts_with("page");
+        let signal = server.signals().then(reset_signal);
+        server.signalled_second_page |= signal.is_some() && second_page;
+        let has_more = !second_page && signal.is_none();
+
+        Ok(PullResponse {
+            cursor: if second_page { "1" } else { "page" }.into(),
+            has_more,
+            rows: vec![],
+            tombstones: vec![],
+            signal,
+            conflicts: None,
+            unreadable: vec![],
+            unreadable_conflicts: vec![],
+        })
+    }
+
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        let mut server = self.server();
+        let signal = server.signals().then(reset_signal);
+        server.signalled_push |= signal.is_some();
+        let verdicts = signal.is_none().then(|| {
+            req.batch
+                .mutations
+                .iter()
+                .map(|mutation| {
+                    server.acknowledged.push(mutation.mutation_id.clone());
+                    Verdict {
+                        mutation_id: mutation.mutation_id.clone(),
+                        verdict: "applied".into(),
+                        reason: None,
+                        server_row: Some(mutation.columns.clone()),
+                    }
+                })
+                .collect()
+        });
+
+        Ok(PushResponse {
+            verdicts,
+            signal,
+            batch: None,
+            unreadable: vec![],
+        })
+    }
+}
+
+async fn stays_silent((calls, before_signal): Told) -> Result<(bool, bool, bool), TestCaseError> {
+    let remote = Arc::new(CountingRemote::default());
+    remote.server().before_signal = before_signal;
+    let engine = SyncEngine::new(
+        LocalStore::open_in_memory()?,
+        config(),
+        Arc::clone(&remote) as Arc<dyn ProtocolRemote>,
+        EngineDeps::default(),
+    );
+    let mut written: Vec<String> = Vec::new();
+    let mut calls_while_told = 0;
+    let mut tried_twice = false;
+
+    for (step, call) in calls
+        .into_iter()
+        .chain([Call::Reset, Call::Sync])
+        .enumerate()
+    {
+        let (was_told, before) = {
+            let server = remote.server();
+            (server.told, server.requests)
+        };
+        let answered = match call {
+            Call::Sync => engine.sync().await,
+            Call::PushOnce => engine.push_once().await,
+            Call::PullOnce => engine.pull_once().await,
+            Call::SyncPush => engine.sync_push().await,
+            Call::SyncPull => engine.sync_pull().await,
+            Call::Insert => {
+                let id = format!("m{step}");
+                queue_write(&engine, &id);
+                written.push(id);
+                Ok(())
+            }
+            Call::Reset => {
+                engine.reset().await?;
+                let mut server = remote.server();
+                server.told = false;
+                written.clear();
+                Ok(())
+            }
+        };
+
+        answered?;
+        let server = remote.server();
+        if was_told && !matches!(call, Call::Insert | Call::Reset) {
+            prop_assert_eq!(server.requests, before, "{:?} reached the remote", call);
+            calls_while_told += 1;
+            tried_twice |= calls_while_told >= 2;
+        }
+        if matches!(call, Call::Sync) && !was_told {
+            prop_assert!(server.requests > before, "the sync sent nothing");
+        }
+        prop_assert_eq!(engine.is_soft_blocked()?, server.told);
+        let queued: Vec<String> = engine
+            .list_outbox(100)?
+            .into_iter()
+            .map(|entry| entry.mutation_id)
+            .collect();
+        let unacknowledged: Vec<&String> = written
+            .iter()
+            .filter(|id| !server.acknowledged.contains(id))
+            .collect();
+        prop_assert_eq!(queued.iter().collect::<Vec<_>>(), unacknowledged);
+    }
+
+    let server = remote.server();
+    Ok((
+        server.signalled_push,
+        server.signalled_second_page,
+        tried_twice,
+    ))
+}
+
+#[test]
+fn a_store_told_to_reset_stays_silent_until_it_does() {
+    use Call::{Insert, PullOnce, PushOnce, Sync, SyncPull};
+    let pinned = vec![
+        (vec![Insert, PushOnce, Sync, PullOnce, Insert], vec![0]),
+        (vec![PullOnce, PullOnce, Sync, SyncPull, Insert], vec![1]),
+        (vec![PullOnce, Insert, PushOnce, PullOnce, Insert], vec![1]),
+        (vec![PullOnce, Insert, PushOnce, Sync, SyncPull], vec![1]),
+    ];
+    let strategy = (
+        prop::collection::vec(call(), 1..=20),
+        prop::collection::vec(0usize..6, 1..=3),
+    );
+    let seen = std::cell::Cell::new((false, false, false));
+
+    check_cases(96, pinned, &strategy, |case| {
+        drive(async {
+            let (push, page, retried) = stays_silent(case).await?;
+            let (a, b, c) = seen.get();
+            seen.set((a || push, b || page, c || retried));
+            Ok(())
+        })
+    });
+
+    assert_eq!(
+        seen.get(),
+        (true, true, true),
+        "a signalled push, a signalled second page, two calls after a signal"
     );
 }

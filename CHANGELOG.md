@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Stopped paginated pulls immediately when the session changed or the server required a reset.
 - Kept Swift and Kotlin sync attempts from stalling after a monitor restart, a wake or a cancelled checkpoint read.
 
 ## [1.0.0-rc.1] - 2026-12-23

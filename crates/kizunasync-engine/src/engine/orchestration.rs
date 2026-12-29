@@ -284,7 +284,8 @@ impl SyncEngine {
         let mut pages = 0;
         loop {
             self.pull_page().await?;
-            if self.page_cursor()?.is_none() {
+            // A blocked store keeps its page cursor, and no request can advance it.
+            if self.page_cursor()?.is_none() || self.is_soft_blocked()? {
                 return Ok(());
             }
             pages += 1;
