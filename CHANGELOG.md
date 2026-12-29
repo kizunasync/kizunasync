@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Corrected the dry-run output, connection choices, exit codes and test instructions in the setup and operations guides.
 - Kept older clients out after a key or bucket change when a later `sync --add` requested a lower schema version.
 
 ### Changed

@@ -68,7 +68,9 @@ The three Turbo tasks delegate to workspace scripts:
 - `test` is normally `bun test` in each JavaScript workspace, including the website documentation tests. The `js` job excludes `kizunasync-cargo`, because `rust-lint` and `rust-test` own the Cargo gates;
 - `build` runs package and app build scripts, including [Next.js](https://nextjs.org) builds with the flags each app declares.
 
-The same job then runs `bun test ./scripts/`, `bun run lint:js`, `bun run test:lint-rules`, the generated-output checks including `check:gen-rust`, and the engine probe that asserts `createKizunaSync` selects the Rust engine in the React, Vue, and Expo examples.
+The same job then runs `bun test ./scripts/`, `bun run lint:js`, and `bun run test:lint-rules`. It checks generated files and protocol citations with `check:gen`, `check:decisions`, `check:cites`, `check:gen-errors`, and `check:gen-rust`. The engine probe confirms that `createKizunaSync` selects the Rust engine in the React, Vue, and Expo examples.
+
+No GitHub Actions workflow runs `check:tla`. To check the [six TLA+ models](../getting-started/status.md#protocol-evidence), run that script manually from `packages/protocol`. The [TLC runner](../../packages/protocol/tools/README.md#run) needs Java 17 or later.
 
 ## Live Supabase database job
 
@@ -83,7 +85,7 @@ The job:
 5. Writes the Postgres version of the run into `major_version` in `packages/supabase-pack/supabase/config.toml` when it is not 17, failing when the line did not change, then runs `bun run db:start`;
 6. Polls Postgres at `127.0.0.1:55322` for at most 60 seconds;
 7. Fails unless the downloaded artifact placed `target/debug/libkizunasync_napi.so`, which the client kill test needs;
-8. Runs `bun run turbo run test --filter=@kizunasync/supabase-pack` with an explicit `SUPABASE_DB_URL`;
+8. Runs `bun run turbo run test --filter=@kizunasync/supabase-pack` with an explicit `SUPABASE_DB_URL`. The package's `test` script sets a 30-second timeout per test (`--timeout 30000`).
 9. When `pack` is true, runs `bun run --filter @kizunasync/supabase-pack test:scale` with the same `SUPABASE_DB_URL`. It seeds a 2,000,000-row synced table and writes 1,000,000 synced rows in one transaction. Before that write it commits a small synced write and runs `analyze` on `_change_pending`, so the write starts from the statistics a busy project has, with the queue recorded as empty. It checks that each run numbers every row exactly once with contiguous sequence numbers. It also samples the database backend's private memory during the seed and fails when the peak reaches 200 MiB, once it has read at least ten samples from the stack's database container. The default `test` script never runs these two tests;
 10. When `pack` is true, runs `cargo test -p kizunasync-cli --test postgres` with the same `SUPABASE_DB_URL`. This is the one lane where the CLI's DB-first commands execute the SQL they emit against a real pack instead of a `FakeApplier`, covering `init`, `sync`, `status`, `doctor`, `lint`, `jobs`, `upgrade`, and `deprovision`. It fails the job when any of those tests reports a skip;
 11. Installs Chromium, writes the repo-root `.env.local` from `supabase status` (`VITE_DEMO_SUPABASE_URL` / `VITE_DEMO_SUPABASE_PUBLISHABLE_KEY`), and fails when that reports no API URL or publishable key;
@@ -150,7 +152,9 @@ The lane sits outside the Turbo `test` pipeline on purpose, because it needs a b
 
 ### Conditional native jobs
 
-`apple-expo` builds the simulator library for its own machine with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes that machine's architecture as `ARCHS` with `ONLY_ACTIVE_ARCH=YES`. `android-device`, `apple-xcframework`, `binaries`, `package`, and `installed` run only on a `full` run.
+`apple-expo` builds the simulator library for the runner's architecture with `bash scripts/build-xcframework.sh --sim-only`. It passes that architecture to `xcodebuild` as `ARCHS` with `ONLY_ACTIVE_ARCH=YES`. After the build finishes, the job boots the simulator, installs and launches the app, and checks that it uses the Rust engine.
+
+`android-device`, `apple-xcframework`, `binaries`, `package`, and `installed` run only on a `full` run.
 
 On a `full` run, `android-device` runs the Kotlin client tests on API 26 and API 35 emulators against the packaged `libkizunasync_ffi.so`. The API 35 emulator also runs the R8-shrunk release build of todo-android. On iOS, `apple-xcframework` runs the Swift client tests and todo-ios in a simulator against the packaged XCFramework. Both native examples must add a todo to a local board, read it back and confirm the queued write. The check uses a separate database and needs no Supabase credentials.
 
@@ -174,7 +178,7 @@ This table lists what each job proves. Android jobs use JDK 17 and the committed
 | `expo-android` | Expo Android assembly and an APK engine check, for one ABI or, on a full run, for all three with a release launch on an emulator |
 | `apple-host` | Swift binding tests and todo-ios host tests |
 | `apple-expo` | Expo iOS simulator launch against the framework of the runner's architecture |
-| `apple-xcframework` | Five-target XCFramework zip, the Swift client tests in an iOS simulator, and an offline write and read in todo-ios |
+| `apple-xcframework` | The XCFramework zip contains three slices for iOS devices (`arm64`), iOS Simulator (`arm64` and `x86_64`), and macOS (`arm64` and `x86_64`). The job runs the Swift client tests in the simulator and checks that todo-ios can save and read a todo offline. |
 | `binaries` | Release N-API and CLI binaries for the five platform triples, plus native store tests |
 | `package` | The six npm packages, packed once from the `binaries` and `js-engine` artifacts and uploaded as `npm-packages` |
 | `installed` | Those tarballs installed and run on Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows |

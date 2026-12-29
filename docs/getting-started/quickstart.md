@@ -77,12 +77,12 @@ bunx kizunasync@1.0.0-rc.1 init
 ```
 :::
 
-The wizard walks you through four stages, and nothing is written until you accept the plan. [`kizunasync init`](../cli/cli.md#kizunasync-init) documents every flag it accepts.
+The [setup wizard](../cli/cli.md#kizunasync-init) asks you to confirm the plan before it writes migrations.
 
-1. Connection: linked Supabase project, `.env` database URL, local stack, or a project from your Supabase account
-2. Schema and tables: proposes synced tables from your [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) policies, which keep deciding every write after provisioning
-3. Review: shows the pack and config migrations before anything is written
-4. Confirm: applies when you accept
+1. Choose a connection if the CLI hasn’t already found one. You can use a linked Supabase project, a database URL from an `.env` file, the local stack or a project from your Supabase account.
+2. Choose the tables to sync. The wizard reads your [Row Level Security policies](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) to suggest an owner column for each table. Those policies still govern writes after setup.
+3. Choose **Recommended** to accept the proposed settings. To change them, choose **Customize**. For the tables you keep, you can adjust sync options, set maintenance schedules and push limits, and decide whether to proceed if `pg_cron` is unavailable.
+4. Review the planned and skipped migrations, the number of synced tables, the server settings and any changes to the exposed API schemas. Confirm to apply the plan.
 
 You should now have the `kizunasync` schema, or an updated provision ledger on a hosted-only path, with one `kizunasync._config` row per table you kept. On the local migration path you also get timestamped files under `supabase/migrations/`. Those behave like any other [schema migration](https://supabase.com/docs/guides/deployment/database-migrations#schema-migrations) in your repository. [What is installed](../cli/whats-installed.md) itemizes the objects the pack creates.
 

@@ -15,7 +15,7 @@ Preview what [`kizunasync init`](./cli.md#kizunasync-init) would write, then pro
 ## Before you begin
 
 - Use your existing [Supabase project configuration](https://supabase.com/docs/guides/local-development/cli/config-formats). Kizuna reads `supabase/config.jsonc`, `supabase/config.json` and legacy `supabase/config.toml`. A JSON or JSONC file takes precedence over TOML. If both JSON files exist, resolve the conflict before running Kizuna. For a new project, run [`supabase init`](https://supabase.com/docs/reference/cli/supabase-init). To push migrations to a hosted project, confirm the target with [`supabase link`](https://supabase.com/docs/reference/cli/supabase-link).
-- [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies on the tables you want `init` to propose. Kizuna reads them to guess an owner column, never to write or change a policy. A flag-only or `--local-only` run cannot read them, so you edit those table entries by hand afterwards.
+- [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies on the tables you want `init` to propose. Kizuna reads those policies to infer an owner column and leaves them unchanged. Scripted runs read them too. With `--local-only`, `init` skips the database checks, so review the generated configuration before you apply it.
 - Run every command from the application project, or pass `--workdir <path>`, which [Project root](./cli.md#project-root) explains.
 
 :::tabs{group=pm}
@@ -58,7 +58,7 @@ bunx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 :::
 
-The dry run reads your policies, prints the pack and config plan, and writes nothing at all. You should now see the SQL pack and the generated project-config SQL on stdout, with no new file in `supabase/migrations/`.
+The dry run reads your policies and lists the planned and skipped migration files on stderr. If your project needs a configuration migration, stdout contains only the SQL for that migration. If the configuration is already current, stdout stays empty. The command leaves `supabase/migrations/` and your database unchanged.
 
 Any host that is not loopback connects over TLS, with the certificate and the hostname verified, so the connection strings the Supabase dashboard's Connect panel shows work as they are. Kizuna decides TLS before the connection opens and refuses `sslmode=disable` or `sslmode=allow` on such a host. The `supabase` runs it starts for a `--db-url` database verify the certificate too. Supabase covers the parameter in [Connecting with SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#connecting-with-ssl). Take the string from your project's Supabase settings rather than assembling one, since pooler endpoints are project-specific. [Database connection](./cli.md#database-connection) lists every place the CLI looks for it.
 

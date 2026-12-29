@@ -20,7 +20,8 @@ The `@kizunasync/*` packages are private monorepo workspaces, so the example tes
 - Read [Offline writes](../sync/offline-writes.md) if the outbox and the order of a sync run are new to you.
 - The CLI is not required for the in-memory tests on this page. Provision a live project with `kizunasync` through [Install](../cli/install.md) when you move past the fakes.
 - For CLI-driven test data instead of hand-written fakes, [`kizunasync mock`](../cli/cli.md#kizunasync-mock-test-tooling) seeds deterministic rows and churn against a synced table.
-- Corpus evidence is a result that proves conformance to the recorded protocol transcripts. It comes from the conformance runner in `crates/kizunasync-conformance` and the `js` CI job. The example `sync-flow` files on this page do not produce it. Swift and Kotlin host tests live with the [UniFFI](https://mozilla.github.io/uniffi-rs/) packages. See [Swift and Kotlin](../getting-started/native-clients.md#6-start-the-host-scheduler) and [CI and CD](./ci-cd.md#rust-workflow).
+- The conformance runner in `crates/kizunasync-conformance` and the `js` CI job check the recorded protocol transcripts. The example `sync-flow` tests on this page cover individual app workflows.
+- The [Swift and Kotlin host tests](../resources/native-packaging.md#2-run-the-host-tests) exercise the generated [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings and the app clients. [CI and CD](./ci-cd.md#conditional-native-jobs) lists the jobs that run them.
 
 ## 1. Run the shipped example tests
 
@@ -139,6 +140,8 @@ bun run cargo:wasm
 bun run --filter @kizunasync/web test:browser
 ```
 
+Wait for Playwright to finish before starting the same project again. Each run clears the project's output directory, so a second run can delete a trace while the first is writing it. If you see `ENOENT` after all the assertions pass, check for overlapping runs or [give each run a separate output directory](../../packages/web/conformance/README.md#never-run-one-project-twice-at-once).
+
 To replay the corpus against an engine of your own, implement `IProtocolClient` and pass a factory for it to `runCorpusClient(resolveCorpusRoot(), makeClient)`. Read `makeTransportClient` first, because it is the shipped implementation.
 
 Anything that speaks the `IEngineTransport` port needs no executor of its own.
@@ -186,7 +189,9 @@ Supabase documents the CLI itself in [Local development](https://supabase.com/do
 
 Tests that see each other's rows are sharing one locator. `createTempDatabase()` isolates only when each test calls it for its own instance; a shared `db.driver` reused across tests shares its file too.
 
-A package test that passes from the repository root and fails in isolation is reading different Bun configuration. Some package suites carry package-local settings, such as React's Happy DOM preload. Run those suites through the workspace test task or from that package's directory.
+If a test passes in its package directory but fails from the repository root, check which `bunfig.toml` Bun reads. The React package preloads Happy DOM, and the web package limits test discovery to `src`. Run the package's `test` script through the workspace task or from the package directory.
+
+For `@kizunasync/supabase-pack`, the `test` script also loads the teardown helper and sets a 30-second timeout per test (`--timeout 30000`). Running the test files directly skips both settings.
 
 ## Next steps
 
@@ -194,4 +199,4 @@ A package test that passes from the repository root and fails in isolation is re
 - [Media and attachments](../attachments/media-and-attachments.md): separate queue tests from live Storage and TUS tests.
 - [CLI](../cli/cli.md): inspect the implemented validation commands.
 - [Protocol overview](../sync/protocol-overview.md): understand what the transcript corpus constrains.
-- [Swift and Kotlin](../getting-started/native-clients.md): UniFFI host tests are a different evidence layer.
+- [Run the Swift and Kotlin host tests](../resources/native-packaging.md#2-run-the-host-tests) to check the bindings against the local Rust library.

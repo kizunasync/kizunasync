@@ -48,7 +48,7 @@ cargo --version
 docker version
 ```
 
-If Cargo is absent, `bun install` can prepare JavaScript-only work unless CI or `KSYNC_REQUIRE_RUST=1` is set. In that state, do not claim that the default Rust engine or native CLI was exercised.
+When Cargo or `rustc` is missing, `bun install` skips the Rust build by default, even with `CI=true`. Set `KSYNC_REQUIRE_RUST=1` to make the install fail if either tool is missing or the build fails. `KSYNC_SKIP_RUST=1` takes precedence. Report the Rust engine and native CLI as tested only if you ran them.
 
 ## 3. Install the source checkout
 

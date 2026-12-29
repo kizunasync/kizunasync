@@ -68,7 +68,7 @@ The local API is available at `http://127.0.0.1:55321` once the stack is running
 
 ## Running the example apps
 
-Each example is a standalone workspace. Run them from the repo root with Turbo's `--filter` flag:
+From the repository root, use Bun's `--filter` flag to select the React, Vue, or Expo workspace.
 
 ```bash
 # React web example

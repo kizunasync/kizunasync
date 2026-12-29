@@ -1624,12 +1624,10 @@ $$;
 -- SELECT/DML on the ledgers). User-row authz is NOT done here: it is the caller's
 -- own RLS, enforced by the kizunasync_rls-owned read/write helpers. Internals are
 -- not granted EXECUTE to authenticated; only pull/push (and attachment_*) are. The
--- GUC remains a second line if EXECUTE is ever granted. Most internal helpers
--- check this transaction-local GUC, which only pull and push set. The rest do
--- not, each for a reason docs/reference/sql-pack.md gives: the trigger functions,
--- the helpers that hold no privileged state, _render_user_row, which reads under
--- the caller's own policies, and the functions that check their caller
--- themselves.
+-- GUC guards helpers that need the transaction context set by pull or push.
+-- docs/reference/sql-pack.md lists the check for each helper and explains why
+-- trigger functions, pure helpers and functions with their own access checks
+-- can run outside that context.
 
 create or replace function kizunasync._require_rpc_context()
 returns void language plpgsql stable security invoker set search_path to '' as $$
