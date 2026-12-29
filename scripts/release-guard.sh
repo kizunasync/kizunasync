@@ -11,6 +11,9 @@ grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md 
 [[ "$(git cat-file -t "refs/tags/$tag")" == tag ]] || refuse "$tag must be an annotated tag"
 commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
 [[ "$commit" == "$(git rev-parse --verify HEAD)" ]] || refuse "The checkout is not at $tag"
+[[ "${GITHUB_REF:-}" == "refs/tags/$tag" ]] || refuse "Run the release from refs/tags/$tag"
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || refuse "The workflow revision is missing or invalid"
+[[ "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" == "$commit" ]] || refuse "The workflow revision does not match $tag"
 git merge-base --is-ancestor "$commit" origin/main || refuse "$tag is not on origin/main"
 npm_tag=latest prerelease=false
 if [[ "$version" == *-* ]]; then

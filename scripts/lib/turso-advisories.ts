@@ -27,7 +27,9 @@ const REVIEWED: Record<string, [version: string, checksum: string, callers: stri
 }
 
 export function auditConfig(version: string, packages: ILockedCrate[], policy: string): string {
-  if (version !== CANDIDATE) return policy
+  if (version !== CANDIDATE) {
+    return policy
+  }
 
   for (const [name, [expected, checksum, callers]] of Object.entries(REVIEWED)) {
     const matches = packages.filter((pkg) => pkg.name === name)
@@ -54,13 +56,17 @@ export function auditArgs(root: string): string[] {
   const { version } = manifest.workspace.package
   const npm = JSON.parse(read('package.json')) as { version: string }
 
-  if (version !== npm.version) throw new Error('Cargo.toml and package.json must name the same release')
+  if (version !== npm.version) {
+    throw new Error('Cargo.toml and package.json must name the same release')
+  }
 
   const lock = Bun.TOML.parse(read('Cargo.lock')) as { package: ILockedCrate[] }
   const policy = read('deny.toml')
   const config = auditConfig(version, lock.package, policy)
 
-  if (config === policy) return ['--locked', 'check']
+  if (config === policy) {
+    return ['--locked', 'check']
+  }
 
   const path = resolve(tmpdir(), `kizunasync-deny-${randomUUID()}.toml`)
 

@@ -47,6 +47,7 @@ jobs:
         env: { RUN_ID: '${{ inputs.run_id }}', COMMIT: '${{ needs.guard.outputs.commit }}' }
         # Another workflow, or a pull request run of the same commit, can carry a job named `ci / ok` and artifacts of the same names.
         run: |
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Expected a numeric release run ID"; exit 1; }
           run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")"
           if ! jq -e --arg tag "$TAG" --arg commit "$COMMIT" '.event == "push" and (.path | split("@")[0]) == ".github/workflows/release.yml" and .head_branch == $tag and .head_sha == $commit' <<< "$run" >/dev/null; then
             echo "::error::run $RUN_ID is not the release.yml run of the $TAG push at $COMMIT"

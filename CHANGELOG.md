@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Required manual release retries to use the original tag and commit and a numeric build ID.
 - Updated the CLI to zbus 6.10.0 and limited two maintenance exceptions to the reviewed dependency chains in 1.0.0-rc.1.
 
 ### Fixed

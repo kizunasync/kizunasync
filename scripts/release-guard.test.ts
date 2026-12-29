@@ -76,14 +76,21 @@ const stageRepo = (version: string, options: { annotated?: boolean; changelog?: 
   return repo
 }
 
-const runGuard = (repo: string, tag: string): IGuardRun => {
+const guardEnv = (repo: string, tag: string, output: string): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GITHUB_REF: `refs/tags/${tag}`,
+  GITHUB_SHA: git(repo, ['rev-parse', 'HEAD']),
+  GITHUB_OUTPUT: output,
+})
+
+const runGuard = (repo: string, tag: string, overrides: Record<string, string | undefined> = {}): IGuardRun => {
   const outputPath = join(repo, 'github-output')
 
   writeFileSync(outputPath, '')
   const result = spawnSync('bash', [GUARD, tag], {
     cwd: repo,
     encoding: 'utf8',
-    env: { ...process.env, GITHUB_OUTPUT: outputPath },
+    env: { ...guardEnv(repo, tag, outputPath), ...overrides },
   })
 
   return { status: result.status, stderr: result.stderr, output: readFileSync(outputPath, 'utf8') }
@@ -118,6 +125,27 @@ describe('release guard', () => {
 
     expect(run.status).toBe(0)
     expect(run.output).toBe(`version=1.0.0-alpha.1\nnpm_tag=alpha\nprerelease=true\ncommit=${git(repo, ['rev-parse', 'HEAD'])}\n`)
+  })
+
+  test('the workflow must run on the same tag and revision as the checkout', () => {
+    const repo = stageRepo('1.0.0')
+
+    for (const overrides of [
+      { GITHUB_REF: 'refs/heads/main' },
+      { GITHUB_REF: 'refs/tags/v1.0.0-rc.1' },
+      { GITHUB_SHA: git(repo, ['rev-parse', 'HEAD~1']) },
+      { GITHUB_SHA: '' },
+      { GITHUB_REF: '' },
+    ]) {
+      const run = runGuard(repo, 'v1.0.0', overrides)
+
+      expect(run.status).toBe(1)
+      expect(run.output).toBe('')
+    }
+
+    const annotated = git(repo, ['rev-parse', 'refs/tags/v1.0.0'])
+
+    expect(runGuard(repo, 'v1.0.0', { GITHUB_SHA: annotated }).status).toBe(0)
   })
 
   test('a tag off origin/main is refused and writes no output', () => {
@@ -228,7 +256,7 @@ const runVersionCase = async (repo: string, index: number, { requested, cargo, m
   writeFileSync(join(folder, 'package.json'), `{"version":"${manifest}"}\n`)
   writeFileSync(outputPath, '')
 
-  const child = Bun.spawn(['bash', GUARD, `v${requested}`], { cwd: folder, env: { ...process.env, GITHUB_OUTPUT: outputPath }, stdout: 'ignore', stderr: 'pipe' })
+  const child = Bun.spawn(['bash', GUARD, `v${requested}`], { cwd: folder, env: guardEnv(repo, `v${requested}`, outputPath), stdout: 'ignore', stderr: 'pipe' })
   const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
 
   return { status, stderr, output: readFileSync(outputPath, 'utf8') }

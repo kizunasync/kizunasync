@@ -41,7 +41,9 @@ test('a changed source, checksum, version, duplicate, missing crate or new calle
   for (const name of ['chrono', 'turso_core', 'turso_ext', 'basic-toml', 'askama_derive', 'askama', 'uniffi_bindgen', 'uniffi']) {
     const original = LOCK.find((pkg) => pkg.name === name)
 
-    if (!original) throw new Error(`Missing reviewed dependency ${name}`)
+    if (!original) {
+      throw new Error(`Missing reviewed dependency ${name}`)
+    }
 
     const others = LOCK.filter((pkg) => pkg !== original)
     const extra = { name: 'other', version: '1.0.0', dependencies: [`${name} ${original.version}`] }

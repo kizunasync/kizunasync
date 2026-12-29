@@ -99,10 +99,10 @@ afterAll(() => {
 
 const TAG_RUN = { event: 'push', path: '.github/workflows/release.yml', head_branch: 'v1.0.0', head_sha: APPROVED_SHA }
 
-const checkRun = (run: Partial<typeof TAG_RUN>, ciOk = 'success'): number | null => {
+const checkRun = (run: Partial<typeof TAG_RUN>, ciOk = 'success', runId = '1'): number | null => {
   const script = readJob('release.yml', 'stage').steps?.find((step) => step.if === "inputs.run_id != ''")?.run ?? 'exit 99'
   const fakes = { FAKE_RUN: JSON.stringify({ ...TAG_RUN, ...run }), FAKE_OK: ciOk }
-  const env = { ...process.env, ...fakes, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`, GITHUB_REPOSITORY: 'owner/repo', RUN_ID: '1', TAG: 'v1.0.0', COMMIT: APPROVED_SHA }
+  const env = { ...process.env, ...fakes, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`, GITHUB_REPOSITORY: 'owner/repo', RUN_ID: runId, TAG: 'v1.0.0', COMMIT: APPROVED_SHA }
 
   return spawnSync('bash', ['-e', '-c', script], { env, encoding: 'utf8' }).status
 }
@@ -120,6 +120,12 @@ describe('the run a manual release takes its files from', () => {
   test('a run of another workflow is refused', () => {
     expect(checkRun({ path: '.github/workflows/other.yml' })).toBe(1)
     expect(checkRun({ path: '.github/workflows/release.yml.yml@main' })).toBe(1)
+  })
+
+  test('manual retries only accept a positive numeric run ID', () => {
+    for (const runId of ['0', '-1', '', '1/jobs', '1?filter=all']) {
+      expect(checkRun({}, 'success', runId)).toBe(1)
+    }
   })
 
   test('a run of another ref is refused', () => {
