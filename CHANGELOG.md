@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed the spacing after the documented Inspector queue depth.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -65,6 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Clarified that the inspector returns the first 500 waiting writes and counts the entire queue.
 - Kept the inspector’s queue, depth and sync state consistent when another client committed during a snapshot.
 - Prevented writes with unsupported return columns, including a JavaScript insert chained directly to an invalid `select()`.
 - Blocked releases when GitHub lost a runner and retried the Expo iOS build on Intel after the first attempt.
