@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept the inspector’s queue, depth and sync state consistent when another client committed during a snapshot.
 - Prevented writes with unsupported return columns, including a JavaScript insert chained directly to an invalid `select()`.
 
 ## [1.0.0-rc.1] - 2026-12-29

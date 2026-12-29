@@ -184,6 +184,7 @@ impl Memory {
     }
 
     pub(crate) fn begin(&self) {
+        self.follow_other_stores();
         *self.transaction.borrow_mut() = Some(Touched::empty());
     }
 
@@ -234,7 +235,10 @@ impl Memory {
         if commits != self.seen.get() {
             self.tables.borrow_mut().clear();
             self.queued.set(None);
-            self.seen.set(commits);
+            // A transaction can still read the earlier snapshot. Refresh again after it closes.
+            if self.transaction.borrow().is_none() {
+                self.seen.set(commits);
+            }
         }
     }
 

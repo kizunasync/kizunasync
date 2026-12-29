@@ -11,7 +11,7 @@ const BEGIN: &str = "BEGIN IMMEDIATE";
 #[cfg(target_arch = "wasm32")]
 const BEGIN: &str = "BEGIN";
 
-/// A write scope that rolls back unless it is committed.
+/// A transaction that rolls back unless it is committed.
 ///
 /// `kizunasync_db::Connection::transaction` needs `&mut Connection` while every store
 /// method takes `&self`, so the scope is driven by raw statements instead. `Drop`
@@ -30,13 +30,23 @@ impl<'a> TransactionScope<'a> {
     ///
     /// [`StoreError::Busy`] when another connection already holds the write lock, or [`StoreError::Sqlite`] when the transaction cannot begin for another reason.
     pub(crate) fn begin(conn: &'a Connection, memory: &'a Memory) -> Result<Self, StoreError> {
-        conn.execute(BEGIN, [])?;
-        memory.begin();
-        Ok(Self {
+        Self::start(conn, memory, BEGIN)
+    }
+
+    /// Pin a snapshot on the first read without reserving the writer.
+    pub(crate) fn deferred(conn: &'a Connection, memory: &'a Memory) -> Result<Self, StoreError> {
+        Self::start(conn, memory, "BEGIN")
+    }
+
+    fn start(conn: &'a Connection, memory: &'a Memory, begin: &str) -> Result<Self, StoreError> {
+        conn.execute(begin, [])?;
+        let scope = Self {
             conn,
             memory,
             committed: false,
-        })
+        };
+        memory.begin();
+        Ok(scope)
     }
 
     /// Commits the scope and disarms the rollback in [`Drop`].

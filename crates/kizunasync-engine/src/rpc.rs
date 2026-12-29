@@ -530,12 +530,20 @@ async fn seed_checkpoint(engine: &SyncEngine, request: CursorRequest) -> Result<
 }
 
 fn inspect(engine: &SyncEngine) -> Result<String, RpcError> {
+    let (queued, depth, (last_mutation_id, cursor, client_id)) =
+        engine.store.outbox_snapshot(OUTBOX_PAGE, || {
+            Ok::<_, EngineError>((
+                engine.last_mutation_id()?,
+                engine.get_checkpoint()?,
+                engine.client_id()?,
+            ))
+        })?;
     encoded(&json!({
-        "queued": engine.list_outbox(OUTBOX_PAGE)?,
-        "depth": engine.get_outbox_depth()?,
-        "last_mutation_id": engine.last_mutation_id()?,
-        "cursor": engine.get_checkpoint()?,
-        "client_id": engine.client_id()?,
+        "queued": queued,
+        "depth": depth,
+        "last_mutation_id": last_mutation_id,
+        "cursor": cursor,
+        "client_id": client_id,
     }))
 }
 

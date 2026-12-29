@@ -1,6 +1,64 @@
 use super::*;
 use kizunasync_protocol::Op;
+use proptest::prelude::*;
 use serde_json::{Map, Value, json};
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn outbox_snapshot_keeps_one_commit_across_handles(count in 1usize..10, limit in 1usize..9) {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.db");
+        let writer = LocalStore::open_path(&path)?;
+        let reader = LocalStore::open_path(&path)?;
+        writer.meta_set(CLIENT_ID_KEY, "first")?;
+        for i in 0..=count {
+            writer.connection().execute(
+                "INSERT INTO _kizunasync_outbox(mutation_id, table_name, pk, op, columns_json, created_at, in_flight)
+                 VALUES (?1, 'todos', 'p1', 'update', '{}', 't0', ?2)",
+                kizunasync_db::params![format!("m{i}"), i64::from(i == 0)],
+            )?;
+        }
+        prop_assert_eq!(reader.outbox_depth()?, count);
+        let metadata = || {
+            Ok::<_, StoreError>((
+                reader.last_mutation_id()?,
+                reader.get_cursor()?,
+                reader.meta_get(CLIENT_ID_KEY)?,
+            ))
+        };
+
+        // Put the commit between the page and its metadata without relying on thread timing.
+        let (page, depth, state) = reader.outbox_snapshot(limit, || {
+            writer.transaction(|| {
+                writer.clear_outbox_ids(&["m1".into()])?;
+                writer.set_last_mutation_id("m1")?;
+                writer.set_cursor("9")?;
+                writer.meta_set(CLIENT_ID_KEY, "second")
+            })?;
+            assert_eq!(reader.outbox_depth()?, count);
+            metadata()
+        })?;
+        prop_assert_eq!(page.len(), limit.min(count));
+        prop_assert_eq!(page[0].mutation_id.as_str(), "m1");
+        prop_assert_eq!(depth, count);
+        prop_assert_eq!(state, (None, "0".into(), "first".into()));
+
+        // A count read from the old snapshot must never populate the live cache.
+        prop_assert_eq!(reader.outbox_depth()?, count - 1);
+        let (page, depth, state) = reader.outbox_snapshot(limit, metadata)?;
+        prop_assert_eq!(page.len(), limit.min(count - 1));
+        prop_assert_eq!(depth, count - 1);
+        prop_assert_eq!(state, (Some("m1".into()), "9".into(), "second".into()));
+
+        let failed = reader.outbox_snapshot(limit, || {
+            Err::<(), _>(StoreError::Constraint("metadata".into()))
+        });
+        prop_assert!(matches!(failed, Err(StoreError::Constraint(_))));
+        prop_assert_eq!(reader.outbox_snapshot(limit, metadata)?.1, count - 1);
+    }
+}
 
 #[test]
 fn apply_insert_journals_the_write_and_clear_outbox_ids_empties_it() {

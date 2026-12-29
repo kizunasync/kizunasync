@@ -46,7 +46,7 @@ val stop = inspector.subscribe {
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `snapshot()` | `suspend () -> KizunaSyncInspectorSnapshot` | — | One coherent read of the queue: `queued`, `depth`, `lastMutationId`, `cursor`, `clientId`. `lastMutationId` is the push watermark, null until a push lands, not a record of what is queued. |
+| `snapshot()` | `suspend () -> KizunaSyncInspectorSnapshot` | — | A single transaction reads the queue, `cursor`, `clientId` and `lastMutationId`. `queued` lists up to 500 waiting writes in queue order. `depth` counts all waiting writes. Both exclude writes in flight. The push watermark `lastMutationId` is `null` until the first successful push. |
 | `verdicts()` | `() -> List<KizunaSyncInspectorVerdict>` | — | A copy of the ring, oldest first. It holds the 50 most recent entries and is not durable. |
 | `subscribe(onChange)` | `(() -> Unit) -> () -> Unit` | — | Registers `onChange` and returns the unsubscribe function. |
 | `clear()` | `() -> Unit` | — | Empties the ring and notifies every subscriber. It touches no stored data, and a subscriber that throws does not make it throw. |
