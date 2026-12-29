@@ -16,6 +16,7 @@ export interface IInspectorSnapshot {
 
   /** The full queue depth in the same transaction, even when the page is shorter. */
   depth: number
+
   lastMutationId: string | null
   cursor: string
 
