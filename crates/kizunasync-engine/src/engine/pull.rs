@@ -287,8 +287,8 @@ impl SyncEngine {
         Ok((conflicts, changed))
     }
 
-    /// The rehydration drop: every row of a configured table that the fresh
-    /// snapshot does not carry leaves the mirror, and its pk joins `reset`.
+    /// Each previously committed row the fresh snapshot omits leaves the
+    /// mirror, and its pk joins `reset` even if a local delete already hid it.
     /// The row may only have left this device's scope, so the attachment
     /// refs it held join `left`: evicted, never garbage evidence.
     fn drop_rows_the_snapshot_omits(
@@ -297,12 +297,17 @@ impl SyncEngine {
         reset: &mut BTreeSet<(String, String)>,
         left: &mut BTreeSet<String>,
     ) -> Result<(), EngineError> {
-        let survivors = snapshot_survivors(staged);
-
-        // A queued delete already hid its row. An abort must not restore it from an expired snapshot.
-        for key in self.store.pending_delete_keys()? {
-            if self.config.tables.contains_key(&key.0) && !survivors.contains(&key) {
+        let mut survivors = snapshot_survivors(staged);
+        for (table, pk, existed) in self.store.pending_row_bases()? {
+            let key = (table, pk);
+            if !self.config.tables.contains_key(&key.0) || survivors.contains(&key) {
+                continue;
+            }
+            if existed {
                 reset.insert(key);
+            } else {
+                // The same absent base leaves the local edits and their rollback images intact.
+                survivors.insert(key);
             }
         }
 

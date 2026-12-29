@@ -355,30 +355,37 @@ async fn an_abort_without_a_server_row_keeps_the_row_gone_under_a_pending_update
     assert_eq!(engine.get_outbox_depth().unwrap(), 1);
 }
 
+async fn empty_snapshot(engine: &SyncEngine, remote: &Script) {
+    remote.pull(PullResponse {
+        signal: Some(kizunasync_protocol::Signal {
+            signal_type: "CHECKPOINT_EXPIRED".into(),
+        }),
+        ..page(&engine.get_checkpoint().unwrap(), vec![])
+    });
+    remote.pull(page("2", vec![]));
+    engine.sync_pull().await.unwrap();
+}
+
+fn queue_delete_and_offender(engine: &SyncEngine) {
+    Write {
+        op: Op::Delete,
+        ..Write::update("m1", json!({})).in_batch("b1")
+    }
+    .apply(engine);
+    Write {
+        op: Op::Insert,
+        ..Write::update("m2", json!({"id": "p2", "title": "new"})).in_batch("b1")
+    }
+    .apply_to(engine, "p2");
+}
+
 #[tokio::test]
 async fn an_aborted_delete_cannot_restore_a_row_absent_from_the_fresh_snapshot() {
     let remote = Arc::new(Script::default());
     let engine = engine_with(remote.clone());
     seed(&engine, &remote, server_row(json!({ "title": "orig" }))).await;
-    Write {
-        op: Op::Delete,
-        ..Write::update("m1", json!({})).in_batch("b1")
-    }
-    .apply(&engine);
-    Write {
-        op: Op::Insert,
-        ..Write::update("m2", json!({"id": "p2", "title": "new"})).in_batch("b1")
-    }
-    .apply_to(&engine, "p2");
-
-    remote.pull(PullResponse {
-        signal: Some(kizunasync_protocol::Signal {
-            signal_type: "CHECKPOINT_EXPIRED".into(),
-        }),
-        ..page("1", vec![])
-    });
-    remote.pull(page("2", vec![]));
-    engine.sync_pull().await.unwrap();
+    queue_delete_and_offender(&engine);
+    empty_snapshot(&engine, &remote).await;
     assert_eq!(p1(&engine), None);
     assert_eq!(engine.list_outbox(1).unwrap()[0].pre_image, None);
 
@@ -388,6 +395,75 @@ async fn an_aborted_delete_cannot_restore_a_row_absent_from_the_fresh_snapshot()
     assert_eq!(p1(&engine), None);
     assert!(engine.read_row("todos", "p2").unwrap().is_none());
     assert_eq!(engine.get_outbox_depth().unwrap(), 0);
+}
+
+#[test]
+fn empty_snapshots_preserve_the_local_insert_an_aborted_delete_must_restore() {
+    check_cases(24, vec![(1, 0)], &(1..=3, 0..=4), |(rounds, edits)| {
+        drive(async {
+            let remote = Arc::new(Script::default());
+            let engine = engine_with(remote.clone());
+            remote.pull(page("1", vec![]));
+            engine.pull_once().await?;
+            let mut expected = json!({"id": "p1", "title": "local"});
+            Write {
+                op: Op::Insert,
+                ..Write::update("add", expected.clone())
+            }
+            .apply(&engine);
+            let mut accepted = vec![applied("add", None)];
+            for index in 0..edits {
+                let id = format!("edit{index}");
+                Write::update(&id, json!({"n": index})).apply(&engine);
+                expected["n"] = json!(index);
+                accepted.push(applied(&id, None));
+            }
+            queue_delete_and_offender(&engine);
+            for _ in 0..rounds {
+                empty_snapshot(&engine, &remote).await;
+                prop_assert_eq!(p1(&engine), None);
+            }
+            remote.push(Ok(verdicts(accepted)));
+            engine.push_once().await?;
+            prop_assert_eq!(p1(&engine), None);
+            remote.push(Ok(abort("m2", None)));
+            engine.push_once().await?;
+            prop_assert_eq!(p1(&engine), Some(columns(expected)));
+            prop_assert_eq!(engine.get_outbox_depth()?, 0);
+            Ok(())
+        })
+    });
+}
+
+#[test]
+fn empty_snapshots_do_not_replay_stale_updates_into_a_new_insert() {
+    let history = (1..=3, 1_usize..=4);
+    check_cases(24, vec![(1, 1)], &history, |(rounds, edits)| {
+        drive(async {
+            let remote = Arc::new(Script::default());
+            let engine = engine_with(remote.clone());
+            seed(&engine, &remote, server_row(json!({"title": "old"}))).await;
+            for index in 0..edits {
+                Write::update(&format!("edit{index}"), json!({"note": index})).apply(&engine);
+            }
+            empty_snapshot(&engine, &remote).await;
+            prop_assert_eq!(p1(&engine), None);
+            let new = json!({"id": "p1", "title": "new"});
+            Write {
+                op: Op::Insert,
+                ..Write::update("add", new.clone())
+            }
+            .apply(&engine);
+            for _ in 0..rounds {
+                empty_snapshot(&engine, &remote).await;
+                prop_assert_eq!(p1(&engine), Some(columns(new.clone())));
+                let queued = engine.list_outbox(10)?;
+                prop_assert_eq!(queued.len(), edits + 1);
+                prop_assert!(queued.iter().all(|entry| entry.pre_image.is_none()));
+            }
+            Ok(())
+        })
+    });
 }
 
 // MARK: - Per-mutation verdicts

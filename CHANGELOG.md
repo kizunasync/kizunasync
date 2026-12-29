@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Preserved a committed insert when a later delete rolled back and kept stale updates out of new rows that reused a key.
 - Pinned the CLI in the npm guide, Expo example and website preview to the matching package version.
 
 ## [1.0.0-rc.1] - 2026-12-29

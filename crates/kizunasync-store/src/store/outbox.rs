@@ -22,16 +22,19 @@ impl LocalStore {
         })
     }
 
-    /// Rows that a local delete hides from the mirror but an abort can still restore.
+    /// For each queued key, whether a row existed immediately before its first
+    /// pending write. Later pre-images include the device's own edits.
     ///
     /// # Errors
     /// [`StoreError::Sqlite`] when the queued keys cannot be read.
-    pub fn pending_delete_keys(&self) -> Result<Vec<(String, String)>, StoreError> {
+    pub fn pending_row_bases(&self) -> Result<Vec<(String, String, bool)>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT table_name, pk FROM _kizunasync_outbox
-             WHERE in_flight = 0 AND op = 'delete' AND pre_image_json IS NOT NULL",
+            "SELECT table_name, pk, pre_image_json IS NOT NULL FROM _kizunasync_outbox
+             WHERE seq IN (
+                 SELECT MIN(seq) FROM _kizunasync_outbox WHERE in_flight = 0 GROUP BY table_name, pk
+             )",
         )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<Result<_, kizunasync_db::Error>>()?)
     }
 
