@@ -119,6 +119,8 @@ bun test examples/todo-expo
 
 ## Native iOS
 
+In both native examples, leave the Supabase settings blank to try the app offline. Add a todo and reopen the app to see it again. The device-only board stores its rows and pending writes in a separate database. Connecting to Supabase opens the synced board and leaves those local todos on the device.
+
 Path: [`examples/todo-ios`](../../examples/todo-ios)
 
 This project is a Swift package plus a SwiftUI app definition. It does not use a JavaScript runtime.
@@ -139,7 +141,7 @@ xcodegen generate
 xcodebuild -project TodoIos.xcodeproj -scheme TodoIos -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-`project.yml` is the source of truth for the generated Xcode project. The example depends on the local Swift package at `crates/kizunasync-ffi/bindings/swift`. It exercises file-backed create, apply, and reopen behavior and the typed [`KizunaSyncClient`](../reference/swift/introduction.md) app client. Thin-client attachments are opt-in through [`attachmentRoot`](../reference/swift/initializing.md); the example's host tests do not require that path.
+`project.yml` is the source of truth for the generated Xcode project. The example depends on the local Swift package at `crates/kizunasync-ffi/bindings/swift`. It exercises file-backed create, apply, and reopen behavior through the typed [`KizunaSyncClient`](../reference/swift/introduction.md) app client. Thin-client attachments are opt-in through [`attachmentRoot`](../reference/swift/initializing.md); the example's host tests do not require that path.
 
 ## Native Android
 
@@ -163,7 +165,7 @@ cd examples/todo-android
 ./gradlew :app:assembleDebug
 ```
 
-That artifact lane configures under Gradle wrapper 9.9.4 and Android Gradle Plugin 9.5.3 when the Android SDK is present. A successful assemble is evidence that CI can package the app. It is not a published AAR or APK. The project depends on the local Kotlin binding project at `crates/kizunasync-ffi/bindings/kotlin`. The app consumes that binding's Android module through a Gradle path dependency rather than a published coordinate. It points [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) at an application files path. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`, and the host tests do not need one.
+The app uses the local Android module in `crates/kizunasync-ffi/bindings/kotlin`. It sets [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) to a path in the app’s files directory. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`. The host tests run without an attachment directory.
 
 ## Two-pane browser demo
 

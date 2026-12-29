@@ -13,6 +13,28 @@ public enum TodoBoard {
     title.count > titleMaxLength ? String(title.prefix(titleMaxLength)) : title
   }
 
+  /**
+   * The packaged engine needs a remote even for local reads. The device-only
+   * board never starts a scheduler and keeps its outbox in a separate file.
+   */
+  public static func appConfig(
+    clientId: String,
+    databasePath: String,
+    supabaseURL: String,
+    publishableKey: String,
+    accessToken: String
+  ) -> (config: KizunaSyncClientConfig, localOnly: Bool) {
+    let localOnly = supabaseURL.isEmpty && publishableKey.isEmpty && accessToken.isEmpty
+    let config = clientConfig(
+      clientId: clientId,
+      databasePath: localOnly ? databasePath + ".local" : databasePath,
+      supabaseURL: localOnly ? "https://127.0.0.1:1" : supabaseURL,
+      publishableKey: localOnly ? "pub-xxx" : publishableKey,
+      accessToken: accessToken.isEmpty ? nil : accessToken
+    )
+    return (config, localOnly)
+  }
+
   /// `clientId` is the device identity the server registers, so it is a uuid;
   /// passing nil mints one for this run.
   public static func clientConfig(

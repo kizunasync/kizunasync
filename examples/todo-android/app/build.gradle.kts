@@ -28,6 +28,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = resolveKizunaSyncVersion()
+        buildConfigField("boolean", "KSYNC_TODO_SMOKE", (providers.gradleProperty("ksyncTodoSmoke").orNull == "true").toString())
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -44,6 +45,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     sourceSets {
         named("main") {

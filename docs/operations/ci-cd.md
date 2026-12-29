@@ -152,7 +152,9 @@ The lane sits outside the Turbo `test` pipeline on purpose, because it needs a b
 
 `apple-expo` builds the simulator library for its own machine with `bash scripts/build-xcframework.sh --sim-only` instead of waiting for the five-target XCFramework. It boots the simulator in the background before `xcodebuild`, and it passes that machine's architecture as `ARCHS` with `ONLY_ACTIVE_ARCH=YES`. `android-device`, `apple-xcframework`, `binaries`, `package`, and `installed` run only on a `full` run.
 
-On a `full` run, `android-device` runs the Kotlin client tests inside API 26 and API 35 emulators against the packaged `libkizunasync_ffi.so`. Its API 35 machine also starts a release build of todo-android, shrunk by R8, and requires the app to open its database and stay alive. `expo-android` installs a release APK of todo-expo on an API 35 emulator and requires the app to report the Rust engine. `apple-xcframework` runs the Swift client tests inside an iOS simulator against the packaged XCFramework.
+On a `full` run, `android-device` runs the Kotlin client tests on API 26 and API 35 emulators against the packaged `libkizunasync_ffi.so`. The API 35 emulator also runs the R8-shrunk release build of todo-android. On iOS, `apple-xcframework` runs the Swift client tests and todo-ios in a simulator against the packaged XCFramework. Both native examples must add a todo to a local board, read it back and confirm the queued write. The check uses a separate database and needs no Supabase credentials.
+
+The `expo-android` job installs a release APK of todo-expo on an API 35 emulator and checks that the app reports the Rust engine.
 
 This table lists what each job proves. Android jobs use JDK 17 and the committed [Gradle](https://gradle.org) wrapper. `android-engine` builds one ABI of `libkizunasync_ffi.so` on `ubuntu-24.04`. `js-engine` and Linux `binaries` stay on `ubuntu-22.04` so the addon and the published Linux binaries keep a glibc 2.35 baseline. `db` also uses `ubuntu-22.04` because its Cargo cache must match that baseline. Other Linux jobs use `ubuntu-24.04`. Explicit image versions are used rather than the floating `ubuntu-latest` tag. The Expo iOS job builds the arm64 simulator app on `macos-26` and boots the simulator after compilation. The Swift host tests, XCFramework and macOS binaries use `macos-26-intel`. The `installed` job runs the packed npm packages on both architectures.
 
@@ -168,11 +170,11 @@ This table lists what each job proves. Android jobs use JDK 17 and the committed
 | `bindings` | UniFFI shape check, `cargo test -p kizunasync-ffi --locked`, Kotlin binding tests, and todo-android host tests |
 | `android-engine` | One Android ABI of the engine library |
 | `android` | AARs from the prebuilt engine libraries, a local Maven check, Robolectric, and the todo-android APK |
-| `android-device` | The Kotlin client tests on API 26 and API 35 emulators, and the launch of the shrunk todo-android release build on API 35 |
+| `android-device` | The Kotlin client tests on API 26 and API 35 emulators, and an offline write and read in the shrunk todo-android release build on API 35 |
 | `expo-android` | Expo Android assembly and an APK engine check, for one ABI or, on a full run, for all three with a release launch on an emulator |
 | `apple-host` | Swift binding tests and todo-ios host tests |
 | `apple-expo` | Expo iOS simulator launch against the framework of the runner's architecture |
-| `apple-xcframework` | Five-target XCFramework zip, the Swift client tests in an iOS simulator, and the todo-ios simulator launch |
+| `apple-xcframework` | Five-target XCFramework zip, the Swift client tests in an iOS simulator, and an offline write and read in todo-ios |
 | `binaries` | Release N-API and CLI binaries for the five platform triples, plus native store tests |
 | `package` | The six npm packages, packed once from the `binaries` and `js-engine` artifacts and uploaded as `npm-packages` |
 | `installed` | Those tarballs installed and run on Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows |

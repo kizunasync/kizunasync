@@ -7,10 +7,42 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 
 class TodoBoardTest {
+    @Test
+    fun onlyEmptySettingsUseTheIsolatedLocalBoard() = runTest {
+        val path = Files.createTempDirectory("todo-android-").resolve("todos.sqlite").toString()
+        fun board(url: String, key: String, token: String) =
+            TodoBoard.appConfig(TODO_TEST_CLIENT_ID, path, url, key, token)
+        for (partial in listOf(board("url", "", ""), board("", "key", ""), board("", "", "token"))) {
+            assertFalse(partial.localOnly)
+            assertNull(partial.config.remote)
+        }
+        val local = board("", "", "")
+        val synced = board(TODO_TEST_REMOTE_URL, TODO_TEST_REMOTE_PUBLISHABLE_KEY, "")
+        assertTrue(local.localOnly)
+        assertNull(local.config.remote?.accessToken)
+        assertFalse(synced.localOnly)
+        assertEquals(path, synced.config.databasePath)
+        assertNotEquals(local.config.databasePath, synced.config.databasePath)
+        val client = KizunaSyncClient()
+        client.create(local.config)
+        client.from(TodoBoard.TABLE).insert(mapOf("title" to "works on a plane"))
+        client.dispose()
+        for ((config, expected) in listOf(synced.config to 0, local.config to 1)) {
+            client.create(config)
+            val rows = client.query(TodoBoard.TABLE) as JSONArray
+            assertEquals(expected, rows.length())
+            assertEquals(expected, client.outboxDepth())
+            client.dispose()
+        }
+    }
+
     @Test
     fun sharedBoardOmitsRemoteWithoutCredentials() {
         val json =
