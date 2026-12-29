@@ -262,6 +262,42 @@ describe.skipIf(addon === null)('createKizunaSync keeps issue order on the addon
     expect(remote.pulls.map((request) => request.buckets)).toEqual([BUCKETS_U2])
   })
 
+  test('a refused insert cannot reach the next push or leave a duplicate when retried', async () => {
+    const remote = heldRemote()
+    const client = start(remote)
+    const table = client.from('items')
+    const draft = { title: 'works on a plane', user_id: 'u1' }
+
+    for (const columns of ['id, author(name)', 'label:title', 'meta->color', 'meta->>color']) {
+      const pending = table.insert(draft)
+
+      expect(() => pending.select(columns)).toThrow()
+      await expect(pending).rejects.toMatchObject({ code: 'LOCAL_UNSUPPORTED' })
+    }
+    expect(await client.getOutboxDepth()).toBe(0)
+    expect((await table.select()).data).toEqual([])
+
+    const valid = table.insert(draft).select('id').single()
+
+    await within(client.pushOnce())
+    const { data } = await valid
+
+    expect(remote.pushes.map((request) => request.batch.mutations.map((mutation) => mutation.pk))).toEqual([[data.id]])
+    expect((await table.select('id')).data).toEqual([data])
+  })
+
+  test('a late select cannot undo a write already issued before the next turn', async () => {
+    const client = start(heldRemote())
+    const table = client.from('items')
+    const first = table.insert({ id: 'p1', user_id: 'u1' })
+    const second = table.insert({ id: 'p2', user_id: 'u1' })
+
+    await Promise.resolve()
+    expect(() => second.select('author(name)')).toThrow()
+    await Promise.all([first, second])
+    expect(await client.getOutboxDepth()).toBe(2)
+  })
+
   test('a write reaches the push issued right after it', async () => {
     const remote = heldRemote()
     const kizunasync = start(remote)

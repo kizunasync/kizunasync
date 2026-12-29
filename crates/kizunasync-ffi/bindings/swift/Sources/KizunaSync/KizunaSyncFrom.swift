@@ -730,10 +730,9 @@ extension KizunaSyncWriteBuilder {
     refuse(KizunaSyncRefusal.setHeader)
   }
 
-  /// Return the rows the write reaches, cut to `columns`: an update's as they
-  /// read after it, a delete's as they read before it. A relational embed or
-  /// a rename in `columns` throws `LOCAL_UNSUPPORTED` before anything is
-  /// written.
+  /// Return the selected columns after an update or before a delete.
+  /// Relational embeds, renames and JSON paths (`->` or `->>`) in `columns`
+  /// throw `LOCAL_UNSUPPORTED` before the write changes any row.
   public func select(_ columns: String = "*") -> KizunaSyncWriteSelectBuilder {
     let returned = KizunaSyncRowShaping.returnedColumns(columns)
     if let refusal = returned.refusal {

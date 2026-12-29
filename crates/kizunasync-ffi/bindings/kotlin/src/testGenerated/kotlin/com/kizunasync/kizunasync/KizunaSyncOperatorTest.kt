@@ -120,6 +120,35 @@ class KizunaSyncOperatorTest {
     }
 
     @Test
+    fun everyReturnedJsonPathRefusesTheWriteBeforeChangingAnyRow() = runTest {
+        val (client, table) = seeded()
+        try {
+            val depth = client.outboxDepth()
+            val original = table.select().eq("id", "p1").single().toString()
+            val terminals = listOf<suspend (KizunaSyncWriteSelectBuilder) -> Any>(
+                { it.execute() }, { it.single() }, { it.maybeSingle() },
+            )
+
+            for (path in listOf("tags->0", "tags->>0")) {
+                for (columns in listOf("$path, id", "id, $path, title", "title, $path")) {
+                    for (run in terminals) {
+                        for (write in listOf(table.update(mapOf("title" to "changed")), table.delete())) {
+                            val returning = write.eq("id", "p1").select(columns)
+                            assertRefused("LOCAL_UNSUPPORTED", path) { run(returning) }
+                            assertEquals(original, table.select().eq("id", "p1").single().toString(), columns)
+                            assertEquals(depth, client.outboxDepth(), columns)
+                        }
+                    }
+                }
+            }
+            val row = table.update(mapOf("display-name" to "ok")).eq("id", "p1").select("display-name").single()
+            assertEquals("ok", row.getString("display-name"))
+        } finally {
+            client.dispose()
+        }
+    }
+
+    @Test
     fun aOneRowOrCappedWriteThatBreaksItsBoundWritesNothing() = runTest {
         val (client, table) = seeded()
         val depth = client.outboxDepth()

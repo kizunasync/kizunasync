@@ -123,7 +123,7 @@ These supabase-js operators exist on the builder as typed stubs so a call is a l
 | [`.upsert(values)`](https://supabase.com/docs/reference/javascript/upsert#parameters) | `(values?: unknown) => never` | — | An offline device cannot know whether the server holds the row. Use insert or update, so the outbox carries a decided operation. |
 | `.rpc(name)` | `(name?: unknown) => never` | — | It runs a server function, which the local database cannot run. Call [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) through supabase-js when online. |
 
-A projection is subject to the same rule: a `columns` string containing `(` or `:` is a relational embed or a rename, and one containing `->` or `->>` is a JSON path. [Fetch data](./fetch-data.md#errors) rejects all three with the same code.
+A projection is subject to the same rule: a `columns` string containing `(` or `:` is a relational embed or a rename, and one containing `->` or `->>` is a JSON path. [Reads](./fetch-data.md#errors) and [writes that return rows](./update-data.md#errors) reject all three with `LOCAL_UNSUPPORTED`. For an [insert](./insert-data.md#errors), request the columns in the same chain so an invalid projection stops the write.
 
 ## Errors
 

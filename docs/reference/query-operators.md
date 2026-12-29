@@ -67,7 +67,7 @@ In the three platform columns, Yes means the client runs the method locally. No 
 | `rollback` | No | No | No | `LOCAL_UNSUPPORTED`: there is no server transaction to roll back; local writes enter the outbox. Swift and Kotlin `dryRun`. |
 | `rpc` | No | — | — | `LOCAL_UNSUPPORTED`: rpc() runs a server function; call it through supabase-js when online. JavaScript refuses it on the app client and after `from()`. |
 | `schema` | No | — | — | `LOCAL_UNSUPPORTED`: synced tables are addressed by name. |
-| [`select`](./javascript/fetch-data.md#parameters) | Yes | Yes | Yes | A column projection, applied when the read runs. After an update or a delete it returns the rows the write reached. The options below cover counts, embeds, and renames. |
+| [`select`](./javascript/fetch-data.md#parameters) | Yes | Yes | Yes | A column projection, applied when the read runs. After an update or a delete it returns the rows the write reached. The clients reject embeds, renames and JSON paths in read and write projections. |
 | `setHeader` | No | No | — | `LOCAL_UNSUPPORTED`: a local read or write sends no HTTP request. |
 | [`single`](./javascript/fetch-data.md#parameters) | Yes | Yes | Yes | Exactly one row. Zero rows or more than one throw `LOCAL_CONSTRAINT`. |
 | [`stripNulls`](./javascript/fetch-data.md#parameters) | Yes | Yes | Yes | Drops the null-valued keys of each row. An update or a delete refuses it until `select()` follows, because a write without select() has no rows to strip. |

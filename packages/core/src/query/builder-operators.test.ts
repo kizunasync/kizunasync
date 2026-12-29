@@ -62,10 +62,10 @@ const makeFake = (rows: TColumnValues[] = [ROW, OTHER]): IFake => {
       }
       return Promise.resolve(request.returning === true ? rows : rows.map((row) => row.id))
     },
-    apply: (mutation: TLocalMutation) => {
+    apply: async (mutation: TLocalMutation, check?: () => void) => {
+      await Promise.resolve()
+      check?.()
       applied.push(mutation)
-
-      return Promise.resolve()
     },
   } as unknown as ISyncEngine
 
@@ -327,10 +327,35 @@ describe('writes: count, select(), and maxAffected()', () => {
     expect((await from.insert({ title: 'again' }).select().single()).data).toEqual(ROW)
   })
 
-  test('an embed in insert().select() is refused by name; the insert was already issued', () => {
-    const { from, applied } = makeFake()
+  test('an unsupported projection anywhere in a write chain leaves the table and queue untouched', async () => {
+    const names = fc.subarray(['id', 'title', 'done', '', 'a-b', 'v>0'])
+    const invalid = fc.constantFrom('author(name)', 'label:title', 'meta->color', 'meta->>color')
 
-    expect(refusal(() => from.insert({ title: 'x' }).select('author(name)')).message).toContain('without foreign-key joins')
+    await fc.assert(
+      fc.asyncProperty(names, invalid, names, async (prefix, entry, suffix) => {
+        const { from, applied, writes, plans } = makeFake()
+        const columns = [...prefix, entry, ...suffix].join(', ')
+        const pending = from.insert({ title: 'x' }).retry(false).throwOnError()
+        const error = refusal(() => pending.select(columns))
+
+        await expect(pending).rejects.toBe(error)
+        refusal(() => from.update({ done: true }).eq('id', ROW_ID).select(columns))
+        refusal(() => from.delete().eq('id', ROW_ID).select(columns))
+        expect([applied, writes, plans]).toEqual([[], [], []])
+      }),
+      { seed: 52931, numRuns: 80 },
+    )
+  })
+
+  test('an insert can have independent readbacks without changing a previously selected shape', async () => {
+    const { from, applied } = makeFake([ROW])
+    const pending = from.insert(ROW)
+    const first = pending.select('id,note')
+    const second = pending.select('title,note').stripNulls()
+
+    refusal(() => pending.select('author(name)'))
+    expect((await first).data).toEqual([{ id: ROW_ID, note: null }])
+    expect((await second).data).toEqual([{ title: ROW.title }])
     expect(applied).toHaveLength(1)
   })
 

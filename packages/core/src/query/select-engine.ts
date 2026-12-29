@@ -41,7 +41,7 @@ import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { loadNapiAddon, napiLoadFailures, napiPlatformPackage } from '#kizunasync/napi-loader'
 import { createRustEngine } from './rust-engine'
 import { createRustUniffiEngine, type TUniffiHandle } from './rust-uniffi-engine'
-import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TOverwriteRecord, TRejectionRecord, TUuid } from '../wire/types'
+import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TLocalMutation, TOverwriteRecord, TRejectionRecord, TUuid } from '../wire/types'
 
 // MARK: - The port
 
@@ -50,6 +50,9 @@ import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TOverwrite
  * surfaces the app client exposes on top of it.
  */
 export interface IAppClientEngine extends ISyncEngine {
+  /** Reserve the write in issue order and check its completed chain before sending anything to the engine. */
+  apply(mutation: TLocalMutation, check?: () => void): Promise<void>
+
   /** Set the runtime bucket equality values (`byColumn` / `byOwner`) the pull request's buckets carry. */
   setBucket(params: TBucketParams): void
 

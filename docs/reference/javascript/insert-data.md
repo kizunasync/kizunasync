@@ -68,7 +68,7 @@ The method takes one row map. supabase-js also accepts an array of rows on [`.in
 
 ## Returns
 
-`ILocalInsertQuery`, a `Promise<IWriteResult>` settled once the local transaction commits. The insert starts when `insert()` is called, before any chained call runs.
+`insert()` returns an `ILocalInsertQuery`, a `Promise<IWriteResult>` that resolves when the local transaction commits. The client reserves the write immediately, so a push you start next includes it.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
@@ -91,7 +91,9 @@ The method takes one row map. supabase-js also accepts an array of rows on [`.in
 |---|---|
 | `UNKNOWN_TABLE` | The table is absent from [Define config](./define-config.md#parameters). The message lists the configured tables. |
 | `LOCAL_CONSTRAINT` | A key column the insert needs is missing or `null`, or holds a value that is neither a string nor an integer, and the message names those columns. Or a row with that key already exists locally: the local store refuses the duplicate primary key inside the write transaction, so two racing inserts of the same key cannot both pass. |
-| `LOCAL_UNSUPPORTED` | The table's `sync` is `'pull-only'` in [Define config](./define-config.md#parameters). The kernel refuses the write before it reaches the outbox, naming the table in the message. The promise rejects naming the option, before anything is written, when `options.defaultToNull` is set (the push sends only the columns written and the database fills defaults), when `options.onConflict` or `options.ignoreDuplicates` is set (both belong to `upsert`), or when `options.count` is outside `exact`, `planned`, and `estimated`. A chained [`.select()`](https://supabase.com/docs/reference/javascript/select#parameters) throws synchronously on a relational embed or a rename in its columns; the row was already written by then. `upsert(values, options)` throws naming itself, whatever it is called with: an offline device cannot know whether the server holds the row, so use insert or update. |
+| `LOCAL_UNSUPPORTED` | The table's `sync` is `'pull-only'` in [Define config](./define-config.md#parameters). The kernel refuses the write before it reaches the outbox, naming the table in the message. The promise rejects naming the option, before anything is written, when `options.defaultToNull` is set (the push sends only the columns written and the database fills defaults), when `options.onConflict` or `options.ignoreDuplicates` is set (both belong to `upsert`), or when `options.count` is outside `exact`, `planned`, and `estimated`. A [`.select()`](https://supabase.com/docs/reference/javascript/select#parameters) that requests an embed, a rename or a JSON path throws synchronously. If you request those columns directly in the insert chain, the insert also rejects and leaves the row and outbox untouched. `upsert(values, options)` throws naming itself, whatever it is called with: an offline device cannot know whether the server holds the row, so use insert or update. |
+
+If you keep the insert promise and call [`.select()`](https://supabase.com/docs/reference/javascript/select#parameters) after an `await` or a successful projection request, a projection error affects only that read. Await the original insert promise before you retry. If the write succeeded, retrying without an explicit `id` creates another row.
 
 A peer sometimes deletes the row first. The local [tombstone](../../resources/glossary.md#tombstone) then shadows the key. An insert that names an attachment column drops rather than applies. The Storage object that column named turns orphaned for the next [Vacuum attachments](./vacuum.md).
 

@@ -875,10 +875,12 @@ function requireTable(config: TEngineConfig, table: string): void {
   }
 }
 
-function makeApply({ config, uuid }: IRustEngineOptions, call: TEngineCall): IAppClientEngine['apply'] {
-  return async (mutation) => {
+type TSendMutation = (params: Record<string, unknown>, check?: () => void) => Promise<unknown>
+
+function makeApply({ config, uuid }: IRustEngineOptions, send: TSendMutation): IAppClientEngine['apply'] {
+  return async (mutation, check) => {
     requireTable(config, mutation.table)
-    await call('apply', {
+    await send({
       table: mutation.table,
       pk: mutation.pk,
       op: mutation.op,
@@ -888,7 +890,7 @@ function makeApply({ config, uuid }: IRustEngineOptions, call: TEngineCall): IAp
       hlc: mutation.hlc ?? null,
       transforms: mutation.transforms ?? null,
       mutation_id: uuid(),
-    })
+    }, check)
   }
 }
 
@@ -897,7 +899,11 @@ function createLocalWrites(context: TLocalWritesContext): Pick<IAppClientEngine,
   const { call } = chain
 
   return {
-    apply: makeApply(options, call),
+    apply: makeApply(options, (params, check) => chain.schedule(ECallLane.local, (send) => {
+      check?.()
+
+      return send('apply', params)
+    })),
     applyWhere: async (request): Promise<string[] | TColumnValues[]> =>
       (await call('apply_where', {
         table: request.table,
@@ -1046,7 +1052,7 @@ function createEngineAttachments(source: TEngineAttachmentsSource): IAttachmentQ
         // Calls inside a reservation must not join the lane again behind a later reset.
         runLocal: (run, reserve) => chain.schedule(
           ECallLane.local,
-          (send) => run({ store: createNapiAttachmentStore(send), apply: makeApply(options, send) }),
+          (send) => run({ store: createNapiAttachmentStore(send), apply: makeApply(options, (params) => send('apply', params)) }),
           reserve,
         ),
         config: options.config,
