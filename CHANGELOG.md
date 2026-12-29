@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Explained how to check whether a migration applied when `sync` could not verify its result.
+
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added

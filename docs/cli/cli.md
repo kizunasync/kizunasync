@@ -360,9 +360,9 @@ Removal does not delete the [`_changelog`](../reference/sql-pack.md#kizunasync_c
 
 Naming the same table in both `--add` and `--remove`, passing an invalid Postgres identifier to either, or giving a range-checked flag a value out of range, is refused before anything is written and exits `2`. Without `--add` or `--remove` and off a TTY, `sync` refuses and names the usage, exit `2`, unless the run declares a setting with no table change, which is a valid settings-only run. Without `--yes` and off a TTY, it refuses to write, exit `2`, while a real terminal asks a one-time confirmation instead.
 
-A successful run, a cancelled prompt and a run with no changes all exit with `0`. The command exits with `1` if it cannot create the migrations directory, write the migration file, complete `supabase db push` or apply the SQL through the Management API. If a push fails after the file was written, check the migration history and follow the CLI’s retry instructions.
+A successful run, a cancelled prompt and a run with no changes all exit with `0`. The command exits with `1` if it cannot create the migrations directory, write the migration file, complete `supabase db push` or apply the SQL through the Management API. Exit code `1` can also mean that the SQL ran but the CLI could not read the result or found missing objects. Check the migration history and the state of the synced tables before retrying.
 
-The command exits with `2` for the refusals above or if it cannot resolve or read the database. With `--yes` or outside a terminal, a mismatch between the installed pack and the CLI’s copy also returns `2`. Both `--dry-run` and `--local-only` skip that comparison because they leave the database unchanged.
+The command exits with `2` for the refusals above or if it cannot resolve or read the database during the initial checks. With `--yes` or outside a terminal, a mismatch between the installed pack and the CLI’s copy also returns `2`. Both `--dry-run` and `--local-only` skip that comparison because they leave the database unchanged.
 
 ```bash
 kizunasync sync --add projects --dry-run       # preview adding one table
