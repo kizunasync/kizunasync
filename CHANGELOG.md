@@ -6,18 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Pinned the published TLA+ Tools 1.8.0 archive and kept failed downloads from replacing the cached model checker.
-
-### Added
-
-- Tested release retries with missing, changed and extra files across all nine assets and checked npm publication under the rc tag.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
 
+- Tested release retries with missing, changed and extra files across all nine assets and checked npm publication under the rc tag.
 - Tested a rejected update followed by an accepted insert under the same key, with a readable row or a tombstone on the next pull.
 - Added verified reads of retained Storage versions to the native Rust HTTP adapter and shared its recovery tests with JavaScript.
 - Added paginated attachment history and verified downloads of retained Supabase Storage versions in JavaScript and Expo.
@@ -63,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Pinned the published TLA+ Tools 1.8.0 archive and kept failed downloads from replacing the cached model checker.
 - Kept a cancelled Kotlin sync from recording a success or clearing the retry backoff.
 - Let the native examples save todos offline without credentials, kept their writes separate from synced data and preserved drafts when a save failed.
 - Kept Swift subscriptions active across concurrent restarts and preserved pending Swift and Kotlin sync requests when a run ended.
