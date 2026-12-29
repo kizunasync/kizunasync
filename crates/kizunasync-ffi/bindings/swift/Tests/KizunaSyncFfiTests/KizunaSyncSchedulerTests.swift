@@ -194,6 +194,28 @@ final class KizunaSyncSchedulerTests: XCTestCase {
     scheduler.stop()
   }
 
+  func testStopInsideJitterDoesNotArmAnObsoleteTimer() {
+    let owner = LockBox<KizunaSyncScheduler?>(nil)
+    let foreground = FakeForegroundSource()
+    let scheduler = KizunaSyncScheduler(
+      client: makeClient(),
+      pollInterval: 4,
+      monitorPath: false,
+      foregroundSource: foreground,
+      refreshSession: { true },
+      sync: {},
+      jitterSource: {
+        owner.snapshot()?.stop()
+        return 0
+      }
+    )
+    owner.set(scheduler)
+    defer { owner.set(nil) }
+    scheduler.start()
+    XCTAssertNil(scheduler.health().nextAttemptAt)
+    XCTAssertFalse(foreground.isStarted)
+  }
+
   func testStopClearsTheArmedAttemptAndPublishes() {
     let scheduler = KizunaSyncScheduler(
       client: makeClient(),
@@ -299,6 +321,54 @@ final class KizunaSyncSchedulerTests: XCTestCase {
   }
 
   // MARK: - Path monitor
+
+  func testRearmingWhileCancellationIsInProgress() {
+    exerciseDelayedCancellation(restart: false)
+    exerciseDelayedCancellation(restart: true)
+  }
+
+  private func exerciseDelayedCancellation(restart: Bool) {
+    let foreground = FakeForegroundSource()
+    let realtime = FakeRealtimeWakeup()
+    let cancelling = DispatchSemaphore(value: 0)
+    let finish = DispatchSemaphore(value: 0)
+    let returned = DispatchSemaphore(value: 0)
+    let monitor = FakePathMonitor {
+      cancelling.signal()
+      XCTAssertEqual(finish.wait(timeout: .now() + 5), .success)
+    }
+    let scheduler = KizunaSyncScheduler(
+      client: makeClient(),
+      pollInterval: 0,
+      pathMonitor: monitor,
+      foregroundSource: foreground,
+      realtime: realtime,
+      realtimeTables: ["todos"],
+      refreshSession: { true },
+      sync: {}
+    )
+    scheduler.start()
+    defer {
+      finish.signal()
+      scheduler.stop()
+    }
+
+    DispatchQueue.global().async {
+      if restart { scheduler.stop() } else { scheduler.monitorPath = false }
+      returned.signal()
+    }
+    XCTAssertEqual(cancelling.wait(timeout: .now() + 5), .success)
+    if restart { scheduler.start() } else { scheduler.monitorPath = true }
+    XCTAssertEqual(scheduler.health().phase, .offline)
+    finish.signal()
+    XCTAssertEqual(returned.wait(timeout: .now() + 5), .success)
+
+    XCTAssertTrue(monitor.isStarted)
+    XCTAssertTrue(foreground.isStarted)
+    XCTAssertFalse(realtime.isCancelled)
+    monitor.report(true)
+    XCTAssertNotEqual(scheduler.health().phase, .offline)
+  }
 
   func testTheMonitorIsArmedOnStartAndReArmedAfterAToggle() {
     let monitor = FakePathMonitor()
@@ -793,6 +863,11 @@ private final class FakeRealtimeSubscription: KizunaSyncRealtimeSubscription {
 private final class FakePathMonitor: KizunaSyncPathMonitor, @unchecked Sendable {
   private let lock = NSLock()
   private var onSatisfied: (@Sendable (Bool) -> Void)?
+  private let beforeCancel: @Sendable () -> Void
+
+  init(beforeCancel: @Sendable @escaping () -> Void = {}) {
+    self.beforeCancel = beforeCancel
+  }
 
   var isStarted: Bool {
     lock.lock()
@@ -807,6 +882,7 @@ private final class FakePathMonitor: KizunaSyncPathMonitor, @unchecked Sendable 
   }
 
   func cancel() {
+    beforeCancel()
     lock.lock()
     onSatisfied = nil
     lock.unlock()

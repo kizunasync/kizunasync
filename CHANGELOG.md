@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept Swift subscriptions active across concurrent restarts and preserved pending Swift and Kotlin sync requests when a run ended.
 - Preserved a committed insert when a later delete rolled back and kept stale updates out of new rows that reused a key.
 - Pinned the CLI in the npm guide, Expo example and website preview to the matching package version.
 

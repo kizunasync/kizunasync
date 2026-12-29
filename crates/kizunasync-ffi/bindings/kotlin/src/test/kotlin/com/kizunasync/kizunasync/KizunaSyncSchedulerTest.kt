@@ -3,6 +3,8 @@ package com.kizunasync.kizunasync
 import java.lang.reflect.Modifier
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -12,9 +14,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 
 class KizunaSyncSchedulerTest {
@@ -114,6 +119,110 @@ class KizunaSyncSchedulerTest {
         assertEquals(1, maxConcurrentRuns.get())
         assert(runCount.get() <= 2)
         scheduler.stop()
+    }
+
+    @Test
+    fun aWakeRacingSettlementAlwaysStartsExactlyOneMoreRun() {
+        val client = KizunaSyncClient()
+        val worker = Executors.newSingleThreadExecutor()
+        val barrier = CyclicBarrier(2)
+        // Both the wake and the suspended attempt resume on their caller's thread.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            for (reason in KizunaSyncWakeReason.entries) {
+                repeat(200) { round ->
+                    val release = CompletableDeferred<Unit>()
+                    val runs = AtomicInteger()
+                    val active = AtomicInteger()
+                    val peak = AtomicInteger()
+                    val scheduler =
+                        KizunaSyncScheduler(
+                            client = client,
+                            refreshSession = { true },
+                            sync = {
+                                val count = active.incrementAndGet()
+                                peak.updateAndGet { maxOf(it, count) }
+                                if (runs.incrementAndGet() == 1) {
+                                    release.await()
+                                }
+                                active.decrementAndGet()
+                            },
+                            pollIntervalMs = 0,
+                            scope = scope,
+                        )
+                    scheduler.wake()
+                    if (reason == KizunaSyncWakeReason.Poll) {
+                        // A second tick either stalls this attempt or starts the next one.
+                        scheduler.wake(reason)
+                    }
+                    assertEquals(1, runs.get())
+                    val wake = worker.submit {
+                        barrier.await(5, TimeUnit.SECONDS)
+                        scheduler.wake(reason)
+                    }
+                    barrier.await(5, TimeUnit.SECONDS)
+                    release.complete(Unit)
+                    wake.get(5, TimeUnit.SECONDS)
+                    val case = "$reason, round $round"
+                    assertEquals(2, runs.get(), case)
+                    assertEquals(1, peak.get(), case)
+                    assertEquals(0, scheduler.health().consecutiveFailures, case)
+                    assertEquals(KizunaSyncSyncPhase.Idle, scheduler.health().phase, case)
+                }
+            }
+        } finally {
+            worker.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aThrowingHealthListenerCannotStrandTheSlotOrCancelACatchUp() {
+        for (phase in listOf(KizunaSyncSyncPhase.Syncing, KizunaSyncSyncPhase.Idle)) {
+            val failure = IllegalStateException("listener failed at $phase")
+            val errors = mutableListOf<Throwable>()
+            val scope = CoroutineScope(
+                SupervisorJob() + Dispatchers.Unconfined + CoroutineExceptionHandler { _, error -> errors.add(error) },
+            )
+            val release = CompletableDeferred<Unit>()
+            var runs = 0
+            val scheduler =
+                KizunaSyncScheduler(
+                    client = KizunaSyncClient(),
+                    refreshSession = { true },
+                    sync = {
+                        runs += 1
+                        release.await()
+                    },
+                    pollIntervalMs = 0,
+                    scope = scope,
+                )
+            var armed = false
+            val unsubscribe = scheduler.onHealth { health ->
+                if (armed && health.phase == phase) {
+                    armed = false
+                    throw failure
+                }
+            }
+            try {
+                armed = phase == KizunaSyncSyncPhase.Syncing
+                scheduler.wake()
+                if (phase == KizunaSyncSyncPhase.Idle) {
+                    scheduler.wake()
+                    armed = true
+                }
+                release.complete(Unit)
+                assertEquals(listOf<Throwable>(failure), errors)
+                assertEquals(KizunaSyncSyncPhase.Idle, scheduler.health().phase)
+                assertEquals(if (phase == KizunaSyncSyncPhase.Idle) 2 else 0, runs)
+                val before = runs
+                scheduler.wake()
+                assertEquals(before + 1, runs)
+            } finally {
+                unsubscribe()
+                scope.cancel()
+            }
+        }
     }
 
     @Test
