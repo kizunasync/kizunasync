@@ -6,13 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Let the native todo apps save drafts offline and kept device-only writes separate from synced data.
-- Kept Swift subscriptions active across concurrent restarts and preserved pending Swift and Kotlin sync requests when a run ended.
-- Preserved a committed insert when a later delete rolled back and kept stale updates out of new rows that reused a key.
-- Pinned the CLI in the npm guide, Expo example and website preview to the matching package version.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -61,6 +54,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Let the native examples save todos offline without credentials, kept their writes separate from synced data and preserved drafts when a save failed.
+- Kept Swift subscriptions active across concurrent restarts and preserved pending Swift and Kotlin sync requests when a run ended.
+- Preserved a committed insert when a later delete rolled back and kept stale updates out of new rows that reused a key.
+- Pinned the CLI in the npm guide, Expo example and website preview to the matching package version.
 - Rejected push replies with conflicting outcomes before changing the local queue.
 - Applied the caller’s timestamp to every row of a filtered write, even during an overlapping sync.
 - Prevented queued updates and aborted deletes from restoring rows missing from a fresh snapshot.
