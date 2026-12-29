@@ -86,6 +86,11 @@ class KizunaSyncSchedulerTest {
 
     @Test
     fun concurrentWakesRunAtMostTwiceWithoutOverlap() {
+        val callers = 20
+        val ready = CyclicBarrier(callers)
+        val release = CompletableDeferred<Unit>()
+        // Each wake claims the slot or books its catch-up on the caller's thread before returning.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val runCount = AtomicInteger(0)
         val concurrentRuns = AtomicInteger(0)
         val maxConcurrentRuns = AtomicInteger(0)
@@ -96,29 +101,40 @@ class KizunaSyncSchedulerTest {
                 sync = {
                     val concurrent = concurrentRuns.incrementAndGet()
                     maxConcurrentRuns.updateAndGet { current -> maxOf(current, concurrent) }
-                    runCount.incrementAndGet()
-                    delay(50)
-                    concurrentRuns.decrementAndGet()
+                    try {
+                        if (runCount.incrementAndGet() == 1) {
+                            release.await()
+                        }
+                    } finally {
+                        concurrentRuns.decrementAndGet()
+                    }
                 },
                 pollIntervalMs = 0,
-                // Real OS threads on the multi-threaded IO pool reproduce the check-then-act race.
-                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                scope = scope,
             )
-        val ready = CountDownLatch(1)
-        val threads =
-            (1..20).map {
-                Thread {
-                    ready.await()
-                    scheduler.wake()
+        val workers = Executors.newFixedThreadPool(callers)
+        try {
+            val wakes =
+                List(callers) {
+                    workers.submit {
+                        ready.await(5, TimeUnit.SECONDS)
+                        scheduler.wake()
+                    }
                 }
-            }
-        threads.forEach { it.start() }
-        ready.countDown()
-        threads.forEach { it.join(2_000) }
-        Thread.sleep(300)
-        assertEquals(1, maxConcurrentRuns.get())
-        assert(runCount.get() <= 2)
-        scheduler.stop()
+            wakes.forEach { it.get(5, TimeUnit.SECONDS) }
+            assertEquals(1, runCount.get())
+            assertEquals(1, concurrentRuns.get())
+            release.complete(Unit)
+            assertEquals(2, runCount.get())
+            assertEquals(1, maxConcurrentRuns.get())
+            assertEquals(0, concurrentRuns.get())
+            assertEquals(KizunaSyncSyncPhase.Idle, scheduler.health().phase)
+        } finally {
+            workers.shutdownNow()
+            scope.cancel()
+            scheduler.stop()
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test
