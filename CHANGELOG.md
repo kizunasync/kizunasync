@@ -6,18 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Kept a cancelled Kotlin sync from recording a success or clearing the retry backoff.
-
-### Added
-
-- Tested a rejected update followed by an accepted insert under the same key, with a readable row or a tombstone on the next pull.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
 
+- Tested a rejected update followed by an accepted insert under the same key, with a readable row or a tombstone on the next pull.
 - Added verified reads of retained Storage versions to the native Rust HTTP adapter and shared its recovery tests with JavaScript.
 - Added paginated attachment history and verified downloads of retained Supabase Storage versions in JavaScript and Expo.
 - Reported the Storage Versioning setting for each attachment bucket the CLI could inspect.
@@ -62,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept a cancelled Kotlin sync from recording a success or clearing the retry backoff.
 - Let the native examples save todos offline without credentials, kept their writes separate from synced data and preserved drafts when a save failed.
 - Kept Swift subscriptions active across concurrent restarts and preserved pending Swift and Kotlin sync requests when a run ended.
 - Preserved a committed insert when a later delete rolled back and kept stale updates out of new rows that reused a key.
