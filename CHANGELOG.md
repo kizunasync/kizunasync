@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
 - Updated the action that installs Cargo tools to v2.91.12.
 - Tested twenty simultaneous Kotlin wake requests with a suspended sync and verified that exactly one follow-up ran.
 
