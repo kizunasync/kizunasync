@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-
-- Checked that retrying a refused insert generated one nonempty key and pushed it once.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -32,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Checked that retrying a refused insert generated one nonempty key and pushed it once.
 - Clarified when JavaScript write events arrive and which configuration checks run on the JVM.
 - Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
 - Updated the action that installs Cargo tools to v2.91.12.
