@@ -259,7 +259,11 @@ jobs:
       - uses: ./.github/actions/setup
         with: { bun: 'false', rust: kizunasync-lint, tools: cargo-deny }
       - run: cargo fmt --all -- --check
-      - run: cargo deny --locked check
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+      - run: bun run cargo:deny
+        env: { KSYNC_SKIP_RUST: '0', KSYNC_REQUIRE_RUST: '1' }
       - name: cargo clippy
         run: >
           cargo clippy --workspace --all-targets --locked --features kizunasync-ffi/http --

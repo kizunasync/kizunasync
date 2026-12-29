@@ -13,14 +13,8 @@ feature-depth = 1
 version = 2
 unmaintained = "all"
 yanked = "deny"
-# An ignore entry may be removed when the crate that brings it in drops it.
-ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and enters the graph through turso_core" },
-  { id = "RUSTSEC-2026-0374", reason = "basic-toml enters the graph through UniFFI" },
-  { id = "RUSTSEC-2026-0370", reason = "zvariant enters the graph through keyring's Secret Service store" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names enters the graph through keyring's Secret Service store" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive enters the graph through keyring's Secret Service store" },
-]
+# The release candidate checks exact callers and checksums before applying two temporary exceptions.
+ignore = []
 
 [licenses]
 version = 2

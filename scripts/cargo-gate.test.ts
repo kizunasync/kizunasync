@@ -41,9 +41,10 @@ const stageRoot = (): void => {
   copyFileSync(join(import.meta.dir, POSTINSTALL_SCRIPT), join(root, 'scripts', POSTINSTALL_SCRIPT))
   cpSync(join(import.meta.dir, 'lib'), join(root, 'scripts/lib'), { recursive: true })
 
-  for (const manifest of ['Cargo.toml', 'Cargo.lock', 'deny.toml']) {
-    writeFileSync(join(root, manifest), '')
-  }
+  writeFileSync(join(root, 'Cargo.toml'), '[workspace.package]\nversion = "1.0.0"\n')
+  writeFileSync(join(root, 'package.json'), '{"version":"1.0.0"}')
+  writeFileSync(join(root, 'Cargo.lock'), 'package = []')
+  writeFileSync(join(root, 'deny.toml'), '[advisories]\nignore = []\n')
 
   for (const tools of TOOLS) {
     mkdirSync(join(root, tools), { recursive: true })

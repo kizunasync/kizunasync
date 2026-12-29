@@ -119,12 +119,12 @@ This 47-family live replay is not the full corpus count. `packages/protocol/case
 
 `ci.yml` runs for pushes to `develop`, for pull requests, as a reusable `workflow_call` from `release.yml` with `full: true`, and from manual dispatch on any ref, which takes a boolean `full` input (default `false`) that turns on every job regardless of the path filters. The `changes` job emits the six outputs the path-filtered lanes read.
 
-When `rust` is true, `rust-lint` runs:
+When `rust` is true, `rust-lint` checks formatting, dependencies, code and documentation.
 
-- `cargo fmt --all -- --check`;
-- `cargo deny --locked check`, which ignores the advisories [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), [RUSTSEC-2026-0374](https://rustsec.org/advisories/RUSTSEC-2026-0374.html), [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370.html), [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371.html) and [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372.html), each with its reason in `deny.toml`;
-- workspace clippy with warnings, `unwrap_used`, `expect_used`, and `panic` denied;
-- `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`, so a broken intra-doc link or a public item documenting a private one fails the job.
+- `cargo fmt --all -- --check` checks formatting.
+- `bun run cargo:deny` checks the locked dependency graph. For `1.0.0-rc.1` only, it accepts two maintenance notices. Turso 0.8.4 requires chrono 0.4.46 ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)). UniFFI 0.31.2 requires basic-toml 0.1.10 through Askama ([RUSTSEC-2026-0374](https://rustsec.org/advisories/RUSTSEC-2026-0374.html)). The check fails if a version, checksum, registry or caller in either dependency chain changes. Every other release uses the unmodified policy in `deny.toml`.
+- Clippy rejects warnings, `unwrap_used`, `expect_used` and `panic` across the workspace.
+- `cargo doc --workspace --no-deps` runs with `RUSTDOCFLAGS=-D warnings` so a broken link or a public item documenting a private one fails the job.
 
 When `rust` is true, `rust-test` runs `cargo nextest run --workspace --features kizunasync-ffi/http --profile ci`, `cargo test --doc --workspace`, and `cargo build --workspace --locked --features kizunasync-ffi/http --bins`, then runs the `kizunasync-conformance` binary.
 

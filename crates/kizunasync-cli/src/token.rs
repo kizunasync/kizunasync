@@ -18,7 +18,7 @@
 //! is ever printed.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
 use base64::alphabet;
@@ -158,20 +158,42 @@ pub trait TokenStore {
 /// The real credential store: Keychain, Credential Manager, or Secret Service.
 pub struct KeyringStore;
 
+fn credential_store() -> Option<Arc<keyring_core::CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new();
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new();
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    let store = zbus_secret_service_keyring_store::Store::new();
+
+    #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
+    {
+        Some(store.ok()?)
+    }
+    #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
+    {
+        None
+    }
+}
+
 impl TokenStore for KeyringStore {
     fn read(&self, account: &str) -> Option<String> {
+        let store = credential_store()?;
         #[cfg(windows)]
-        if let Some(secret) = read_go_keyring(account) {
+        if let Some(secret) = read_go_keyring(&store, account) {
             return Some(secret);
         }
 
-        match keyring::Entry::new(KEYRING_SERVICE, account)
+        match keyring_core::Entry::new_in_store(&store, KEYRING_SERVICE, account)
             .ok()?
             .get_password()
         {
             Ok(password) => Some(password),
             // Secret Service can hold one item per collection for the same service and account.
-            Err(keyring::Error::Ambiguous(entries)) => {
+            Err(keyring_core::Error::Ambiguous(entries)) => {
                 entries.iter().find_map(|entry| entry.get_password().ok())
             }
             Err(_) => None,
@@ -181,13 +203,16 @@ impl TokenStore for KeyringStore {
 
 /// Reads the item the Supabase CLI writes: go-keyring names the target `service:account` and stores UTF-8.
 #[cfg(windows)]
-fn read_go_keyring(account: &str) -> Option<String> {
-    // Opens the default store that `keyring_core` needs.
-    keyring::Entry::new(KEYRING_SERVICE, account).ok()?;
+fn read_go_keyring(store: &Arc<keyring_core::CredentialStore>, account: &str) -> Option<String> {
     let target = format!("{KEYRING_SERVICE}:{account}");
     let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
-    let entry =
-        keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, account, &modifiers).ok()?;
+    let entry = keyring_core::Entry::new_in_store_with_modifiers(
+        store,
+        KEYRING_SERVICE,
+        account,
+        &modifiers,
+    )
+    .ok()?;
 
     String::from_utf8(entry.get_secret().ok()?).ok()
 }
@@ -360,14 +385,19 @@ mod tests {
             "kizunasync-test-{:x}",
             RandomState::new().build_hasher().finish()
         );
-        keyring::Entry::new(KEYRING_SERVICE, &account).unwrap();
+        let store = credential_store().unwrap();
         let target = format!("{KEYRING_SERVICE}:{account}");
         let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
-        let entry =
-            keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, &account, &modifiers).unwrap();
+        let entry = keyring_core::Entry::new_in_store_with_modifiers(
+            &store,
+            KEYRING_SERVICE,
+            &account,
+            &modifiers,
+        )
+        .unwrap();
         entry.set_secret(b"sbp_stored-as-utf-8").unwrap();
 
-        let read = read_go_keyring(&account);
+        let read = read_go_keyring(&store, &account);
         entry.delete_credential().unwrap();
 
         assert_eq!(read.as_deref(), Some("sbp_stored-as-utf-8"));

@@ -33,6 +33,9 @@ const LEFTOVER_SKIP = new Set([
   // Guard usage example and the suites that carry fixed versions.
   'scripts/release-guard.sh',
   'scripts/release-guard.test.ts',
+  // The maintenance exceptions must never follow a version bump.
+  'scripts/lib/turso-advisories.ts',
+  'scripts/turso-advisories.test.ts',
   'scripts/check-maven.test.ts',
   'scripts/set-version.test.ts',
   'scripts/test-compatibility.test.ts',

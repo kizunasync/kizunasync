@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+
+- Updated the CLI to zbus 6.10.0 and limited two maintenance exceptions to the reviewed dependency chains in 1.0.0-rc.1.
+
 ## [1.0.0-rc.1] - 2026-12-23
 
 ### Added
