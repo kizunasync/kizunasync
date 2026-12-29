@@ -10,6 +10,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::check_cases;
 use kizunasync_db::{Connection, params};
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
@@ -516,9 +517,7 @@ fn target(table: &str, filters: Vec<Filter>) -> ApplyWhere {
     }
 }
 
-/// An `eq` or `in` on an integer key names rows by their decimal pk, and an
-/// operand whose f64 comparison could equal another integer, a float or an
-/// integer from 2^53 on, takes the full scan instead.
+/// A float may compare equal to an integer with another spelling, so it needs a scan.
 #[test]
 fn an_integer_key_lookup_reads_only_the_rows_it_names() {
     let fixture = broken(
@@ -546,7 +545,21 @@ fn an_integer_key_lookup_reads_only_the_rows_it_names() {
         "the named rows come back in pk order, and the text \"7\" equals no integer"
     );
 
-    for unbounded in [json!(7.0), json!(9_007_199_254_740_992_i64)] {
+    for id in [
+        json!(9_007_199_254_740_993_i64),
+        json!(i64::MIN),
+        json!(u64::MAX),
+    ] {
+        assert_eq!(
+            rows(
+                engine
+                    .query(NOTICES, &filtered(vec![eq("id", id)]))
+                    .unwrap()
+            ),
+            Vec::<Row>::new()
+        );
+    }
+    for unbounded in [json!(7.0), json!(1.5)] {
         assert!(
             reached_the_broken_row(
                 &engine.query(NOTICES, &filtered(vec![eq("id", unbounded.clone())]))
@@ -556,35 +569,125 @@ fn an_integer_key_lookup_reads_only_the_rows_it_names() {
     }
 }
 
-/// Whichever path a lookup takes, it answers what the evaluator answers over
-/// the whole table, the integers f64 cannot tell apart included.
-#[test]
-fn an_integer_key_lookup_answers_what_the_whole_table_answers() {
-    let store = LocalStore::open_in_memory().unwrap();
-    for id in [7_u64, 9_007_199_254_740_992, 9_007_199_254_740_993] {
-        store
-            .put_server_row(NOTICES, &id.to_string(), &columns(&json!({"id": id})), "1")
-            .unwrap();
-    }
-    let engine = engine_over(store);
-    let table = engine.read_all_rows(NOTICES).unwrap();
+/// Integers on both sides of the largest one an f64 holds apart from its
+/// neighbours, and the two ends of i64.
+const EDGE_IDS: [i64; 11] = [
+    0,
+    7,
+    -7,
+    9_007_199_254_740_991,
+    -9_007_199_254_740_991,
+    9_007_199_254_740_992,
+    -9_007_199_254_740_992,
+    9_007_199_254_740_993,
+    -9_007_199_254_740_993,
+    i64::MIN,
+    i64::MAX,
+];
 
-    for filter in [
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the float that rounds onto a neighbouring integer is the operand under test"
+)]
+fn as_float(id: i64) -> Value {
+    json!(id as f64)
+}
+
+fn id_operand() -> impl Strategy<Value = Value> {
+    let edge = || prop::sample::select(EDGE_IDS.as_slice());
+    prop_oneof![
+        3 => edge().prop_map(|id| json!(id)),
+        1 => edge().prop_map(|id| json!(id.to_string())),
+        1 => edge().prop_map(as_float),
+        1 => prop::sample::select(vec![
+            json!("07"),
+            json!("7.0"),
+            json!(7.5),
+            json!(true),
+            Value::Null,
+            json!([7]),
+        ]),
+    ]
+}
+
+fn id_leaf() -> impl Strategy<Value = Filter> {
+    prop_oneof![
+        id_operand().prop_map(|operand| eq("id", operand)),
+        prop::collection::vec(id_operand(), 1..4).prop_map(|operands| is_in("id", operands)),
+    ]
+}
+
+fn id_filter() -> impl Strategy<Value = Filter> {
+    let pair = || prop::collection::vec(id_leaf(), 2);
+    prop_oneof![
+        4 => id_leaf(),
+        1 => pair().prop_map(|filters| Filter::And { filters }),
+        1 => pair().prop_map(|filters| Filter::And {
+            filters: vec![Filter::And { filters }],
+        }),
+        1 => pair().prop_map(|filters| Filter::Or { filters }),
+        1 => id_leaf().prop_map(|leaf| Filter::Not {
+            filter: Box::new(leaf),
+        }),
+    ]
+}
+
+/// The query answers what the evaluator answers over every stored row, and a
+/// write under the same filters touches those rows.
+fn lookup_matches_the_scan((ids, filters): (Vec<i64>, Vec<Filter>)) -> TestCaseResult {
+    let store = LocalStore::open_in_memory()?;
+    for id in &ids {
+        store.put_server_row(NOTICES, &id.to_string(), &columns(&json!({"id": id})), "1")?;
+    }
+    // A write matching several rows needs a fresh mutation id for each one.
+    let remote = Arc::new(ScriptedRemote::new());
+    let engine = SyncEngine::new(store, config(), remote, EngineDeps::default());
+    let stored = engine.read_local_rows(NOTICES)?;
+    let table: Vec<Row> = stored.into_iter().map(|row| row.columns).collect();
+    let plan = filtered(filters.clone());
+
+    let scanned = apply_query(table, &plan)?;
+    prop_assert_eq!(&engine.query(NOTICES, &plan)?, &scanned);
+
+    let selected: Vec<String> = rows(scanned)
+        .iter()
+        .map(|row| row["id"].to_string())
+        .collect();
+    let written = engine.apply_where(target(NOTICES, filters))?;
+    prop_assert_eq!(written.keys, selected);
+
+    Ok(())
+}
+
+/// Whichever path a lookup takes, it answers what the evaluator answers over
+/// the whole table, for any operand type and for the integers f64 cannot tell
+/// apart.
+#[test]
+fn an_integer_key_lookup_answers_what_a_full_scan_answers() {
+    let above = 9_007_199_254_740_992_i64;
+    let near = vec![7, above, above + 1];
+    let mut pinned: Vec<(Vec<i64>, Vec<Filter>)> = [
         eq("id", json!(7)),
         eq("id", json!(7.0)),
         eq("id", json!("7")),
         eq("id", json!(-1)),
-        eq("id", json!(9_007_199_254_740_992_u64)),
-        eq("id", json!(9_007_199_254_740_993_u64)),
-        is_in("id", vec![json!(7), json!(9_007_199_254_740_993_u64)]),
-    ] {
-        let plan = filtered(vec![filter.clone()]);
-        assert_eq!(
-            engine.query(NOTICES, &plan).unwrap(),
-            apply_query(table.clone(), &plan).unwrap(),
-            "{filter:?}"
-        );
-    }
+        eq("id", json!(above)),
+        eq("id", json!(above + 1)),
+        is_in("id", vec![json!(7), json!(above + 1)]),
+    ]
+    .map(|filter| (near.clone(), vec![filter]))
+    .into();
+    pinned.push((vec![above, above + 1], vec![eq("id", json!(above))]));
+    pinned.push((vec![7], vec![is_in("id", vec![Value::Null, json!(7)])]));
+    let ids = prop::collection::btree_set(prop::sample::select(EDGE_IDS.as_slice()), 1..12)
+        .prop_map(|ids| ids.into_iter().collect::<Vec<_>>());
+
+    check_cases(
+        500,
+        pinned,
+        &(ids, prop::collection::vec(id_filter(), 1..3)),
+        lookup_matches_the_scan,
+    );
 }
 
 /// A row inserted under an integer key reads back, and is targeted, by that

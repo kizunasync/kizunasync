@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Stopped paginated pulls immediately when the session changed or the server required a reset.
 - Kept Swift and Kotlin sync attempts from stalling after a monitor restart, a wake or a cancelled checkpoint read.
 
+### Changed
+
+- Used direct row lookups for integer keys beyond the exact range of JavaScript numbers.
+
 ## [1.0.0-rc.1] - 2026-12-23
 
 ### Added

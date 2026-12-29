@@ -210,33 +210,22 @@ fn component_text(value: &Value) -> Option<String> {
     }
 }
 
-/// The largest integer magnitude an f64 holds apart from its neighbours,
-/// JavaScript's `Number.MAX_SAFE_INTEGER`.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
 /// The pks the operands of a key conjunct name on a lone key column, or `None`
 /// when one of them bounds nothing and the read has to take the full scan.
 ///
 /// A string names the row keyed by that text and an integer the row keyed by
 /// its decimal. A null, a boolean, an array or an object equals no key column,
-/// which holds a string or an integer, so it names no row. Any other number (a
-/// float, or an integer beyond [`MAX_SAFE_INTEGER`]) can equal an integer with
-/// another decimal under the evaluator's f64 comparison.
+/// which holds a string or an integer, so it names no row. A float can equal an
+/// integer with another spelling, as `7.0` equals `7`, so it bounds nothing.
 pub(crate) fn operand_pks(operands: &[&Value]) -> Option<Vec<String>> {
     let mut pks = Vec::with_capacity(operands.len());
     for operand in operands {
         match operand {
             Value::String(text) => pks.push(text.clone()),
-            Value::Number(number) => {
-                let magnitude = number
-                    .as_i64()
-                    .map(i64::unsigned_abs)
-                    .or_else(|| number.as_u64())?;
-                if magnitude > MAX_SAFE_INTEGER {
-                    return None;
-                }
+            Value::Number(number) if number.is_i64() || number.is_u64() => {
                 pks.push(number.to_string());
             }
+            Value::Number(_) => return None,
             Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {}
         }
     }
@@ -477,11 +466,8 @@ mod tests {
         assert!(!mints_key(&key(&["id", "n"]), &row(&json!({"title": "x"}))));
     }
 
-    /// A string names the row keyed by that text and an integer the row keyed
-    /// by its decimal, up to JavaScript's safe-integer bound, where the
-    /// evaluator's f64 comparison still tells two integers apart.
     #[test]
-    fn a_string_or_a_safe_integer_operand_names_its_pk() {
+    fn a_string_or_an_integer_operand_names_its_pk() {
         let operands = [
             json!("p1"),
             json!("7"),
@@ -489,6 +475,9 @@ mod tests {
             json!(-7),
             json!(9_007_199_254_740_991_i64),
             json!(-9_007_199_254_740_991_i64),
+            json!(9_007_199_254_740_993_i64),
+            json!(i64::MIN),
+            json!(u64::MAX),
         ];
         assert_eq!(
             operand_pks(&operands.iter().collect::<Vec<_>>()),
@@ -499,6 +488,9 @@ mod tests {
                 "-7".to_string(),
                 "9007199254740991".to_string(),
                 "-9007199254740991".to_string(),
+                "9007199254740993".to_string(),
+                i64::MIN.to_string(),
+                u64::MAX.to_string(),
             ])
         );
         assert_eq!(operand_pks(&[]), Some(Vec::new()));
@@ -521,18 +513,9 @@ mod tests {
         );
     }
 
-    /// The evaluator compares numbers as f64, so a fraction-free float, or an
-    /// integer at 2^53 or beyond, can equal an integer with another decimal.
-    /// Such an operand bounds nothing, and the read takes the full scan.
     #[test]
     fn any_other_number_leaves_the_read_unbounded() {
-        for number in [
-            json!(7.0),
-            json!(1.5),
-            json!(9_007_199_254_740_992_i64),
-            json!(-9_007_199_254_740_992_i64),
-            json!(u64::MAX),
-        ] {
+        for number in [json!(7.0), json!(1.5)] {
             assert_eq!(operand_pks(&[&json!("p1"), &number]), None, "{number}");
         }
     }

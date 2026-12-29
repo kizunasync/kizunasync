@@ -553,7 +553,7 @@ impl SyncEngine {
     ///
     /// An `eq` or `in` on the column of a single-column key among the root
     /// filters, or inside a root `and`, is a lookup by key, unless an operand
-    /// is a number the evaluator could equal with more than one integer. A
+    /// is a float that needs a numeric comparison. A
     /// plan with no `orders` and a `limit` or a one-row cardinality is decided
     /// by its first matches, which for `single` and `maybeSingle` is the
     /// second, counted past any `offset`. The answer is the one the whole
