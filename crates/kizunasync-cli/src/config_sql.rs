@@ -483,8 +483,8 @@ impl DeclaredTableConfig {
         !self.assignments().is_empty()
     }
 
-    /// The contract `live` carries once this declaration is written over it:
-    /// a named column wins, every other one keeps what the row already holds.
+    /// The contract after applying the named options. The minimum schema
+    /// version can only rise because older clients may hold obsolete keys.
     #[must_use]
     pub fn over(&self, live: &TableConfig) -> TableConfig {
         TableConfig {
@@ -506,7 +506,11 @@ impl DeclaredTableConfig {
                 .clone()
                 .or_else(|| live.soft_delete.clone()),
             register_clients: self.register_clients.or(live.register_clients),
-            min_schema_version: self.min_schema_version.unwrap_or(live.min_schema_version),
+            min_schema_version: self
+                .min_schema_version
+                .map_or(live.min_schema_version, |version| {
+                    version.max(live.min_schema_version)
+                }),
             tombstone_ttl_days: self.tombstone_ttl_days.or(live.tombstone_ttl_days),
             key_columns: self
                 .key_columns
@@ -539,13 +543,13 @@ impl DeclaredTableConfig {
         if let Some(register) = self.register_clients {
             assignments.push(format!("register_clients = {}", sql_bool(register)));
         }
-        for (column, value) in [
-            ("tombstone_ttl_days", self.tombstone_ttl_days),
-            ("min_schema_version", self.min_schema_version),
-        ] {
-            if let Some(value) = value {
-                assignments.push(format!("{column} = {value}"));
-            }
+        if let Some(days) = self.tombstone_ttl_days {
+            assignments.push(format!("tombstone_ttl_days = {days}"));
+        }
+        if let Some(version) = self.min_schema_version {
+            assignments.push(format!(
+                "min_schema_version = greatest(min_schema_version, {version})"
+            ));
         }
         if let Some(columns) = &self.key_columns {
             assignments.push(format!("key_columns = {}", sql_text_array(columns)));
@@ -747,6 +751,7 @@ mod tests {
     use crate::VERSION;
     use crate::config::{DEFAULT_REGISTER_CLIENTS, DEFAULT_TOMBSTONE_TTL_DAYS, MaxBatchSize};
     use crate::ui::says::Says;
+    use proptest::prelude::*;
 
     fn table(sync: &str) -> TableConfig {
         TableConfig {
@@ -1162,7 +1167,7 @@ mod tests {
             [
                 "-- notes: update the options this run named, leaving the triggers alone",
                 "update kizunasync._config set",
-                "  min_schema_version = 2,",
+                "  min_schema_version = greatest(min_schema_version, 2),",
                 "  key_columns = '{slug}'",
                 "where table_name = 'notes';",
             ]
@@ -1183,6 +1188,30 @@ mod tests {
                 .key_columns,
             ["id"]
         );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn table_updates_keep_the_highest_schema_version(
+            requests in prop::collection::vec(prop::option::of(1i64..=i64::from(i32::MAX)), 1..=32),
+        ) {
+            let mut live = table("pull-only");
+            let mut highest = live.min_schema_version;
+            for requested in requests {
+                let declared = DeclaredTableConfig {
+                    min_schema_version: requested,
+                    ..DeclaredTableConfig::default()
+                };
+                if let Some(version) = requested {
+                    highest = highest.max(version);
+                }
+
+                live = declared.over(&live);
+                prop_assert_eq!(live.min_schema_version, highest);
+            }
+        }
     }
 
     #[test]

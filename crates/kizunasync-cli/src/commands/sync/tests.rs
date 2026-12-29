@@ -3509,7 +3509,7 @@ fn a_pull_only_tables_moved_key_is_recorded_only_with_a_schema_bump() {
     stderr.never_says("nothing to add");
     let sql = migration_sql(bumped_dir.path());
     let update = sql
-        .find("update kizunasync._config set\n  min_schema_version = 2,\n  key_columns = '{slug}'\nwhere table_name = 'notes';")
+        .find("update kizunasync._config set\n  min_schema_version = greatest(min_schema_version, 2),\n  key_columns = '{slug}'\nwhere table_name = 'notes';")
         .unwrap_or_else(|| panic!("{sql}"));
     let rekey = sql
         .find("select kizunasync._rekey_changelog('notes');")
@@ -3549,7 +3549,7 @@ fn a_read_write_tables_moved_key_is_recorded_only_with_a_schema_bump() {
     assert_eq!(migrations(refused_dir.path()), Vec::<String>::new());
     assert_eq!(bumped, OK, "{}", bumped_capture.stderr());
     let sql = migration_sql(bumped_dir.path());
-    sql.says("update kizunasync._config set\n  min_schema_version = 2,\n  key_columns = '{user_id,slug}'\nwhere table_name = 'todos';\n\n-- re-key the changelog by the new key");
+    sql.says("update kizunasync._config set\n  min_schema_version = greatest(min_schema_version, 2),\n  key_columns = '{user_id,slug}'\nwhere table_name = 'todos';\n\n-- re-key the changelog by the new key");
     sql.says("select kizunasync._rekey_changelog('todos');");
 }
 
@@ -3832,7 +3832,7 @@ fn a_bucket_column_change_with_a_schema_bump_relabels_after_the_update() {
     assert_eq!(code, OK, "{}", capture.stderr());
     let sql = migration_sql(dir.path());
     let update = sql
-        .find("  bucket_column = 'team_id',\n  min_schema_version = 2\nwhere table_name = 'todos';")
+        .find("  bucket_column = 'team_id',\n  min_schema_version = greatest(min_schema_version, 2)\nwhere table_name = 'todos';")
         .unwrap_or_else(|| panic!("{sql}"));
     let relabel = sql
         .find("select kizunasync._relabel_changelog('todos');")

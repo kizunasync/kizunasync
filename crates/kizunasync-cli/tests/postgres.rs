@@ -2475,7 +2475,7 @@ fn every_key_shape_is_recorded_and_pulled_by_the_key_it_records() {
     assert_eq!(code(&rekeyed), 0, "{}", stderr(&rekeyed));
     assert!(
         rekeyed_sql.as_deref().is_some_and(|sql| sql.contains(
-            "  min_schema_version = 2,\n  key_columns = '{slug,title}'\nwhere table_name = 'kizunasync_keys_slugs';\n\n-- re-key the changelog by the new key: every entry under the old pk goes, and every row is seeded again\nselect kizunasync._rekey_changelog('kizunasync_keys_slugs');"
+            "  min_schema_version = greatest(min_schema_version, 2),\n  key_columns = '{slug,title}'\nwhere table_name = 'kizunasync_keys_slugs';\n\n-- re-key the changelog by the new key: every entry under the old pk goes, and every row is seeded again\nselect kizunasync._rekey_changelog('kizunasync_keys_slugs');"
         )),
         "{rekeyed_sql:?}"
     );
@@ -2534,11 +2534,10 @@ fn recorded_schema_version(applier: &PgApplier, table: &str) -> String {
     )
 }
 
-/// An `init` re-run proposes the documented starting version, 1, for a table
-/// already synced at 3: the recorded version stays, since devices told to
-/// leave version 1 behind must not be let back in. A run that raises it wins.
+/// A client excluded by a key change must stay excluded when a project
+/// replays an earlier declaration through either command.
 #[test]
-fn an_init_re_run_never_lowers_a_recorded_schema_version() {
+fn neither_init_nor_sync_can_lower_a_recorded_schema_version() {
     let _live = live_stack_guard();
     let Some(Scratch(url, applier, _pack, pack_path)) = scratch() else {
         return;
@@ -2561,6 +2560,13 @@ fn an_init_re_run_never_lowers_a_recorded_schema_version() {
         &["--add", shape.table, "--min-schema-version", "3"],
     );
     let before_rerun = recorded_schema_version(&applier, shape.table);
+    let (lower, _) = sync_and_apply(
+        &applier,
+        &url,
+        &env,
+        &["--add", shape.table, "--min-schema-version", "1"],
+    );
+    let after_sync = recorded_schema_version(&applier, shape.table);
     let rerun = init_and_apply(&applier, &url, &env, &[]);
     let after_rerun = recorded_schema_version(&applier, shape.table);
     let bumped = init_and_apply(&applier, &url, &env, &["--min-schema-version", "4"]);
@@ -2573,12 +2579,14 @@ fn an_init_re_run_never_lowers_a_recorded_schema_version() {
     for (step, output) in [
         ("init", &first),
         ("sync", &raised),
+        ("lower", &lower),
         ("re-run", &rerun),
         ("bump", &bumped),
     ] {
         assert_eq!(code(output), 0, "{step}:\n{}", stderr(output));
     }
     assert_eq!(before_rerun, "3");
+    assert_eq!(after_sync, "3", "sync kept the recorded version");
     assert_eq!(after_rerun, "3", "an init re-run kept the recorded version");
     assert_eq!(after_bump, "4", "an init run that raises the version wins");
 }
