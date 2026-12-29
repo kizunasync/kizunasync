@@ -1,9 +1,9 @@
 /// <reference types="bun" />
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, expect, test } from 'bun:test'
-import { listWorkflowJobs } from './lib/workflows'
+import { listMatrixLegs, listWorkflowJobs, parseWorkflow } from './lib/workflows'
 
 const VERSION = '0.0.0-test.1'
 const PACKAGES = [
@@ -12,7 +12,7 @@ const PACKAGES = [
 ]
 /** How `npm view <name>@<version> version` can answer. */
 const ANSWERS = ['E404', 'no such version', 'the version'] as const
-const TAGS = ['alpha', 'latest']
+const TAGS = ['alpha', 'rc', 'latest']
 
 /** `publish` takes a path that starts with `./` and names a file, never a registry name. */
 const NPM_STUB = `#!/bin/sh
@@ -90,6 +90,92 @@ test('the npm publish step publishes each tarball npm does not have, from its ow
   const runs = await Promise.all(cases.map((input, index) => runStep(step, index, input)))
   const wrong = cases.flatMap((input, index) => (Bun.deepEquals(runs[index], expectedRun(input)) ? [] : [{ ...input, expected: expectedRun(input), actual: runs[index] }]))
 
-  expect(cases).toHaveLength(18)
+  expect(cases).toHaveLength(27)
   expect(wrong).toEqual([])
 })
+
+// MARK: - GitHub release assets
+
+const GH_STUB = `#!/bin/bash
+set -eu
+[[ "$1" == release && "$3" == "$TAG" ]] || exit 1
+echo "$2" >> requests
+case "$2" in
+  view) test -d published ;;
+  create)
+    [[ "$*" == *"--verify-tag"* && "$*" == *"--prerelease=true"* ]] || exit 1
+    mkdir published
+    for file in "$@"; do case "$file" in dist/release/*) cp "$file" published/ ;; esac; done
+    ;;
+  download) [[ "$4" == --dir ]] && mkdir -p "$5" && cp published/* "$5" ;;
+  *) exit 1 ;;
+esac
+`
+
+function releaseAssets(): Map<string, string> {
+  const assets = new Map<string, string>()
+  const binaries = parseWorkflow('ci.yml').jobs.binaries
+
+  if (binaries === undefined) {
+    throw new Error('ci.yml has no binary matrix')
+  }
+  for (const leg of listMatrixLegs(binaries)) {
+    for (const pair of String(leg.triples).split(' ')) {
+      const target = pair.split('=')[0] ?? ''
+      const extension = target.startsWith('win32-') ? '.exe' : ''
+
+      assets.set(`kizunasync-${VERSION}-${target}${extension}`, `binaries-${String(leg.os)}/${target}/kizunasync${extension}`)
+    }
+  }
+  for (const module of ['engine', 'android']) {
+    const library = module === 'android' ? 'kizunasync' : 'kizunasync-engine'
+
+    assets.set(`${library}-${VERSION}.aar`, `aar/${module}/build/outputs/aar/${module}-release.aar`)
+  }
+  for (const file of ['KizunaSyncFfi.xcframework.zip', 'KizunaSyncFfi.xcframework.zip.checksum']) {
+    assets.set(file, `xcframework/${file}`)
+  }
+
+  return assets
+}
+
+test('staging creates a release once and rejects any missing, extra or changed asset on retry', () => {
+  const command = parseWorkflow('release.yml').jobs.stage?.steps?.find(({ run }) => run?.includes('gh release create'))?.run
+  const step = command?.replace(/\$\{\{\s*needs\.guard\.outputs\.prerelease\s*\}\}/g, 'true') ?? ''
+  const assets = releaseAssets()
+  const cases = ['new', 'same', 'extra', ...[...assets.keys()].flatMap((name) => [`missing-${name}`, `changed-${name}`])]
+
+  expect(assets.size).toBe(9)
+  expect(step).not.toContain('--clobber')
+  writeFileSync(join(root, 'gh'), GH_STUB, { mode: 0o700 })
+
+  for (const scenario of cases) {
+    const cwd = join(root, scenario)
+    const env = { PATH: `${root}:/usr/bin:/bin`, VERSION, TAG: `v${VERSION}` }
+    const published = join(cwd, 'published')
+
+    for (const [name, file] of assets) {
+      const source = join(cwd, 'dist/run', file)
+
+      mkdirSync(dirname(source), { recursive: true })
+      writeFileSync(source, file)
+
+      if (scenario !== 'new' && scenario !== `missing-${name}`) {
+        mkdirSync(published, { recursive: true })
+        writeFileSync(join(published, name), scenario === `changed-${name}` ? 'different' : file)
+      }
+    }
+    if (scenario === 'extra') {
+      writeFileSync(join(published, 'extra'), 'extra')
+    }
+    const result = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', step], { cwd, env })
+    const requests = readFileSync(join(cwd, 'requests'), 'utf8').trim().split('\n')
+
+    expect(requests).toEqual(scenario === 'new' ? ['view', 'create', 'download'] : ['view', 'download'])
+    expect(result.exitCode === 0).toBe(scenario === 'new' || scenario === 'same')
+
+    for (const [name, file] of assets) {
+      expect(readFileSync(join(cwd, 'dist/release', name), 'utf8')).toBe(file)
+    }
+  }
+}, 20_000)

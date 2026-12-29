@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Pinned the published TLA+ Tools 1.8.0 archive and kept failed downloads from replacing the cached model checker.
 
+### Added
+
+- Tested release retries with missing, changed and extra files across all nine assets and checked npm publication under the rc tag.
+
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
