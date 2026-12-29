@@ -6,26 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Security
-
-- Required manual release retries to use the original tag and commit and a numeric build ID.
-- Updated the CLI to zbus 6.10.0 and limited two maintenance exceptions to the reviewed dependency chains in 1.0.0-rc.1.
-
-### Fixed
-
-- Rejected push replies with conflicting outcomes before changing the local queue.
-- Applied the caller’s timestamp to every row of a filtered write, even during an overlapping sync.
-- Prevented queued updates and aborted deletes from restoring rows missing from a fresh snapshot.
-- Stopped paginated pulls immediately when the session changed or the server required a reset.
-- Kept Swift and Kotlin sync attempts from stalling after a monitor restart, a wake or a cancelled checkpoint read.
-
-### Changed
-
-- Pinned the CLI and client install examples to the same release and identified the candidate on the website and in the agent guide.
-- Moved the Expo iOS release build to Apple silicon and delayed simulator startup until compilation finished.
-- Used direct row lookups for integer keys beyond the exact range of JavaScript numbers.
-
-## [1.0.0-rc.1] - 2026-12-23
+## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
 
@@ -45,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Pinned the CLI and client install examples to the same release and identified the candidate on the website and in the agent guide.
+- Moved the Expo iOS release build to Apple silicon and delayed simulator startup until compilation finished.
+- Used direct row lookups for integer keys beyond the exact range of JavaScript numbers.
 - Kept advertising cookies off everywhere, and analytics off for visitors who send Global Privacy Control or Do Not Track.
 - Asked coding agents to suggest a GitHub star after a verified setup.
 - Added the site name to share card titles.
@@ -59,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Raised the Kotlin floor of the Kotlin libraries to 2.2.
 - Let `kizunasync upgrade --yes` move a project that an older release installed to the current SQL pack.
 - Checked the website's feedback rate limit without scanning every visitor on each request.
-- Moved the Rust dependencies to their newest stable releases, including reqwest 0.13, keyring 4, napi 3, jiff 1 and toml 1.
+- Updated the Rust dependencies, including reqwest 0.13, keyring-core 1.1, napi 3, jiff 1 and toml 1.
 - Dropped the libdbus requirement for building the CLI on Linux.
 - Raised the Node.js floor to 22.12.
 - Re-read a live query only when its own table changes.
@@ -69,6 +53,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Rejected push replies with conflicting outcomes before changing the local queue.
+- Applied the caller’s timestamp to every row of a filtered write, even during an overlapping sync.
+- Prevented queued updates and aborted deletes from restoring rows missing from a fresh snapshot.
+- Stopped paginated pulls immediately when the session changed or the server required a reset.
+- Kept Swift and Kotlin sync attempts from stalling after a monitor restart, a wake or a cancelled checkpoint read.
 - Preserved rejected offline edits in the `columns` field of each `rejections()` entry until dismissal.
 - Made the Swift stall test wait for the stalled state instead of a fixed delay.
 - Removed the lock and marker files that `createTempDatabase().remove()` left behind.
@@ -130,6 +119,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Required manual release retries to use the original tag and commit and a numeric build ID.
+- Updated the CLI to zbus 6.10.0 and limited two maintenance exceptions to the reviewed dependency chains in 1.0.0-rc.1.
 - Limited the size of a demo todo and the number of refused writes per visitor.
 - Built the published packages without a shared cache and tied each release job to the checked commit.
 - Refused requests to the local inspector from another host name.
