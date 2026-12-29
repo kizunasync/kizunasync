@@ -182,7 +182,7 @@
 .segment-button.is-active {
   background: var(--vermilion);
   border-color: var(--vermilion);
-  color: var(--on-vermilion);
+  color: var(--sumi-sunken);
 }
 
 .segment-glyph {
