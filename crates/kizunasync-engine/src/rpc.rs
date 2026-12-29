@@ -62,6 +62,9 @@ struct ApplyRequest {
 
 #[derive(Deserialize)]
 struct ApplyWhereRequest {
+    /// The embedder's clock, injected so a pinned test clock reaches the store.
+    #[serde(default)]
+    now: Option<String>,
     table: String,
     op: Op,
     #[serde(default)]
@@ -471,18 +474,21 @@ fn apply(engine: &SyncEngine, request: ApplyRequest) -> Result<String, RpcError>
 }
 
 fn apply_where(engine: &SyncEngine, request: ApplyWhereRequest) -> Result<String, RpcError> {
-    let applied = engine.apply_where(ApplyWhere {
-        table: request.table,
-        filters: request.filters,
-        op: request.op,
-        columns: request.columns,
-        transforms: request.transforms,
-        precondition: request.precondition,
-        include_deleted: request.include_deleted,
-        max_affected: request.max_affected,
-        returning: request.returning,
-        cardinality: request.cardinality,
-    })?;
+    let applied = engine.apply_where_at(
+        ApplyWhere {
+            table: request.table,
+            filters: request.filters,
+            op: request.op,
+            columns: request.columns,
+            transforms: request.transforms,
+            precondition: request.precondition,
+            include_deleted: request.include_deleted,
+            max_affected: request.max_affected,
+            returning: request.returning,
+            cardinality: request.cardinality,
+        },
+        request.now.as_deref(),
+    )?;
     match applied.rows {
         Some(rows) => encoded(&rows),
         None => encoded(&applied.keys),

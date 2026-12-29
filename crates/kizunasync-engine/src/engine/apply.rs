@@ -472,7 +472,20 @@ impl SyncEngine {
     /// `cardinality`, [`EngineError::LocalConstraint`] when the filters match
     /// more rows than `max_affected`, and whatever [`SyncEngine::apply`]
     /// reports for each matched row.
-    pub fn apply_where(&self, mut request: ApplyWhere) -> Result<AppliedWhere, EngineError> {
+    pub fn apply_where(&self, request: ApplyWhere) -> Result<AppliedWhere, EngineError> {
+        self.apply_where_at(request, None)
+    }
+
+    /// [`Self::apply_where`] with the caller's timestamp on every queued write,
+    /// as [`Self::apply_at`] does for a single row.
+    ///
+    /// # Errors
+    /// The same faults [`Self::apply_where`] reports.
+    pub(crate) fn apply_where_at(
+        &self,
+        mut request: ApplyWhere,
+        now: Option<&str>,
+    ) -> Result<AppliedWhere, EngineError> {
         let Some(table_config) = self.config.tables.get(&request.table) else {
             return Err(EngineError::UnknownTable(request.table));
         };
@@ -537,7 +550,7 @@ impl SyncEngine {
                     hlc: None,
                     mutation_id: None,
                 },
-                None,
+                now.map(str::to_owned),
             )?;
         }
 

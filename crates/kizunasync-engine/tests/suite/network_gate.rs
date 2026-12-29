@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::attachment_fixtures::sign_in;
+use crate::support::property::{check_cases, drive};
 use crate::support::pull::{page, params};
 use async_trait::async_trait;
 use kizunasync_engine::{
@@ -24,6 +25,7 @@ use kizunasync_protocol::{
 };
 use kizunasync_store::{LocalMutation, LocalStore};
 use kizunasync_transfer::{FakeTransfer, sha256_hex};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -677,4 +679,504 @@ async fn eviction_while_waiting_invalidates_a_newly_present_path() {
         engine.resolve_download("u1/p1/removed").await.unwrap(),
         None
     );
+}
+
+// MARK: - Overlapping network calls
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NetworkCall {
+    Sync,
+    SyncPush,
+    SyncPull,
+    PushOnce,
+    PullOnce,
+}
+
+impl NetworkCall {
+    async fn run(self, engine: &SyncEngine) -> Result<(), EngineError> {
+        match self {
+            Self::Sync => engine.sync().await,
+            Self::SyncPush => engine.sync_push().await,
+            Self::SyncPull => engine.sync_pull().await,
+            Self::PushOnce => engine.push_once().await,
+            Self::PullOnce => engine.pull_once().await,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Poll(usize),
+    Insert,
+}
+
+/// The calls, what happens between them, and how long each request stays out.
+type Overlap = (Vec<NetworkCall>, Vec<Step>, Vec<u8>);
+
+/// Holds each request for the next of `delays` polls before it answers.
+struct SlowRemote {
+    delays: Mutex<VecDeque<u8>>,
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
+    answered: AtomicUsize,
+    pushed: Mutex<Vec<String>>,
+}
+
+impl SlowRemote {
+    async fn hold(&self) {
+        let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_in_flight
+            .fetch_max(now_in_flight, Ordering::SeqCst);
+        let delay = {
+            let mut delays = self.delays.lock().unwrap();
+            delays.rotate_left(1);
+            delays.back().copied().unwrap_or(0)
+        };
+        for _ in 0..delay {
+            tokio::task::yield_now().await;
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.answered.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ProtocolRemote for SlowRemote {
+    async fn pull(&self, _req: PullRequest) -> Result<PullResponse, EngineError> {
+        self.hold().await;
+        Ok(page("0", false, &[]))
+    }
+
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        let mutations = req.batch.mutations;
+        let ids = mutations
+            .iter()
+            .map(|mutation| mutation.mutation_id.clone());
+        self.pushed.lock().unwrap().extend(ids);
+        self.hold().await;
+
+        let verdicts = mutations
+            .into_iter()
+            .map(|mutation| Verdict {
+                mutation_id: mutation.mutation_id,
+                verdict: "applied".into(),
+                reason: None,
+                server_row: Some(mutation.columns),
+            })
+            .collect();
+        Ok(PushResponse {
+            verdicts: Some(verdicts),
+            signal: None,
+            batch: None,
+            unreadable: vec![],
+        })
+    }
+}
+
+/// The rounds that finish every call, far above what five calls over six writes need.
+const POLL_ROUNDS: usize = 200;
+
+async fn takes_turns(
+    (calls, steps, delays): Overlap,
+    overlapped: &std::cell::Cell<bool>,
+) -> Result<(), TestCaseError> {
+    let remote = Arc::new(SlowRemote {
+        delays: Mutex::new(delays.into()),
+        in_flight: AtomicUsize::new(0),
+        most_in_flight: AtomicUsize::new(0),
+        answered: AtomicUsize::new(0),
+        pushed: Mutex::new(Vec::new()),
+    });
+    let engine = SyncEngine::new(
+        LocalStore::open_in_memory()?,
+        todos_config(),
+        Arc::clone(&remote) as Arc<dyn ProtocolRemote>,
+        EngineDeps::default(),
+    );
+    let mut running: Vec<_> = calls
+        .iter()
+        .map(|call| Some(Box::pin(call.run(&engine))))
+        .collect();
+    let mut written = Vec::new();
+    let mut syncs_started = std::collections::BTreeSet::new();
+
+    for step in steps {
+        match step {
+            Step::Insert if written.len() < 6 => {
+                let pk = format!("p{}", written.len());
+                engine.apply(insert(&pk))?;
+                written.push(format!("m-{pk}"));
+            }
+            Step::Insert => {}
+            Step::Poll(pick) => {
+                let index = pick % running.len();
+                let Some(future) = running[index].as_mut() else {
+                    continue;
+                };
+                if calls[index] == NetworkCall::Sync {
+                    syncs_started.insert(index);
+                }
+                if syncs_started.len() >= 2
+                    && remote.answered.load(Ordering::SeqCst) == 0
+                    && !written.is_empty()
+                {
+                    overlapped.set(true);
+                }
+                if let Poll::Ready(answer) = poll_once(future).await {
+                    answer?;
+                    running[index] = None;
+                }
+            }
+        }
+    }
+    for _ in 0..POLL_ROUNDS {
+        for slot in &mut running {
+            if let Some(future) = slot.as_mut()
+                && let Poll::Ready(answer) = poll_once(future).await
+            {
+                answer?;
+                *slot = None;
+            }
+        }
+    }
+    prop_assert!(
+        running.iter().all(Option::is_none),
+        "a call never completed"
+    );
+    engine.sync().await?;
+
+    prop_assert_eq!(remote.most_in_flight.load(Ordering::SeqCst), 1);
+    prop_assert_eq!(&*remote.pushed.lock().unwrap(), &written);
+    prop_assert_eq!(engine.get_outbox_depth()?, 0);
+    Ok(())
+}
+
+#[test]
+fn overlapping_network_calls_take_turns_and_push_each_write_once() {
+    use NetworkCall::{PullOnce, PushOnce, Sync, SyncPull, SyncPush};
+    let pinned = vec![(
+        vec![Sync, Sync],
+        vec![Step::Insert, Step::Poll(0), Step::Poll(1), Step::Insert],
+        vec![3],
+    )];
+    let strategy = (
+        prop::collection::vec(
+            prop_oneof![
+                Just(Sync),
+                Just(SyncPush),
+                Just(SyncPull),
+                Just(PushOnce),
+                Just(PullOnce)
+            ],
+            2..=5,
+        ),
+        prop::collection::vec(
+            prop_oneof![4 => (0usize..5).prop_map(Step::Poll), 1 => Just(Step::Insert)],
+            0..40,
+        ),
+        prop::collection::vec(0u8..=4, 1..8),
+    );
+    let overlapped = std::cell::Cell::new(false);
+
+    check_cases(128, pinned, &strategy, |case| {
+        drive(takes_turns(case, &overlapped))
+    });
+
+    assert!(
+        overlapped.get(),
+        "two syncs started before the first was answered, with a write queued"
+    );
+}
+
+// MARK: - The clock of every overlapping call
+
+const YEAR_STARTS_MS: [i64; 10] = [
+    946_684_800_000,
+    978_307_200_000,
+    1_009_843_200_000,
+    1_041_379_200_000,
+    1_072_915_200_000,
+    1_104_537_600_000,
+    1_136_073_600_000,
+    1_167_609_600_000,
+    1_199_145_600_000,
+    1_230_768_000_000,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Stamped {
+    Apply,
+    ApplyWhere,
+    Sync,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Carried {
+    Both,
+    NowOnly,
+    MillisOnly,
+    Neither,
+}
+
+/// The calls with their clocks, the order they are polled in, and how long each request stays out.
+type Clocked = (Vec<(Stamped, Carried, usize)>, Vec<usize>, Vec<u8>);
+
+/// Holds each request, and journals one overwrite per pull, numbered in the order pulls arrive.
+struct ConflictingRemote {
+    delays: Mutex<VecDeque<u8>>,
+    pulls: AtomicUsize,
+}
+
+impl ConflictingRemote {
+    async fn hold(&self) {
+        let delay = {
+            let mut delays = self.delays.lock().unwrap();
+            delays.rotate_left(1);
+            delays.back().copied().unwrap_or(0)
+        };
+        for _ in 0..delay {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[async_trait]
+impl ProtocolRemote for ConflictingRemote {
+    async fn pull(&self, _req: PullRequest) -> Result<PullResponse, EngineError> {
+        let number = self.pulls.fetch_add(1, Ordering::SeqCst);
+        self.hold().await;
+        let mut answer = page("1", false, &[]);
+        answer.conflicts = Some(vec![Conflict {
+            table: "todos".into(),
+            pk: "seeded".into(),
+            column_name: "title".into(),
+            loser_value: json!("mine"),
+            winner_mutation_id: format!("peer-{number}"),
+            conflict_mode: "arrival".into(),
+            winner_seq: "1".into(),
+        }]);
+        Ok(answer)
+    }
+
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        self.hold().await;
+        let verdicts = req
+            .batch
+            .mutations
+            .into_iter()
+            .map(|mutation| Verdict {
+                mutation_id: mutation.mutation_id,
+                verdict: "applied".into(),
+                reason: None,
+                server_row: Some(mutation.columns),
+            })
+            .collect();
+        Ok(PushResponse {
+            verdicts: Some(verdicts),
+            signal: None,
+            batch: None,
+            unreadable: vec![],
+        })
+    }
+}
+
+type ExpectedClock = (Option<String>, Option<i64>);
+
+fn stamped_params(
+    index: usize,
+    method: Stamped,
+    carried: Carried,
+    year: usize,
+) -> Result<(Value, ExpectedClock), TestCaseError> {
+    let now = format!("{}-01-01T00:00:{index:02}.000Z", 2000 + year);
+    let now_ms = YEAR_STARTS_MS[year] + 1_000 * i64::try_from(index).unwrap();
+    let mut params = match method {
+        Stamped::Apply => serde_json::to_value(insert(&format!("a{index}")))?,
+        Stamped::ApplyWhere => json!({
+            "table": "todos",
+            "op": "update",
+            "filters": [{ "kind": "eq", "column": "id", "value": format!("s{index}") }],
+            "columns": { "title": "rewritten" },
+        }),
+        Stamped::Sync => json!({}),
+    };
+    let now_field = matches!(carried, Carried::Both | Carried::NowOnly).then_some(now.clone());
+    let millis_field = matches!(carried, Carried::Both | Carried::MillisOnly).then_some(now_ms);
+    if let Some(now) = &now_field {
+        params["now"] = json!(now);
+    }
+    if let Some(now_ms) = millis_field {
+        params["now_ms"] = json!(now_ms);
+    }
+    // A call that carries only milliseconds stamps their instant on queued rows.
+    let clock = (
+        now_field.or_else(|| millis_field.map(|_| now)),
+        millis_field,
+    );
+    Ok((params, clock))
+}
+
+async fn stamps_its_own_clock((calls, order, delays): Clocked) -> Result<(), TestCaseError> {
+    let remote = Arc::new(ConflictingRemote {
+        delays: Mutex::new(delays.into()),
+        pulls: AtomicUsize::new(0),
+    });
+    let engine = SyncEngine::new(
+        LocalStore::open_in_memory()?,
+        todos_config(),
+        Arc::clone(&remote) as Arc<dyn ProtocolRemote>,
+        clock::deps(),
+    );
+    for index in 0..calls.len() {
+        engine.apply(insert(&format!("s{index}")))?;
+    }
+    engine.sync_push().await?;
+
+    let system = EngineDeps::default();
+    let before = ((system.now)(), (system.now_millis)());
+    let mut clocks = Vec::new();
+    let mut running = Vec::new();
+    for (index, (method, carried, year)) in calls.iter().copied().enumerate() {
+        let (params, clock) = stamped_params(index, method, carried, year)?;
+        clocks.push(clock);
+        let name = match method {
+            Stamped::Apply => "apply",
+            Stamped::ApplyWhere => "apply_where",
+            Stamped::Sync => "sync",
+        };
+        let engine = &engine;
+        running.push(Some(Box::pin(
+            async move { call(engine, name, params).await },
+        )));
+    }
+
+    let mut pulled_by = Vec::new();
+    let mut started = vec![false; calls.len()];
+    let every_call_in_turn = (0..POLL_ROUNDS).flat_map(|_| 0..calls.len());
+    for index in order.into_iter().chain(every_call_in_turn) {
+        let index = index % running.len();
+        let Some(future) = running[index].as_mut() else {
+            continue;
+        };
+        if matches!(calls[index].0, Stamped::Sync) && !started[index] {
+            pulled_by.push(index);
+        }
+        started[index] = true;
+        if let Poll::Ready(envelope) = poll_once(future).await {
+            prop_assert_eq!(&envelope["ok"], &json!(true), "{}", envelope);
+            running[index] = None;
+        }
+    }
+    prop_assert!(
+        running.iter().all(Option::is_none),
+        "a call never completed"
+    );
+    let after = ((system.now)(), (system.now_millis)());
+
+    for entry in engine.list_outbox(100)? {
+        let index: usize = entry.pk[1..].parse().unwrap();
+        match &clocks[index].0 {
+            Some(now) => prop_assert_eq!(&entry.created_at, now, "{:?}", calls[index]),
+            None => prop_assert!(
+                (before.0.clone()..=after.0.clone()).contains(&entry.created_at),
+                "{:?} stamped {}",
+                calls[index],
+                entry.created_at
+            ),
+        }
+    }
+    let overwrites = engine.list_overwrites(false)?;
+    prop_assert_eq!(overwrites.len(), pulled_by.len());
+    for (number, index) in pulled_by.into_iter().enumerate() {
+        let winner = format!("peer-{number}");
+        let overwrite = overwrites
+            .iter()
+            .find(|o| o.winner_mutation_id == winner)
+            .ok_or_else(|| TestCaseError::fail(format!("missing overwrite for {winner}")))?;
+        match clocks[index].1 {
+            Some(now_ms) => prop_assert_eq!(overwrite.at, now_ms, "{:?}", calls[index]),
+            None => prop_assert!(
+                (before.1..=after.1).contains(&overwrite.at),
+                "{:?}",
+                calls[index]
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_calls_each_stamp_the_clock_they_carried() {
+    use Carried::{Both, Neither, NowOnly};
+    let pinned = vec![
+        (
+            vec![(Stamped::Apply, Both, 0), (Stamped::ApplyWhere, NowOnly, 1)],
+            vec![0, 1],
+            vec![0],
+        ),
+        (
+            vec![
+                (Stamped::Sync, Both, 5),
+                (Stamped::ApplyWhere, Both, 6),
+                (Stamped::Apply, Neither, 0),
+            ],
+            vec![0, 1, 2],
+            vec![3],
+        ),
+    ];
+    let strategy = (
+        prop::collection::vec(
+            (
+                prop_oneof![
+                    Just(Stamped::Apply),
+                    Just(Stamped::ApplyWhere),
+                    Just(Stamped::Sync)
+                ],
+                prop_oneof![
+                    Just(Carried::Both),
+                    Just(Carried::NowOnly),
+                    Just(Carried::MillisOnly),
+                    Just(Carried::Neither)
+                ],
+                0usize..10,
+            ),
+            2..=6,
+        ),
+        prop::collection::vec(0usize..6, 0..30),
+        prop::collection::vec(0u8..=3, 1..8),
+    );
+
+    check_cases(128, pinned, &strategy, |case| {
+        drive(stamps_its_own_clock(case))
+    });
+
+    for bridge in [
+        "../kizunasync-wasm/src",
+        "../kizunasync-napi/src",
+        "../kizunasync-ffi/src",
+    ] {
+        assert_eq!(default_deps_in(Path::new(bridge)), Vec::<PathBuf>::new());
+    }
+}
+
+/// The non-test sources under `dir` that build an engine on the unpinned clock.
+fn default_deps_in(dir: &Path) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("tests") {
+            continue;
+        }
+        if path.is_dir() {
+            hits.extend(default_deps_in(&path));
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("EngineDeps::default(")
+        {
+            hits.push(path);
+        }
+    }
+    hits
 }

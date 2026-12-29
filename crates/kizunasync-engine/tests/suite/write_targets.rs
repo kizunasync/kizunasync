@@ -16,14 +16,17 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::{check_cases, drive};
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
     ApplyWhere, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
     ScriptedRemote, SyncEngine, SyncMode, TableConfig, WriteCardinality,
 };
-use kizunasync_protocol::{Op, PullResponse, RowChange};
+use kizunasync_protocol::{Op, PullResponse, PushResponse, RowChange, Verdict};
 use kizunasync_query::{Filter, OrderBy, QueryPlan, QueryResult};
 use kizunasync_store::{LocalMutation, LocalStore};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -174,20 +177,6 @@ fn code(error: &EngineError) -> String {
 // MARK: - Targeting a pulled row by id
 
 #[tokio::test]
-async fn an_in_filter_on_id_targets_pulled_rows() {
-    let engine = pulled_engine().await;
-
-    let targets = engine
-        .apply_where(update_where(vec![Filter::In {
-            column: "id".into(),
-            values: vec![json!("p1"), json!(KEEP), json!("absent")],
-        }]))
-        .expect("apply_where");
-
-    assert_eq!(targets.keys, vec!["p1".to_string(), KEEP.to_string()]);
-}
-
-#[tokio::test]
 async fn an_id_filter_beside_another_filter_targets_the_pulled_row() {
     let engine = pulled_engine().await;
 
@@ -207,36 +196,6 @@ async fn an_id_filter_beside_another_filter_targets_the_pulled_row() {
         ]))
         .expect("apply_where");
     assert!(no_match.keys.is_empty(), "{no_match:?}");
-}
-
-#[tokio::test]
-async fn an_or_clause_containing_an_id_targets_the_pulled_row() {
-    let engine = pulled_engine().await;
-
-    let targets = engine
-        .apply_where(update_where(vec![Filter::Or {
-            filters: vec![eq("id", json!("p1")), eq("title", json!("nothing"))],
-        }]))
-        .expect("apply_where");
-
-    assert_eq!(targets.keys, vec!["p1".to_string()]);
-}
-
-/// The direction that loses data: an absent column satisfies `neq`, so a raw
-/// column map made `neq("id", keep)` match `keep` itself and the delete took it.
-#[tokio::test]
-async fn a_neq_delete_on_id_spares_the_kept_row() {
-    let engine = pulled_engine().await;
-
-    let targets = engine
-        .apply_where(delete_where(vec![Filter::Neq {
-            column: "id".into(),
-            value: json!(KEEP),
-        }]))
-        .expect("apply_where");
-
-    assert_eq!(targets.keys, vec!["p1".to_string(), "p2".to_string()]);
-    assert_eq!(live_pks(&engine), vec![KEEP.to_string()]);
 }
 
 // MARK: - One code per refusal
@@ -272,18 +231,6 @@ async fn a_cardinality_miss_is_a_local_constraint() {
         .query(TABLE, &maybe)
         .expect_err("maybeSingle over two rows");
     assert_eq!(code(&error), error_catalog::LOCAL_CONSTRAINT);
-}
-
-#[tokio::test]
-async fn an_unfiltered_write_is_local_unsupported() {
-    let engine = pulled_engine().await;
-
-    let error = engine
-        .apply_where(update_where(vec![]))
-        .expect_err("unfiltered update");
-
-    assert_eq!(code(&error), error_catalog::LOCAL_UNSUPPORTED);
-    assert_eq!(live_pks(&engine), vec!["p1", "p2", KEEP]);
 }
 
 /// A node that names no rows is not a target: an empty `and`, an empty `or`
@@ -751,18 +698,6 @@ async fn a_delete_returns_the_rows_as_they_read_before_it() {
     assert_eq!(live_pks(&engine), vec!["p2".to_string()]);
 }
 
-#[tokio::test]
-async fn a_write_that_asks_for_no_rows_returns_only_its_keys() {
-    let engine = pulled_engine().await;
-
-    let applied = engine
-        .apply_where(update_where(vec![eq("id", json!("p2"))]))
-        .expect("update");
-
-    assert_eq!(applied.keys, vec!["p2".to_string()]);
-    assert_eq!(applied.rows, None);
-}
-
 /// The wire keys are `maxAffected` and `returning`: the envelope carries the
 /// keys without `returning`, the rows with it, and the cap refusal's code.
 #[tokio::test]
@@ -840,4 +775,387 @@ async fn the_query_envelope_carries_the_count_beside_the_rows() {
 
     let plain = query(json!({"projection":["id"],"limit":1})).await;
     assert_eq!(plain["value"], json!([{"id":"p1"}]), "{plain}");
+}
+
+// MARK: - A filtered write touches what its filters describe
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Pulled,
+    PulledWithId,
+    Acknowledged,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Seed {
+    arrival: Arrival,
+    title: Option<&'static str>,
+    rank: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    seeds: Vec<Seed>,
+    filters: Vec<Filter>,
+    op: Op,
+    cardinality: Option<WriteCardinality>,
+}
+
+/// Each row as a read reports it, by pk.
+type Model = BTreeMap<String, Map<String, Value>>;
+
+/// An engine holding one row per seed, and those rows. A row that stores `id`
+/// holds it as the integer its pk spells.
+async fn seeded(seeds: &[Seed]) -> Result<(SyncEngine, Model), TestCaseError> {
+    let remote = Arc::new(ScriptedRemote::new());
+    let engine = SyncEngine::new(
+        LocalStore::open_in_memory()?,
+        config(),
+        remote.clone(),
+        EngineDeps::default(),
+    );
+    let (mut model, mut pulled, mut verdicts) = (Model::new(), Vec::new(), Vec::new());
+    for (index, seed) in seeds.iter().enumerate() {
+        let (pk, id) = match seed.arrival {
+            Arrival::PulledWithId => (index.to_string(), json!(index)),
+            Arrival::Pulled | Arrival::Acknowledged => {
+                (format!("r{index}"), json!(format!("r{index}")))
+            }
+        };
+        let mut columns = Map::new();
+        columns.insert("owner_id".into(), json!("user-a"));
+        columns.insert("title".into(), json!(seed.title));
+        columns.insert("rank".into(), json!(seed.rank));
+        let mut read = columns.clone();
+        read.insert("id".into(), id.clone());
+        model.insert(pk.clone(), read);
+        match seed.arrival {
+            Arrival::Acknowledged => {
+                let mutation_id = format!("00000000-0000-4000-8000-{index:012}");
+                engine.apply(LocalMutation {
+                    table: TABLE.into(),
+                    pk,
+                    op: Op::Insert,
+                    columns: columns.clone(),
+                    transforms: None,
+                    precondition: None,
+                    batch_id: None,
+                    hlc: None,
+                    mutation_id: Some(mutation_id.clone()),
+                })?;
+                verdicts.push(Verdict {
+                    mutation_id,
+                    verdict: "applied".into(),
+                    reason: None,
+                    server_row: Some(columns),
+                });
+            }
+            Arrival::Pulled | Arrival::PulledWithId => {
+                if matches!(seed.arrival, Arrival::PulledWithId) {
+                    columns.insert("id".into(), id);
+                }
+                pulled.push(RowChange {
+                    table: TABLE.into(),
+                    pk,
+                    seq: "1".into(),
+                    columns,
+                    deleted: false,
+                });
+            }
+        }
+    }
+    if !verdicts.is_empty() {
+        remote.enqueue_push(PushResponse {
+            verdicts: Some(verdicts),
+            signal: None,
+            batch: None,
+            unreadable: vec![],
+        });
+        engine.push_once().await?;
+    }
+    remote.enqueue_pull(PullResponse {
+        cursor: "1".into(),
+        has_more: false,
+        rows: pulled,
+        tombstones: vec![],
+        signal: None,
+        conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
+    });
+    engine.pull_once().await?;
+
+    Ok((engine, model))
+}
+
+/// The filter over one row in SQL's three values, `None` being unknown. The
+/// generator draws no other operator than the ones answered here.
+fn holds(filter: &Filter, cells: &Map<String, Value>) -> Option<bool> {
+    let known = |column: &str| cells.get(column).filter(|cell| !cell.is_null());
+    match filter {
+        Filter::Eq { column, value } => known(column).map(|cell| cell == value),
+        Filter::Neq { column, value } => known(column).map(|cell| cell != value),
+        Filter::In { column, values } => known(column).map(|cell| values.contains(cell)),
+        Filter::Is { column, .. } => Some(known(column).is_none()),
+        Filter::Not { filter } => holds(filter, cells).map(|held| !held),
+        Filter::And { filters } => joined(filters, cells, false),
+        Filter::Or { filters } => joined(filters, cells, true),
+        Filter::Gt { .. }
+        | Filter::Gte { .. }
+        | Filter::Lt { .. }
+        | Filter::Lte { .. }
+        | Filter::Like { .. }
+        | Filter::Ilike { .. }
+        | Filter::RegexMatch { .. }
+        | Filter::RegexIMatch { .. }
+        | Filter::IsDistinct { .. }
+        | Filter::Contains { .. }
+        | Filter::ContainedBy { .. }
+        | Filter::Overlaps { .. }
+        | Filter::Search { .. }
+        | Filter::TextSearch { .. } => panic!("not generated: {filter:?}"),
+    }
+}
+
+/// `deciding` is the value one branch settles the whole node with.
+fn joined(filters: &[Filter], cells: &Map<String, Value>, deciding: bool) -> Option<bool> {
+    let branches: Vec<_> = filters.iter().map(|filter| holds(filter, cells)).collect();
+    if branches.contains(&Some(deciding)) {
+        Some(deciding)
+    } else if branches.contains(&None) {
+        None
+    } else {
+        Some(!deciding)
+    }
+}
+
+async fn write_touches_the_described_rows(case: Case) -> TestCaseResult {
+    let (engine, model) = seeded(&case.seeds).await?;
+    let selected: Vec<String> = model
+        .iter()
+        .filter(|(_, cells)| {
+            case.filters
+                .iter()
+                .all(|filter| holds(filter, cells) == Some(true))
+        })
+        .map(|(pk, _)| pk.clone())
+        .collect();
+    let plan = QueryPlan {
+        filters: case.filters.clone(),
+        ..QueryPlan::default()
+    };
+    let described = selected.iter().filter_map(|pk| model.get(pk).cloned());
+    prop_assert_eq!(
+        engine.query(TABLE, &plan)?,
+        QueryResult::Many(described.collect())
+    );
+
+    let before = engine.read_local_rows(TABLE)?;
+    let queued_before = engine.list_outbox(100)?.len();
+    let refusal = match case.cardinality {
+        _ if case.filters.is_empty() => Some(error_catalog::LOCAL_UNSUPPORTED),
+        Some(WriteCardinality::Single) if selected.len() != 1 => {
+            Some(error_catalog::LOCAL_CONSTRAINT)
+        }
+        Some(WriteCardinality::MaybeSingle) if selected.len() > 1 => {
+            Some(error_catalog::LOCAL_CONSTRAINT)
+        }
+        _ => None,
+    };
+    let request = match case.op {
+        Op::Delete => delete_where(case.filters),
+        Op::Insert | Op::Update => update_where(case.filters),
+    };
+    let outcome = engine.apply_where(ApplyWhere {
+        cardinality: case.cardinality,
+        ..request
+    });
+    let touched = match (outcome, refusal) {
+        (Err(error), Some(code)) => {
+            prop_assert_eq!(error.code(), code);
+            Vec::new()
+        }
+        (Ok(applied), None) => {
+            prop_assert_eq!(&applied.keys, &selected);
+            prop_assert_eq!(applied.rows, None);
+            applied.keys
+        }
+        (Ok(applied), Some(code)) => {
+            let keys = applied.keys;
+            return Err(TestCaseError::fail(format!(
+                "{code} expected, got {keys:?}"
+            )));
+        }
+        (Err(error), None) => return Err(error.into()),
+    };
+
+    let queued = engine.list_outbox(100)?;
+    let added: Vec<&str> = queued
+        .iter()
+        .skip(queued_before)
+        .map(|entry| entry.pk.as_str())
+        .collect();
+    prop_assert_eq!(
+        added,
+        touched.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let expected: Vec<_> = before
+        .into_iter()
+        .filter_map(|mut row| {
+            if touched.contains(&row.pk) {
+                if case.op == Op::Delete {
+                    return None;
+                }
+                row.columns.insert("title".into(), json!("targeted"));
+            }
+            Some((row.pk, row.columns))
+        })
+        .collect();
+    let after: Vec<_> = engine
+        .read_local_rows(TABLE)?
+        .into_iter()
+        .map(|row| (row.pk, row.columns))
+        .collect();
+    prop_assert_eq!(after, expected);
+
+    Ok(())
+}
+
+fn seed() -> impl Strategy<Value = Seed> {
+    let arrival = prop::sample::select(vec![
+        Arrival::Pulled,
+        Arrival::PulledWithId,
+        Arrival::Acknowledged,
+    ]);
+    let title = prop::option::of(prop::sample::select(vec!["a", "b", "c"]));
+    let rank = prop::option::of(-2..=2_i64);
+
+    (arrival, title, rank).prop_map(|(arrival, title, rank)| Seed {
+        arrival,
+        title,
+        rank,
+    })
+}
+
+/// A pk of a held or a missing row, as text or as the integer it spells.
+fn id_operand() -> impl Strategy<Value = Value> {
+    (0..10_usize, 0..3_u8).prop_map(|(index, form)| match form {
+        0 => json!(format!("r{index}")),
+        1 => json!(index),
+        _ => json!(index.to_string()),
+    })
+}
+
+fn leaf(column: &'static str, operand: BoxedStrategy<Value>) -> impl Strategy<Value = Filter> {
+    prop_oneof![
+        operand.clone().prop_map(move |value| eq(column, value)),
+        operand.clone().prop_map(move |value| Filter::Neq {
+            column: column.into(),
+            value,
+        }),
+        prop::collection::vec(operand, 1..4).prop_map(move |values| Filter::In {
+            column: column.into(),
+            values,
+        }),
+        Just(Filter::Is {
+            column: column.into(),
+            value: Value::Null,
+        }),
+    ]
+}
+
+fn filter_tree() -> impl Strategy<Value = Filter> {
+    let title = prop::sample::select(vec!["a", "b", "c", "nothing"]);
+    let leaves = prop_oneof![
+        2 => leaf("id", id_operand().boxed()),
+        1 => leaf("title", title.prop_map(|title| json!(title)).boxed()),
+        1 => leaf("rank", (-2..=2_i64).prop_map(|rank| json!(rank)).boxed()),
+    ];
+
+    leaves.prop_recursive(2, 12, 3, |inner| {
+        let branches = prop::collection::vec(inner.clone(), 1..4);
+        prop_oneof![
+            branches.clone().prop_map(|filters| Filter::And { filters }),
+            branches.prop_map(|filters| Filter::Or { filters }),
+            inner.prop_map(|filter| Filter::Not {
+                filter: Box::new(filter),
+            }),
+        ]
+    })
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let cardinality = prop::sample::select(vec![
+        None,
+        None,
+        Some(WriteCardinality::Single),
+        Some(WriteCardinality::MaybeSingle),
+    ]);
+    (
+        prop::collection::vec(seed(), 0..9),
+        prop::collection::vec(filter_tree(), 0..3),
+        prop::sample::select(vec![Op::Update, Op::Delete]),
+        cardinality,
+    )
+        .prop_map(|(seeds, filters, op, cardinality)| Case {
+            seeds,
+            filters,
+            op,
+            cardinality,
+        })
+}
+
+/// Three rows without a stored `id` and one that stores it, targeted by every
+/// shape a key lookup and an evaluator can read differently.
+fn pinned_cases() -> Vec<Case> {
+    let seeds: Vec<Seed> = [
+        (Arrival::Pulled, "a"),
+        (Arrival::Pulled, "b"),
+        (Arrival::Acknowledged, "c"),
+        (Arrival::PulledWithId, "a"),
+    ]
+    .map(|(arrival, title)| Seed {
+        arrival,
+        title: Some(title),
+        rank: None,
+    })
+    .into();
+    let case = |filters: Vec<Filter>, op, cardinality| Case {
+        seeds: seeds.clone(),
+        filters,
+        op,
+        cardinality,
+    };
+    let listed = |values: &[&str]| Filter::In {
+        column: "id".into(),
+        values: values.iter().map(|value| json!(value)).collect(),
+    };
+    let either = Filter::Or {
+        filters: vec![eq("id", json!("r0")), eq("title", json!("nothing"))],
+    };
+    let spared = Filter::Neq {
+        column: "id".into(),
+        value: json!("r2"),
+    };
+    let single = Some(WriteCardinality::Single);
+    let maybe_single = Some(WriteCardinality::MaybeSingle);
+
+    vec![
+        case(vec![eq("id", json!("r9"))], Op::Update, None),
+        case(vec![eq("id", json!("r9"))], Op::Delete, single),
+        case(vec![eq("title", json!("a"))], Op::Update, maybe_single),
+        case(vec![eq("id", json!("r1"))], Op::Update, None),
+        case(vec![listed(&["r0", "r2", "absent"])], Op::Update, None),
+        case(vec![either], Op::Update, None),
+        case(vec![spared], Op::Delete, None),
+        case(vec![eq("id", json!(3))], Op::Update, single),
+        case(vec![], Op::Update, None),
+    ]
+}
+
+#[test]
+fn a_filtered_write_touches_exactly_the_rows_the_filters_describe() {
+    check_cases(192, pinned_cases(), &case(), |case| {
+        drive(write_touches_the_described_rows(case))
+    });
 }

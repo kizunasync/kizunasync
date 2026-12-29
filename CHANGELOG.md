@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Applied the caller’s timestamp to every row of a filtered write, even during an overlapping sync.
 - Prevented queued updates and aborted deletes from restoring rows missing from a fresh snapshot.
 - Stopped paginated pulls immediately when the session changed or the server required a reset.
 - Kept Swift and Kotlin sync attempts from stalling after a monitor restart, a wake or a cancelled checkpoint read.
