@@ -6,17 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Corrected the dry-run output, connection choices, exit codes and test instructions in the setup and operations guides.
-- Kept older clients out after a key or bucket change when a later `sync --add` requested a lower schema version.
-
-### Changed
-
-- Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
-- Updated the action that installs Cargo tools to v2.91.12.
-- Tested twenty simultaneous Kotlin wake requests with a suspended sync and verified that exactly one follow-up ran.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -39,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
+- Updated the action that installs Cargo tools to v2.91.12.
+- Tested twenty simultaneous Kotlin wake requests with a suspended sync and verified that exactly one follow-up ran.
 - Verified the Android build tool against a pinned checksum and updated Turso blob conversions for Rust 1.101.
 - Pinned the CLI and client install examples to the same release and identified the candidate on the website and in the agent guide.
 - Moved the Expo iOS release build to Apple silicon and delayed simulator startup until compilation finished.
@@ -67,6 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Corrected the dry-run output, connection choices, exit codes and test instructions in the setup and operations guides.
+- Kept older clients out after a key or bucket change when a later `sync --add` requested a lower schema version.
 - Pinned the published TLA+ Tools 1.8.0 archive and kept failed downloads from replacing the cached model checker.
 - Kept a cancelled Kotlin sync from recording a success or clearing the retry backoff.
 - Let the native examples save todos offline without credentials, kept their writes separate from synced data and preserved drafts when a save failed.
