@@ -6,15 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Kept the inspector’s queue, depth and sync state consistent when another client committed during a snapshot.
-- Prevented writes with unsupported return columns, including a JavaScript insert chained directly to an invalid `select()`.
-
-### Changed
-
-- Clarified when JavaScript write events arrive and which configuration checks run on the JVM.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -37,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Clarified when JavaScript write events arrive and which configuration checks run on the JVM.
 - Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
 - Updated the action that installs Cargo tools to v2.91.12.
 - Tested twenty simultaneous Kotlin wake requests with a suspended sync and verified that exactly one follow-up ran.
@@ -68,6 +60,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Kept the inspector’s queue, depth and sync state consistent when another client committed during a snapshot.
+- Prevented writes with unsupported return columns, including a JavaScript insert chained directly to an invalid `select()`.
 - Blocked releases when GitHub lost a runner and retried the Expo iOS build on Intel after the first attempt.
 - Explained how to check whether a migration applied when `sync` could not verify its result.
 - Corrected the dry-run output, connection choices, exit codes and test instructions in the setup and operations guides.
