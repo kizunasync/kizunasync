@@ -281,8 +281,12 @@ describe.skipIf(addon === null)('createKizunaSync keeps issue order on the addon
 
     await within(client.pushOnce())
     const { data } = await valid
+    const { id } = data
 
-    expect(remote.pushes.map((request) => request.batch.mutations.map((mutation) => mutation.pk))).toEqual([[data.id]])
+    if (typeof id !== 'string' || !id) {
+      throw new Error('the retried insert must return a generated id')
+    }
+    expect(remote.pushes.map((request) => request.batch.mutations.map((mutation) => mutation.pk))).toEqual([[id]])
     expect((await table.select('id')).data).toEqual([data])
   })
 

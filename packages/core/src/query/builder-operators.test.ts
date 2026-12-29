@@ -355,7 +355,7 @@ describe('writes: count, select(), and maxAffected()', () => {
 
     refusal(() => pending.select('author(name)'))
     expect((await first).data).toEqual([{ id: ROW_ID, note: null }])
-    expect((await second).data).toEqual([{ title: ROW.title }])
+    expect((await second).data).toEqual([{ title: 'works on a plane' }])
     expect(applied).toHaveLength(1)
   })
 
