@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Kept a cancelled Kotlin sync from recording a success or clearing the retry backoff.
 
+### Added
+
+- Tested a rejected update followed by an accepted insert under the same key, with a readable row or a tombstone on the next pull.
+
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added

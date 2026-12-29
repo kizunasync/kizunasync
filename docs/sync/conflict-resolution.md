@@ -59,6 +59,8 @@ A rejected mutation comes back with one [reason code](../reference/protocol.md#r
 
 `server_row` is read through the caller's SELECT policy. It carries a row when you may read it but not write it, narrowed to the columns you may read, and it is `null` when the row is deleted or hidden from you, `SUPERSEDED` included. The client replaces its local row with the columns it receives, and deletes that row when `server_row` is `null`. A rejected write therefore never becomes a way to read a row you are not allowed to see.
 
+An update and a later insert can reuse the same key. If the server rejects the update without a readable row, then accepts the insert without returning a row, the key stays hidden after `pushOnce()`. An acknowledgment alone cannot tell the client whether the row is still visible. Call `sync()` to pull the current state. A readable row restores the key, while a tombstone keeps it hidden.
+
 Those six reasons are the whole vocabulary. The engine replays the shared conflict corpus, and a verdict carrying any other reason fails loudly with `UNKNOWN_VERDICT_REASON` and leaves local state untouched. [A local write is rejected and compensated](../operations/troubleshooting.md#a-local-write-is-rejected-and-compensated) reads the same outcome from the user's side of the screen.
 
 ## Conflict history

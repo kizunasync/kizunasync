@@ -437,8 +437,9 @@ fn empty_snapshots_preserve_the_local_insert_an_aborted_delete_must_restore() {
 
 #[test]
 fn empty_snapshots_do_not_replay_stale_updates_into_a_new_insert() {
-    let history = (1..=3, 1_usize..=4);
-    check_cases(24, vec![(1, 1)], &history, |(rounds, edits)| {
+    let history = (1..=3, 1_usize..=4, any::<bool>());
+    let pinned = vec![(1, 1, false), (1, 1, true)];
+    check_cases(24, pinned, &history, |(rounds, edits, visible)| {
         drive(async {
             let remote = Arc::new(Script::default());
             let engine = engine_with(remote.clone());
@@ -461,6 +462,31 @@ fn empty_snapshots_do_not_replay_stale_updates_into_a_new_insert() {
                 prop_assert_eq!(queued.len(), edits + 1);
                 prop_assert!(queued.iter().all(|entry| entry.pre_image.is_none()));
             }
+
+            let mut reply: Vec<_> = (0..edits)
+                .map(|index| rejected(&format!("edit{index}"), "RLS_DENIED", None))
+                .collect();
+            reply.push(applied("add", None));
+            remote.push(Ok(verdicts(reply)));
+            engine.push_once().await?;
+            prop_assert_eq!(engine.get_outbox_depth()?, 0);
+            prop_assert_eq!(engine.list_rejections(false)?.len(), edits);
+            // A replay can acknowledge the insert after the row has left the caller's scope.
+            prop_assert_eq!(p1(&engine), None);
+            let mut answer = page("3", vec![]);
+            let expected = visible.then(|| columns(new));
+            if let Some(row) = &expected {
+                answer.rows.push(pulled("p1", "3", row.clone()));
+            } else {
+                answer.tombstones.push(Tombstone {
+                    table: "todos".into(),
+                    pk: "p1".into(),
+                    seq: "3".into(),
+                });
+            }
+            remote.pull(answer);
+            engine.pull_once().await?;
+            prop_assert_eq!(p1(&engine), expected);
             Ok(())
         })
     });

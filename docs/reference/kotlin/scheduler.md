@@ -232,6 +232,8 @@ Refreshing before the run is the point of the `refreshSession` step: a backgroun
 
 Every arm draws a full jitter fraction from `jitterSource` in `[0, 1)` over the range `[delay / 2, delay]`. Many devices then de-sync rather than stampede a recovering server. A failure streak grows `delay` exponentially, capped at 30 seconds and never below `pollIntervalMs`. A successful run, and any non-poll wake, clears the streak and re-arms the timer at the base interval.
 
+If `sync()` throws `CancellationException`, the scheduler frees the slot. The cancellation leaves `lastSuccessAt`, `lastError` and the failure count unchanged. If the checkpoint read is cancelled after a successful sync, the sync still counts as a success.
+
 The scheduler refreshes `nextAttemptAt` on every arm and clears it when `stop()` cancels the loop. `stop()` publishes that disarmed health, so `health()` reflects it at once.
 
 A poll tick that lands while an attempt is in flight is dropped. A second tick on the same attempt marks it `Stalled`, counts one failure, books exactly one catch-up run, and re-arms with the grown backoff. `health()` and `onHealth` are the native peer of JavaScript `getSyncHealth` / `onSyncHealth`. They live on the scheduler because that is the loop, not on `KizunaSyncClient`.
