@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Moved the Expo iOS release build to Apple silicon and delayed simulator startup until compilation finished.
 - Used direct row lookups for integer keys beyond the exact range of JavaScript numbers.
 
 ## [1.0.0-rc.1] - 2026-12-23
