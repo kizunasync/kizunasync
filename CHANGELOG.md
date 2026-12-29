@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Explained how to check whether a migration applied when `sync` could not verify its result.
-
 ## [1.0.0-rc.1] - 2026-12-29
 
 ### Added
@@ -63,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Explained how to check whether a migration applied when `sync` could not verify its result.
 - Corrected the dry-run output, connection choices, exit codes and test instructions in the setup and operations guides.
 - Kept older clients out after a key or bucket change when a later `sync --add` requested a lower schema version.
 - Pinned the published TLA+ Tools 1.8.0 archive and kept failed downloads from replacing the cached model checker.
