@@ -28,6 +28,7 @@ mod owner_bucket;
 mod pending_overlay;
 mod pilot;
 mod platform_shims;
+mod pull_model;
 mod pull_only;
 mod push_batching;
 mod push_response_shape;

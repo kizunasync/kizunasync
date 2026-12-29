@@ -312,7 +312,8 @@ impl LocalStore {
     /// queued write, so replaying onto it would apply a transform twice.
     ///
     /// A delete the device queued itself does not hide the insert queued after
-    /// it. A tombstone the server sent does. Before each write is replayed, its
+    /// it. A server tombstone or a fresh snapshot that omits the row a write
+    /// was made on hides the write. Before each write is replayed, its
     /// pre-image is stored as the row stands then, so a dropped or refused
     /// write goes back to the newest row the server sent.
     ///
@@ -333,14 +334,18 @@ impl LocalStore {
     ) -> Result<(), StoreError> {
         let mut own_deletes = BTreeSet::new();
         for entry in self.queued_on(reset)? {
-            self.refresh_pre_image(&entry)?;
+            let exists = self.refresh_pre_image(&entry)?;
             let row = (entry.table.clone(), entry.pk.clone());
-            if entry.op != Op::Delete && own_deletes.contains(&row) {
+            if entry.op == Op::Delete {
+                if !self.has_tombstone(&entry.table, &entry.pk)? {
+                    own_deletes.insert(row);
+                }
+            } else if own_deletes.contains(&row) {
                 self.overlay_local(&entry)?;
                 continue;
-            }
-            if entry.op == Op::Delete && !self.has_tombstone(&entry.table, &entry.pk)? {
-                own_deletes.insert(row);
+            } else if !exists && entry.pre_image.is_some() {
+                // A fresh snapshot can remove a row without sending a tombstone.
+                continue;
             }
             self.overlay_entry(&entry, now)?;
         }
@@ -376,17 +381,17 @@ impl LocalStore {
         Ok(entries)
     }
 
-    /// Store the row as it stands just before `entry` is replayed.
-    fn refresh_pre_image(&self, entry: &OutboxEntry) -> Result<(), StoreError> {
+    /// Save the row before replaying `entry` and report whether it still exists.
+    fn refresh_pre_image(&self, entry: &OutboxEntry) -> Result<bool, StoreError> {
         let pre_image = self
             .read(&entry.table, &entry.pk)?
             .map(|row| serde_json::to_string(&row.columns))
             .transpose()?;
         self.conn.execute(
             "UPDATE _kizunasync_outbox SET pre_image_json = ?1 WHERE seq = ?2",
-            params![pre_image, entry.seq],
+            params![&pre_image, entry.seq],
         )?;
-        Ok(())
+        Ok(pre_image.is_some())
     }
 
     /// One mutation of [`Self::overlay_pending`]'s replay, for a caller that

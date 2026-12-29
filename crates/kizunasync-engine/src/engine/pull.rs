@@ -299,6 +299,13 @@ impl SyncEngine {
     ) -> Result<(), EngineError> {
         let survivors = snapshot_survivors(staged);
 
+        // A queued delete already hid its row. An abort must not restore it from an expired snapshot.
+        for key in self.store.pending_delete_keys()? {
+            if self.config.tables.contains_key(&key.0) && !survivors.contains(&key) {
+                reset.insert(key);
+            }
+        }
+
         // Only the configured (pulled) tables are touched: never wipe an
         // unrelated table.
         for table in self.config.tables.keys() {

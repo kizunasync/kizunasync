@@ -11,7 +11,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use crate::support::property::drive;
+use crate::support::property::{check_cases, drive};
 use async_trait::async_trait;
 use kizunasync_engine::{
     ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
@@ -19,13 +19,15 @@ use kizunasync_engine::{
 };
 use kizunasync_protocol::{
     BatchOutcome, ColumnValues, Op, PullRequest, PullResponse, PushRequest, PushResponse,
-    RowChange, Verdict,
+    RowChange, Tombstone, Verdict,
 };
 use kizunasync_store::{LocalMutation, LocalStore, OutboxEntry, RejectionKind};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
 /// The dead-letter budget `sync()` spends on one head.
@@ -196,10 +198,14 @@ impl<'a> Write<'a> {
     }
 
     fn apply(self, engine: &SyncEngine) {
+        self.apply_to(engine, "p1");
+    }
+
+    fn apply_to(self, engine: &SyncEngine, pk: &str) {
         engine
             .apply(LocalMutation {
                 table: "todos".into(),
-                pk: "p1".into(),
+                pk: pk.into(),
                 op: self.op,
                 columns: columns(self.columns),
                 transforms: self.transforms.map(columns),
@@ -347,6 +353,41 @@ async fn an_abort_without_a_server_row_keeps_the_row_gone_under_a_pending_update
 
     assert_eq!(p1(&engine), None);
     assert_eq!(engine.get_outbox_depth().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_aborted_delete_cannot_restore_a_row_absent_from_the_fresh_snapshot() {
+    let remote = Arc::new(Script::default());
+    let engine = engine_with(remote.clone());
+    seed(&engine, &remote, server_row(json!({ "title": "orig" }))).await;
+    Write {
+        op: Op::Delete,
+        ..Write::update("m1", json!({})).in_batch("b1")
+    }
+    .apply(&engine);
+    Write {
+        op: Op::Insert,
+        ..Write::update("m2", json!({"id": "p2", "title": "new"})).in_batch("b1")
+    }
+    .apply_to(&engine, "p2");
+
+    remote.pull(PullResponse {
+        signal: Some(kizunasync_protocol::Signal {
+            signal_type: "CHECKPOINT_EXPIRED".into(),
+        }),
+        ..page("1", vec![])
+    });
+    remote.pull(page("2", vec![]));
+    engine.sync_pull().await.unwrap();
+    assert_eq!(p1(&engine), None);
+    assert_eq!(engine.list_outbox(1).unwrap()[0].pre_image, None);
+
+    // Only the offender gets the server row. The other delete rolls back from its pre-image.
+    remote.push(Ok(abort("m2", None)));
+    engine.push_once().await.unwrap();
+    assert_eq!(p1(&engine), None);
+    assert!(engine.read_row("todos", "p2").unwrap().is_none());
+    assert_eq!(engine.get_outbox_depth().unwrap(), 0);
 }
 
 // MARK: - Per-mutation verdicts
@@ -888,4 +929,303 @@ proptest! {
     fn a_refused_write_leaves_no_trace_on_the_device((writes, drop_pick) in case_strategy()) {
         drive(run_case(writes, drop_pick))?;
     }
+}
+
+// MARK: - Edits made while a push is in flight
+
+const EDITED_KEYS: [&str; 2] = ["p0", "p1"];
+const COLUMNS: [&str; 2] = ["a", "b"];
+
+/// A write to one column of one key: an insert of a key nobody used yet, otherwise an update or a delete of the live row.
+#[derive(Clone, Copy, Debug)]
+struct Edit {
+    key: usize,
+    column: usize,
+    delete: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Turn {
+    Local(Edit),
+    Elsewhere(Edit),
+    Push(Vec<Edit>),
+    Pull,
+}
+
+/// The server, and what the device is known to have seen and queued.
+#[derive(Default)]
+struct World {
+    server: BTreeMap<String, (u64, Option<ColumnValues>)>,
+    seq: u64,
+    writes: u64,
+    used: BTreeSet<String>,
+    seen: BTreeMap<String, Option<ColumnValues>>,
+    staged: Vec<(String, Option<ColumnValues>)>,
+    queue: Vec<(String, String, Op, ColumnValues)>,
+    in_flight: Vec<Edit>,
+}
+
+impl World {
+    fn store(&mut self, pk: &str, row: Option<ColumnValues>) {
+        self.seq += 1;
+        self.used.insert(pk.to_string());
+        self.server.insert(pk.to_string(), (self.seq, row));
+    }
+
+    /// The op and columns `edit` asks of a row that is `live`, or `None` for a key that is gone.
+    fn ask(&mut self, edit: Edit, live: bool) -> Option<(&'static str, Op, ColumnValues)> {
+        let pk = EDITED_KEYS[edit.key];
+        self.writes += 1;
+        let value = format!("v{}", self.writes);
+        let mut written = columns(json!({ COLUMNS[edit.column]: value }));
+        if live && edit.delete {
+            return Some((pk, Op::Delete, ColumnValues::new()));
+        }
+        if live {
+            return Some((pk, Op::Update, written));
+        }
+        if self.used.contains(pk) {
+            return None;
+        }
+        written.extend(server_row(json!({ "id": pk })));
+        Some((pk, Op::Insert, written))
+    }
+
+    fn local(&mut self, engine: &SyncEngine, edit: Edit) -> Result<(), EngineError> {
+        let live = engine.read_row("todos", EDITED_KEYS[edit.key])?.is_some();
+        let Some((pk, op, written)) = self.ask(edit, live) else {
+            return Ok(());
+        };
+        let id = format!("m{}", self.writes);
+        engine.apply(LocalMutation {
+            table: "todos".into(),
+            pk: pk.into(),
+            op,
+            columns: written.clone(),
+            transforms: None,
+            precondition: None,
+            batch_id: None,
+            hlc: None,
+            mutation_id: Some(id.clone()),
+        })?;
+        self.used.insert(pk.to_string());
+        self.queue.push((id, pk.to_string(), op, written));
+        Ok(())
+    }
+
+    fn elsewhere(&mut self, edit: Edit) {
+        let current = self
+            .server
+            .get(EDITED_KEYS[edit.key])
+            .and_then(|(_, row)| row.clone());
+        let Some((pk, op, written)) = self.ask(edit, current.is_some()) else {
+            return;
+        };
+        let row = (op != Op::Delete).then(|| {
+            let mut row = current.unwrap_or_default();
+            row.extend(written);
+            row
+        });
+        self.store(pk, row);
+    }
+
+    /// The rows the server last showed, with the queued writes folded over them in order.
+    fn visible(&self, pk: &str) -> Option<ColumnValues> {
+        let seen = self.seen.get(pk);
+        let mut gone = matches!(seen, Some(None));
+        let mut row = seen.cloned().flatten();
+        for (_, _, op, written) in self.queue.iter().filter(|(_, key, ..)| key == pk) {
+            if *op == Op::Delete {
+                gone = true;
+                row = None;
+            } else if !gone {
+                row.get_or_insert_default().extend(written.clone());
+            }
+        }
+        row
+    }
+}
+
+thread_local! {
+    /// The engine under test, which is not `Sync`, for the edits a push makes before it answers.
+    static EDITED: RefCell<Weak<SyncEngine>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Applies a push in arrival order and pages a pull one change at a time.
+#[derive(Default)]
+struct SmallServer {
+    world: Mutex<World>,
+}
+
+#[async_trait]
+impl ProtocolRemote for SmallServer {
+    async fn pull(&self, req: PullRequest) -> Result<PullResponse, EngineError> {
+        let mut world = self.world.lock().unwrap();
+        let from: u64 = req.cursor.parse().unwrap();
+        let mut changes: Vec<(u64, String, Option<ColumnValues>)> = world
+            .server
+            .iter()
+            .filter(|(_, (seq, _))| *seq > from)
+            .map(|(pk, (seq, row))| (*seq, pk.clone(), row.clone()))
+            .collect();
+        changes.sort_by_key(|change| change.0);
+        let has_more = changes.len() > 1;
+
+        let mut answer = page(&req.cursor, vec![]);
+        answer.has_more = has_more;
+        if let Some((seq, pk, row)) = changes.into_iter().next() {
+            answer.cursor = seq.to_string();
+            world.staged.push((pk.clone(), row.clone()));
+            match row {
+                Some(row) => answer.rows.push(pulled(&pk, &answer.cursor, row)),
+                None => answer.tombstones.push(Tombstone {
+                    table: "todos".into(),
+                    pk,
+                    seq: answer.cursor.clone(),
+                }),
+            }
+        }
+        if !has_more {
+            let committed = std::mem::take(&mut world.staged);
+            world.seen.extend(committed);
+        }
+        Ok(answer)
+    }
+
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
+        let mut world = self.world.lock().unwrap();
+        let engine = EDITED.with_borrow(Weak::upgrade).unwrap();
+        for edit in std::mem::take(&mut world.in_flight) {
+            world.local(&engine, edit)?;
+        }
+
+        let mut answers = Vec::new();
+        for mutation in req.batch.mutations {
+            let current = world
+                .server
+                .get(&mutation.pk)
+                .and_then(|(_, row)| row.clone());
+            world.queue.retain(|(id, ..)| *id != mutation.mutation_id);
+            if mutation.op != Op::Insert && current.is_none() {
+                world.seen.insert(mutation.pk.clone(), None);
+                answers.push(rejected(&mutation.mutation_id, "DELETE_WINS", None));
+                continue;
+            }
+            let row = (mutation.op != Op::Delete).then(|| {
+                let mut row = current.unwrap_or_default();
+                row.extend(mutation.columns.clone());
+                row
+            });
+            world.store(&mutation.pk, row.clone());
+            world.seen.insert(mutation.pk.clone(), row.clone());
+            answers.push(applied(&mutation.mutation_id, row));
+        }
+        Ok(verdicts(answers))
+    }
+}
+
+fn check_world(engine: &SyncEngine, world: &World) -> TestCaseResult {
+    for pk in EDITED_KEYS {
+        let row = engine.read_row("todos", pk)?.map(|row| row.columns);
+        prop_assert_eq!(row, world.visible(pk), "{}", pk);
+    }
+    let queued: Vec<String> = engine
+        .list_outbox(100)?
+        .into_iter()
+        .map(|entry| entry.mutation_id)
+        .collect();
+    let unreceived: Vec<String> = world.queue.iter().map(|write| write.0.clone()).collect();
+    prop_assert_eq!(queued, unreceived, "a write left the outbox unsent");
+    Ok(())
+}
+
+async fn survives_the_push(turns: Vec<Turn>) -> TestCaseResult {
+    let remote = Arc::new(SmallServer::default());
+    let engine = Rc::new(SyncEngine::new(
+        LocalStore::open_in_memory()?,
+        config(),
+        Arc::clone(&remote) as Arc<dyn ProtocolRemote>,
+        EngineDeps::default(),
+    ));
+    EDITED.set(Rc::downgrade(&engine));
+    let seeded = server_row(json!({ "id": "p0", "a": "seed", "b": "seed" }));
+    remote.world.lock().unwrap().store("p0", Some(seeded));
+    engine.sync_pull().await?;
+
+    for turn in turns {
+        match turn {
+            Turn::Local(edit) => remote.world.lock().unwrap().local(&engine, edit)?,
+            Turn::Elsewhere(edit) => remote.world.lock().unwrap().elsewhere(edit),
+            Turn::Push(edits) => {
+                remote.world.lock().unwrap().in_flight = edits;
+                engine.push_once().await?;
+                remote.world.lock().unwrap().in_flight.clear();
+            }
+            Turn::Pull => engine.pull_once().await?,
+        }
+        check_world(&engine, &remote.world.lock().unwrap())?;
+    }
+
+    while engine.get_outbox_depth()? > 0 {
+        engine.push_once().await?;
+    }
+    engine.sync_pull().await?;
+    let world = remote.world.lock().unwrap();
+    let device: BTreeMap<String, ColumnValues> = engine
+        .read_local_rows("todos")?
+        .into_iter()
+        .map(|row| (row.pk, row.columns))
+        .collect();
+    let server: BTreeMap<String, ColumnValues> = world
+        .server
+        .iter()
+        .filter_map(|(pk, (_, row))| Some((pk.clone(), row.clone()?)))
+        .collect();
+    prop_assert_eq!(device, server);
+    Ok(())
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    (
+        0..EDITED_KEYS.len(),
+        0..COLUMNS.len(),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(key, column, delete)| Edit {
+            key,
+            column,
+            delete,
+        })
+}
+
+#[test]
+fn an_edit_made_while_a_push_is_in_flight_survives_and_is_pushed() {
+    let on = |key, column| Edit {
+        key,
+        column,
+        delete: false,
+    };
+    let pinned = vec![
+        vec![Turn::Local(on(0, 0)), Turn::Push(vec![on(0, 1)])],
+        vec![Turn::Local(on(0, 0)), Turn::Elsewhere(on(0, 1)), Turn::Pull],
+        vec![
+            Turn::Local(on(1, 0)),
+            Turn::Push(vec![on(1, 1), on(0, 0)]),
+            Turn::Elsewhere(Edit {
+                delete: true,
+                ..on(0, 0)
+            }),
+            Turn::Push(vec![]),
+        ],
+    ];
+    let turn = prop_oneof![
+        3 => edit().prop_map(Turn::Local),
+        2 => edit().prop_map(Turn::Elsewhere),
+        3 => prop::collection::vec(edit(), 0..=2).prop_map(Turn::Push),
+        2 => Just(Turn::Pull),
+    ];
+
+    check_cases(256, pinned, &prop::collection::vec(turn, 1..=10), |turns| {
+        drive(survives_the_push(turns))
+    });
 }

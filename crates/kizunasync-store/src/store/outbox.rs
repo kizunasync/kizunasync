@@ -22,6 +22,19 @@ impl LocalStore {
         })
     }
 
+    /// Rows that a local delete hides from the mirror but an abort can still restore.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] when the queued keys cannot be read.
+    pub fn pending_delete_keys(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT table_name, pk FROM _kizunasync_outbox
+             WHERE in_flight = 0 AND op = 'delete' AND pre_image_json IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, kizunasync_db::Error>>()?)
+    }
+
     /// The oldest `limit` queued entries in FIFO order.
     ///
     /// # Errors

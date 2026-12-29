@@ -128,6 +128,58 @@ fn a_queued_write_never_resurrects_a_tombstoned_row() {
 }
 
 #[test]
+fn a_fresh_snapshot_can_remove_the_row_under_one_or_more_queued_updates() {
+    for count in 1..=2 {
+        let store = LocalStore::open_in_memory().expect("open");
+        store
+            .put_server_row(
+                "todos",
+                "p1",
+                &columns(json!({"id": "p1", "title": "first"})),
+                "1",
+            )
+            .unwrap();
+        for index in 0..count {
+            write(
+                &store,
+                &format!("m{index}"),
+                "p1",
+                Op::Update,
+                json!({"title": index}),
+            );
+        }
+        store.delete_row("todos", "p1").unwrap();
+        overlay(&store, &["p1"]);
+
+        assert_eq!(row(&store, "p1"), None);
+        let queued = store.list_outbox(10).unwrap();
+        assert_eq!(queued.len(), count);
+        assert!(queued.iter().all(|entry| entry.pre_image.is_none()));
+    }
+}
+
+#[test]
+fn a_fresh_snapshot_preserves_an_insert_that_never_reached_the_server() {
+    let store = LocalStore::open_in_memory().expect("open");
+    write(
+        &store,
+        "m1",
+        "p1",
+        Op::Insert,
+        json!({"id": "p1", "title": "local"}),
+    );
+    write(&store, "m2", "p1", Op::Update, json!({"title": "edited"}));
+    store.delete_row("todos", "p1").unwrap();
+    overlay(&store, &["p1"]);
+
+    assert_eq!(
+        row(&store, "p1"),
+        Some(columns(json!({"id": "p1", "title": "edited"})))
+    );
+    assert_eq!(store.list_outbox(10).unwrap().len(), 2);
+}
+
+#[test]
 fn a_failed_overlay_rolls_back_with_the_callers_transaction() {
     let store = LocalStore::open_in_memory().expect("open");
     write(&store, "m1", "p1", Op::Update, json!({ "title": "b" }));

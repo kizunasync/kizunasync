@@ -10,6 +10,7 @@
 // not a runtime fault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::property::check_cases;
 use kizunasync_engine::error_catalog;
 use kizunasync_engine::{
     ApplyWhere, ConflictMode, DEFAULT_ATTACHMENT_ATTEMPTS, EngineConfig, EngineDeps, EngineError,
@@ -18,31 +19,39 @@ use kizunasync_engine::{
 use kizunasync_protocol::Op;
 use kizunasync_query::{Filter, QueryPlan, QueryResult};
 use kizunasync_store::{LocalMutation, LocalStore};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The one stamp the fixed clock writes, so a marked row is recognizable.
 const NOW: &str = "2024-01-01T00:00:00.000Z";
 
-fn engine(soft_delete_column: Option<&str>) -> SyncEngine {
+fn table(soft_delete_column: Option<&str>) -> TableConfig {
     let mut params = Map::new();
     params.insert("owner_id".into(), json!("user-a"));
-    let mut tables = BTreeMap::new();
-    tables.insert(
+    TableConfig {
+        bucket_column: "owner_id".into(),
+        bucket_params: params,
+        bucket_owner: false,
+        attachments: BTreeMap::new(),
+        soft_delete_column: soft_delete_column.map(str::to_string),
+        sync_mode: SyncMode::ReadWrite,
+        conflict_mode: ConflictMode::Arrival,
+        key: vec!["id".into()],
+    }
+}
+
+fn engine(soft_delete_column: Option<&str>) -> SyncEngine {
+    engine_over(BTreeMap::from([(
         "todos".into(),
-        TableConfig {
-            bucket_column: "owner_id".into(),
-            bucket_params: params,
-            bucket_owner: false,
-            attachments: BTreeMap::new(),
-            soft_delete_column: soft_delete_column.map(str::to_string),
-            sync_mode: SyncMode::ReadWrite,
-            conflict_mode: ConflictMode::Arrival,
-            key: vec!["id".into()],
-        },
-    );
+        table(soft_delete_column),
+    )]))
+}
+
+fn engine_over(tables: BTreeMap<String, TableConfig>) -> SyncEngine {
     let minted = AtomicU32::new(0);
     let deps = EngineDeps {
         now: Box::new(|| NOW.into()),
@@ -86,31 +95,6 @@ fn mutation(op: Op) -> LocalMutation {
 }
 
 #[test]
-fn delete_on_a_soft_delete_table_is_refused_and_writes_nothing() {
-    let engine = engine(Some("deleted_at"));
-    engine.apply(mutation(Op::Insert)).expect("insert");
-    let depth_before = engine.get_outbox_depth().expect("depth");
-
-    let error = engine.apply(mutation(Op::Delete)).expect_err("refused");
-    assert!(
-        matches!(&error, EngineError::SoftDeleteViolation { table } if table == "todos"),
-        "expected SoftDeleteViolation, got {error:?}"
-    );
-    assert_eq!(error.code(), error_catalog::SOFT_DELETE_VIOLATION);
-    assert!(!error.is_budget_exempt());
-
-    assert!(
-        engine.read_row("todos", "p-1").expect("read").is_some(),
-        "the refused delete must leave the row in place"
-    );
-    assert_eq!(
-        engine.get_outbox_depth().expect("depth"),
-        depth_before,
-        "the refused delete must not enqueue anything"
-    );
-}
-
-#[test]
 fn an_update_that_marks_the_column_is_still_accepted() {
     let engine = engine(Some("deleted_at"));
     engine.apply(mutation(Op::Insert)).expect("insert");
@@ -120,14 +104,6 @@ fn an_update_that_marks_the_column_is_still_accepted() {
         .insert("deleted_at".into(), json!("2024-01-01T00:00:00.000Z"));
     engine.apply(marked).expect("soft delete rides an update");
     assert_eq!(engine.get_outbox_depth().expect("depth"), 2);
-}
-
-#[test]
-fn a_table_without_the_column_still_hard_deletes() {
-    let engine = engine(None);
-    engine.apply(mutation(Op::Insert)).expect("insert");
-    engine.apply(mutation(Op::Delete)).expect("hard delete");
-    assert!(engine.read_row("todos", "p-1").expect("read").is_none());
 }
 
 // MARK: - The filter-targeted surface
@@ -244,22 +220,6 @@ fn a_marked_row_is_targeted_again_only_with_include_deleted() {
     );
 }
 
-/// The conversion is the column's, not the op's: a table that declares none
-/// still hard deletes through the same call.
-#[test]
-fn a_table_without_the_column_hard_deletes_through_apply_where() {
-    let engine = engine(None);
-    insert(&engine, "p-1");
-
-    engine
-        .apply_where(delete_where("p-1", false))
-        .expect("targeted delete");
-
-    assert!(engine.read_row("todos", "p-1").expect("read").is_none());
-    let queued = engine.list_outbox(10).expect("outbox");
-    assert_eq!(queued.last().expect("queued").op, Op::Delete);
-}
-
 /// The app's delete answers the row as it read before the mark, as a hard
 /// delete does, although the row stays in the store.
 #[test]
@@ -285,4 +245,169 @@ fn a_returning_soft_delete_answers_the_row_before_the_mark() {
         .expect("read")
         .expect("the marked row is still there");
     assert_eq!(marked.columns.get("deleted_at"), Some(&json!(NOW)));
+}
+
+// MARK: - No local operation removes a row
+
+/// The table that declares a soft-delete column, and the one that declares none.
+const SOFT: &str = "todos";
+const PLAIN: &str = "notes";
+
+#[derive(Clone, Copy, Debug)]
+enum Verb {
+    Insert,
+    Update,
+    Delete,
+    DeleteWhere { include_deleted: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    table: &'static str,
+    pk: &'static str,
+    verb: Verb,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let verb = prop_oneof![
+        Just(Verb::Insert),
+        Just(Verb::Update),
+        Just(Verb::Delete),
+        any::<bool>().prop_map(|include_deleted| Verb::DeleteWhere { include_deleted }),
+    ];
+    let table = prop::sample::select(vec![SOFT, PLAIN]);
+    let pk = prop::sample::select(vec!["p-1", "p-2", "p-3", "p-4"]);
+
+    (table, pk, verb).prop_map(|(table, pk, verb)| Step { table, pk, verb })
+}
+
+/// The pks each table holds: every one written, less the plain-table deletes.
+type Held = BTreeMap<&'static str, BTreeSet<String>>;
+
+fn check_step(engine: &SyncEngine, held: &mut Held, step: Step) -> TestCaseResult {
+    let Step { table, pk, verb } = step;
+    let snapshot = || -> Result<String, EngineError> {
+        let rows = engine.read_local_rows(table)?;
+        Ok(format!("{rows:?} {:?}", engine.list_outbox(100)?))
+    };
+    let before = snapshot()?;
+    let depth = engine.get_outbox_depth()?;
+    let written = |op| LocalMutation {
+        table: table.into(),
+        pk: pk.into(),
+        ..mutation(op)
+    };
+    let pks = held.entry(table).or_default();
+    let mut hard_deleted = false;
+    match verb {
+        Verb::Insert if pks.contains(pk) => {
+            prop_assert!(engine.apply(written(Op::Insert)).is_err());
+            prop_assert_eq!(snapshot()?, before);
+        }
+        Verb::Insert => {
+            engine.apply(written(Op::Insert))?;
+            pks.insert(pk.into());
+        }
+        // An update of a pk the table does not hold stores it too.
+        Verb::Update => {
+            engine.apply(written(Op::Update))?;
+            pks.insert(pk.into());
+        }
+        Verb::Delete if table == SOFT => {
+            let Err(error) = engine.apply(written(Op::Delete)) else {
+                return Err(TestCaseError::fail("the delete was accepted"));
+            };
+            prop_assert!(
+                matches!(&error, EngineError::SoftDeleteViolation { table } if table == SOFT),
+                "{error:?}"
+            );
+            prop_assert_eq!(error.code(), error_catalog::SOFT_DELETE_VIOLATION);
+            prop_assert!(!error.is_budget_exempt());
+            prop_assert_eq!(snapshot()?, before);
+        }
+        Verb::Delete => {
+            engine.apply(written(Op::Delete))?;
+            pks.remove(pk);
+            hard_deleted = true;
+        }
+        Verb::DeleteWhere { include_deleted } => {
+            let request = ApplyWhere {
+                table: table.into(),
+                ..delete_where(pk, include_deleted)
+            };
+            let keys = engine.apply_where(request)?.keys;
+            if table == PLAIN {
+                let expected: Vec<String> = pks.take(pk).into_iter().collect();
+                prop_assert_eq!(&keys, &expected);
+                hard_deleted = !keys.is_empty();
+                prop_assert!(hard_deleted || snapshot()? == before);
+            }
+        }
+    }
+
+    let queued = engine.list_outbox(100)?;
+    if hard_deleted {
+        prop_assert_eq!(queued.len(), depth + 1);
+        let last = queued.last().map(|entry| (entry.op, entry.pk.as_str()));
+        prop_assert_eq!(last, Some((Op::Delete, pk)));
+    }
+    prop_assert!(
+        queued
+            .iter()
+            .all(|entry| entry.table != SOFT || entry.op != Op::Delete)
+    );
+    let stored: BTreeSet<String> = engine
+        .read_local_rows(table)?
+        .into_iter()
+        .map(|row| row.pk)
+        .collect();
+    prop_assert_eq!(&stored, pks);
+
+    Ok(())
+}
+
+fn no_row_leaves_the_soft_table(steps: Vec<Step>) -> TestCaseResult {
+    let engine = engine_over(BTreeMap::from([
+        (SOFT.into(), table(Some("deleted_at"))),
+        (PLAIN.into(), table(None)),
+    ]));
+    let mut held = Held::new();
+    for step in steps {
+        check_step(&engine, &mut held, step)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn no_local_operation_hard_deletes_on_a_soft_delete_table() {
+    let on = |table, verb| Step {
+        table,
+        pk: "p-1",
+        verb,
+    };
+    let mark = Verb::DeleteWhere {
+        include_deleted: false,
+    };
+    // A delete meets a missing pk, a live row and a marked row, on both tables.
+    let pinned = [SOFT, PLAIN].map(|table| {
+        [
+            Verb::Delete,
+            Verb::Insert,
+            Verb::Delete,
+            mark,
+            Verb::Delete,
+            Verb::Insert,
+            mark,
+        ]
+        .map(|verb| on(table, verb))
+        .to_vec()
+    });
+
+    check_cases(
+        96,
+        pinned.into(),
+        &prop::collection::vec(step(), 1..40),
+        no_row_leaves_the_soft_table,
+    );
 }
