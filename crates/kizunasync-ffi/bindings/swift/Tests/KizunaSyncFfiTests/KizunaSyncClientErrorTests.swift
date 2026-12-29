@@ -77,6 +77,11 @@ private final class FailingEngine: KizunaSyncFfi.KizunaSyncEngine, @unchecked Se
   override func sync() throws {
     throw KizunaSyncFfiError.Engine(code: code, msg: msg)
   }
+
+  override func call(method: String, paramsJson: String) throws -> String {
+    let envelope: [String: Any] = ["ok": false, "error": ["code": code, "message": msg]]
+    return String(decoding: try JSONSerialization.data(withJSONObject: envelope), as: UTF8.self)
+  }
 }
 
 /**
@@ -92,29 +97,31 @@ final class KizunaSyncClientErrorTests: XCTestCase {
     XCTAssertEqual((error as NSError).localizedDescription, "X: y")
   }
 
-  func testEngineFailureCarriesTheCodeAsAField() async {
-    let client = KizunaSyncClient(engine: FailingEngine(code: "UNKNOWN_TABLE", msg: "no such table"))
-    do {
-      _ = try await client.query(table: "todos")
-      XCTFail("expected the engine failure to surface")
-    } catch {
-      XCTAssertEqual(error as? KizunaSyncError, .engine(code: "UNKNOWN_TABLE", message: "no such table"))
-      XCTAssertEqual((error as? KizunaSyncError)?.code, "UNKNOWN_TABLE")
-      XCTAssertEqual((error as? KizunaSyncError)?.message, "no such table")
-      XCTAssertEqual(String(describing: error), "UNKNOWN_TABLE: no such table")
-    }
-  }
-
-  func testEveryCallSiteMapsTheSameWay() async {
-    let client = KizunaSyncClient(engine: FailingEngine(code: "ENGINE_UNAVAILABLE", msg: "not created"))
-    do {
-      try await client.sync()
-      XCTFail("expected the engine failure to surface")
-    } catch {
-      XCTAssertEqual(
-        error as? KizunaSyncError,
-        .engine(code: "ENGINE_UNAVAILABLE", message: "not created")
-      )
+  func testEveryEngineFailureKeepsItsCodeAndItsTextApart() async {
+    let codes = ["STORE", "CONFIG_INVALID", "UNKNOWN_OP", "REMOTE", "NOT_IN_THE_CATALOG"]
+    let messages = ["", "no such table", "a: b", "UNKNOWN_TABLE: x", "first line\nsecond line", "絆 café ✓"]
+    let failures =
+      codes.flatMap { code in messages.map { (code, $0) } }
+      + [("UNKNOWN_TABLE", "no such table"), ("ENGINE_UNAVAILABLE", "not created")]
+    for (code, msg) in failures {
+      let client = KizunaSyncClient(engine: FailingEngine(code: code, msg: msg))
+      let sites: [(String, () async throws -> Void)] = [
+        ("query", { _ = try await client.query(table: "todos") }),
+        ("sync", { try await client.sync() }),
+        ("overwrites", { _ = try await client.overwrites() }),
+      ]
+      for (site, call) in sites {
+        let name = "\(site) throwing \(code) with \"\(msg)\""
+        do {
+          try await call()
+          XCTFail("\(name) surfaced nothing")
+        } catch {
+          XCTAssertEqual(error as? KizunaSyncError, .engine(code: code, message: msg), name)
+          XCTAssertEqual((error as? KizunaSyncError)?.code, code, name)
+          XCTAssertEqual((error as? KizunaSyncError)?.message, msg, name)
+          XCTAssertEqual(String(describing: error), "\(code): \(msg)", name)
+        }
+      }
     }
   }
 

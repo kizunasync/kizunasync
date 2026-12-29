@@ -30,12 +30,14 @@ android {
             kotlin.directories += "../Generated"
             kotlin.directories += "../src/main/kotlin"
         }
-        // The host suite, compiled again for a device, with the shared scenarios packaged as a resource.
+        // The host suite, compiled again for a device, with the shared scenarios and protocol files packaged as resources.
         named("androidTest") {
             kotlin.directories += "../src/test/kotlin"
             kotlin.directories += "../src/testFixtures/kotlin"
             kotlin.directories += "../src/testGenerated/kotlin"
             resources.directories += "../../../../kizunasync-scenarios"
+            resources.directories += "../../../../../packages/protocol/spec"
+            resources.directories += "../../../../../packages/protocol/vectors"
         }
     }
     testOptions {

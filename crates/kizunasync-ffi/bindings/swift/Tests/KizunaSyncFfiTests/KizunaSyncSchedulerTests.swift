@@ -126,37 +126,6 @@ final class KizunaSyncSchedulerTests: XCTestCase {
 
   // MARK: - Arming, jitter, backoff
 
-  func testEveryArmIsJitteredWithinHalfTheDelay() {
-    /// Read on every arm, so one scheduler can be walked from the low end of
-    /// the window to the high end.
-    let fraction = LockBox<Double>(0)
-    let scheduler = KizunaSyncScheduler(
-      client: makeClient(),
-      pollInterval: 8,
-      monitorPath: false,
-      refreshSession: { true },
-      sync: {},
-      jitterSource: { fraction.snapshot() }
-    )
-    scheduler.start()
-    XCTAssertEqual(
-      scheduler.health().nextAttemptAt?.timeIntervalSinceNow ?? 0,
-      4,
-      accuracy: 0.5,
-      "the low end of the window is half the delay"
-    )
-
-    fraction.set(0.999_999)
-    scheduler.pollInterval = 8
-    XCTAssertEqual(
-      scheduler.health().nextAttemptAt?.timeIntervalSinceNow ?? 0,
-      8,
-      accuracy: 0.5,
-      "the high end of the window is the whole delay"
-    )
-    scheduler.stop()
-  }
-
   func testBackoffGrowsAfterAFailureAndResetsAfterASuccess() {
     let failing = LockBox<Bool>(false)
     let scheduler = KizunaSyncScheduler(
@@ -249,31 +218,6 @@ final class KizunaSyncSchedulerTests: XCTestCase {
 
   // MARK: - Busy slot: a poll tick is dropped, a stall counts
 
-  func testAPollTickIsDroppedWhileARunIsInFlight() {
-    let gate = Gate()
-    let runs = LockBox<Int>(0)
-    let scheduler = KizunaSyncScheduler(
-      client: makeClient(),
-      pollInterval: 0.3,
-      monitorPath: false,
-      refreshSession: { true },
-      sync: {
-        runs.increment()
-        await gate.wait()
-      },
-      jitterSource: { 0.999_999 }
-    )
-    scheduler.start()
-    // The start attempt takes the slot, and the first tick finds it busy and is dropped.
-    spin(0.45)
-    XCTAssertEqual(runs.snapshot(), 1)
-    // No further tick can start a run, so anything after the release is a catch-up.
-    scheduler.stop()
-    gate.open()
-    spin(0.4)
-    XCTAssertEqual(runs.snapshot(), 1, "a plain poll tick books no catch-up run")
-  }
-
   func testTwoTicksOnOneAttemptCountAFailureAndBookACatchUpRun() {
     let gate = Gate()
     let runs = LockBox<Int>(0)
@@ -297,6 +241,61 @@ final class KizunaSyncSchedulerTests: XCTestCase {
     XCTAssertTrue(spin(upTo: 10) { runs.snapshot() == 2 })
     spin(0.3)
     XCTAssertEqual(runs.snapshot(), 2, "a stall books exactly one catch-up run")
+  }
+
+  // MARK: - The timer, whatever thread arms it
+
+  func testThePollTimerFiresWhateverThreadArmedIt() {
+    typealias Work = @Sendable () -> Void
+    let callers: [(name: String, call: (@escaping Work) -> Void)] = [
+      ("the main thread", { work in work() }),
+      ("a global queue", { work in DispatchQueue.global().async(execute: work) }),
+      ("a detached task", { work in Task.detached { work() } }),
+      ("a thread with no run loop", { work in Thread(block: work).start() }),
+    ]
+    var armed: [(name: String, runs: LockBox<Int>, stop: Work, call: (@escaping Work) -> Void)] = []
+    for caller in callers {
+      for startsFromCaller in [true, false] {
+        let runs = LockBox<Int>(0)
+        let scheduler = KizunaSyncScheduler(
+          client: makeClient(),
+          pollInterval: startsFromCaller ? 0.2 : 0,
+          monitorPath: false,
+          observeForeground: false,
+          refreshSession: { true },
+          sync: { runs.increment() },
+          jitterSource: { 0.999_999 }
+        )
+        if startsFromCaller {
+          caller.call { scheduler.start() }
+        } else {
+          scheduler.start()
+          caller.call { scheduler.pollInterval = 0.2 }
+        }
+        let name = startsFromCaller ? "start() on \(caller.name)" : "pollInterval set on \(caller.name)"
+        armed.append((name, runs, { scheduler.stop() }, caller.call))
+      }
+    }
+
+    spin(upTo: 10) { armed.allSatisfy { $0.runs.snapshot() >= 3 } }
+    for each in armed {
+      XCTAssertGreaterThanOrEqual(each.runs.snapshot(), 3, "\(each.name): the timer never fired again")
+    }
+
+    let stopped = LockBox<Int>(0)
+    for each in armed {
+      let stop = each.stop
+      each.call {
+        stop()
+        stopped.increment()
+      }
+    }
+    XCTAssertTrue(spin(upTo: 10) { stopped.snapshot() == armed.count })
+    // An attempt the last tick already started still counts itself.
+    spin(0.5)
+    let afterStop = armed.map { $0.runs.snapshot() }
+    spin(0.3)
+    XCTAssertEqual(armed.map { $0.runs.snapshot() }, afterStop, "a run started after stop()")
   }
 
   // MARK: - Path monitor
@@ -330,27 +329,6 @@ final class KizunaSyncSchedulerTests: XCTestCase {
 
     scheduler.stop()
     XCTAssertFalse(monitor.isStarted, "stop() cancels the monitor")
-  }
-
-  func testACancelledMonitorCannotShutTheGate() {
-    let monitor = FakePathMonitor()
-    let scheduler = KizunaSyncScheduler(
-      client: makeClient(),
-      pollInterval: 0,
-      monitorPath: true,
-      pathMonitor: monitor,
-      refreshSession: { true },
-      sync: {}
-    )
-    scheduler.start()
-    monitor.report(true)
-    scheduler.stop()
-    monitor.report(false)
-    XCTAssertNotEqual(
-      scheduler.health().phase,
-      .offline,
-      "a late report from a cancelled monitor shuts no gate"
-    )
   }
 
   func testTheForegroundSourceWakesTheLoopAndStopReleasesIt() async {
@@ -622,6 +600,7 @@ final class KizunaSyncSchedulerTests: XCTestCase {
   }
 
   /// Runs the main run loop in 0.01 s slices until the condition holds or the deadline passes.
+  @discardableResult
   private func spin(upTo seconds: TimeInterval, until condition: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while !condition() {

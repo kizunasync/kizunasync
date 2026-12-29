@@ -236,6 +236,7 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   private var timer: Timer?
   private var running = false
   private var monitorArmed = false
+  private var monitorGeneration: UInt64 = 0
   private var foregroundArmed = false
   private var realtimeSubscription: KizunaSyncRealtimeSubscription?
   private var localWritesGeneration: UInt64 = 0
@@ -327,7 +328,6 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     stopForegroundSource()
     stopRealtime()
     stopLocalWrites()
-    setPathSatisfied(true)
   }
 
   /// Request an attempt now. Every reason other than `poll` is fresh external
@@ -441,34 +441,33 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   }
 
   private func startPathMonitor() {
-    guard monitorPath, let monitor = pathMonitor else { return }
+    guard let monitor = pathMonitor else { return }
     stateLock.lock()
-    if !running || monitorArmed {
+    if !running || !storedMonitorPath || monitorArmed {
       stateLock.unlock()
       return
     }
     monitorArmed = true
-    stateLock.unlock()
+    monitorGeneration &+= 1
+    let generation = monitorGeneration
     setPathSatisfied(false)
+    stateLock.unlock()
     monitor.start { [weak self] satisfied in
-      guard let self, self.isMonitorArmed() else { return }
-      self.reportPath(satisfied)
+      self?.reportPath(satisfied, generation: generation)
     }
   }
 
-  private func stopPathMonitor() {
+  @discardableResult
+  private func stopPathMonitor() -> Bool {
     stateLock.lock()
     let armed = monitorArmed
     monitorArmed = false
+    let resumed = setPathSatisfied(true)
     stateLock.unlock()
-    guard armed else { return }
-    pathMonitor?.cancel()
-  }
-
-  private func isMonitorArmed() -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return monitorArmed
+    if armed {
+      pathMonitor?.cancel()
+    }
+    return resumed
   }
 
   private func startForegroundSource() {
@@ -604,19 +603,17 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     guard isRunning else { return }
     if monitorPath {
       startPathMonitor()
-    } else {
-      stopPathMonitor()
-      reportPath(true)
+    } else if stopPathMonitor() {
+      wake(reason: .path)
     }
   }
 
-  /**
-   * The path gate, and the seam a host test drives in place of a live monitor.
-   * An unsatisfied path holds every run; the first satisfied report after that
-   * resumes the loop and wakes one.
-   */
-  internal func reportPath(_ satisfied: Bool) {
-    if setPathSatisfied(satisfied) {
+  private func reportPath(_ satisfied: Bool, generation: UInt64) {
+    // A callback in flight at cancel() can arrive after the next monitor has taken over.
+    let resumed = locked {
+      monitorArmed && monitorGeneration == generation && setPathSatisfied(satisfied)
+    }
+    if resumed {
       wake(reason: .path)
     }
   }
@@ -752,10 +749,8 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
 
   private func clearFailures() {
     healthLock.lock()
-    let moved = consecutiveFailures > 0 || isAttemptStalled || lastError != nil
+    let moved = consecutiveFailures > 0 || lastError != nil
     consecutiveFailures = 0
-    isAttemptStalled = false
-    stallTicks = 0
     lastError = nil
     healthLock.unlock()
     /// The streak decides the armed delay, so clearing it re-arms at the base.

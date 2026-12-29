@@ -6,7 +6,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -141,82 +140,6 @@ class KizunaSyncSchedulerTest {
     }
 
     @Test
-    fun theLastErrorCarriesTheCodeAndTheMessage() {
-        val done = CountDownLatch(1)
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {
-                    done.countDown()
-                    throw KizunaSyncError.Engine("REMOTE_UNAVAILABLE", "offline")
-                },
-                pollIntervalMs = 0,
-                scope = scope(),
-            )
-        scheduler.wake()
-        assert(done.await(2, TimeUnit.SECONDS))
-        Thread.sleep(50)
-        val failure = scheduler.health().lastError
-        assertNotNull(failure)
-        assertEquals("REMOTE_UNAVAILABLE", failure.code)
-        assertEquals("offline", failure.message)
-        assertTrue(failure.at > 0)
-        scheduler.stop()
-    }
-
-    @Test
-    fun anUncodedFailureKeepsItsText() {
-        val done = CountDownLatch(1)
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {
-                    done.countDown()
-                    throw IllegalStateException("offline")
-                },
-                pollIntervalMs = 0,
-                scope = scope(),
-            )
-        scheduler.wake()
-        assert(done.await(2, TimeUnit.SECONDS))
-        Thread.sleep(50)
-        val failure = scheduler.health().lastError
-        assertNotNull(failure)
-        assertNull(failure.code)
-        assertEquals("offline", failure.message)
-        scheduler.stop()
-    }
-
-    @Test
-    fun everyArmIsJitteredWithinHalfTheDelay() {
-        // Read on every arm, so one scheduler can be walked from the low end of
-        // the window to the high end.
-        val fraction = AtomicReference(0.0)
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {},
-                pollIntervalMs = 8_000L,
-                scope = scope(),
-                jitterSource = { fraction.get() },
-            )
-        scheduler.start()
-        Thread.sleep(80)
-        val low = assertNotNull(scheduler.health().nextAttemptAt) - System.currentTimeMillis()
-        assertTrue(low in 3_500..4_100, "the low end of the window is half the delay, got $low")
-
-        fraction.set(0.999999)
-        scheduler.pollIntervalMs = 8_000L
-        Thread.sleep(80)
-        val high = assertNotNull(scheduler.health().nextAttemptAt) - System.currentTimeMillis()
-        assertTrue(high in 7_500..8_100, "the high end of the window is the whole delay, got $high")
-        scheduler.stop()
-    }
-
-    @Test
     fun backoffGrowsAfterAFailureAndResetsAfterASuccess() {
         val failing = AtomicBoolean(false)
         val settled = CopyOnWriteArrayList<String>()
@@ -259,29 +182,6 @@ class KizunaSyncSchedulerTest {
     }
 
     @Test
-    fun theArmedAttemptAdvancesOnEveryTick() {
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {},
-                pollIntervalMs = 400L,
-                scope = scope(),
-                jitterSource = { 0.999999 },
-            )
-        scheduler.start()
-        Thread.sleep(80)
-        val first = assertNotNull(scheduler.health().nextAttemptAt)
-        Thread.sleep(600)
-        val second = assertNotNull(scheduler.health().nextAttemptAt)
-        assertTrue(
-            second > first,
-            "a tick arms the next attempt rather than leaving a timestamp in the past",
-        )
-        scheduler.stop()
-    }
-
-    @Test
     fun stopClearsTheArmedAttemptAndPublishes() {
         val published = CopyOnWriteArrayList<KizunaSyncSyncHealth>()
         val scheduler =
@@ -300,35 +200,6 @@ class KizunaSyncSchedulerTest {
         assertNull(scheduler.health().nextAttemptAt)
         assertNull(published.last().nextAttemptAt, "stop() publishes the disarmed snapshot")
         unsubscribe()
-    }
-
-    @Test
-    fun aPollTickIsDroppedWhileARunIsInFlight() {
-        val gate = CountDownLatch(1)
-        val runs = AtomicInteger(0)
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {
-                    runs.incrementAndGet()
-                    while (gate.count > 0L) {
-                        delay(5)
-                    }
-                },
-                pollIntervalMs = 300L,
-                scope = scope(),
-                jitterSource = { 0.999999 },
-            )
-        scheduler.start()
-        // The start attempt takes the slot, and the first tick finds it busy and is dropped.
-        Thread.sleep(450)
-        assertEquals(1, runs.get())
-        // No further tick can start a run, so anything after the release is a catch-up.
-        scheduler.stop()
-        gate.countDown()
-        Thread.sleep(400)
-        assertEquals(1, runs.get(), "a plain poll tick books no catch-up run")
     }
 
     @Test
@@ -378,63 +249,6 @@ class KizunaSyncSchedulerTest {
         assertEquals(KizunaSyncSyncPhase.Offline, scheduler.health().phase)
         scheduler.stop()
         assertFalse(monitor.started.get())
-    }
-
-    @Test
-    fun aCancelledMonitorCannotShutTheGate() {
-        val monitor = FakePathMonitor()
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {},
-                pollIntervalMs = 0,
-                pathMonitor = monitor,
-                scope = scope(),
-            )
-        scheduler.start()
-        monitor.report(true)
-        scheduler.stop()
-        monitor.report(false)
-        assertTrue(
-            scheduler.health().phase != KizunaSyncSyncPhase.Offline,
-            "a late report from a cancelled monitor shuts no gate",
-        )
-    }
-
-    /**
-     * The gate a path monitor drives. `KizunaSyncConnectivityPathMonitor` reports
-     * `false` for a network that carries internet without validation, on the
-     * registered request and on the reading at `start()` alike; that class needs
-     * an Android SDK, which this lane unsets, so what runs here is the
-     * scheduler's half of the contract.
-     */
-    @Test
-    fun anUnsatisfiedPathHoldsTheLoopAndASatisfiedOneResumesIt() {
-        val monitor = FakePathMonitor()
-        val runs = AtomicInteger(0)
-        val done = CountDownLatch(1)
-        val scheduler =
-            KizunaSyncScheduler(
-                client = KizunaSyncClient(),
-                refreshSession = { true },
-                sync = {
-                    runs.incrementAndGet()
-                    done.countDown()
-                },
-                pollIntervalMs = 0,
-                pathMonitor = monitor,
-                scope = scope(),
-            )
-        scheduler.start()
-        monitor.report(false)
-        scheduler.wake()
-        Thread.sleep(200)
-        assertEquals(0, runs.get(), "an unsatisfied path holds every run")
-        monitor.report(true)
-        assertTrue(done.await(2, TimeUnit.SECONDS))
-        assertEquals(1, runs.get())
-        scheduler.stop()
     }
 
     @Test

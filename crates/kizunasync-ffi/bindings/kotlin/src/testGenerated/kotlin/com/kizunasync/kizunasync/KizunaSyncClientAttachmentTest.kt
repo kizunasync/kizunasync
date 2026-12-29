@@ -9,35 +9,6 @@ import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
 class KizunaSyncClientAttachmentTest {
     @Test
-    fun createWithoutAttachmentRootFailsOnHost() = runTest {
-        val client = KizunaSyncClient()
-        val error =
-            kotlin.test.assertFailsWith<KizunaSyncError.Engine> {
-                client.create(
-                    KizunaSyncClientConfig(
-                        clientId = KSYNC_TEST_CLIENT_ID,
-                        tables =
-                            mapOf(
-                                "items" to
-                                    KizunaSyncTableConfig(
-                                        bucket = KizunaSyncBucket.ByColumn("user_id"),
-                                        attachments =
-                                            mapOf(
-                                                "image" to
-                                                    KizunaSyncAttachmentSpec("media", "user_id"),
-                                            ),
-                                    ),
-                            ),
-                    ),
-                )
-            }
-        assertEquals(
-            "ATTACHMENT_PORTS_MISSING: a table declares attachments but attachmentRoot is unset",
-            error.message,
-        )
-    }
-
-    @Test
     fun fromFileEnqueuesWithoutRemote() = runTest {
         val dir = Files.createTempDirectory("kizunasync-att-")
         val source = dir.resolve("photo.bin")

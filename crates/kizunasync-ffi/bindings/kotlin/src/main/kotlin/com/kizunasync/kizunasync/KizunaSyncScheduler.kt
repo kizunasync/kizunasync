@@ -182,6 +182,7 @@ class KizunaSyncScheduler(
     private val trailing = AtomicBoolean(false)
     private var pollJob: Job? = null
     private var monitorRunning = false
+    private var monitorGeneration = 0L
     private val consecutiveFailures = AtomicInteger(0)
     private val attemptStartedAt = AtomicLong(0)
     private val lastSuccessAt = AtomicLong(0)
@@ -340,9 +341,11 @@ class KizunaSyncScheduler(
             return
         }
         monitorRunning = true
+        monitorGeneration += 1
+        val generation = monitorGeneration
         pathSatisfied = false
         try {
-            monitor.start { satisfied -> updatePath(satisfied) }
+            monitor.start { satisfied -> updatePath(satisfied, generation) }
         } catch (error: Throwable) {
             monitorRunning = false
             pathSatisfied = true
@@ -457,9 +460,9 @@ class KizunaSyncScheduler(
     }
 
     @Synchronized
-    private fun updatePath(satisfied: Boolean) {
-        // A callback already in flight when stop() ran must not shut a gate nothing can reopen.
-        if (!monitorRunning) {
+    private fun updatePath(satisfied: Boolean, generation: Long) {
+        // A callback in flight at stop() can arrive after the next monitor has taken over.
+        if (!monitorRunning || generation != monitorGeneration) {
             return
         }
         val resumed = satisfied && !pathSatisfied
@@ -506,8 +509,12 @@ class KizunaSyncScheduler(
                 }
             }
         } finally {
-            readNeedsReset()
-            finishRun(failure, attempted)
+            // A cancelled checkpoint read must release the slot even when the scheduler's scope is still live.
+            try {
+                readNeedsReset()
+            } finally {
+                finishRun(failure, attempted)
+            }
         }
     }
 
@@ -602,12 +609,10 @@ class KizunaSyncScheduler(
     }
 
     private fun clearFailures() {
-        // Every flag is cleared, so none of these three reads may short-circuit.
+        // Both are cleared, so neither of these reads may short-circuit.
         val hadFailures = consecutiveFailures.getAndSet(0) > 0
-        val wasStalled = isAttemptStalled.getAndSet(false)
         val hadError = lastError.getAndSet(null) != null
-        val moved = hadFailures || wasStalled || hadError
-        stallTicks.set(0)
+        val moved = hadFailures || hadError
         // The streak decides the armed delay, so clearing it re-arms at the base.
         if (moved) {
             restartTimerIfRunning()

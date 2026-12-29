@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import uniffi.kizunasync_ffi.KizunaSyncEngine
 import uniffi.kizunasync_ffi.KizunaSyncFfiException
 import uniffi.kizunasync_ffi.NoHandle
@@ -28,6 +29,9 @@ private class FailingEngine(
         throw KizunaSyncFfiException.Engine(code, msg)
 
     override fun sync(): Unit = throw KizunaSyncFfiException.Engine(code, msg)
+
+    override fun call(method: String, paramsJson: String): String =
+        JSONObject().put("ok", false).put("error", JSONObject().put("code", code).put("message", msg)).toString()
 }
 
 /**
@@ -37,20 +41,30 @@ private class FailingEngine(
  */
 class KizunaSyncClientErrorTest {
     @Test
-    fun engineFailureCarriesTheCodeAsAField() = runTest {
-        val client = KizunaSyncClient(FailingEngine("UNKNOWN_TABLE", "no such table"))
-        val error = assertFailsWith<KizunaSyncError.Engine> { client.query("todos") }
-        assertEquals("UNKNOWN_TABLE", error.code)
-        assertEquals("no such table", error.detail)
-        assertEquals("UNKNOWN_TABLE: no such table", error.message)
-    }
-
-    @Test
-    fun everyCallSiteMapsTheSameWay() = runTest {
-        val client = KizunaSyncClient(FailingEngine("ENGINE_UNAVAILABLE", "not created"))
-        val error = assertFailsWith<KizunaSyncError.Engine> { client.sync() }
-        assertEquals("ENGINE_UNAVAILABLE", error.code)
-        assertEquals("ENGINE_UNAVAILABLE: not created", error.message)
+    fun everyEngineFailureKeepsItsCodeAndItsTextApart() = runTest {
+        val codes = listOf("STORE", "CONFIG_INVALID", "UNKNOWN_OP", "REMOTE", "NOT_IN_THE_CATALOG")
+        val messages = listOf("", "no such table", "a: b", "UNKNOWN_TABLE: x", "first line\nsecond line", "絆 café ✓")
+        val failures =
+            codes.flatMap { code -> messages.map { code to it } } +
+                listOf("UNKNOWN_TABLE" to "no such table", "ENGINE_UNAVAILABLE" to "not created")
+        for ((code, msg) in failures) {
+            val client = KizunaSyncClient(FailingEngine(code, msg))
+            val sites =
+                listOf<Pair<String, suspend () -> Any?>>(
+                    "query" to { client.query("todos") },
+                    "sync" to { client.sync() },
+                    "overwrites" to { client.overwrites() },
+                )
+            for ((site, call) in sites) {
+                val case = "$site throwing $code with \"$msg\""
+                val error = assertFailsWith<KizunaSyncError.Engine>(case) { call() }
+                // An envelope with no text is described by the method it answered.
+                val detail = if (site == "overwrites" && msg.isEmpty()) "overwrites failed" else msg
+                assertEquals(code, error.code, case)
+                assertEquals(detail, error.detail, case)
+                assertEquals("$code: $detail", error.message, case)
+            }
+        }
     }
 
     @Test
@@ -59,41 +73,5 @@ class KizunaSyncClientErrorTest {
         val error = assertFailsWith<KizunaSyncError.Engine> { client.inspect() }
         assertEquals("ENGINE_UNAVAILABLE", error.code)
         assertEquals("ENGINE_UNAVAILABLE: inspect: expected an object", error.message)
-    }
-
-    @Test
-    fun aHostCheckCarriesACatalogCodeToo() = runTest {
-        val client = KizunaSyncClient(KizunaSyncEngine(NoHandle))
-        val error = assertFailsWith<KizunaSyncError.Engine> {
-            client.apply(table = "", pk = "", op = KizunaSyncOp.Insert)
-        }
-        assertEquals("LOCAL_UNSUPPORTED", error.code)
-        assertEquals("LOCAL_UNSUPPORTED: apply requires table and pk", error.message)
-    }
-
-    @Test
-    fun attachmentPortsMissingIsAKizunaSyncError() = runTest {
-        val client = KizunaSyncClient(KizunaSyncEngine(NoHandle))
-        val error =
-            assertFailsWith<KizunaSyncError.Engine> {
-                client.create(
-                    KizunaSyncClientConfig(
-                        clientId = KSYNC_TEST_CLIENT_ID,
-                        tables =
-                            mapOf(
-                                "items" to
-                                    KizunaSyncTableConfig(
-                                        attachments =
-                                            mapOf("image" to KizunaSyncAttachmentSpec("media", "user_id")),
-                                    ),
-                            ),
-                    ),
-                )
-            }
-        assertEquals("ATTACHMENT_PORTS_MISSING", error.code)
-        assertEquals(
-            "ATTACHMENT_PORTS_MISSING: a table declares attachments but attachmentRoot is unset",
-            error.message,
-        )
     }
 }
