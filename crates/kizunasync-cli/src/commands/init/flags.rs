@@ -4,8 +4,7 @@ use crate::catalog::SchemaSource;
 use crate::commands::history_gate::gate_migration_history;
 use crate::commands::sync::{SettingsOptions, TableOptions};
 use crate::commands::table_checks::{
-    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys,
-    warn_unscoped_proposals,
+    refuse_rls_disabled, refuse_unkeyed, rekeyed_proposals, review_proposal_keys, warn_proposals,
 };
 use crate::commands::{OK, UNUSABLE};
 use crate::config::KizunaSyncConfig;
@@ -143,12 +142,8 @@ pub(crate) fn run_non_interactive(
     let catalog = connection
         .as_ref()
         .map_or(&unread, |connection| &connection.catalog);
-    let mut decided = decide_from_flags(flags, catalog);
-    if let Some(code) = check_proposed_tables(flags, &decided, connection.as_ref(), ui) {
-        return code;
-    }
-    let synced = match read_recorded(connection.as_ref(), &mut decided, ports.schemas, ui) {
-        Ok(synced) => synced,
+    let (decided, synced) = match decide_flag_run(flags, catalog, connection.as_ref(), ports, ui) {
+        Ok(ready) => ready,
         Err(code) => return code,
     };
     let database = connection.as_ref().map(|read| DatabaseState {
@@ -236,6 +231,25 @@ pub(crate) fn run_non_interactive(
     )
 }
 
+/// The recorded contract, the flag decision, the table checks, and the
+/// re-key refusal, in that order. `Err` is the exit the run stops on.
+fn decide_flag_run(
+    flags: &InitFlags,
+    catalog: &SchemaCatalog,
+    connection: Option<&PolicyRead>,
+    ports: &InitPorts<'_>,
+    ui: &mut Ui,
+) -> Result<(Decided, KizunaSyncConfig), i32> {
+    let synced = read_recorded(connection, ports.schemas, ui)?;
+    let mut decided = decide_from_flags(flags, catalog, &synced);
+    if let Some(code) = check_proposed_tables(flags, &decided, connection, ui) {
+        return Err(code);
+    }
+    decided.rekeyed = rekeyed_proposals(&decided.proposals, &synced, ui)?;
+
+    Ok((decided, synced))
+}
+
 /// The pack gate and the migration-history gate a run that writes passes
 /// first, over `read`'s connection with nobody to ask. `Ok` carries the
 /// versions the history recorded.
@@ -275,9 +289,10 @@ struct PolicyRead {
 
 /// Name the tables `connection` proposed, refuse one the pack cannot key,
 /// one whose row level security is disabled, and a read-write one keyed by a
-/// generated always identity, then note the offline inserts of a read-write
-/// one whose key has a database default and warn about the deletes of an
-/// unscoped read-write one. `Some(2)` is the refusal.
+/// generated always identity or a deferrable key, then note the offline inserts
+/// of a read-write one whose key has a database default and warn about the
+/// guards a pushed write gets past and the deletes of an unscoped table.
+/// `Some(2)` is the refusal.
 fn check_proposed_tables(
     flags: &InitFlags,
     decided: &Decided,
@@ -302,36 +317,31 @@ fn check_proposed_tables(
         return Some(code);
     }
 
-    warn_unscoped_proposals(&decided.proposals, ui);
+    let guards = connection.map_or(&[][..], |read| &read.catalog.guards);
+    warn_proposals(&decided.proposals, guards, ui);
 
     None
 }
 
 /// The synced-table contract `read`'s database records, none without a
-/// connection, with the tables of `decided` whose key moves past it recorded
-/// on `decided`.
+/// connection.
 ///
 /// # Errors
-/// Returns `2` once the reason is on `ui`: the contract cannot be read, or a
-/// key moves without the schema version the move needs.
+/// Returns `2` once the reason is on `ui`: the contract cannot be read.
 fn read_recorded(
     read: Option<&PolicyRead>,
-    decided: &mut Decided,
     schemas: &dyn crate::catalog::SchemaSource,
     ui: &mut Ui,
 ) -> Result<KizunaSyncConfig, i32> {
-    let synced = match read {
+    match read {
         Some(read) => recorded_contract(&read.ledger, || schemas.read_config(&read.connection.url))
             .map_err(|cause| {
                 ui.error(&format!("  {cause}"));
 
                 UNUSABLE
-            })?,
-        None => KizunaSyncConfig::default(),
-    };
-    decided.rekeyed = rekeyed_proposals(&decided.proposals, &synced, ui)?;
-
-    Ok(synced)
+            }),
+        None => Ok(KizunaSyncConfig::default()),
+    }
 }
 
 /// The tables this run provisions, named back with the provenance that

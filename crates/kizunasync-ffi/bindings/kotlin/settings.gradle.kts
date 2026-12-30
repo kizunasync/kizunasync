@@ -5,10 +5,9 @@ pluginManagement {
         gradlePluginPortal()
     }
     plugins {
-        id("com.android.library") version "8.6.1"
-        kotlin("android") version "1.9.25"
-        kotlin("jvm") version "1.9.25"
-        id("com.vanniktech.maven.publish") version "0.34.0"
+        id("com.android.library") version "9.5.3"
+        kotlin("jvm") version "2.5.0"
+        id("com.vanniktech.maven.publish") version "0.37.0"
     }
 }
 
@@ -16,13 +15,17 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
         google()
+        // Maven Central answers 429 to CI runners for Robolectric's 165 MB native runtime. Google's mirror holds the same files.
+        maven("https://maven-central.storage-download.googleapis.com/maven2/") {
+            content { includeGroup("org.robolectric") }
+        }
         mavenCentral()
     }
 }
 
 rootProject.name = "kizunasync-kotlin"
 
-// The Android library needs an SDK. Host `gradle test` (bindings-kotlin CI) stays
+// The Android library needs an SDK. Host `gradle test` (the bindings job of ci.yml) stays
 // JVM-only when ANDROID_HOME / ANDROID_SDK_ROOT are unset.
 val androidSdk =
     providers.environmentVariable("ANDROID_HOME").orElse(

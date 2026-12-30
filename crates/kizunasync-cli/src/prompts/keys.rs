@@ -17,6 +17,7 @@ use super::{BackKey, PromptError};
 use crate::interrupt::KeysAtPrompt;
 use crate::wizard_theme::{KeyHint, VermilionTheme, set_key_hint};
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Stroke<T> {
     Value(T),
     Back,
@@ -95,6 +96,51 @@ fn hold(term: &Term) -> Result<Held, PromptError> {
     Ok(Held { _keys: keys })
 }
 
+struct Frame {
+    term: Term,
+    shown: usize,
+    _held: Held,
+}
+
+impl Frame {
+    fn open() -> Result<Self, PromptError> {
+        let term = Term::stderr();
+        if !term.is_term() {
+            return Err(PromptError::NotInteractive);
+        }
+        let held = hold(&term)?;
+
+        Ok(Self {
+            term,
+            shown: 0,
+            _held: held,
+        })
+    }
+
+    fn draw(&mut self, text: &str) -> Result<(), PromptError> {
+        self.shown = paint(&mut self.term, self.shown, text)?;
+
+        Ok(())
+    }
+
+    fn key(&self) -> Result<Key, PromptError> {
+        self.term.read_key_raw().map_err(|error| io_error(&error))
+    }
+
+    fn back<T>(&mut self) -> Result<Stroke<T>, PromptError> {
+        clear_frame(&mut self.term, self.shown)?;
+
+        Ok(Stroke::Back)
+    }
+
+    fn commit<T>(&mut self, text: &str, value: T) -> Result<Stroke<T>, PromptError> {
+        paint(&mut self.term, self.shown, text)?;
+        crate::wizard_theme::commit_text(text);
+
+        Ok(Stroke::Value(value))
+    }
+}
+
 pub(super) fn choose<T>(
     title: &str,
     items: &[(T, String, String)],
@@ -108,17 +154,12 @@ where
     if items.is_empty() {
         return Err(PromptError::Backend("no choices".to_owned()));
     }
-    let mut term = Term::stderr();
-    if !term.is_term() {
-        return Err(PromptError::NotInteractive);
-    }
     let mut cursor = items
         .iter()
         .position(|(value, _, _)| value == initial)
         .unwrap_or(0);
     let mut query = String::new();
-    let mut shown = 0_usize;
-    let _held = hold(&term)?;
+    let mut frame = Frame::open()?;
 
     loop {
         let visible = visible_items(items, filter, &query);
@@ -134,47 +175,38 @@ where
             filter,
             back,
         };
-        shown = paint(&mut term, shown, &select_frame(title, items, &listed, None))?;
+        frame.draw(&select_frame(title, items, &listed, None))?;
 
-        match term.read_key_raw() {
-            Ok(Key::Escape | Key::CtrlC) => return Err(PromptError::Cancelled),
-            Ok(Key::Backspace) => match list_backspace(filter, &query, back) {
+        match frame.key()? {
+            Key::Escape | Key::CtrlC => return Err(PromptError::Cancelled),
+            Key::Backspace => match list_backspace(filter, &query, back) {
                 ListBackspace::Filter => {
                     query.pop();
                     cursor = 0;
                 }
-                ListBackspace::Back => {
-                    clear_frame(&mut term, shown)?;
-                    return Ok(Stroke::Back);
-                }
+                ListBackspace::Back => return frame.back(),
                 ListBackspace::Nothing => {}
             },
-            Ok(Key::Enter) => {
+            Key::Enter => {
                 let Some(index) = visible.get(cursor).copied() else {
                     continue;
                 };
                 let chosen = select_frame(title, items, &listed, Some(index));
-                paint(&mut term, shown, &chosen)?;
-                crate::wizard_theme::commit_text(&chosen);
-                return Ok(Stroke::Value(items[index].0.clone()));
+                return frame.commit(&chosen, items[index].0.clone());
             }
-            Ok(Key::ArrowUp | Key::ArrowLeft | Key::Char('k' | 'h')) => {
+            Key::ArrowUp | Key::ArrowLeft | Key::Char('k' | 'h') => {
                 cursor = cursor.saturating_sub(1);
             }
-            Ok(Key::ArrowDown | Key::ArrowRight | Key::Char('j' | 'l')) => {
+            Key::ArrowDown | Key::ArrowRight | Key::Char('j' | 'l') => {
                 if !visible.is_empty() {
                     cursor = (cursor + 1).min(visible.len() - 1);
                 }
             }
-            Ok(Key::Char(ch)) if filter && !ch.is_ascii_control() => {
+            Key::Char(ch) if filter && !ch.is_ascii_control() => {
                 query.push(ch);
                 cursor = 0;
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return Err(PromptError::Cancelled);
-            }
-            Err(error) => return Err(io_error(&error)),
+            _ => {}
         }
     }
 }
@@ -225,35 +257,20 @@ fn line(
     masked: bool,
     validate: impl Fn(&str) -> Result<(), String>,
 ) -> Result<Stroke<String>, PromptError> {
-    let mut term = Term::stderr();
-    if !term.is_term() {
-        return Err(PromptError::NotInteractive);
-    }
     let mut error: Option<String> = None;
-    let mut shown = 0_usize;
-    let _held = hold(&term)?;
+    let mut frame = Frame::open()?;
 
     loop {
         let state = match &error {
             Some(message) => ThemeState::Error(message.clone()),
             None => ThemeState::Active,
         };
-        let frame = line_frame(title, placeholder, &value, masked, &state);
-        shown = paint(&mut term, shown, &frame)?;
+        let painted = line_frame(title, placeholder, &value, masked, &state);
+        frame.draw(&painted)?;
 
-        let key = match term.read_key_raw() {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return Err(PromptError::Cancelled);
-            }
-            Err(error) => return Err(io_error(&error)),
-        };
-        match line_key(&mut value, &key) {
+        match line_key(&mut value, &frame.key()?) {
             LineKey::Cancel => return Err(PromptError::Cancelled),
-            LineKey::Back => {
-                clear_frame(&mut term, shown)?;
-                return Ok(Stroke::Back);
-            }
+            LineKey::Back => return frame.back(),
             LineKey::Edited => error = None,
             LineKey::Ignored => {}
             LineKey::Submit => {
@@ -268,15 +285,12 @@ fn line(
                     continue;
                 }
                 if submitted.trim().eq_ignore_ascii_case("back") {
-                    clear_frame(&mut term, shown)?;
-                    return Ok(Stroke::Back);
+                    return frame.back();
                 }
                 let mut kept = StringCursor::default();
                 kept.extend(&submitted);
-                let frame = line_frame(title, placeholder, &kept, masked, &ThemeState::Submit);
-                paint(&mut term, shown, &frame)?;
-                crate::wizard_theme::commit_text(&frame);
-                return Ok(Stroke::Value(submitted));
+                let painted = line_frame(title, placeholder, &kept, masked, &ThemeState::Submit);
+                return frame.commit(&painted, submitted);
             }
         }
     }
@@ -295,46 +309,25 @@ fn visible_items<T>(items: &[(T, String, String)], filter: bool, query: &str) ->
 }
 
 pub(super) fn confirm(title: &str, default: bool) -> Result<Stroke<bool>, PromptError> {
-    let mut term = Term::stderr();
-    if !term.is_term() {
-        return Err(PromptError::NotInteractive);
-    }
     let mut yes = default;
-    let mut shown = 0_usize;
-    let _held = hold(&term)?;
+    let mut frame = Frame::open()?;
 
     loop {
-        shown = paint(&mut term, shown, &confirm_frame(title, yes, false))?;
-        match term.read_key_raw() {
-            Ok(Key::Escape | Key::CtrlC) => return Err(PromptError::Cancelled),
-            Ok(Key::Backspace) => {
-                clear_frame(&mut term, shown)?;
-                return Ok(Stroke::Back);
+        frame.draw(&confirm_frame(title, yes, false))?;
+        match frame.key()? {
+            Key::Escape | Key::CtrlC => return Err(PromptError::Cancelled),
+            Key::Backspace => return frame.back(),
+            Key::Enter => {
+                return frame.commit(&confirm_frame(title, yes, true), yes);
             }
-            Ok(Key::Enter) => {
-                let frame = confirm_frame(title, yes, true);
-                paint(&mut term, shown, &frame)?;
-                crate::wizard_theme::commit_text(&frame);
-                return Ok(Stroke::Value(yes));
+            Key::Char('y' | 'Y') => {
+                return frame.commit(&confirm_frame(title, true, true), true);
             }
-            Ok(Key::Char('y' | 'Y')) => {
-                let frame = confirm_frame(title, true, true);
-                paint(&mut term, shown, &frame)?;
-                crate::wizard_theme::commit_text(&frame);
-                return Ok(Stroke::Value(true));
+            Key::Char('n' | 'N') => {
+                return frame.commit(&confirm_frame(title, false, true), false);
             }
-            Ok(Key::Char('n' | 'N')) => {
-                let frame = confirm_frame(title, false, true);
-                paint(&mut term, shown, &frame)?;
-                crate::wizard_theme::commit_text(&frame);
-                return Ok(Stroke::Value(false));
-            }
-            Ok(Key::ArrowLeft | Key::ArrowRight | Key::Char('h' | 'l')) => yes = !yes,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return Err(PromptError::Cancelled);
-            }
-            Err(error) => return Err(io_error(&error)),
+            Key::ArrowLeft | Key::ArrowRight | Key::Char('h' | 'l') => yes = !yes,
+            _ => {}
         }
     }
 }
@@ -360,10 +353,6 @@ pub(super) fn choose_multi(
     if items.is_empty() {
         return Ok(Stroke::Value(Vec::new()));
     }
-    let mut term = Term::stderr();
-    if !term.is_term() {
-        return Err(PromptError::NotInteractive);
-    }
     let locked: Vec<bool> = items
         .iter()
         .map(|(value, _, _)| locked.iter().any(|kept_out| kept_out == value))
@@ -374,45 +363,31 @@ pub(super) fn choose_multi(
         .map(|((value, _, _), locked)| !locked && checked.iter().any(|chosen| chosen == value))
         .collect();
     let mut cursor = 0_usize;
-    let mut shown = 0_usize;
-    let _held = hold(&term)?;
+    let mut frame = Frame::open()?;
 
     loop {
-        shown = paint(
-            &mut term,
-            shown,
-            &multi_frame(title, items, &on, cursor, false),
-        )?;
-        match term.read_key_raw() {
-            Ok(Key::Escape | Key::CtrlC) => return Err(PromptError::Cancelled),
-            Ok(Key::Backspace) => {
-                clear_frame(&mut term, shown)?;
-                return Ok(Stroke::Back);
-            }
-            Ok(Key::Char(' ')) => toggle(&mut on, &locked, cursor),
-            Ok(Key::Enter) => {
-                let frame = multi_frame(title, items, &on, cursor, true);
-                paint(&mut term, shown, &frame)?;
-                crate::wizard_theme::commit_text(&frame);
+        frame.draw(&multi_frame(title, items, &on, cursor, false))?;
+        match frame.key()? {
+            Key::Escape | Key::CtrlC => return Err(PromptError::Cancelled),
+            Key::Backspace => return frame.back(),
+            Key::Char(' ') => toggle(&mut on, &locked, cursor),
+            Key::Enter => {
+                let painted = multi_frame(title, items, &on, cursor, true);
                 let chosen = items
                     .iter()
                     .zip(&on)
                     .filter(|(_, selected)| **selected)
                     .map(|((value, _, _), _)| value.clone())
                     .collect();
-                return Ok(Stroke::Value(chosen));
+                return frame.commit(&painted, chosen);
             }
-            Ok(Key::ArrowUp | Key::ArrowLeft | Key::Char('k' | 'h')) => {
+            Key::ArrowUp | Key::ArrowLeft | Key::Char('k' | 'h') => {
                 cursor = cursor.saturating_sub(1);
             }
-            Ok(Key::ArrowDown | Key::ArrowRight | Key::Char('j' | 'l')) => {
+            Key::ArrowDown | Key::ArrowRight | Key::Char('j' | 'l') => {
                 cursor = (cursor + 1).min(items.len() - 1);
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return Err(PromptError::Cancelled);
-            }
-            Err(error) => return Err(io_error(&error)),
+            _ => {}
         }
     }
 }

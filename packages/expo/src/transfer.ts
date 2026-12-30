@@ -27,33 +27,13 @@
 
 import { fetch as expoFetch } from 'expo/fetch'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createSignedUrlDownload, type IFileStore, type ILogger, type ITransfer } from '@kizunasync/core'
+import { createSignedUrlDownload, type IFileStore, type ILogger, type ITransfer, type ITransferDeadlineOptions } from '@kizunasync/core'
 
 export function createExpoSupabaseDownload(options: {
   client: SupabaseClient
   fileStore: IFileStore
   logger?: ILogger
-
-  /**
-   * Deadline for the signed-URL request. `<= 0` disables it. Defaults to
-   * `DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS` from `@kizunasync/core`.
-   */
-  controlTimeoutMs?: number
-
-  /**
-   * Deadline for the request that carries the bytes. `<= 0` disables it.
-   * Defaults to `DEFAULT_TRANSFER_BYTES_TIMEOUT_MS` from `@kizunasync/core`.
-   */
-  bytesTimeoutMs?: number
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout. Threaded into both deadlines.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
-}): ITransfer['download'] {
+} & ITransferDeadlineOptions): ITransfer['download'] {
   return createSignedUrlDownload({
     ...options,
     supportsVersionId: typeof options.client.storage?.getBucketLifecycle === 'function',

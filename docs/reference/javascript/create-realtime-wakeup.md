@@ -1,7 +1,7 @@
 ---
 title: Create the Realtime wakeup
 description: Turn the database's contentless broadcast into a pull-now hint.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

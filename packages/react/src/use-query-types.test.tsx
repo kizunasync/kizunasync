@@ -11,7 +11,8 @@ import '../happydom'
 import { describe, expect, test } from 'bun:test'
 import * as React from 'react'
 import { render, waitFor } from '@testing-library/react'
-import { createKizunaSync, defineConfig, type IKizunaSync, type IProtocolRemote } from '@kizunasync/core'
+import { createKizunaSync, defineConfig, type IKizunaSync } from '@kizunasync/core'
+import { createRecordingRemote } from '@kizunasync/core/fakes'
 import { useQuery } from './use-query'
 
 interface IUser {
@@ -22,10 +23,7 @@ interface IUser {
 const ADA: IUser = { id: '00000000-0000-4000-8000-00000000a0da', first_name: 'Ada' }
 
 /** These tests never sync; the remote exists only because the app client takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.resolve({ cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }),
-  push: () => Promise.resolve({ verdicts: [] }),
-}
+const idleRemote = createRecordingRemote(async () => ({ verdicts: [] }))
 
 function TypedProbe({ client, onNames }: { client: IKizunaSync; onNames: (names: string[]) => void }): React.ReactElement {
   const result = useQuery((kizunasync) => kizunasync.from('users').select('id, first_name').returns<IUser[]>(), { client })

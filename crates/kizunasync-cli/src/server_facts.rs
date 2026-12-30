@@ -7,8 +7,8 @@
 //! asked of it.
 
 use crate::applier::Applier;
-use crate::error::{Error, Result};
-use crate::row::require_string;
+use crate::error::Result;
+use crate::row::{require_string, single_row};
 
 /// The facts a connection test reads back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,21 +38,12 @@ pub const SERVER_FACTS_QUERY: &str = "select current_setting('server_version') a
 /// Read the server facts over `applier`.
 ///
 /// # Errors
-/// Returns the transport's own failure, and [`Error::Boundary`] when the read
+/// Returns the transport's own failure, and
+/// [`Error::Boundary`](crate::error::Error::Boundary) when the read
 /// does not return exactly one row carrying the three text columns.
 pub fn read_server_facts(applier: &dyn Applier) -> Result<ServerFacts> {
     let rows = applier.run_query(SERVER_FACTS_QUERY)?;
-    if rows.len() != 1 {
-        return Err(Error::Boundary(format!(
-            "the server-facts probe returned {} rows, expected exactly 1",
-            rows.len()
-        )));
-    }
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the server-facts probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
+    let row = single_row(&rows, "the server-facts probe")?;
 
     Ok(ServerFacts {
         version: require_string(row, "version")?,
@@ -68,6 +59,7 @@ pub fn read_server_facts(applier: &dyn Applier) -> Result<ServerFacts> {
 mod tests {
     use super::*;
     use crate::applier::fake::{FakeApplier, text_row};
+    use crate::error::Error;
 
     fn facts_row() -> Vec<crate::row::Row> {
         vec![text_row(&[

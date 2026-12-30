@@ -112,11 +112,8 @@ fn parse_object(raw: &str) -> Result<Map<String, Value>, KizunaSyncFfiError> {
 }
 
 fn parse_optional_object(raw: &str) -> Result<Option<Map<String, Value>>, KizunaSyncFfiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
-        return Ok(None);
-    }
-    Ok(Some(parse_object(trimmed)?))
+    let map = parse_object(raw)?;
+    Ok((!map.is_empty()).then_some(map))
 }
 
 /// The options the typed `apply_where` takes as one JSON object, so an option
@@ -266,10 +263,9 @@ impl KizunaSyncEngine {
     /// `LOCAL_CONSTRAINT` when a cardinality is violated, and the store's code
     /// when the read itself fails.
     pub fn query(&self, req_json: String) -> Result<String, KizunaSyncFfiError> {
-        self.run(move |hosted| async move {
-            let v = query_on(&hosted.engine, &req_json)?;
-            serde_json::to_string(&v).map_err(|e| KizunaSyncFfiError::engine(JSON, e.to_string()))
-        })
+        self.run(
+            move |hosted| async move { query_on(&hosted.engine, &req_json).map_err(Into::into) },
+        )
     }
 
     /// [`Self::query`] with the table and the plan as separate arguments, for
@@ -676,12 +672,14 @@ impl KizunaSyncEngine {
         })
     }
 
-    /// Delete the Storage object, the sandbox file and the row of every
-    /// orphaned attachment, and the cached bytes of every evicted one without
-    /// asking Storage. A removal Storage refuses with 401 or 403, or one still
-    /// failing once the attachment budget is spent, leaves its row evicted.
-    /// Does nothing without a session or on a soft-blocked store, and waits
-    /// for a `sync` in flight.
+    /// Ask the project about the Storage object of every orphaned attachment,
+    /// and delete each object it allows with its sandbox file and its row. An
+    /// object the project keeps leaves its row evicted, and one it cannot
+    /// answer for stays orphaned until a later call. A question or a removal
+    /// refused with 401 or 403, or one still failing once the attachment budget
+    /// is spent, leaves its row evicted too. The cached bytes of every evicted
+    /// attachment are deleted without asking. Does nothing without a session or
+    /// on a soft-blocked store, and waits for a `sync` in flight.
     ///
     /// # Errors
     ///

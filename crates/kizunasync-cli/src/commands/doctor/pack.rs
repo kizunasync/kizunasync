@@ -4,8 +4,9 @@
 //! database: the extension the retention jobs need, the jobs themselves, the
 //! RPCs a client calls, the triggers a synced table carries, the primary key
 //! they key its changes by and the key `_config` records for it, its row
-//! level security and the `search_path` of its own trigger
-//! functions, the stamp that numbers every change at commit, the wakeup
+//! level security, the `search_path` of its own trigger
+//! functions, the guards a pushed write gets past, the stamp that numbers
+//! every change at commit, the wakeup
 //! policy, the role and the grants that lock the surface down, the
 //! column-level privileges layered on top of them, and whether the ledger
 //! still describes the objects it claims and records this build's pack rather
@@ -20,18 +21,27 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::applier::Applier;
 use crate::commands::deprovision::read_ledger;
-use crate::commands::jobs::{Job, JobsReport, has_pg_cron, read_jobs};
+use crate::commands::jobs::{JobsReport, job_names_sql, read_jobs};
 use crate::commands::reconcile::describe_offenders;
+use crate::commands::table_checks::guards::{GUARD_HINT, guard_findings};
 use crate::commands::table_checks::key_reason;
-use crate::config::{TableConfig, config_query, load_config_from_db, settings_query};
-use crate::config_sql::{SYNCED_TABLE_SCHEMA, change_trigger_name, delete_trigger_name};
+use crate::config::{
+    TableConfig, config_query, load_config_from_db, load_synced_tables, settings_query,
+};
+use crate::config_sql::{
+    SYNCED_TABLE_SCHEMA, change_trigger_name, delete_trigger_name, truncate_trigger_name,
+};
 use crate::constants::{INTERNAL_CONFIG, SCHEMA};
 use crate::error::{Error, Result};
 use crate::ledger::{ObjectKind, ProvisionRow};
 use crate::pack::PackFile;
-use crate::proposals::{PrimaryKey, SyncMode, describe_key_columns, listed, read_primary_keys};
-use crate::provision::{ledger_newer, plan_provision, read_ledger_rows};
-use crate::row::{optional_bool, optional_string, require_bool, require_number, require_string};
+use crate::proposals::{
+    PrimaryKey, SyncMode, describe_key_columns, listed, read_guards, read_primary_keys,
+};
+use crate::provision::{ledger_newer, plan_provision, read_ledger_rows, read_pg_cron_present};
+use crate::row::{
+    optional_bool, optional_string, require_bool, require_number, require_string, single_row,
+};
 
 use super::{Check, CheckLevel, under_the_arrow};
 
@@ -45,6 +55,7 @@ pub(super) fn run_checks(applier: &dyn Applier, pack_files: Option<&[PackFile]>)
     checks.push(check_sync_key(applier));
     checks.push(check_rls_enabled(applier));
     checks.push(check_trigger_search_path(applier));
+    checks.push(check_current_user_guards(applier));
     checks.push(check_change_stamp(applier));
     checks.push(check_realtime_policy(applier));
     checks.push(check_role_and_grants(applier));
@@ -234,7 +245,7 @@ fn check_job_runs(report: &JobsReport) -> Check {
 /// The RPCs a client calls, with the identity arguments the pack creates them
 /// with. A signature that moved is a client that cannot resolve the function:
 /// PostgREST matches on the named arguments, not on the name alone.
-pub const PUBLIC_RPCS: [(&str, &str); 5] = [
+pub const PUBLIC_RPCS: [(&str, &str); 6] = [
     (
         "attachment_confirm",
         "p_bucket text, p_path text, p_sha256 text, p_size bigint, p_media_type text, p_table text",
@@ -243,6 +254,7 @@ pub const PUBLIC_RPCS: [(&str, &str); 5] = [
         "attachment_metadata",
         "p_bucket_id text, p_object_path text",
     ),
+    ("attachment_removable", "p_bucket text, p_path text"),
     ("attachment_vacuum", "p_bucket text, p_path text"),
     (
         "pull",
@@ -347,7 +359,13 @@ fn check_triggers(applier: &dyn Applier) -> Check {
     };
     let missing: Vec<String> = tables
         .iter()
-        .flat_map(|table| [change_trigger_name(table), delete_trigger_name(table)])
+        .flat_map(|table| {
+            [
+                change_trigger_name(table),
+                delete_trigger_name(table),
+                truncate_trigger_name(table),
+            ]
+        })
         .filter(|expected| !live.contains(expected))
         .collect();
     if missing.is_empty() {
@@ -374,7 +392,7 @@ fn check_triggers(applier: &dyn Applier) -> Check {
 
 /// What the pack keys a row by, and the two ways out for a table keyed
 /// otherwise.
-const PRIMARY_KEY_HINT: &str = "the pack keys every change by the table's primary key: a key column is uuid, text, character varying, smallint, integer, or bigint, and a read-write table's key is not generated always as identity, since devices supply the key of every row they insert. Change the key in a migration you review first, or stop syncing the table with `kizunasync sync --remove <table> --yes`";
+const PRIMARY_KEY_HINT: &str = "the pack keys every change by the table's primary key: a key column is uuid, text, character varying, smallint, integer, or bigint, and a read-write table's key is not generated always as identity nor deferrable, since devices supply the key of every row they insert and a pushed insert uses on conflict, which Postgres refuses over a deferrable key. Change the key in a migration you review first, or stop syncing the table with `kizunasync sync --remove <table> --yes`";
 
 /// How a moved key is recorded again: always with a schema bump, since
 /// devices hold the table's rows under the recorded key whatever its mode.
@@ -393,7 +411,7 @@ fn read_synced_keys(
 
 /// Every synced table's primary key is one the pack can key its rows by:
 /// there is one, each column is of a key type, and on a read-write table no
-/// column is generated always as identity.
+/// column is generated always as identity and the key is not deferrable.
 fn check_table_primary_key(applier: &dyn Applier) -> Check {
     let id = "table-primary-key";
     let label = "every synced table has a primary key the pack can key its rows by".to_owned();
@@ -408,22 +426,32 @@ fn check_table_primary_key(applier: &dyn Applier) -> Check {
             if let Some(reason) = key_reason(key) {
                 return Some(format!("{table}: {reason}"));
             }
+            let key = key.filter(|_| config.sync == SyncMode::ReadWrite.as_str())?;
             let generated: Vec<String> = key
-                .filter(|_| config.sync == SyncMode::ReadWrite.as_str())?
                 .generated_always_columns()
                 .iter()
                 .map(|column| column.name.clone())
                 .collect();
             match generated.as_slice() {
-                [] => None,
-                [only] => Some(format!(
-                    "{table}: key column {only} is generated always as identity on a read-write table"
-                )),
-                _ => Some(format!(
-                    "{table}: key columns {} are generated always as identity on a read-write table",
-                    listed(&generated)
-                )),
+                [only] => {
+                    return Some(format!(
+                        "{table}: key column {only} is generated always as identity on a read-write table"
+                    ));
+                }
+                [] => {}
+                _ => {
+                    return Some(format!(
+                        "{table}: key columns {} are generated always as identity on a read-write table",
+                        listed(&generated)
+                    ));
+                }
             }
+            key.deferrable.then(|| {
+                format!(
+                    "{table}: key {} is deferrable on a read-write table",
+                    key.constraint
+                )
+            })
         })
         .collect();
     if unkeyed.is_empty() {
@@ -574,6 +602,38 @@ fn check_trigger_search_path(applier: &dyn Applier) -> Check {
     )
 }
 
+// MARK: - current_user guards on synced tables
+
+/// One fault per trigger or policy of a synced table that tests the caller's
+/// role and never names the role a pushed write runs as.
+fn check_current_user_guards(applier: &dyn Applier) -> Check {
+    let id = "current-user-guards";
+    let label = "every current_user guard on a synced table names kizunasync_rls";
+    let read = load_synced_tables(applier).and_then(|tables| {
+        let guards = read_guards(applier, SYNCED_TABLE_SCHEMA)?;
+
+        Ok((tables, guards))
+    });
+    let (tables, guards) = match read {
+        Ok(read) => read,
+        Err(cause) => return unreadable(id, label, &cause),
+    };
+    let faults: Vec<String> = tables
+        .iter()
+        .flat_map(|(table, config)| guard_findings(table, &config.sync, &guards))
+        .collect();
+    if faults.is_empty() {
+        return Check::new(id, label, GUARD_HINT, true);
+    }
+
+    Check::new(
+        id,
+        label,
+        &format!("{}\n      {GUARD_HINT}", faults.join("\n      ")),
+        false,
+    )
+}
+
 // MARK: - the commit-time stamp
 
 /// A trigger the commit-time stamp runs on: its name, the table it fires on,
@@ -720,12 +780,7 @@ fn sequence_cache_faults(applier: &dyn Applier) -> Result<Vec<String>> {
 /// without a number.
 fn queued_changes_faults(applier: &dyn Applier) -> Result<Vec<String>> {
     let rows = applier.run_query(&queued_changes_query())?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the queue count returned no row, expected exactly 1".to_owned(),
-        ));
-    };
-    let queued = require_number(row, "queued")?;
+    let queued = require_number(single_row(&rows, "the queue count")?, "queued")?;
     if queued == 0 {
         return Ok(Vec::new());
     }
@@ -787,13 +842,8 @@ fn realtime_policy_query() -> String {
 
 fn read_present(applier: &dyn Applier, sql: &str) -> Result<bool> {
     let rows = applier.run_query(sql)?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "an existence probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
 
-    require_bool(row, "present")
+    require_bool(single_row(&rows, "an existence probe")?, "present")
 }
 
 fn check_realtime_policy(applier: &dyn Applier) -> Check {
@@ -874,12 +924,9 @@ fn check_role_and_grants(applier: &dyn Applier) -> Check {
         Ok(rows) => rows,
         Err(cause) => return unreadable(id, &label, &cause),
     };
-    let Some(row) = rows.first() else {
-        return unreadable(
-            id,
-            &label,
-            &Error::Boundary("the role probe returned no row, expected exactly 1".to_owned()),
-        );
+    let row = match single_row(&rows, "the role probe") {
+        Ok(row) => row,
+        Err(cause) => return unreadable(id, &label, &cause),
     };
     let mut faults = Vec::new();
     for (column, fault) in [
@@ -1124,16 +1171,9 @@ fn check_require_atomic(applier: &dyn Applier) -> Check {
     match applier.run_query(&settings_query()) {
         Err(cause) => unreadable(id, label, &cause),
         Ok(rows) => {
-            let Some(row) = rows.first() else {
-                return unreadable(
-                    id,
-                    label,
-                    &Error::Boundary(
-                        "the settings probe returned no row, expected exactly 1".to_owned(),
-                    ),
-                );
-            };
-            let on = match optional_bool(row, "require_atomic") {
+            let on = match single_row(&rows, "the settings probe")
+                .and_then(|row| optional_bool(row, "require_atomic"))
+            {
                 Ok(on) => on.unwrap_or(false),
                 Err(cause) => return unreadable(id, label, &cause),
             };
@@ -1166,11 +1206,7 @@ fn roles_query() -> String {
 /// `kizunasync-%` prefix: a job someone else scheduled is not a pack object the
 /// ledger promised to record.
 fn cron_jobs_query() -> String {
-    let names = Job::ALL
-        .iter()
-        .map(|job| format!("'{}'", job.job_name()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = job_names_sql();
 
     format!("select jobname as name from cron.job where jobname in ({names}) order by 1;")
 }
@@ -1204,7 +1240,7 @@ fn config_object_name(table: &str) -> String {
 }
 
 fn read_objects(applier: &dyn Applier) -> Result<Objects> {
-    let cron_jobs = if has_pg_cron(applier)? {
+    let cron_jobs = if read_pg_cron_present(applier)? {
         Some(read_names(applier, &cron_jobs_query(), "name")?)
     } else {
         None
@@ -1300,7 +1336,7 @@ fn push_missing_functions(
     }
 }
 
-/// Each synced table's config row, then its two change-capture triggers when
+/// Each synced table's config row, then its three change-capture triggers when
 /// the pack actually creates them (a pull-only table has no delete trigger).
 fn push_missing_configs(
     objects: &Objects,
@@ -1313,7 +1349,11 @@ fn push_missing_configs(
         if !configs.contains(qualified.as_str()) {
             missing.push(qualified);
         }
-        for trigger in [change_trigger_name(table), delete_trigger_name(table)] {
+        for trigger in [
+            change_trigger_name(table),
+            delete_trigger_name(table),
+            truncate_trigger_name(table),
+        ] {
             if objects.triggers.contains(&trigger) && !triggers.contains(trigger.as_str()) {
                 missing.push(trigger);
             }

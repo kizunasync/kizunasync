@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ImageResponse } from 'next/og'
 import { DESCRIPTION_MAX_LINES, descriptionFontSize, titleFontSize } from './og-text'
-import { TAGLINE } from './site'
+import { kizunasyncCommand, TAGLINE } from './site'
 
 // MARK: - Constants
 
@@ -239,7 +239,7 @@ export async function renderHomeOgImage(): Promise<ImageResponse> {
             }}
           >
             <span style={{ color: COLORS.faint, marginRight: 12 }}>$</span>
-            <span>npx kizunasync</span>
+            <span>{kizunasyncCommand('npm')}</span>
           </div>
           <div style={{ display: 'flex', gap: 10, marginTop: 24 }}>
             <Chip>Supabase</Chip>

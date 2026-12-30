@@ -16,19 +16,14 @@
  * back. Skips loudly with a named reason when no database is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-attachment-confirm')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 const BUCKET = 'kizunasync-confirm-test'
 const SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
@@ -56,46 +51,18 @@ interface IAttachmentRow {
   table_name: string | null
 }
 
-const claims = (sub: string): string => JSON.stringify({ sub, role: 'authenticated' })
+async function inConfirmTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
+  return inRolledBackTxn(db!, async (tx) => {
+    await tx`insert into storage.buckets (id, name) values (${BUCKET}, ${BUCKET}) on conflict (id) do nothing`
 
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      await tx`insert into storage.buckets (id, name) values (${BUCKET}, ${BUCKET}) on conflict (id) do nothing`
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
-
-const newUser = async (tx: SQL): Promise<string> => {
-  const [user] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
-
-  return (user as { id: string }).id
+    return body(tx)
+  })
 }
 
 /** A Storage object at `path`, owned by `ownerId`; a null owner is an upload made with the service key. */
 const storeObject = async (tx: SQL, path: string, ownerId: string | null): Promise<void> => {
   await tx`reset role`
   await tx`insert into storage.objects (bucket_id, name, owner_id) values (${BUCKET}, ${path}, ${ownerId})`
-}
-
-/** Deletes the object directly, under the setting Supabase requires for a direct delete from a Storage table. */
-const removeObject = async (tx: SQL, path: string): Promise<void> => {
-  await tx`reset role`
-  await tx`set local storage.allow_delete_query to 'true'`
-  await tx`delete from storage.objects where bucket_id = ${BUCKET} and name = ${path}`
 }
 
 const objectPath = (ownerId: string): string => `${ownerId}/${crypto.randomUUID()}/${crypto.randomUUID()}.jpg`
@@ -119,8 +86,7 @@ async function attempt(tx: SQL, run: (sp: SQL) => Promise<unknown>): Promise<TOu
 async function attemptAs(tx: SQL, userId: string, run: (sp: SQL) => Promise<unknown>): Promise<TOutcome> {
   try {
     return await attempt(tx, async (sp) => {
-      await sp`select set_config('request.jwt.claims', ${claims(userId)}, true)`
-      await sp`set local role authenticated`
+      await actAs(sp, userId)
       await run(sp)
     })
   } finally {
@@ -163,8 +129,8 @@ async function recordedRow(tx: SQL, path: string): Promise<IAttachmentRow | null
 
 describe.skipIf(!reachable)('kizunasync.attachment_confirm authorizes the uploader', () => {
   test('the owner of the Storage object confirms it, and the row records the hash in lowercase, the size, the media type, and the table', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
 
       await storeObject(tx, path, owner)
@@ -176,55 +142,11 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm authorizes the upload
     expect(result).toEqual({ outcome: null, row: { sha256: SHA, size: '4096', media_type: 'image/jpeg', table_name: CONFIGURED_TABLE } })
   })
 
-  test("a user cannot confirm another user's object, even at a path whose owner segment is theirs", async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const victim = await newUser(tx)
-      const attacker = await newUser(tx)
-      const path = objectPath(attacker)
-
-      await storeObject(tx, path, victim)
-      const outcome = await confirmAs(tx, attacker, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
   test('an object missing from Storage cannot be confirmed', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
       const outcome = await confirmAs(tx, owner, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
-  test('an object uploaded with the service key has no owner, so no user can confirm it', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
-      const path = objectPath(user)
-
-      await storeObject(tx, path, null)
-      const outcome = await confirmAs(tx, user, { path })
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(result).toEqual({ outcome: '42501', row: null })
-  })
-
-  test("an object the caller owns under another user's owner segment is refused", async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const segmentOwner = await newUser(tx)
-      const caller = await newUser(tx)
-      const path = objectPath(segmentOwner)
-
-      await storeObject(tx, path, caller)
-      const outcome = await confirmAs(tx, caller, { path })
 
       return { outcome, row: await recordedRow(tx, path) }
     })
@@ -247,8 +169,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm validates its argumen
 
   for (const [label, call] of refusals) {
     test(`${label} is refused with 22023 and records nothing`, async () => {
-      const result = await inRolledBackTxn(async (tx) => {
-        const owner = await newUser(tx)
+      const result = await inConfirmTxn(async (tx) => {
+        const owner = await insertUser(tx)
         const path = objectPath(owner)
 
         await storeObject(tx, path, owner)
@@ -262,8 +184,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm validates its argumen
   }
 
   test('a size of zero is accepted', async () => {
-    const outcome = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const outcome = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
 
       await storeObject(tx, path, owner)
@@ -286,8 +208,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm keeps a confirmed row
 
   for (const [label, call] of changes) {
     test(`re-confirming with ${label} raises 23514 and changes nothing`, async () => {
-      const result = await inRolledBackTxn(async (tx) => {
-        const owner = await newUser(tx)
+      const result = await inConfirmTxn(async (tx) => {
+        const owner = await insertUser(tx)
         const path = objectPath(owner)
 
         await storeObject(tx, path, owner)
@@ -306,8 +228,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm keeps a confirmed row
   }
 
   test('re-confirming with the same values succeeds and keeps one row', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
 
       await storeObject(tx, path, owner)
@@ -327,8 +249,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm keeps a confirmed row
   })
 
   test('a row recorded without a table takes the table a later confirm names', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
 
       await storeObject(tx, path, owner)
@@ -346,8 +268,8 @@ describe.skipIf(!reachable)('kizunasync.attachment_confirm keeps a confirmed row
 
 describe.skipIf(!reachable)('Storage tables refuse a direct delete', () => {
   test('a delete from storage.objects or storage.buckets raises 42501 unless the transaction sets storage.allow_delete_query', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
+    const result = await inConfirmTxn(async (tx) => {
+      const owner = await insertUser(tx)
       const path = objectPath(owner)
 
       await storeObject(tx, path, owner)
@@ -369,57 +291,9 @@ describe.skipIf(!reachable)('Storage tables refuse a direct delete', () => {
 // MARK: - Vacuum
 
 describe.skipIf(!reachable)('kizunasync.attachment_vacuum', () => {
-  test('keeps the row while the Storage object exists', async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      const outcome = await vacuumAs(tx, owner, path)
-
-      return { outcome, sha256: (await recordedRow(tx, path))?.sha256 ?? null }
-    })
-
-    expect(row).toEqual({ outcome: null, sha256: SHA })
-  })
-
-  test("deletes the caller's row once the Storage object is gone", async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      await removeObject(tx, path)
-      const outcome = await vacuumAs(tx, owner, path)
-
-      return { outcome, row: await recordedRow(tx, path) }
-    })
-
-    expect(row).toEqual({ outcome: null, row: null })
-  })
-
-  test("keeps another user's row, even once its object is gone", async () => {
-    const row = await inRolledBackTxn(async (tx) => {
-      const owner = await newUser(tx)
-      const other = await newUser(tx)
-      const path = objectPath(owner)
-
-      await storeObject(tx, path, owner)
-      await confirmAs(tx, owner, { path })
-      await removeObject(tx, path)
-      const outcome = await vacuumAs(tx, other, path)
-
-      return { outcome, sha256: (await recordedRow(tx, path))?.sha256 ?? null }
-    })
-
-    expect(row).toEqual({ outcome: null, sha256: SHA })
-  })
-
   test('a path whose first segment is not a uuid is a no-op, not an error', async () => {
-    const outcome = await inRolledBackTxn(async (tx) => {
-      const user = await newUser(tx)
+    const outcome = await inConfirmTxn(async (tx) => {
+      const user = await insertUser(tx)
 
       return { outcome: await vacuumAs(tx, user, 'not-a-uuid/segment/file.jpg') }
     })

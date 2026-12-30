@@ -9,20 +9,18 @@
 // MARK: - createSyncStatusSession
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createSyncStatusSession, type ISyncStatusSessionOptions, type ISyncStatusState } from './sync-status'
+import { defineConfig } from '../config/config'
+import { IDLE_HEALTH } from '../fakes/health-client'
+import { createManualTimers } from '../fakes/manual-timers'
+import { MEMORY_STORE } from '../fakes/memory-store'
+import { createRecordingRemote, EMPTY_PULL } from '../fakes/remotes'
+import { createKizunaSync } from '../query/kizunasync'
 import { ESyncPhase, type ISyncHealth } from '../host/sync-health'
 import { EConflictMode, EEngineEventType, ERejectReason, INITIAL_CHECKPOINT_STATE, type TCheckpointState, type TEngineEvent } from '../wire/types'
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
-const IDLE: ISyncHealth = {
-  phase: ESyncPhase.idle,
-  consecutiveFailures: 0,
-  nextAttemptAt: 15_000,
-  attemptStartedAt: null,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
 
 const CHECKPOINT: TCheckpointState = { ...INITIAL_CHECKPOINT_STATE, softBlocked: true }
 
@@ -54,7 +52,7 @@ const makeClient = (sync: () => Promise<void> = () => Promise.resolve()): IFakeC
 
         return sync()
       },
-      getSyncHealth: () => IDLE,
+      getSyncHealth: () => IDLE_HEALTH,
       onSyncHealth: (listener) => {
         healthListeners.add(listener)
 
@@ -100,41 +98,13 @@ const LOCAL: TEngineEvent = { type: EEngineEventType.LOCAL_CHANGED }
 const QUEUE: TEngineEvent = { type: EEngineEventType.QUEUE_DEPTH, depth: 1 }
 
 describe('createSyncStatusSession verdicts', () => {
-  test('every error-level verdict becomes lastError', async () => {
-    const titles: (string | undefined)[] = []
-
-    for (const event of [REJECTED, ABORTED, DEAD, EXPIRED, BLOCKED]) {
-      const fake = makeClient()
-      const { seen, onChange } = record()
-      const session = createSyncStatusSession({ client: fake.client, onChange })
-
-      fake.emit(event)
-      await flush()
-      titles.push(seen.at(-1)?.lastError?.message.split(':')[0])
-      session.dispose()
-    }
-    expect(titles).toEqual(['Write rejected', 'Batch aborted', 'Sync gave up', 'Checkpoint expired', 'Reset required'])
-  })
-
-  test('a warning-level verdict and a non-verdict leave lastError alone', async () => {
-    const fake = makeClient()
-    const { seen, onChange } = record()
-    const session = createSyncStatusSession({ client: fake.client, onChange })
-
-    fake.emit(OVERWRITTEN)
-    fake.emit(LOCAL)
-    await flush()
-    expect(seen.every((state) => state.lastError === null)).toBe(true)
-    session.dispose()
-  })
-
   test("the automatic loop's own failure stays in health and out of lastError", async () => {
     const fake = makeClient()
     const { seen, onChange } = record()
     const session = createSyncStatusSession({ client: fake.client, onChange })
 
     fake.publish({
-      ...IDLE,
+      ...IDLE_HEALTH,
       phase: ESyncPhase.backoff,
       consecutiveFailures: 2,
       lastError: { code: 'AUTH_SESSION_TIMEOUT', message: 'the session timed out', at: 20_000 },
@@ -175,6 +145,63 @@ describe('createSyncStatusSession refresh gating', () => {
     expect(fake.refreshCalls()).toBe(beforeRefreshCalls)
     session.dispose()
   })
+
+  test('a new lastSuccessAt re-reads without an engine event, and the same one does not', async () => {
+    const fake = makeClient()
+    const { onChange } = record()
+    const session = createSyncStatusSession({ client: fake.client, onChange })
+
+    await flush()
+    const beforeRefreshCalls = fake.refreshCalls()
+
+    fake.publish({ ...IDLE_HEALTH, lastSuccessAt: 20_000 })
+    await flush()
+    expect(fake.refreshCalls()).toBe(beforeRefreshCalls + 1)
+
+    fake.publish({ ...IDLE_HEALTH, lastSuccessAt: 20_000, nextAttemptAt: 35_000 })
+    await flush()
+    expect(fake.refreshCalls()).toBe(beforeRefreshCalls + 1)
+    session.dispose()
+  })
+})
+
+// MARK: - A pull that changes no row
+
+describe('createSyncStatusSession over a client', () => {
+  // The client reads its store off the loop, so a re-read settles some turns after the sync that caused it.
+  const settle = async (isSettled: () => boolean): Promise<void> => {
+    for (let turn = 0; turn < 200 && !isSettled(); turn += 1) {
+      await flush()
+    }
+  }
+
+  test('an empty pull that advances the cursor reaches checkpoint.cursor', async () => {
+    let cursor = '7'
+    let tick = 0
+    const events: TEngineEvent['type'][] = []
+    const timers = createManualTimers()
+    const remote = createRecordingRemote(undefined, async () => ({ ...EMPTY_PULL, cursor }))
+    const client = createKizunaSync(MEMORY_STORE, remote, defineConfig({ tables: { todos: { sync: 'read-write' } } }), {
+      now: () => new Date((tick += 1)).toISOString(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    })
+    const { onChange } = record()
+    const session = createSyncStatusSession({ client, onChange })
+
+    await client.sync()
+    await settle(() => session.getState().checkpoint.cursor === '7')
+    expect(session.getState().checkpoint.cursor).toBe('7')
+
+    client.on((event) => events.push(event.type))
+    cursor = '8'
+    await client.sync()
+    await settle(() => session.getState().checkpoint.cursor === '8')
+    expect(session.getState().checkpoint.cursor).toBe('8')
+    expect(events).toEqual([])
+    session.dispose()
+    client.dispose()
+  })
 })
 
 describe('createSyncStatusSession snapshot', () => {
@@ -188,7 +215,7 @@ describe('createSyncStatusSession snapshot', () => {
       checkpoint: INITIAL_CHECKPOINT_STATE,
       isSyncing: false,
       lastError: null,
-      health: IDLE,
+      health: IDLE_HEALTH,
     })
     expect(seen).toEqual([])
     session.dispose()
@@ -291,5 +318,86 @@ describe('createSyncStatusSession lifecycle', () => {
     session.dispose()
     expect(fake.eventHandlers()).toBe(0)
     expect(fake.healthListeners()).toBe(0)
+  })
+})
+
+// MARK: - The latest failure since the last syncNow
+
+type TStatusStep = { kind: 'emit'; event: TEngineEvent } | { kind: 'start' | 'resolve' | 'reject' }
+
+const reasonArb = fc.constantFrom(...Object.values(ERejectReason))
+
+const eventArb: fc.Arbitrary<TEngineEvent> = fc.oneof(
+  fc.constantFrom(LOCAL, QUEUE, OVERWRITTEN, EXPIRED, BLOCKED),
+  reasonArb.map((reason): TEngineEvent => ({ type: EEngineEventType.MUTATION_REJECTED, mutationId: 'm1', reason })),
+  reasonArb.map((reason): TEngineEvent => ({ type: EEngineEventType.BATCH_ABORTED, offenderMutationId: 'm1', reason })),
+  fc.string().map((reason): TEngineEvent => ({ type: EEngineEventType.DEAD_LETTER, mutationId: 'm1', reason })),
+)
+
+const statusStepArb: fc.Arbitrary<TStatusStep> = fc.oneof(
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant('emit' as const), event: eventArb }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constantFrom('start' as const, 'resolve' as const, 'reject' as const) }) },
+)
+
+/** The events an app is told about as errors; every other event leaves `lastError` alone. */
+const ERROR_TITLES: Partial<Record<TEngineEvent['type'], string>> = {
+  [EEngineEventType.MUTATION_REJECTED]: 'Write rejected',
+  [EEngineEventType.BATCH_ABORTED]: 'Batch aborted',
+  [EEngineEventType.DEAD_LETTER]: 'Sync gave up',
+  [EEngineEventType.CHECKPOINT_EXPIRED]: 'Checkpoint expired',
+  [EEngineEventType.RESET_REQUIRED]: 'Reset required',
+}
+
+describe('createSyncStatusSession failures', () => {
+  test('lastError is the latest failure reported since the last syncNow started', async () => {
+    const reached = { errorDuringSync: 0, quietAfterError: 0, secondStart: 0, empty: 0 }
+
+    await fc.assert(
+      fc.asyncProperty(fc.oneof({ weight: 1, arbitrary: fc.constant([] as TStatusStep[]) }, { weight: 19, arbitrary: fc.array(statusStepArb, { maxLength: 40 }) }), async (steps) => {
+        const held: Array<{ resolve: () => void; reject: (cause: Error) => void }> = []
+        const fake = makeClient(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              held.push({ resolve, reject })
+            }),
+        )
+        const { seen, onChange } = record()
+        const session = createSyncStatusSession({ client: fake.client, onChange })
+        let failure: string | null = null
+        let isAfterError = false
+
+        reached.empty += steps.length === 0 ? 1 : 0
+
+        for (const [index, step] of steps.entries()) {
+          if (step.kind === 'emit') {
+            const title = ERROR_TITLES[step.event.type]
+
+            reached.errorDuringSync += title !== undefined && held.length > 0 ? 1 : 0
+            reached.quietAfterError += title === undefined && isAfterError ? 1 : 0
+            isAfterError = title !== undefined
+            failure = title ?? failure
+            fake.emit(step.event)
+          } else if (step.kind === 'start') {
+            reached.secondStart += held.length > 0 ? 1 : 0
+            failure = null
+            void session.syncNow()
+          } else if (step.kind === 'resolve') {
+            held.shift()?.resolve()
+          } else if (held.length > 0) {
+            failure = `sync ${index} failed`
+            held.shift()!.reject(new Error(failure))
+          }
+          // A turn of the loop is enough for every continuation, and 40 steps of `flush` over 300 runs cost seconds.
+          await new Promise((resolve) => setImmediate(resolve))
+
+          const message = seen.at(-1)?.lastError?.message
+
+          expect(message?.startsWith('sync ') === false ? message.split(':')[0] : (message ?? null)).toBe(failure)
+        }
+        session.dispose()
+      }),
+      { seed: 61009, numRuns: 300 },
+    )
+    expect(Math.min(...Object.values(reached))).toBeGreaterThanOrEqual(10)
   })
 })

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { IProtocolRemote, TColumnValues, TPullRequest, TPullResponse, TPushRequest, TPushResponse } from '@kizunasync/core'
+import { createRequestSignal, type IProtocolRemote, type IRemoteContext, type TColumnValues, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse } from '@kizunasync/core'
 import { SCHEMA } from '@kizunasync/core/constants'
 
 // MARK: - Kizuna RPC remote
@@ -50,7 +50,10 @@ type TRpcResult = { data: unknown; error: { message: string; code?: string } | n
  * on its own, and chainable with `.abortSignal()` to bind the underlying fetch
  * to an AbortController.
  */
-type TRpcBuilder = PromiseLike<TRpcResult> & { abortSignal: (signal: AbortSignal) => PromiseLike<TRpcResult> }
+type TRpcBuilder = PromiseLike<TRpcResult> & {
+  abortSignal: (signal: AbortSignal) => PromiseLike<TRpcResult>
+  setHeader: (name: string, value: string) => unknown
+}
 
 /**
  * Tag an RPC failure retryable/permanent so the engine's dead-letter budget only
@@ -130,28 +133,36 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
 
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
 
-  // Runs one RPC under a hard deadline. supabase-js has no timeout of its own, so without the AbortController a half-open socket keeps the scheduler's in-flight slot until the OS gives up. AbortController + setTimeout rather than AbortSignal.timeout: React Native/Hermes lacks the latter.
-  const callRpc = async (prefix: string, build: () => TRpcBuilder): Promise<unknown> => {
+  // Runs one RPC under a hard deadline. supabase-js has no timeout of its own, so without an abort a half-open socket keeps the scheduler's in-flight slot until the OS gives up.
+  const callRpc = async (prefix: string, context: IRemoteContext | undefined, prepare: () => TRpcBuilder): Promise<unknown> => {
+    const build = (): TRpcBuilder => {
+      const builder = prepare()
+      const token = context?.accessToken
+
+      // supabase-js keeps a header already set, so the request leaves under this token even when its own session has moved on.
+      if (token !== undefined) {
+        builder.setHeader('Authorization', `Bearer ${token}`)
+      }
+      return builder
+    }
+
     if (timeoutMs <= 0) {
       return unwrap(prefix, await build())
     }
-    const controller = new AbortController()
-    const timer = setTimeout(() => {
-      controller.abort()
-    }, timeoutMs)
+    const request = createRequestSignal({ timeoutMs })
 
     try {
-      return unwrap(prefix, await build().abortSignal(controller.signal))
+      return unwrap(prefix, await build().abortSignal(request.signal))
     } catch (cause) {
       // An abort surfaces either as a rejection or as a PostgREST error object, depending on the fetch implementation; the signal settles both.
-      throw controller.signal.aborted ? deadlineError(prefix, timeoutMs) : cause
+      throw request.timedOut() ? deadlineError(prefix, timeoutMs) : cause
     } finally {
-      clearTimeout(timer)
+      request.release()
     }
   }
 
-  const pull = async (request: TPullRequest): Promise<TPullResponse> => {
-    const data = await callRpc('kizunasync.pull failed', () =>
+  const pull = async (request: TPullRequest, context?: IRemoteContext): Promise<TPullResponse> => {
+    const data = await callRpc('kizunasync.pull failed', context, () =>
       kizunasync.rpc('pull', {
         buckets: request.buckets,
         cursor: request.cursor,
@@ -164,7 +175,7 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
     return data as TPullResponse
   }
 
-  const push = async (request: TPushRequest): Promise<TPushResponse> => {
+  const push = async (request: TPushRequest, context?: IRemoteContext): Promise<TPushResponse> => {
     const batch = {
       ...request.batch,
       mutations: request.batch.mutations.map((mutation) => ({
@@ -172,7 +183,7 @@ export function createRpcRemote(client: SupabaseClient, options: IRpcRemoteOptio
         columns: stripLocalColumns(mutation.columns),
       })),
     }
-    const data = await callRpc('kizunasync.push failed', () =>
+    const data = await callRpc('kizunasync.push failed', context, () =>
       kizunasync.rpc('push', {
         batch,
         last_mutation_id: request.last_mutation_id,

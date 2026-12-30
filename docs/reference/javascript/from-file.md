@@ -1,7 +1,7 @@
 ---
 title: Attach a file
 description: Import a picked file into the local sandbox and queue its upload.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

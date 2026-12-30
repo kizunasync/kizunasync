@@ -1,7 +1,7 @@
 ---
 title: Configuration
 description: Column-by-column reference for kizunasync._config and kizunasync._settings, what kizunasync init and kizunasync sync write into them, and how the other commands read them.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
@@ -25,7 +25,7 @@ One row per synced table, keyed on the table name, always in the `public` schema
 | `conflict_journal` | When true, overwritten same-column values are recorded in [`kizunasync._conflict_journal`](../reference/sql-pack.md#kizunasync_conflict_journal) and may come back as optional pull `conflicts`, which [Conflict history](../sync/conflict-resolution.md#conflict-history) describes. | `kizunasync init --conflict-journal`, `kizunasync sync --conflict-journal`, or the wizard's yes/no question, which defaults to off. | `false` |
 | `register_clients` | Opts the table into device registration in [`_clients`](../reference/sql-pack.md#kizunasync_clients), which is what gives it per-client retention and stale-client visibility. | `--register-clients` / `--no-register-clients`, or the wizard's yes/no question. | `false` |
 | `tombstone_ttl_days` | How long this table's hard-delete [tombstones](../resources/glossary.md#tombstone) enforce delete-wins before retention reaps them. `null` inherits the project default in `_settings.tombstone_ttl_days`. | `kizunasync sync --tombstone-ttl-days` (per table), or the wizard's retention answer. An empty wizard answer, or a table `init` and `sync` leave unnamed, writes SQL `null`. | `null`, the project default |
-| `min_schema_version` | The lowest client schema version this table's contract is valid for. A client below it receives the `RESET_REQUIRED` [lifecycle signal](../reference/protocol.md#lifecycle-signals) and must reset and rehydrate. | `--min-schema-version`, or the wizard's answer. | `1` |
+| `min_schema_version` | The lowest client schema version this table's contract is valid for. A client below it receives the `RESET_REQUIRED` [lifecycle signal](../reference/protocol.md#lifecycle-signals) and must reset and rehydrate. | `--min-schema-version` or the wizard’s answer. Both `init` and `sync` keep the higher of this value and the current minimum. | `1` |
 | `created_at` | When Postgres first inserted the row. | — | `now()` |
 
 [Buckets](../resources/glossary.md#bucket) are a selection layer, never an authorization layer. Row Level Security decides what a user may read or write, which Supabase documents in [What a policy does](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does), and `bucket_column` only narrows which of those permitted rows reach this device. A row with no `bucket_column` syncs every permitted row, a public-read `using (true)` table included. [Sync rules and buckets](../sync/sync-rules-and-buckets.md#1-understand-the-two-layers) sets out the two layers side by side.

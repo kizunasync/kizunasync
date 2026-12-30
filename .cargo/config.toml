@@ -1,0 +1,6 @@
+# Property tests draw the same cases on every machine, so a failure repeats by
+# running the test again and leaves no seed file behind. An exported
+# PROPTEST_RNG_SEED wins, which is how a run searches other cases.
+[env]
+PROPTEST_RNG_SEED = "1"
+PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"

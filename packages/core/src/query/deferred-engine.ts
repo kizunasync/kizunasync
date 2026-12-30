@@ -28,7 +28,7 @@ import type { IInspector } from './inspector'
 import type { IAppClientEngine, TEngineKind } from './select-engine'
 
 /** What one open produces: the engine and the devtools handle built on it. */
-export interface IOpenedEngine {
+interface IOpenedEngine {
   engine: IAppClientEngine
   kind: TEngineKind
   inspector: IInspector | null
@@ -220,7 +220,7 @@ function createEngineCalls(engine: () => IAppClientEngine): Omit<IAppClientEngin
     sync: async () => engine().sync(),
     pullOnce: async () => engine().pullOnce(),
     pushOnce: async () => engine().pushOnce(),
-    apply: async (mutation) => engine().apply(mutation),
+    apply: async (mutation, check) => engine().apply(mutation, check),
     query: async (table, plan) => engine().query(table, plan),
     applyWhere: async (request) => engine().applyWhere(request),
     getCheckpoint: async () => engine().getCheckpoint(),

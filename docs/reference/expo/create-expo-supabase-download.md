@@ -1,7 +1,7 @@
 ---
 title: Native download
 description: Replace the transfer port's download half with one that reads real binary on React Native.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: method

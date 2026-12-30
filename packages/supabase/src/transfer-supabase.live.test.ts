@@ -22,7 +22,8 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { sha256Hex, type IFileStore } from '@kizunasync/core'
+import { sha256Hex } from '@kizunasync/core'
+import { createMemoryFileStore } from '@kizunasync/core/fakes'
 import { createSupabaseTransfer } from './transfer-supabase'
 import { SINGLE_SHOT_MAX_BYTES } from './tus-client'
 
@@ -42,22 +43,6 @@ if (!enabled) {
 
 const BUCKET = process.env.KSYNC_TUS_E2E_BUCKET ?? 'todos'
 const OBJECT_PREFIX = `kizunasync-tus-e2e/${Date.now()}`
-
-const memoryFileStore = (files: Map<string, Uint8Array>): IFileStore =>
-  ({
-    capabilities: { atomicRename: true, streams: true, quota: false, contentUris: false },
-    read: async (path: string) => {
-      const bytes = files.get(path)
-
-      if (bytes === undefined) {
-        throw new Error(`missing file ${path}`)
-      }
-      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-    },
-    writeAtomic: async (path: string, data: ArrayBuffer) => {
-      files.set(path, new Uint8Array(data))
-    },
-  }) as unknown as IFileStore
 
 let client: SupabaseClient | null = null
 const uploadedPaths: string[] = []
@@ -83,7 +68,7 @@ describe.skipIf(!enabled)('createSupabaseTransfer live Storage (opt-in)', () => 
     const files = new Map<string, Uint8Array>([['small.bin', bytes]])
     const transfer = createSupabaseTransfer({
       client: client!,
-      fileStore: memoryFileStore(files),
+      fileStore: createMemoryFileStore({ files }).fileStore,
     })
 
     const handle = await transfer.createUpload(
@@ -112,7 +97,7 @@ describe.skipIf(!enabled)('createSupabaseTransfer live Storage (opt-in)', () => 
       const files = new Map<string, Uint8Array>([['large.bin', bytes]])
       const transfer = createSupabaseTransfer({
         client: client!,
-        fileStore: memoryFileStore(files),
+        fileStore: createMemoryFileStore({ files }).fileStore,
       })
 
       const handle = await transfer.createUpload(

@@ -1,7 +1,7 @@
 ---
 title: List rejections
 description: Recover a rejected edit from the local journal and compare it with the row the server returned.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

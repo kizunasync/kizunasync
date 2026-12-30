@@ -1,7 +1,7 @@
 ---
 title: Remove
 description: Preview and remove only the Kizuna objects recorded in the provision ledger while preserving application tables and data.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -20,19 +20,19 @@ Remove Kizuna from a Supabase project without putting your application data at r
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --dry-run
+npx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --dry-run
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --dry-run
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --dry-run
+bunx kizunasync@1.0.0-rc.1 deprovision --dry-run
 ```
 :::
 
@@ -48,19 +48,19 @@ You should now see one line per object the command plans to drop, and no change 
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --yes
+npx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --yes
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --yes
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --yes
+bunx kizunasync@1.0.0-rc.1 deprovision --yes
 ```
 :::
 
@@ -82,27 +82,27 @@ You should now see the `kizunasync` schema present, holding its bookkeeping tabl
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision --purge --dry-run
-npx kizunasync deprovision --purge --yes --confirm local
+npx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+npx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision --purge --dry-run
-pnpm dlx kizunasync deprovision --purge --yes --confirm local
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision --purge --dry-run
-yarn dlx kizunasync deprovision --purge --yes --confirm local
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+yarn dlx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision --purge --dry-run
-bunx kizunasync deprovision --purge --yes --confirm local
+bunx kizunasync@1.0.0-rc.1 deprovision --purge --dry-run
+bunx kizunasync@1.0.0-rc.1 deprovision --purge --yes --confirm local
 ```
 :::
 
-`--purge` extends the plan past the ledger into the schema itself. It drops every table, sequence, index, policy, and grant `kizunasync` carries, then every role whose name starts with `kizunasync`, keeping a role another database of the same server still uses. Those drops follow the ledger's own drops, in the same migration file in a project with a local Supabase config and in the same transaction anywhere else. The migration file carries the purge even when the ledger is already empty, so a replay of the directory removes what the earlier install files created. `--yes` alone never applies a purge. `--confirm` also needs the project ref the CLI parses from the connection. A connection that names no project ref takes the literal `local` instead. You type that value yourself, so a script that already sets `--yes` for a plain teardown cannot purge by accident. A purge never drops your application tables or their data, and neither does a plain teardown.
+`--purge` extends the plan past the ledger into the schema itself. It drops every table, sequence, index, policy, and grant `kizunasync` carries, then every role whose name starts with `kizunasync` that owns nothing of this database outside the `kizunasync` schema, keeping a role another database of the same server still uses, a role that owns an object outside the schema, and a role the login is not a member of. Those drops follow the ledger's own drops, in the same migration file in a project with a local Supabase config and in the same transaction anywhere else. A plain teardown keeps those same roles. To drop a kept role that owns such an object, run `reassign owned by <role> to <another role>;`, then `drop owned by <role>;` and `drop role <role>;`. The migration file carries the purge even when the ledger is already empty, so a replay of the directory removes what the earlier install files created. `--yes` alone never applies a purge. `--confirm` also needs the target the CLI reads from the connection. The literal `local` is accepted only when every host is loopback or a Unix socket and the user names no project ref. A remote database takes its project ref or, when the connection names none, its host name. You type that value yourself, so a script that already sets `--yes` for a plain teardown cannot purge by accident. A purge never drops your application tables or their data, and neither does a plain teardown.
 
 Before the purge drops the schema, the command removes `kizunasync` from the Data API's exposed schemas, which `init` added it to, because PostgREST stops serving every schema (`PGRST002`) when a schema it lists is missing. For the local stack with a local Supabase config, the command removes the entry from `api.schemas` in the selected JSON, JSONC or TOML file, leaves the rest of the file as it was, and reminds you to restart the local stack (`supabase stop`, then `supabase start`) after the purge, since the stack reads the file at start. For a hosted project reached directly, it edits the project's Data API settings through the Management API when `SUPABASE_ACCESS_TOKEN` holds a Personal Access Token, and never edits the local file. Otherwise the plan warns you to remove `kizunasync` from the project's exposed schemas yourself first (Project Settings, Data API), or to purge with `--project-ref`. When `kizunasync` is the only exposed schema, the purge is refused before anything changes. A plain teardown keeps the schema and its exposure.
 
@@ -114,41 +114,41 @@ Set `SUPABASE_ACCESS_TOKEN` in the environment first. `kizunasync` reads it ther
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync deprovision \
+npx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-npx kizunasync deprovision \
+npx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync deprovision \
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-pnpm dlx kizunasync deprovision \
+pnpm dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync deprovision \
+yarn dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-yarn dlx kizunasync deprovision \
+yarn dlx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync deprovision \
+bunx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --dry-run
 
-bunx kizunasync deprovision \
+bunx kizunasync@1.0.0-rc.1 deprovision \
   --project-ref <project-ref> \
   --yes
 ```

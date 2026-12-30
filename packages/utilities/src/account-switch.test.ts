@@ -1,6 +1,6 @@
 /// <reference types="bun" />
 import { describe, expect, test } from 'bun:test'
-import { decideAccountSwitch, performAccountSwitch, recoverSession, signInAs, type IAccountSwitchAuth, type IAccountSwitchPorts, type ISwitchTarget, type TRecoveredSession } from './account-switch'
+import { decideAccountSwitch, performAccountSwitch, recoverSession, signInAs, type IAccountSwitchAuth, type IAccountSwitchPorts, type IAuthFailure, type ISwitchTarget, type TRecoveredSession } from './account-switch'
 
 type TKey = 'anon' | 'mary'
 
@@ -234,6 +234,81 @@ describe('performAccountSwitch', () => {
     expect(ports.messages).toEqual(['engine stopped'])
     expect(calls.signOut).toBe(0)
     expect(ports.resets).toBe(0)
+  })
+})
+
+describe('a failing step of a sign-in or an account switch', () => {
+  test('every failing step is reported and never rejects', async () => {
+    const thrown = [
+      { cause: new Error('engine stopped'), text: 'engine stopped' },
+      { cause: Object.assign(new Error('request rate limit reached'), { code: 'over_request_rate_limit' }), text: 'request rate limit reached' },
+      { cause: 'socket closed', text: 'socket closed' },
+      { cause: undefined, text: 'undefined' },
+    ]
+    // What the auth client can answer as its `error`: an AuthError, or the plain fields of one.
+    const answered = [...thrown.slice(0, 2), { cause: { name: 'AuthApiError', message: 'invalid login', code: 'invalid_credentials' }, text: 'invalid login' }]
+    const rejectWith = (cause: unknown) => (): Promise<never> => Promise.reject(cause)
+    const failingSteps: Record<string, (ports: TFakePorts, cause: unknown) => void> = {
+      getOutboxDepth: (ports, cause) => {
+        ports.client.getOutboxDepth = rejectWith(cause)
+      },
+      signOut: (ports, cause) => {
+        ports.auth.signOut = rejectWith(cause)
+      },
+      'sign-in answers an error': (ports, cause) => {
+        const refuse = async () => ({ data: { user: null }, error: cause as IAuthFailure })
+
+        ports.auth.signInAnonymously = refuse
+        ports.auth.signInWithPassword = refuse
+      },
+      'sign-in throws': (ports, cause) => {
+        ports.auth.signInAnonymously = rejectWith(cause)
+        ports.auth.signInWithPassword = rejectWith(cause)
+      },
+      reset: (ports, cause) => {
+        ports.client.reset = rejectWith(cause)
+      },
+      syncNow: (ports, cause) => {
+        ports.syncNow = rejectWith(cause)
+      },
+    }
+    const keptData = ['getOutboxDepth', 'sign-in answers an error', 'sign-in throws']
+
+    for (const [step, breakStep] of Object.entries(failingSteps)) {
+      for (const target of ACCOUNTS) {
+        for (const { cause, text } of step === 'sign-in answers an error' ? answered : thrown) {
+          const label = { step, target: target.key, text }
+          const ports = fakePorts(fakeAuth({}).auth)
+
+          breakStep(ports, cause)
+
+          const decision = await performAccountSwitch(ports, target.key)
+
+          expect({ label, decision, isReported: ports.messages.some((message) => message.includes(text)), isPending: ports.pending.at(-1) }).toEqual({ label, decision: { kind: 'ok' }, isReported: true, isPending: false })
+
+          if (keptData.includes(step)) {
+            expect({ label, resets: ports.resets }).toEqual({ label, resets: 0 })
+          }
+          if (step === 'signOut') {
+            expect({ label, resets: ports.resets, syncs: ports.syncs, last: ports.messages.at(-1) }).toEqual({ label, resets: 1, syncs: 1, last: `${target.label} · synced ✓` })
+          }
+        }
+      }
+    }
+
+    for (const step of ['recoverSession', 'syncNow']) {
+      for (const { cause, text } of thrown) {
+        const label = { step, text }
+        const ports = fakePorts(fakeAuth({}).auth, step === 'recoverSession' ? rejectWith(cause) : undefined)
+
+        if (step === 'syncNow') {
+          ports.syncNow = rejectWith(cause)
+        }
+        await recoverSession(ports)
+
+        expect({ label, isReported: ports.messages.some((message) => message.includes(text)), resets: ports.resets }).toEqual({ label, isReported: true, resets: 0 })
+      }
+    }
   })
 })
 

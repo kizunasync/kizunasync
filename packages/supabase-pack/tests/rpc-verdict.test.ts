@@ -4,121 +4,17 @@
  * so the DB is untouched. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('rpc-verdict')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-/** Thrown to abort `db.begin()` so the transaction never commits. */
-// MARK: - Rollback sentinel
-class Rollback extends Error {}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: unknown
-}
+closeAfterAll(db)
 
 type TOwnerKind = 'self' | 'anon' | 'registered'
-
-/**
- * A strict owner-only table, shaped like rpc-authz-rls's `_authz_strict`:
- * owner-equality on every command, so a non-owner's target row is invisible as
- * well as unwritable. The demo's `todos` is a shared board and cannot carry that
- * case. Created inside the caller's rolled-back txn (DDL is transactional) so
- * this file keeps leaving the DB untouched.
- */
-const STRICT_TABLE = '_verdict_strict'
-
-async function provisionStrictTable(tx: SQL): Promise<void> {
-  await tx.unsafe(`
-    create table public.${STRICT_TABLE} (id uuid primary key, user_id uuid not null, title text);
-    alter table public.${STRICT_TABLE} enable row level security;
-    grant select, insert, update, delete on public.${STRICT_TABLE} to authenticated;
-    create policy vs_all on public.${STRICT_TABLE} for all to authenticated
-      using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-    create trigger kizunasync_track_change after insert or update on public.${STRICT_TABLE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${STRICT_TABLE}
-      for each row execute function kizunasync.track_delete();
-  `)
-  await tx`
-    insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
-    values (${STRICT_TABLE}, 'read-write', 'user_id', 1, false)`
-}
-
-/**
- * Push an UPDATE to a row the actor may neither read nor write, on the strict
- * table, as a fresh anonymous actor under a real JWT, in a rolled-back txn.
- */
-async function pushUpdateToHiddenRow(
-  conn: SQL,
-): Promise<{ verdict: IVerdict; rowSurvived: boolean }> {
-  let out: { verdict: IVerdict; rowSurvived: boolean } | undefined
-
-  try {
-    await conn.begin(async (tx) => {
-      await provisionStrictTable(tx as unknown as SQL)
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const [owner] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const pk = crypto.randomUUID()
-
-      await tx.unsafe(
-        `insert into public.${STRICT_TABLE} (id, user_id, title) values ($1, $2, $3)`,
-        [pk, owner.id as string, 'hidden row'],
-      )
-
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: STRICT_TABLE,
-            pk,
-            op: 'update',
-            columns: { title: 'hijacked' },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
-
-      await tx`reset role`
-      const [survival] = await tx.unsafe(
-        `select count(*)::int as n from public.${STRICT_TABLE} where id = $1 and title = 'hidden row'`,
-        [pk],
-      )
-
-      out = { verdict, rowSurvived: (survival.n as number) > 0 }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (out === undefined) {
-    throw new Error('no verdict captured')
-  }
-  return out
-}
 
 /**
  * Push an UPDATE to a todo owned per `ownerKind`, as a fresh anonymous actor
@@ -128,67 +24,50 @@ async function pushUpdate(
   conn: SQL,
   ownerKind: TOwnerKind,
 ): Promise<{ verdict: IVerdict; rowSurvived: boolean }> {
-  let out: { verdict: IVerdict; rowSurvived: boolean } | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    let ownerId = actor.id
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      let ownerId = actor.id
-
-      if (ownerKind !== 'self') {
-        const [owner] = await tx`
-          insert into auth.users (id, is_anonymous)
-          values (gen_random_uuid(), ${ownerKind === 'anon'})
-          returning id`
-
-        ownerId = owner.id
-      }
-      const [todo] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${ownerId}, 'shared row', false)
+    if (ownerKind !== 'self') {
+      const [owner] = await tx`
+        insert into auth.users (id, is_anonymous)
+        values (gen_random_uuid(), ${ownerKind === 'anon'})
         returning id`
 
-      // Become the actor: populate auth.uid() via the request JWT claims, then drop to the authenticated role so RLS applies to the gate's trial write.
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      // Pass the batch as an OBJECT: Bun.sql encodes it as a json param, so `::jsonb` yields a real object. A JSON string would cast to a jsonb string scalar (double-encoded) and the gate would see zero mutations.
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: todo.id,
-            op: 'update',
-            columns: { done: true },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
-
-      // Read the row back as the table owner, outside the authenticated RLS role, so the check measures the ROW's survival rather than what the denied actor may see.
-      await tx`reset role`
-      const [survival] =
-        await tx`select count(*)::int as n from public.todos where id = ${todo.id}::uuid`
-
-      out = { verdict, rowSurvived: survival.n > 0 }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+      ownerId = owner.id
     }
-  }
-  if (out === undefined) {
-    throw new Error('no verdict captured')
-  }
-  return out
+    const [todo] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${ownerId}, 'shared row', false)
+      returning id`
+
+    // Become the actor: populate auth.uid() via the request JWT claims, then drop to the authenticated role so RLS applies to the gate's trial write.
+    await actAs(tx, actor.id as string)
+
+    // Pass the batch as an OBJECT: Bun.sql encodes it as a json param, so `::jsonb` yields a real object. A JSON string would cast to a jsonb string scalar (double-encoded) and the gate would see zero mutations.
+    const batch = {
+      atomic: false,
+      mutations: [
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: todo.id,
+          op: 'update',
+          columns: { done: true },
+        },
+      ],
+    }
+    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+    const verdict = (row.resp as { verdicts: IVerdict[] }).verdicts[0] as IVerdict
+
+    // Read the row back as the table owner, outside the authenticated RLS role, so the check measures the ROW's survival rather than what the denied actor may see.
+    await tx`reset role`
+    const [survival] =
+      await tx`select count(*)::int as n from public.todos where id = ${todo.id}::uuid`
+
+    return { verdict, rowSurvived: survival.n > 0 }
+  })
 }
 
 interface IOffenderBatch {
@@ -245,74 +124,57 @@ const BARE_RAISE: IOffenderCase = {
  * in Postgres, so it reverts along with everything else, leaving no trace.
  */
 async function pushOffenderBatch(conn: SQL, offenderCase: IOffenderCase): Promise<IOffenderBatch> {
-  let out: IOffenderBatch | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    await offenderCase.prepare(tx)
 
-      await offenderCase.prepare(tx as unknown as SQL)
+    const [offender] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${actor.id}, 'ok for now', false)
+      returning id`
+    const [sibling] = await tx`
+      insert into public.todos (id, user_id, title, done)
+      values (gen_random_uuid(), ${actor.id}, 'sibling row', false)
+      returning id`
 
-      const [offender] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${actor.id}, 'ok for now', false)
-        returning id`
-      const [sibling] = await tx`
-        insert into public.todos (id, user_id, title, done)
-        values (gen_random_uuid(), ${actor.id}, 'sibling row', false)
-        returning id`
+    await actAs(tx, actor.id as string)
 
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-
-      const batch = {
-        atomic: false,
-        mutations: [
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: offender.id,
-            op: 'update',
-            columns: offenderCase.offenderColumns,
-          },
-          {
-            mutation_id: crypto.randomUUID(),
-            table: 'todos',
-            pk: sibling.id,
-            op: 'update',
-            columns: { done: true },
-          },
-        ],
-      }
-      const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
-      const verdicts = (row.resp as { verdicts: IVerdict[] }).verdicts
-
-      await tx`reset role`
-      const [offenderRow] = await tx`select title, likes from public.todos where id = ${offender.id}::uuid`
-      const [siblingRow] = await tx`select done from public.todos where id = ${sibling.id}::uuid`
-
-      out = {
-        verdicts,
-        offenderId: offender.id as string,
-        offenderTitle: offenderRow.title as string,
-        offenderLikes: offenderRow.likes as number,
-        siblingDone: siblingRow.done as boolean,
-      }
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+    const batch = {
+      atomic: false,
+      mutations: [
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: offender.id,
+          op: 'update',
+          columns: offenderCase.offenderColumns,
+        },
+        {
+          mutation_id: crypto.randomUUID(),
+          table: 'todos',
+          pk: sibling.id,
+          op: 'update',
+          columns: { done: true },
+        },
+      ],
     }
-  }
-  if (out === undefined) {
-    throw new Error('no verdicts captured')
-  }
-  return out
+    const [row] = await tx`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
+    const verdicts = (row.resp as { verdicts: IVerdict[] }).verdicts
+
+    await tx`reset role`
+    const [offenderRow] = await tx`select title, likes from public.todos where id = ${offender.id}::uuid`
+    const [siblingRow] = await tx`select done from public.todos where id = ${sibling.id}::uuid`
+
+    return {
+      verdicts,
+      offenderId: offender.id as string,
+      offenderTitle: offenderRow.title as string,
+      offenderLikes: offenderRow.likes as number,
+      siblingDone: siblingRow.done as boolean,
+    }
+  })
 }
 
 /** The rejection every offender case shares: CONSTRAINT with the pre-image, the offender untouched, the sibling applied. */
@@ -378,17 +240,7 @@ describe.skipIf(!reachable)('kizunasync.push verdict gate honors the table RLS',
     expect(rowSurvived).toBe(true)
   })
 
-  // The strict-owner guarantee, which the shared-board `todos` cannot demonstrate: when the SELECT policy hides the target row, the rejection carries NO server_row, because there is nothing the caller is permitted to read.
-  test('a row hidden by a strict owner-only policy is RLS_DENIED, with no server_row to leak', async () => {
-    const { verdict, rowSurvived } = await pushUpdateToHiddenRow(db!)
-
-    expect(verdict.verdict).toBe('rejected')
-    expect(verdict.reason).toBe('RLS_DENIED')
-    expect(rowSurvived).toBe(true)
-    expect(verdict.server_row ?? null).toBeNull()
-  })
-
-  // A registered user's todo: the WRITE is still denied (the demo's UPDATE policy is owner-only), but the demo's SELECT policy exposes registered users' rows (the mary-row story). Authorization is the caller's RLS; there is no owner-only render gate. The rejection carries the current row the caller is PERMITTED to read as server_row, which the app's SELECT policy grants. The strict-owner "nothing to read, so server_row is null" case is the hidden-row case above and rpc-authz-rls's strict table.
+  // A registered user's todo: the WRITE is still denied (the demo's UPDATE policy is owner-only), but the demo's SELECT policy exposes registered users' rows (the mary-row story). Authorization is the caller's RLS; there is no owner-only render gate. The rejection carries the current row the caller is PERMITTED to read as server_row, which the app's SELECT policy grants. The strict-owner "nothing to read, so server_row is null" case is in push-verdicts.property.test.ts and on rpc-authz-rls's strict table.
   test("a registered user's todo edited by another user is RLS_DENIED; server_row is the row the caller's SELECT policy exposes", async () => {
     const { verdict, rowSurvived } = await pushUpdate(db!, 'registered')
 

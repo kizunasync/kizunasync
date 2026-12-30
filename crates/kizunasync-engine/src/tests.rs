@@ -328,6 +328,7 @@ async fn push_reset_required_emits_and_holds_outbox() {
             signal_type: "RESET_REQUIRED".into(),
         }),
         batch: None,
+        unreadable: vec![],
     });
     engine.push_once().await.unwrap();
 
@@ -352,6 +353,8 @@ async fn pull_checkpoint_expired_emits() {
             signal_type: "CHECKPOINT_EXPIRED".into(),
         }),
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
 
@@ -384,6 +387,8 @@ async fn a_corrupt_staged_page_fails_loud_and_holds_the_cursor() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     assert_eq!(engine.get_checkpoint().unwrap(), "0");
@@ -397,6 +402,8 @@ async fn a_corrupt_staged_page_fails_loud_and_holds_the_cursor() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     let error = engine.pull_once().await.expect_err("corruption must raise");
     assert!(matches!(error, EngineError::Json(_)), "{error}");
@@ -428,6 +435,8 @@ async fn absent_staged_pages_are_an_empty_page_set() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     assert_eq!(engine.get_checkpoint().unwrap(), "1");
@@ -449,6 +458,8 @@ async fn many_staged_pages_commit_the_same_state_a_single_page_would() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     multi_remote.enqueue_pull(PullResponse {
         cursor: "4".into(),
@@ -461,6 +472,8 @@ async fn many_staged_pages_commit_the_same_state_a_single_page_would() {
         }],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     multi_remote.enqueue_pull(PullResponse {
         cursor: "5".into(),
@@ -469,6 +482,8 @@ async fn many_staged_pages_commit_the_same_state_a_single_page_would() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     for _ in 0..3 {
         multi.pull_once().await.unwrap();
@@ -491,6 +506,8 @@ async fn many_staged_pages_commit_the_same_state_a_single_page_would() {
         }],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     single.pull_once().await.unwrap();
 
@@ -535,6 +552,8 @@ async fn reset_mid_pagination_drops_staged_pages_and_the_next_sequence_commits_a
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     remote.enqueue_pull(PullResponse {
         cursor: "2".into(),
@@ -543,6 +562,8 @@ async fn reset_mid_pagination_drops_staged_pages_and_the_next_sequence_commits_a
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     engine.pull_once().await.unwrap();
@@ -561,6 +582,8 @@ async fn reset_mid_pagination_drops_staged_pages_and_the_next_sequence_commits_a
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
 
@@ -587,6 +610,8 @@ async fn transport_error_abandons_pagination_and_retries_from_checkpoint() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     assert_eq!(engine.get_checkpoint().unwrap(), "0");
@@ -618,6 +643,8 @@ async fn transport_error_abandons_pagination_and_retries_from_checkpoint() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     let last = remote.last_pull.lock().unwrap();
@@ -734,6 +761,8 @@ async fn pulled_row_reregisters_an_orphaned_attachment_ref() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     let entry = engine
@@ -761,6 +790,7 @@ async fn aborted_batch_emits_and_reverts() {
             reason: Some("CONSTRAINT".into()),
             server_row: None,
         }),
+        unreadable: vec![],
     });
     engine.push_once().await.unwrap();
 
@@ -790,6 +820,7 @@ async fn rejected_verdict_is_journalled() {
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     engine.push_once().await.unwrap();
 
@@ -826,6 +857,7 @@ async fn column_denied_verdict_reverts_to_server_row_and_is_journalled() {
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     engine.push_once().await.unwrap();
 
@@ -853,7 +885,7 @@ fn ring_buffer_keeps_only_the_last_events() {
     let remote = Arc::new(ScriptedRemote::new());
     let engine = pinned_engine(remote);
     for _ in 0..(RECENT_EVENT_CAPACITY + 10) {
-        engine.emit(&EngineEvent::LocalChanged);
+        engine.emit(&EngineEvent::LocalChanged { tables: None });
     }
     engine.emit(&EngineEvent::ResetRequired { reason: None });
     let names = engine.recent_event_names();
@@ -941,6 +973,8 @@ async fn a_pull_that_misses_a_pk_does_not_reapply_pending_increments() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     assert_eq!(likes_of(&engine), json!(1));
@@ -989,6 +1023,8 @@ async fn a_pulled_row_replays_pending_increments_onto_the_server_base() {
         tombstones: vec![],
         signal: None,
         conflicts: None,
+        unreadable: vec![],
+        unreadable_conflicts: vec![],
     });
     engine.pull_once().await.unwrap();
     assert_eq!(likes_of(&engine), json!(11));
@@ -1074,4 +1110,37 @@ fn pushed_client_id(remote: &ScriptedRemote) -> Option<String> {
         .expect("a push request was recorded")
         .client_id
         .clone()
+}
+
+#[test]
+fn every_day_of_eight_centuries_formats_as_its_own_date() {
+    const TIMES: [(i64, &str); 7] = [
+        (0, "00:00:00.000"),
+        (1, "00:00:00.001"),
+        (59_999, "00:00:59.999"),
+        (3_599_999, "00:59:59.999"),
+        (3_600_000, "01:00:00.000"),
+        (45_296_789, "12:34:56.789"),
+        (86_399_999, "23:59:59.999"),
+    ];
+    let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let before_1970: i64 = (1600..1970).map(|year| 365 + i64::from(leap(year))).sum();
+    let mut times = TIMES.iter().cycle();
+    // Days since 1600-01-01.
+    let mut days = 0;
+    for year in 1600..=2399 {
+        let february = 28 + i64::from(leap(year));
+        let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (month, length) in (1..).zip(lengths) {
+            for day in 1..=length {
+                let (of_day, clock) = times.next().unwrap();
+                assert_eq!(
+                    format_rfc3339_millis((days - before_1970) * 86_400_000 + of_day),
+                    format!("{year:04}-{month:02}-{day:02}T{clock}Z")
+                );
+                days += 1;
+            }
+        }
+    }
+    assert_eq!(days, 292_194);
 }

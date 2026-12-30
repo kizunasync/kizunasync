@@ -1,7 +1,7 @@
 ---
 title: Install
 description: Preview the plan and provision the SQL pack locally or through the Management API.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -15,24 +15,24 @@ Preview what [`kizunasync init`](./cli.md#kizunasync-init) would write, then pro
 ## Before you begin
 
 - Use your existing [Supabase project configuration](https://supabase.com/docs/guides/local-development/cli/config-formats). Kizuna reads `supabase/config.jsonc`, `supabase/config.json` and legacy `supabase/config.toml`. A JSON or JSONC file takes precedence over TOML. If both JSON files exist, resolve the conflict before running Kizuna. For a new project, run [`supabase init`](https://supabase.com/docs/reference/cli/supabase-init). To push migrations to a hosted project, confirm the target with [`supabase link`](https://supabase.com/docs/reference/cli/supabase-link).
-- [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies on the tables you want `init` to propose. Kizuna reads them to guess an owner column, never to write or change a policy. A flag-only or `--local-only` run cannot read them, so you edit those table entries by hand afterwards.
+- [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#what-a-policy-does) policies on the tables you want `init` to propose. Kizuna reads those policies to infer an owner column and leaves them unchanged. Scripted runs read them too. With `--local-only`, `init` skips the database checks, so review the generated configuration before you apply it.
 - Run every command from the application project, or pass `--workdir <path>`, which [Project root](./cli.md#project-root) explains.
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 
@@ -42,43 +42,43 @@ You should now see the command list, with `init`, `sync`, `status`, `doctor`, `l
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync init --dry-run --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 init --dry-run --db-url "$KSYNC_DB_URL"
 ```
 :::
 
-The dry run reads your policies, prints the pack and config plan, and writes nothing at all. You should now see the SQL pack and the generated project-config SQL on stdout, with no new file in `supabase/migrations/`.
+The dry run reads your policies and lists the planned and skipped migration files on stderr. If your project needs a configuration migration, stdout contains only the SQL for that migration. If the configuration is already current, stdout stays empty. The command leaves `supabase/migrations/` and your database unchanged.
 
-Any host that is not loopback connects over TLS, with the certificate and the hostname verified, so the connection strings the Supabase dashboard's Connect panel shows work as they are. Kizuna decides TLS before the connection opens and refuses `sslmode=disable` or `sslmode=allow` on such a host. Supabase covers the parameter in [Connecting with SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#connecting-with-ssl). Take the string from your project's Supabase settings rather than assembling one, since pooler endpoints are project-specific. [Database connection](./cli.md#database-connection) lists every place the CLI looks for it.
+Any host that is not loopback connects over TLS, with the certificate and the hostname verified, so the connection strings the Supabase dashboard's Connect panel shows work as they are. Kizuna decides TLS before the connection opens and refuses `sslmode=disable` or `sslmode=allow` on such a host. The `supabase` runs it starts for a `--db-url` database verify the certificate too. Supabase covers the parameter in [Connecting with SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#connecting-with-ssl). Take the string from your project's Supabase settings rather than assembling one, since pooler endpoints are project-specific. [Database connection](./cli.md#database-connection) lists every place the CLI looks for it.
 
 ## 2. Apply the local-file path
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync init --yes --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 init --yes --db-url "$KSYNC_DB_URL"
 ```
 :::
 
@@ -92,19 +92,19 @@ A config migration already in the folder is skipped rather than emitted twice. K
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init
+npx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init
+pnpm dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init
+yarn dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=bun
-bunx kizunasync init
+bunx kizunasync@1.0.0-rc.1 init
 ```
 :::
 
@@ -124,41 +124,41 @@ Set `SUPABASE_ACCESS_TOKEN` in the environment first. `kizunasync` reads it ther
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init \
+npx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-npx kizunasync init \
+npx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init \
+pnpm dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-pnpm dlx kizunasync init \
+pnpm dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init \
+yarn dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-yarn dlx kizunasync init \
+yarn dlx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
 
 ```bash tab=bun
-bunx kizunasync init \
+bunx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --dry-run
 
-bunx kizunasync init \
+bunx kizunasync@1.0.0-rc.1 init \
   --project-ref <project-ref> \
   --yes
 ```
@@ -172,23 +172,23 @@ You should now see the exposure outcome and the pack plan from the dry run, then
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor
-npx kizunasync status --db-url "$KSYNC_DB_URL"
+npx kizunasync@1.0.0-rc.1 doctor
+npx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor
-pnpm dlx kizunasync status --db-url "$KSYNC_DB_URL"
+pnpm dlx kizunasync@1.0.0-rc.1 doctor
+pnpm dlx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor
-yarn dlx kizunasync status --db-url "$KSYNC_DB_URL"
+yarn dlx kizunasync@1.0.0-rc.1 doctor
+yarn dlx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor
-bunx kizunasync status --db-url "$KSYNC_DB_URL"
+bunx kizunasync@1.0.0-rc.1 doctor
+bunx kizunasync@1.0.0-rc.1 status --db-url "$KSYNC_DB_URL"
 ```
 :::
 

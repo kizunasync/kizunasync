@@ -1,7 +1,7 @@
 ---
 title: Connectivity
 description: Wrap NetInfo as the connectivity port, for an app that passes its own gate instead of the driver one.
-status: alpha
+status: stable
 docType: reference
 library: expo
 pageKind: method

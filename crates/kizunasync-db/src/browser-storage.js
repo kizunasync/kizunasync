@@ -1231,6 +1231,7 @@ export async function openStorage(name, path, legacyName, expected = 0) {
 
     if (state.kind !== 0 && !history) await placement(key, state.kind, historyName)
     state.release = release
+    state.source = { name, path, legacyName }
     state.placementKey = key
     state.placementRecorded = recorded
 
@@ -1595,6 +1596,73 @@ async function persistIdb(state, snapshot, commitReady) {
     }
   }
   await commitPlacement(state)
+}
+async function removeLegacyPool({ path }) {
+  // A refused root is a failed removal here, so it is not read as an absent pool.
+  const root = await globalThis.navigator.storage.getDirectory()
+  const location = await maybeDirectory(root, path)
+
+  if (!location) {
+    return
+  }
+
+  try {
+    await location.removeEntry('.opaque', { recursive: true })
+  } catch (error) {
+    if (notMissing(error)) {
+      throw error
+    }
+  }
+}
+/** The legacy database is named by a short hash, so only the blocks under this database's filenames go. */
+async function removeLegacyBlocks({ name, legacyName }) {
+  if (!(await existingDatabase(legacyName))) {
+    return
+  }
+
+  const legacy = await request(indexedDB.open(legacyName))
+
+  try {
+    if (!legacy.objectStoreNames.contains('blocks')) {
+      return
+    }
+
+    const tx = legacy.transaction('blocks', 'readwrite')
+    const filename = legacyFilename(name)
+    const owned = [filename, `${filename}-wal`, `${filename}-journal`]
+    const walk = tx.objectStore('blocks').openCursor()
+
+    walk.onsuccess = () => {
+      const cursor = walk.result
+
+      if (!cursor) {
+        return
+      }
+
+      if (owned.some((path) => matches(cursor.value.path, path))) {
+        cursor.delete()
+      }
+      cursor.continue()
+    }
+    await committed(tx)
+  } finally {
+    legacy.close()
+  }
+}
+/** Removes the store this replica was imported from. It stays until the replica is durable and the placement record names its backend. */
+export async function discardImportedStore(id) {
+  await flushStorageLease(id)
+  const state = store(id)
+
+  if (!state.ready || state.placementRecorded !== state.kind) {
+    return
+  }
+
+  if (state.kind === 1) {
+    await removeLegacyPool(state.source)
+  } else {
+    await removeLegacyBlocks(state.source)
+  }
 }
 export function closeStorage(id) {
   const state = stores.get(id)

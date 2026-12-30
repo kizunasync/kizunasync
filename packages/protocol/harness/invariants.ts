@@ -12,14 +12,13 @@
  */
 
 import { compareUtf8 } from './canonical'
+import { asArray, asObject, isObject, type TJsonObject } from './json-guards'
 import type { TValidationIssue } from './ajv-validate'
 import { CURSOR_TOKEN, parseCursorToken } from '../spec/cursor-token'
 import type { TCursorToken } from '../spec/cursor-token'
 import { DEFAULT_PAGE_LIMIT } from '../spec/limits'
 
 // MARK: - Types
-
-type TJsonObject = Record<string, unknown>
 
 type TCorpusEntry = { raw: string; json: unknown }
 
@@ -67,13 +66,6 @@ export const CITE_TOKEN = /(?:SQL:|CONV:|P:|A:|DR:|DX:|AT:)[a-z][a-z0-9-]*|D-[a-
 const OPEN_DECISION_PATTERN = /^D-[a-z][a-z0-9]*(-[a-z0-9]+)*$/
 
 // MARK: - Guards
-
-const isObject = (value: unknown): value is TJsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
-
-const asObject = (value: unknown): TJsonObject | null => (isObject(value) ? value : null)
 
 const inUnion = (value: unknown, union: readonly string[]): boolean =>
   typeof value === 'string' && union.includes(value)
@@ -739,6 +731,65 @@ function checkBlockedEntry({ entry, id, where, transcripts, issues }: TBlockedEn
   if (transcripts.has(path)) {
     issues.push({ path: where, message: `blocked entry ${id} must not have a transcript file (${path}) (I-12)` })
   }
+}
+
+/**
+ * A case is `open-decision` exactly when its manifest entry has no transcript, and
+ * such an entry waits on a decision the registry still holds open.
+ */
+export const checkOpenDecisionStatus = (
+  transcripts: Map<string, TCorpusEntry>,
+  manifest: unknown,
+  registry: unknown,
+): TValidationIssue[] => {
+  const issues: TValidationIssue[] = []
+  const decisions = asObject(registry) ?? {}
+
+  for (const entry of manifestEntries(manifest) ?? []) {
+    const path = `cases/manifest.json (${String(entry.id)})`
+    const isBlocked = entry.file === null
+
+    if ((entry.status === 'open-decision') !== isBlocked) {
+      issues.push({ path, message: `status ${String(entry.status)} with ${isBlocked ? 'no' : 'a'} transcript (I-12)` })
+    }
+    if (isBlocked && !asArray(entry.blocked_on).some((id) => typeof id === 'string' && asObject(decisions[id])?.status === 'open')) {
+      issues.push({ path, message: 'blocked_on names no open decision (I-12)' })
+    }
+  }
+  for (const [path, entry] of transcripts) {
+    if (asObject(entry.json)?.status === 'open-decision') {
+      issues.push({ path, message: 'a transcript cannot be open-decision (I-12)' })
+    }
+  }
+
+  return issues
+}
+
+/** Each local step that expects a refusal while no earlier write or pull put its row on the client. */
+export const checkRefusalRows = (transcripts: Map<string, TCorpusEntry>): TValidationIssue[] => {
+  const issues: TValidationIssue[] = []
+
+  for (const [rel, entry] of transcripts) {
+    const held = new Set<string>()
+
+    for (const raw of asArray(asObject(entry.json)?.steps)) {
+      const step = asObject(raw) ?? {}
+
+      if (step.kind === 'local' && step.expect_error !== undefined && !held.has(`${step.table} ${step.pk}`)) {
+        issues.push({ path: rel, message: `step ${step.n} expects a refusal for a row no earlier step put on the client (I-12)` })
+      }
+      if (step.kind === 'local' && step.op === 'insert' && step.expect_error === undefined) {
+        held.add(`${step.table} ${step.pk}`)
+      }
+      for (const rawRow of step.rpc === 'pull' ? asArray(asObject(step.response)?.rows) : []) {
+        const row = asObject(rawRow) ?? {}
+
+        held.add(`${row.table} ${row.pk}`)
+      }
+    }
+  }
+
+  return issues
 }
 
 const checkManifestBijection = (

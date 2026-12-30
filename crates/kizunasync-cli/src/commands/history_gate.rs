@@ -224,8 +224,8 @@ fn continue_unread(
 }
 
 /// The flags that name the push target, printed as runnable commands: a
-/// `--db-url` already carries no password (PGPASSWORD carries it instead),
-/// so each token is only shell-quoted, never masked.
+/// `--db-url` already carries no password (PGPASSWORD carries it instead) and
+/// no temporary path, so each token is only shell-quoted, never masked.
 fn target_flags(direct: &DirectConnection) -> String {
     direct
         .push
@@ -234,6 +234,15 @@ fn target_flags(direct: &DirectConnection) -> String {
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The line beside a printed command that verifies against Supabase's root.
+const ROOT_CERTIFICATE_NOTE: &str = "  sslmode=verify-full needs Supabase's root certificate, which is downloaded from the project's database settings and named by sslrootcert in the URL.";
+
+fn note_root_certificate(direct: &DirectConnection, ui: &mut Ui) {
+    if direct.push.needs_supabase_root() {
+        ui.log(ROOT_CERTIFICATE_NOTE);
+    }
 }
 
 /// The history disagrees with the directory: a local file behind it stops the
@@ -251,6 +260,7 @@ fn settle_drift(
     let flags = target_flags(direct);
     if !read.drift.local_behind.is_empty() {
         report_local_behind(&read.drift.local_behind, &flags, stage, ui);
+        note_root_certificate(direct, ui);
 
         return Err(stage.unsettled());
     }
@@ -263,6 +273,7 @@ fn settle_drift(
     ));
     if !remote_only.iter().all(|migration| is_kizunasync(migration)) {
         report_unowned(&remote_only, &flags, stage, ui);
+        note_root_certificate(direct, ui);
 
         return Err(stage.unsettled());
     }
@@ -338,6 +349,7 @@ fn resolve_remote_only(
             "  run `{repair}` or `supabase db pull`, {}.",
             stage.then(&flags)
         ));
+        note_root_certificate(direct, ui);
 
         return Err(stage.unsettled());
     };
@@ -357,7 +369,12 @@ fn resolve_remote_only(
         }
         // After a failed push the files are already on disk, so a question
         // that ended any way but yes leaves the failed push standing.
-        Ok(false) | Err(_) => return Err(leave_unrepaired(prompter, &repair, &flags, stage, ui)),
+        Ok(false) | Err(_) => {
+            let code = leave_unrepaired(prompter, &repair, &flags, stage, ui);
+            note_root_certificate(direct, ui);
+
+            return Err(code);
+        }
     }
 
     let repaired = supabase.repair_reverted(&direct.push, &paths.root, remote_only);
@@ -502,6 +519,7 @@ fn recheck_history(
                 "  could not read the migration history:\n    {cause}\n  {} Check with `supabase migration list {flags}`, then run `supabase db push {flags}`.",
                 describe_maybe_applied(written)
             ));
+            note_root_certificate(direct, ui);
 
             return Recheck::Stop(FAILURE);
         }
@@ -594,6 +612,7 @@ pub(crate) fn settle_interrupted_push(
         written.join(", "),
         target_flags(direct)
     ));
+    note_root_certificate(direct, ui);
 }
 
 /// Remove each `written` file the history does not record, and report both
@@ -904,9 +923,12 @@ mod tests {
         let stderr = capture.stderr();
         assert!(!stderr.contains("s3cr3t"), "{stderr}");
         assert!(
-            stderr.contains("--db-url postgresql://postgres@db.example:5432/postgres"),
+            stderr.contains(
+                "--db-url 'postgresql://postgres@db.example:5432/postgres?sslmode=verify-full'"
+            ),
             "{stderr}"
         );
+        assert!(!stderr.contains(ROOT_CERTIFICATE_NOTE), "{stderr}");
     }
 
     #[test]
@@ -924,10 +946,31 @@ mod tests {
 
         assert_eq!(result, Err(UNUSABLE));
         assert!(
-            capture
-                .stderr()
-                .contains("--db-url 'postgresql://postgres@db.example/postgres?sslmode=require'")
+            capture.stderr().contains(
+                "--db-url 'postgresql://postgres@db.example/postgres?sslmode=verify-full'"
+            )
         );
+    }
+
+    #[test]
+    fn a_hint_for_a_supabase_database_says_where_its_root_comes_from() {
+        let (_dir, paths) = project(&[]);
+        let (_, capture) = gate(
+            &local(PushTarget::DbUrl(
+                "postgresql://postgres:s3cr3t@db.abcdefghijklmnopqrst.supabase.co/postgres"
+                    .to_owned(),
+            )),
+            &paths,
+            &History::recording(&[REMOTE_ONLY]),
+            &UnreachableCli,
+            None,
+        );
+        let stderr = capture.stderr();
+
+        assert!(stderr.contains("sslmode=verify-full'"), "{stderr}");
+        assert!(stderr.contains(ROOT_CERTIFICATE_NOTE), "{stderr}");
+        assert!(!stderr.contains("kizunasync-root-"), "{stderr}");
+        assert!(!stderr.contains("s3cr3t"), "{stderr}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 ---
 title: Quick start
 description: Provision Kizuna into your Supabase app with kizunasync from your terminal.
-status: alpha
+status: stable
 docType: tutorial
 audience: app-developer
 ---
@@ -20,7 +20,7 @@ Provision Kizuna into the Supabase application you already ship, so your app rea
 | Your application repository | The project that holds your Supabase config, migrations and app source |
 | A primary key on every table you sync | One column or several, each `uuid`, `text`, `character varying`, `smallint`, `integer`, or `bigint`. The wizard lists a table without such a key as unavailable, and [Row keys](../sync/sync-rules-and-buckets.md#row-keys) explains the rule |
 | Supabase access | Linked project, local stack, Postgres URL, or account login. The wizard discovers what is available |
-| [Node.js](https://grokipedia.com/page/Node.js) `^20.19.0` or `>=22.12.0` | Required by the `kizunasync` npm launcher |
+| [Node.js](https://grokipedia.com/page/Node.js) `>=22.12.0` | Required by the `kizunasync` npm launcher |
 | Docker (optional) | Only if you run [Supabase locally](https://supabase.com/docs/guides/local-development#quickstart) inside your app repository |
 
 ## 1. Verify `kizunasync`
@@ -29,19 +29,19 @@ From any directory:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync --help
+npx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync --help
+pnpm dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync --help
+yarn dlx kizunasync@1.0.0-rc.1 --help
 ```
 
 ```bash tab=bun
-bunx kizunasync --help
+bunx kizunasync@1.0.0-rc.1 --help
 ```
 :::
 
@@ -61,28 +61,28 @@ From your app tree, in a real terminal:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync init
+npx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync init
+pnpm dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync init
+yarn dlx kizunasync@1.0.0-rc.1 init
 ```
 
 ```bash tab=bun
-bunx kizunasync init
+bunx kizunasync@1.0.0-rc.1 init
 ```
 :::
 
-The wizard walks you through four stages, and nothing is written until you accept the plan. [`kizunasync init`](../cli/cli.md#kizunasync-init) documents every flag it accepts.
+The [setup wizard](../cli/cli.md#kizunasync-init) asks you to confirm the plan before it writes migrations.
 
-1. Connection: linked Supabase project, `.env` database URL, local stack, or a project from your Supabase account
-2. Schema and tables: proposes synced tables from your [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) policies, which keep deciding every write after provisioning
-3. Review: shows the pack and config migrations before anything is written
-4. Confirm: applies when you accept
+1. Choose a connection if the CLI hasn’t already found one. You can use a linked Supabase project, a database URL from an `.env` file, the local stack or a project from your Supabase account.
+2. Choose the tables to sync. The wizard reads your [Row Level Security policies](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) to suggest an owner column for each table. Those policies still govern writes after setup.
+3. Choose **Recommended** to accept the proposed settings. To change them, choose **Customize**. For the tables you keep, you can adjust sync options, set maintenance schedules and push limits, and decide whether to proceed if `pg_cron` is unavailable.
+4. Review the planned and skipped migrations, the number of synced tables, the server settings and any changes to the exposed API schemas. Confirm to apply the plan.
 
 You should now have the `kizunasync` schema, or an updated provision ledger on a hosted-only path, with one `kizunasync._config` row per table you kept. On the local migration path you also get timestamped files under `supabase/migrations/`. Those behave like any other [schema migration](https://supabase.com/docs/guides/deployment/database-migrations#schema-migrations) in your repository. [What is installed](../cli/whats-installed.md) itemizes the objects the pack creates.
 
@@ -96,23 +96,23 @@ Still from your app tree:
 
 :::tabs{group=pm}
 ```bash tab=npm
-npx kizunasync doctor
-npx kizunasync status
+npx kizunasync@1.0.0-rc.1 doctor
+npx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=pnpm
-pnpm dlx kizunasync doctor
-pnpm dlx kizunasync status
+pnpm dlx kizunasync@1.0.0-rc.1 doctor
+pnpm dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=yarn
-yarn dlx kizunasync doctor
-yarn dlx kizunasync status
+yarn dlx kizunasync@1.0.0-rc.1 doctor
+yarn dlx kizunasync@1.0.0-rc.1 status
 ```
 
 ```bash tab=bun
-bunx kizunasync doctor
-bunx kizunasync status
+bunx kizunasync@1.0.0-rc.1 doctor
+bunx kizunasync@1.0.0-rc.1 status
 ```
 :::
 

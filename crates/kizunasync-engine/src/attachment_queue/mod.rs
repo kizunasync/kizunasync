@@ -2,7 +2,8 @@
 //! progress/synced|failed|orphaned|evicted.
 //!
 //! Bytes travel through the injected [`Transfer`] port; durable state lives in
-//! `_kizunasync_attachments` via [`LocalStore`]. Kill/resume uses `chunk_offset` + `tus_url`.
+//! `_kizunasync_attachments` via [`LocalStore`]. A kill resumes from the session in
+//! `tus_url`, at the offset the server reports.
 
 use crate::error_catalog::{
     ATTACHMENT_HASH_MISMATCH, ATTACHMENT_NOT_YET_AVAILABLE, ATTACHMENT_TRANSFER_TIMEOUT,
@@ -34,7 +35,7 @@ pub trait AttachmentBytes: Send + Sync {
     ///
     /// # Errors
     /// [`kizunasync_transfer::TransferError::LocalBytesMissing`] when nothing is at
-    /// that path, which the queue must never retry.
+    /// that path. The queue charges it an attempt like any other failure.
     fn read_local(&self, local_path: &str) -> Result<Vec<u8>, EngineError>;
 }
 
@@ -143,6 +144,22 @@ fn ext_for_mime(mime: &str) -> &'static str {
         "image/heic" => "heic",
         "application/pdf" => "pdf",
         _ => "bin",
+    }
+}
+
+/// The media type a reference's extension names, `None` for one outside the
+/// list: the reverse of [`ext_for_mime`].
+#[cfg(not(target_arch = "wasm32"))]
+fn mime_for_ext(reference: &str) -> Option<&'static str> {
+    let (_, ext) = reference.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "heic" => Some("image/heic"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
     }
 }
 
@@ -626,6 +643,11 @@ impl SyncEngine {
         error: &TransferError,
         now: &str,
     ) -> Result<(), EngineError> {
+        if let TransferError::Interrupted { offset } = error {
+            let confirmed = i64::try_from(*offset).unwrap_or(i64::MAX);
+            self.store
+                .record_upload_progress(&entry.reference, confirmed, None, now)?;
+        }
         if ends_the_session(error) {
             self.store.drop_attachment_session(&entry.reference, now)?;
         }
@@ -714,7 +736,9 @@ impl SyncEngine {
     }
 
     /// Hand one stopped reference back to the queue: the budget is forgiven and
-    /// the next drive picks the row up again. `false` when no row carries it.
+    /// the next drive picks the row up again. A `synced`, `orphaned` or
+    /// `evicted` row has no transfer to retry and stays as it is. `false` when
+    /// no row carries the reference.
     ///
     /// # Errors
     /// [`EngineError::Store`] when the row cannot be written.
@@ -723,15 +747,19 @@ impl SyncEngine {
         Ok(self.store.retry_attachment(reference, &now)?)
     }
 
-    /// Stop one transfer at the app's request. The row stays retryable, so a
-    /// later drive or an explicit retry can take it again. `false` when no row
-    /// carries the reference.
+    /// Stop one transfer at the app's request. A row that was retryable stays so,
+    /// a row stopped for good waits for a retry, and canceling costs no attempt.
+    /// A `synced`, `orphaned` or `evicted` row has no transfer to stop and stays
+    /// as it is. `false` when no row carries the reference.
     ///
     /// # Errors
     /// [`EngineError::Store`] when the row cannot be written.
     pub fn cancel_attachment(&self, reference: &str) -> Result<bool, EngineError> {
         let now = (self.deps.now)();
-        Ok(self.store.cancel_attachment(reference, &now)?)
+        // An engine with its own transfer port charged the attempt at the claim.
+        Ok(self
+            .store
+            .cancel_attachment(reference, self.transfer.is_some(), &now)?)
     }
 
     /// Forget one reference entirely and answer the sandbox path whose bytes the
@@ -780,12 +808,17 @@ impl SyncEngine {
     }
 
     /// The rows the vacuum works on, oldest first: every orphaned row, and
-    /// every evicted row that still caches its bytes, each with its state.
+    /// every evicted row that still caches its bytes, each with its state. A
+    /// row whose reference a local row or a queued write names is left out.
     ///
     /// # Errors
-    /// [`EngineError::Store`] when the rows cannot be read.
+    /// [`EngineError::Store`] when the rows or the queued writes cannot be
+    /// read.
     pub fn orphaned_attachments(&self) -> Result<Vec<AttachmentEntry>, EngineError> {
-        Ok(self.store.list_orphaned_attachments()?)
+        let named = self.named_attachments()?;
+        let mut orphans = self.store.list_orphaned_attachments()?;
+        orphans.retain(|entry| !named.contains(&entry.reference));
+        Ok(orphans)
     }
 
     /// Crash recovery, run once by an embedder's queue opening an existing
@@ -961,51 +994,22 @@ impl SyncEngine {
             .update_attachment(&entry.reference, &patch, now)?)
     }
 
-    /// Whether some other queue row still names the managed file `stored`
-    /// points at, so deleting that file would strand it.
+    /// Whether a queue row besides `entry` still keeps the file `target`, so
+    /// deleting it would strand that row: by the same path, `.` components
+    /// aside, or as the same managed file recorded under any root.
     #[cfg(not(target_arch = "wasm32"))]
     fn sandbox_file_is_shared(
         &self,
-        stored: &str,
         target: &Path,
         entry: &AttachmentEntry,
     ) -> Result<bool, EngineError> {
-        if self
-            .store
-            .count_live_attachments_at_local_path(stored, Some(&entry.reference))?
-            > 0
-        {
-            return Ok(true);
-        }
+        let managed = managed_tail(target);
+        let kept = self.store.kept_attachment_paths(&entry.reference)?;
 
-        let target_text = target.to_string_lossy();
-        if target_text.as_ref() != stored
-            && self.store.count_live_attachments_at_local_path(
-                target_text.as_ref(),
-                Some(&entry.reference),
-            )? > 0
-        {
-            return Ok(true);
-        }
-
-        let Some((directory, digest)) = managed_tail(Path::new(stored)) else {
-            return Ok(false);
-        };
-        let mut skipped_self = false;
-        for path in self.store.attachment_local_paths()? {
-            let Some((other_directory, other_digest)) = managed_tail(Path::new(&path)) else {
-                continue;
-            };
-            if other_directory != directory || other_digest != digest {
-                continue;
-            }
-            if !skipped_self && path == stored {
-                skipped_self = true;
-                continue;
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(kept
+            .iter()
+            .map(Path::new)
+            .any(|path| path == target || (managed.is_some() && managed_tail(path) == managed)))
     }
 
     /// Import a host-picked filesystem path into the content-addressed sandbox,

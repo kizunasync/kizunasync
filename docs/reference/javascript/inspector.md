@@ -1,7 +1,7 @@
 ---
 title: Inspector
 description: Read one coherent snapshot of the local command queue, plus a ring of recent verdicts.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: guide
@@ -55,8 +55,8 @@ export function watchVerdicts(render: (verdicts: IInspectorVerdict[]) => void): 
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `queued` | `TOutboxEntry[]` | — | The outbox entries themselves, in queue order. |
-| `depth` | `number` | — | The same count [Outbox depth](./outbox-depth.md) returns, read in the same transaction as the entries above. |
+| `queued` | `TOutboxEntry[]` | — | The first 500 waiting writes in queue order, or all of them if fewer are waiting. This list excludes writes in flight. |
+| `depth` | `number` | — | The total number of waiting writes, even when more than 500 are queued. The inspector reads [Outbox depth](./outbox-depth.md), the page of entries and the sync state in one transaction. |
 | `lastMutationId` | `string \| null` | — | The exactly-once watermark sent on the next push. `null` until the first applied verdict. |
 | `cursor` | `TCursor` | — | The durable pull cursor, also on [Checkpoint](./checkpoint.md#returns). |
 | `clientId` | `string` | — | The client's current registered identity. It changes after [Reset](./reset.md). |

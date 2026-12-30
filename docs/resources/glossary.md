@@ -1,7 +1,7 @@
 ---
 title: Glossary
 description: Canonical definitions for Kizuna sync, protocol, storage, and maturity terms.
-status: alpha
+status: stable
 docType: reference
 audience: app-developer
 ---
@@ -80,11 +80,11 @@ The outbox is the local table of mutations awaiting push. A row mutation and its
 
 ## Product CLI (`kizunasync`)
 
-The product CLI is the Rust binary built from `crates/kizunasync-cli`, and it provisions the SQL pack into a Supabase project. Readers invoke it as `npx kizunasync`, `pnpm dlx kizunasync`, `yarn dlx kizunasync`, or `bunx kizunasync`, and `packages/kizunasync` is the published package, whose Node shim execs the binary. It is not an app sync client and never touches application rows on a device. [CLI](../cli/cli.md#commands) documents each command.
+The product CLI is the Rust binary built from `crates/kizunasync-cli`, and it provisions the SQL pack into a Supabase project. Readers invoke it as `npx kizunasync@1.0.0-rc.1`, `pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, or `bunx kizunasync@1.0.0-rc.1`, and `packages/kizunasync` is the published package, whose Node shim execs the binary. It is not an app sync client and never touches application rows on a device. [CLI](../cli/cli.md#commands) documents each command.
 
 ## Public RPC surface
 
-The public RPC surface is the five authenticated SQL functions the current pack installs: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, and `attachment_vacuum`. Only the first two carry row-sync traffic. [The public RPCs](../cli/whats-installed.md#the-public-rpcs) lists their signatures and grants.
+The public RPC surface is the six authenticated SQL functions the current pack installs: `pull`, `push`, `attachment_confirm`, `attachment_metadata`, `attachment_removable`, and `attachment_vacuum`. Only the first two carry row-sync traffic. [The public RPCs](../cli/whats-installed.md#the-public-rpcs) lists their signatures and grants.
 
 ## Pull
 
@@ -104,7 +104,7 @@ A test compatibility kit is a packaged suite a third-party implementation runs t
 
 ## Tombstone
 
-A [tombstone](https://grokipedia.com/page/Tombstone_%28data_store%29) is the retained record of a hard delete, carrying table, primary key, [bucket](#bucket) value, sequence, and deletion time. It propagates the deletion to a device that already pulled a live copy of the bucket the row left, and to no other. A later edit of the same row comes back rejected with [`DELETE_WINS`](../reference/protocol.md#rejection-reasons) for a caller who received it, and `RLS_DENIED` for one who did not. A cursor expires when the reaper removes the tombstones that cursor still needs. A client away longer than the retention window therefore rehydrates, instead of resuming from a delete history the server already reaped. [Deletes](../sync/conflict-resolution.md#deletes) covers the retention window.
+A [tombstone](https://grokipedia.com/page/Tombstone_%28data_store%29) is the retained record of a hard delete, carrying table, primary key, [bucket](#bucket) value, sequence, and deletion time. It propagates the deletion to a caller who pulled a live row of the bucket value the row left, or whose insert of one the server accepted while the caller could read it, and to no other. A later edit of the same row comes back rejected with [`DELETE_WINS`](../reference/protocol.md#rejection-reasons) for such a caller, and `RLS_DENIED` for any other. A cursor expires when the reaper removes the tombstones that cursor still needs. A client away longer than the retention window therefore rehydrates, instead of resuming from a delete history the server already reaped. [Deletes](../sync/conflict-resolution.md#deletes) covers the retention window.
 
 ## Verdict
 

@@ -17,7 +17,7 @@
 //! a loopback or local-network host for a local stack. [`ReqwestTransport`]
 //! follows no redirect, and its failures never repeat the request URL. TLS
 //! runs on rustls with the webpki root certificates compiled into the binary
-//! (reqwest's `rustls-tls` feature), not the platform trust store. The
+//! (set in `tls_config`), not the platform trust store. The
 //! `Debug` output of [`RemoteConfig`], [`TusConfig`] and [`HttpRequest`]
 //! leaves the keys and tokens out.
 //!
@@ -30,6 +30,7 @@
 mod auth;
 mod base64;
 mod rpc;
+mod tls;
 mod transport;
 mod tus;
 

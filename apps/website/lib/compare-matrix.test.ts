@@ -79,6 +79,18 @@ describe('compare matrix data', () => {
   })
 })
 
+describe('website README', () => {
+  test('the website README names every compared product', () => {
+    const readme = readFileSync(join(repoRoot(), 'apps/website/README.md'), 'utf8')
+    const bullet = readme.split('\n').find((line) => line.startsWith('- Comparison page')) ?? ''
+    const named = (bullet.split(' against ')[1] ?? '').split(/,\s*(?:and\s+)?|\s+and\s+/)
+    const compared = COMPARE_PRODUCTS.filter((product) => product.id !== 'kizuna')
+      .map((product) => (product.id === 'custom' ? 'DIY sync' : product.name))
+
+    expect([...named].sort()).toEqual([...compared].sort())
+  })
+})
+
 describe('compare footer links', () => {
   test('land on an H2 heading of the comparison docs page', () => {
     const page = parseDocSource(readFileSync(join(repoRoot(), 'docs/resources/comparison-with-alternatives.md'), 'utf8')).content

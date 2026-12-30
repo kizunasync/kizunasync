@@ -34,16 +34,18 @@ const API_SCHEMAS_ABSENT: &str = concat!(
     "  Without it PostgREST answers every kizunasync RPC with PGRST106."
 );
 
-/// The file is left untouched, so the line names the parse error to fix first.
+/// The file is left untouched, so the line names what stands in the way: the
+/// parse error to fix first, or an `api` table no added line can extend.
 fn api_schemas_unparseable(path: &Path, body: &str) -> String {
     let file = filename(path);
     let key = schemas_key(path);
-    let cause = parse_file(path, body)
-        .err()
-        .map_or_else(String::new, |cause| format!(" ({cause})"));
+    let fault = match parse_file(path, body) {
+        Err(cause) => format!("does not parse ({cause}): left untouched. Fix it, add"),
+        Ok(_) => "writes api in a form this command cannot edit: left untouched. Add".to_owned(),
+    };
 
     format!(
-        "  {file} does not parse{cause}: left untouched. Fix it, add\n\
+        "  {file} {fault}\n\
          \x20   \"{SCHEMA}\"\n\
          \x20 to {key}, then run `supabase config push`."
     )

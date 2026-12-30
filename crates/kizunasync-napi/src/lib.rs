@@ -33,19 +33,12 @@
 //! rather than the JS thread, which is what keeps the event loop free to
 //! resolve the promise a `pull` or `push` is parked on.
 
-#![expect(
-    clippy::needless_pass_by_value,
-    reason = "napi-rs requires owned `String` parameters on every exported function"
-)]
-
 mod actor;
 mod remote;
 mod rpc;
 
 pub use engine_object::KizunaSyncEngine;
 
-use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
 use napi_derive::napi;
 
 /// Health check. The `kizunasync` package's addon loader calls it to confirm a module it
@@ -62,7 +55,7 @@ mod engine_object {
     #![allow(missing_docs)]
 
     use crate::actor::{self, Command, EngineSpec};
-    use crate::forwarder;
+    use crate::remote::{EventCallback, RemoteCallback};
     use napi::bindgen_prelude::*;
     use napi_derive::napi;
     use std::sync::Mutex;
@@ -104,8 +97,9 @@ mod engine_object {
         /// reads `CONFIG_INVALID: …` and the store's own codes reach the caller the
         /// same way.
         ///
-        /// `pull` and `push` receive a request JSON string and resolve the response
-        /// envelope; `on_event` receives engine events as JSON.
+        /// `pull` and `push` receive a request JSON string and the store's owner
+        /// subject (`null` for none) and resolve the response envelope;
+        /// `on_event` receives engine events as JSON.
         ///
         /// # Errors
         ///
@@ -113,19 +107,18 @@ mod engine_object {
         /// built, and a plain message when the engine thread will not start.
         #[napi(constructor)]
         pub fn new(
-            env: Env,
             config_json: String,
             database_path: Option<String>,
-            pull: JsFunction,
-            push: JsFunction,
-            on_event: JsFunction,
+            pull: RemoteCallback,
+            push: RemoteCallback,
+            on_event: EventCallback,
         ) -> Result<Self> {
             let spec = EngineSpec {
                 config_json,
                 database_path,
-                pull: forwarder(env, pull)?,
-                push: forwarder(env, push)?,
-                on_event: forwarder(env, on_event)?,
+                pull,
+                push,
+                on_event,
             };
 
             let (commands, inbox) = channel(ENGINE_COMMAND_QUEUE_CAPACITY);
@@ -149,8 +142,10 @@ mod engine_object {
             }
         }
 
-        /// Run one engine method. Resolves with the response envelope; rejects only
-        /// when the engine handle itself is gone (a method failure is `ok:false`).
+        /// Run one engine method. Always resolves with the response envelope: a
+        /// method failure is `ok:false`, and a call that finds no engine to run
+        /// it, on a closed handle or a stopped engine thread, is `ok:false` with
+        /// the `engine_unavailable` kind.
         ///
         /// A local read or write answers while another call awaits the JS remote;
         /// the calls that pull or push, `reset`, and `seed_checkpoint` run one at
@@ -163,23 +158,27 @@ mod engine_object {
         ///
         /// # Errors
         ///
-        /// A JS error when the engine thread is closed or died before replying.
+        /// None: the promise never rejects, a missing engine included.
         #[napi]
         pub async fn call(&self, method: String, params: String) -> Result<String> {
-            let commands = self.sender().ok_or_else(closed)?;
+            let Some(commands) = self.sender() else {
+                return Ok(unavailable("the engine is closed"));
+            };
             let (reply, response) = oneshot::channel();
-            commands
+            let sent = commands
                 .send(Command::Call {
                     method,
                     params,
                     reply,
                 })
-                .await
-                .map_err(|_| closed())?;
+                .await;
+            if sent.is_err() {
+                return Ok(unavailable("the engine is closed"));
+            }
 
-            response
+            Ok(response
                 .await
-                .map_err(|_| Error::from_reason("kizunasync engine stopped before replying"))
+                .unwrap_or_else(|_| unavailable("the engine stopped before it answered")))
         }
 
         /// Stop the engine thread and close the database. Idempotent.
@@ -222,27 +221,10 @@ mod engine_object {
         }
     }
 
-    /// What a call reaching a closed handle is told. One sentence for both the
-    /// taken sender and the closed channel: the handle is gone either way.
-    fn closed() -> Error {
-        Error::from_reason("kizunasync engine is closed")
+    /// The envelope a call answers when no engine is left to run it.
+    fn unavailable(message: &str) -> String {
+        kizunasync_engine::rpc::error_envelope(&kizunasync_engine::EngineError::EngineUnavailable {
+            message: message.to_owned(),
+        })
     }
-}
-
-/// Wrap a JS callback so the engine thread can invoke it.
-///
-/// Unreferenced from the event loop on purpose: a live engine must not by itself
-/// keep the process alive, or every test that forgets `close()` would hang.
-///
-/// # Errors
-///
-/// A JS error when the threadsafe function cannot be created or unreferenced.
-fn forwarder(
-    env: Env,
-    callback: JsFunction,
-) -> Result<ThreadsafeFunction<String, ErrorStrategy::Fatal>> {
-    let mut tsfn = callback
-        .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.value]))?;
-    tsfn.unref(&env)?;
-    Ok(tsfn)
 }

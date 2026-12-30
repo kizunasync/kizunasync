@@ -9,6 +9,7 @@
 // MARK: - createJournalSession
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createJournalSession, isOverwriteEvent, isRejectionEvent } from './journal'
 import { EConflictMode, EEngineEventType, ERejectReason, type TEngineEvent } from '../wire/types'
 
@@ -74,113 +75,6 @@ describe('journal event predicates', () => {
 })
 
 describe('createJournalSession', () => {
-  test('reads once when the subscription starts', async () => {
-    const { client } = makeClient()
-    const rows: string[][] = []
-    const session = createJournalSession<string>({
-      client,
-      read: () => Promise.resolve(['a']),
-      isRelevant: isRejectionEvent,
-      onRows: (next) => rows.push([...next]),
-      onError: () => undefined,
-    })
-
-    await flush()
-    expect(rows).toEqual([['a']])
-    session.dispose()
-  })
-
-  test('a relevant event re-reads and an irrelevant one does not', async () => {
-    const { client, emit } = makeClient()
-    let reads = 0
-    const session = createJournalSession<string>({
-      client,
-      read: () => {
-        reads += 1
-
-        return Promise.resolve([])
-      },
-      isRelevant: isOverwriteEvent,
-      onRows: () => undefined,
-      onError: () => undefined,
-    })
-
-    await flush()
-    expect(reads).toBe(1)
-
-    emit(REJECTED)
-    await flush()
-    expect(reads).toBe(1)
-
-    emit(OVERWRITTEN)
-    await flush()
-    expect(reads).toBe(2)
-    session.dispose()
-  })
-
-  test('a slow read never overwrites a newer one', async () => {
-    const { client, emit } = makeClient()
-    const pending: IDeferred<readonly string[]>[] = []
-    const rows: string[][] = []
-    const session = createJournalSession<string>({
-      client,
-      read: () => {
-        const next = defer<readonly string[]>()
-
-        pending.push(next)
-
-        return next.promise
-      },
-      isRelevant: isRejectionEvent,
-      onRows: (next) => rows.push([...next]),
-      onError: () => undefined,
-    })
-
-    emit(REJECTED)
-    expect(pending.length).toBe(2)
-
-    pending[1]?.resolve(['newest'])
-    await flush()
-    pending[0]?.resolve(['stale'])
-    await flush()
-
-    expect(rows).toEqual([['newest']])
-    session.dispose()
-  })
-
-  test('a failed read is reported, not swallowed', async () => {
-    const { client } = makeClient()
-    const failures: string[] = []
-    const session = createJournalSession<string>({
-      client,
-      read: () => Promise.reject(new Error('local store is closed')),
-      isRelevant: isRejectionEvent,
-      onRows: () => undefined,
-      onError: (error) => failures.push(error.message),
-    })
-
-    await flush()
-    expect(failures).toEqual(['local store is closed'])
-    session.dispose()
-  })
-
-  test('a non-Error rejection is normalized before it is reported', async () => {
-    const { client } = makeClient()
-    const failures: Error[] = []
-    const session = createJournalSession<string>({
-      client,
-      read: () => Promise.reject('closed'),
-      isRelevant: isRejectionEvent,
-      onRows: () => undefined,
-      onError: (error) => failures.push(error),
-    })
-
-    await flush()
-    expect(failures[0]).toBeInstanceOf(Error)
-    expect(failures[0]?.message).toBe('closed')
-    session.dispose()
-  })
-
   test('dismiss acknowledges before it re-reads', async () => {
     const { client } = makeClient()
     const order: string[] = []
@@ -224,7 +118,7 @@ describe('createJournalSession', () => {
     })
 
     await flush()
-    expect(
+    await expect(
       session.dismiss(() => Promise.reject(new Error('journal write failed'))),
     ).rejects.toThrow('journal write failed')
     await flush()
@@ -259,5 +153,83 @@ describe('createJournalSession', () => {
     await flush()
     expect(rows).toEqual([])
     expect(pending.length).toBe(1)
+  })
+})
+
+// MARK: - The latest read decides
+
+type TJournalStep =
+  | { kind: 'relevant' | 'irrelevant' | 'refresh' | 'dismiss' | 'dispose' }
+  | { kind: 'settle'; held: number; outcome: 'rows' | 'error' | 'string'; rows: string[] }
+
+const journalStepArb: fc.Arbitrary<TJournalStep> = fc.oneof(
+  { weight: 4, arbitrary: fc.record({ kind: fc.constantFrom('relevant' as const, 'irrelevant' as const, 'refresh' as const, 'dismiss' as const) }) },
+  { weight: 4, arbitrary: fc.record({ kind: fc.constant('settle' as const), held: fc.nat({ max: 3 }), outcome: fc.constantFrom('rows' as const, 'error' as const, 'string' as const), rows: fc.array(fc.string(), { maxLength: 5 }) }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('dispose' as const) }) },
+)
+
+describe('createJournalSession reads', () => {
+  test('a session reads once per change until it is disposed, and only its latest read is reported', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(journalStepArb, { minLength: 1, maxLength: 30 }), async (steps) => {
+        const held: Array<IDeferred<readonly string[]> & { read: number }> = []
+        const reported: unknown[] = []
+        const expected: unknown[] = []
+        const { client, emit } = makeClient()
+        let issued = 0
+        let due = 1
+        let isDisposed = false
+        const session = createJournalSession<string>({
+          client,
+          read: () => {
+            const next = { ...defer<readonly string[]>(), read: (issued += 1) }
+
+            held.push(next)
+
+            return next.promise
+          },
+          isRelevant: isRejectionEvent,
+          onRows: (rows) => reported.push({ rows }),
+          onError: (error) => reported.push({ isError: error instanceof Error, message: error.message }),
+        })
+
+        for (const [index, step] of steps.entries()) {
+          if (step.kind === 'relevant' || step.kind === 'irrelevant') {
+            emit(step.kind === 'relevant' ? REJECTED : LOCAL)
+          } else if (step.kind === 'refresh') {
+            void session.refresh()
+          } else if (step.kind === 'dismiss') {
+            void session.dismiss(() => Promise.resolve())
+          } else if (step.kind === 'dispose') {
+            isDisposed = true
+            session.dispose()
+          } else if (step.kind === 'settle') {
+            const [call] = held.splice(step.held % Math.max(held.length, 1), 1)
+
+            if (call !== undefined) {
+              const isReported = !isDisposed && call.read === due
+              const message = `read ${index} failed`
+
+              if (step.outcome === 'rows') {
+                call.resolve(step.rows)
+              } else {
+                call.reject(step.outcome === 'error' ? new Error(message) : message)
+              }
+              if (isReported) {
+                expected.push(step.outcome === 'rows' ? { rows: step.rows } : { isError: true, message })
+              }
+            }
+          }
+          if (!isDisposed && ['relevant', 'refresh', 'dismiss'].includes(step.kind)) {
+            due += 1
+          }
+          await flush()
+          expect(issued).toBe(due)
+        }
+        expect(reported).toEqual(expected)
+        session.dispose()
+      }),
+      { seed: 61011, numRuns: 100 },
+    )
   })
 })

@@ -116,8 +116,17 @@ export interface ITransfer {
   /**
    * The expected integrity metadata for an object (a peer reads it before a
    * download to verify the bytes), or null if the server has no record yet.
+   * `mediaType` is what the uploader declared, which nothing has checked.
    */
-  metadata(target: { bucket: string; path: string }): Promise<{ sha256: string; versionId?: string } | null>
+  metadata(target: { bucket: string; path: string }): Promise<{ sha256: string; versionId?: string; mediaType?: string | null } | null>
+
+  /**
+   * Whether the object may be deleted, asked just before `remove`: `allowed`
+   * when no row needs it, `kept` when it stays and only the local copy goes,
+   * `unknown` when the project has no way to answer. A transfer without this
+   * method behaves as `allowed`.
+   */
+  removable?(target: { bucket: string; path: string }): Promise<'allowed' | 'kept' | 'unknown'>
 
   /**
    * Best-effort delete of a Storage object. The uploading device GCs its own

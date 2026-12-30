@@ -1,7 +1,7 @@
 ---
 title: Browser connectivity
 description: Report the browser's online state and its transitions to the scheduler.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

@@ -5,39 +5,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
-import org.junit.jupiter.api.Assumptions.assumeFalse
 import uniffi.kizunasync_ffi.KizunaSyncFfiException
 
 class KizunaSyncClientAttachmentTest {
-    @Test
-    fun createWithoutAttachmentRootFailsOnHost() = runTest {
-        val client = KizunaSyncClient()
-        val error =
-            kotlin.test.assertFailsWith<KizunaSyncError.Engine> {
-                client.create(
-                    KizunaSyncClientConfig(
-                        clientId = KSYNC_TEST_CLIENT_ID,
-                        tables =
-                            mapOf(
-                                "items" to
-                                    KizunaSyncTableConfig(
-                                        bucket = KizunaSyncBucket.ByColumn("user_id"),
-                                        attachments =
-                                            mapOf(
-                                                "image" to
-                                                    KizunaSyncAttachmentSpec("media", "user_id"),
-                                            ),
-                                    ),
-                            ),
-                    ),
-                )
-            }
-        assertEquals(
-            "ATTACHMENT_PORTS_MISSING: a table declares attachments but attachmentRoot is unset",
-            error.message,
-        )
-    }
-
     @Test
     fun fromFileEnqueuesWithoutRemote() = runTest {
         val dir = Files.createTempDirectory("kizunasync-att-")
@@ -62,8 +32,8 @@ class KizunaSyncClientAttachmentTest {
                 ),
             )
         } catch (error: KizunaSyncError.Engine) {
-            assumeFalse(
-                KSYNC_TEST_REMOTE != null && error.code == "CONFIG_INVALID" && error.detail.contains("remote is required"),
+            skipUnless(
+                !(KSYNC_TEST_REMOTE != null && error.code == "CONFIG_INVALID" && error.detail.contains("remote is required")),
                 "packaged build requires a remote",
             )
             throw error

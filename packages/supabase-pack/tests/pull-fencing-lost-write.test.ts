@@ -15,18 +15,16 @@
  * when no DB.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser } from './support/session'
+import { closeAfterAll } from './support/transaction'
 
 // Probe connectivity once up front so the skip is a loud, named reason.
 const { db, reachable } = await connectOrSkip('pull-fencing')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 interface IRow {
   pk: string
@@ -43,31 +41,14 @@ interface IPullResponse {
 /** Bun binds a JS array as a JSON scalar; the Postgres text form `{a,b}` casts cleanly to uuid[]. */
 const uuidArray = (ids: string[]): string => `{${ids.join(',')}}`
 
-/**
- * Run the public kizunasync.pull RPC as the owner (RLS-visible) on a reserved
- * connection, for the owner's todos bucket. The claims + role are set `local`
- * inside an explicit txn: a transaction-local GUC set in autocommit is reverted
- * at the end of its own statement, so the RPC would run with auth.uid() NULL and
- * see nothing under the owner-scoped fixture RLS.
- */
+/** Run the public kizunasync.pull RPC as the owner (RLS-visible), for the owner's todos bucket. */
 async function pullImpl(owner: string, cursor: string): Promise<IPullResponse> {
-  const w = await new SQL(DB_URL, { max: 1 }).reserve()
-
-  try {
-    const claims = JSON.stringify({ sub: owner, role: 'authenticated' })
-
-    await w`begin`
-    await w`select set_config('request.jwt.claims', ${claims}, true)`
-    await w`set local role authenticated`
+  return asUser(owner, async (w) => {
     const buckets = [{ table: 'todos', params: { user_id: owner } }]
     const [r] = await w`select kizunasync.pull(${buckets}::jsonb, ${cursor}, 1, 500) as resp`
 
-    await w`commit`
-
     return r.resp as IPullResponse
-  } finally {
-    await w.release()
-  }
+  })
 }
 
 describe.skipIf(!reachable)('pull fencing delivers a write held open across a pull', () => {

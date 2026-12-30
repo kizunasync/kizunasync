@@ -1,7 +1,7 @@
 ---
 title: Architecture
 description: How the local engine, platform ports, Supabase SQL pack, and attachment transport fit together.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -73,7 +73,7 @@ Those are transaction-level properties of the engine. The repository holds no co
 
 The installed SQL pack owns the global change sequence, the change and [tombstone](./glossary.md#tombstone) ledgers, [cursor](./glossary.md#cursor) and retention state, per-mutation verdict records, [Hybrid Logical Clock](./glossary.md#hybrid-logical-clock-hlc) metadata, the opt-in server-side conflict journal, attachment metadata, and the functions over them. When you provision a table, the pack also attaches change-tracking [triggers](https://supabase.com/docs/guides/database/postgres/triggers#creating-a-trigger) to it, the same Postgres mechanism Supabase documents. Kizuna adds no columns to your rows, and it replaces none of your policies.
 
-The authenticated SQL surface contains five public functions:
+The authenticated SQL surface contains six public functions:
 
 | Function | Role |
 |---|---|
@@ -81,11 +81,12 @@ The authenticated SQL surface contains five public functions:
 | `kizunasync.push` | Applies queued row mutations and returns verdicts |
 | `kizunasync.attachment_confirm` | Records integrity metadata after an object upload |
 | `kizunasync.attachment_metadata` | Returns integrity metadata a peer can already see under RLS |
+| `kizunasync.attachment_removable` | Says whether the caller's device may delete a Storage object |
 | `kizunasync.attachment_vacuum` | Removes caller-owned attachment metadata |
 
 Only `pull` and `push` carry row-sync traffic. Attachment bytes ride neither response. [What Kizuna installs](../cli/whats-installed.md#the-public-rpcs) itemizes the whole schema, and the [SQL pack](../reference/sql-pack.md) reference gives each object its signature.
 
-All five are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), which Supabase describes as running with the privileges of the function's owner. The wrappers need that privilege to reach Kizuna's private ledgers, and they are not the authorization boundary for your rows: reads and writes of application rows are delegated to helpers owned by the `kizunasync_rls` role, which is `NOBYPASSRLS`, inherits the authenticated role, and evaluates the caller's own [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) policies. [Buckets](./glossary.md#bucket) narrow which rows a pull considers; they never grant access to one.
+All six are [`SECURITY DEFINER`](https://supabase.com/docs/guides/database/functions#security-definer-vs-invoker), which Supabase describes as running with the privileges of the function's owner. The wrappers need that privilege to reach Kizuna's private ledgers, and they are not the authorization boundary for your rows: reads and writes of application rows are delegated to helpers owned by the `kizunasync_rls` role, which is `NOBYPASSRLS`, inherits the authenticated role, and evaluates the caller's own [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security#grants-and-policies) policies. [Buckets](./glossary.md#bucket) narrow which rows a pull considers; they never grant access to one.
 
 ## Change capture, cursors, and wake-ups
 

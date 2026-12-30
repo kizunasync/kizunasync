@@ -1,7 +1,7 @@
 use super::failure_code;
 use crate::{EngineError, SyncEngine};
 use kizunasync_store::{AttachmentEntry, AttachmentState};
-use kizunasync_transfer::{ObjectTarget, TransferError};
+use kizunasync_transfer::{ObjectTarget, Removal, Transfer, TransferError};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -10,12 +10,16 @@ impl SyncEngine {
     /// GC orphaned attachment objects and the sandbox files this device
     /// evicted.
     ///
-    /// Each orphaned row's Storage object is removed, then its sandbox bytes
-    /// and the row itself. A removal Storage refuses with 401 or 403 is not
-    /// this session's to make, and one that keeps failing is retried until the
-    /// attachment budget is spent: either way the row ends evicted, its bytes
-    /// gone and the object left in Storage. An evicted row's cached bytes are
-    /// deleted and the row kept, with no Storage call. Local files are deleted
+    /// The server is asked about each orphaned row's object before it is
+    /// deleted. An object it allows is removed from Storage, then its sandbox
+    /// bytes and the row itself. One it keeps ends the row evicted, with no
+    /// Storage call. Where the project cannot answer, the row stays orphaned
+    /// with no attempt counted, and a later call asks again. A question or a
+    /// removal refused with 401 or 403 is not this session's to make, and one
+    /// that keeps failing is retried until the attachment budget is spent:
+    /// either way the row ends evicted, its bytes gone and the object left in
+    /// Storage. An evicted row's cached bytes are deleted and the row kept,
+    /// with no Storage call. Local files are deleted
     /// only under the attachment root. Without a token that names a user, or
     /// on a soft-blocked store, the call does nothing. It waits for the
     /// network call in flight, like every call that reaches Storage.
@@ -38,22 +42,10 @@ impl SyncEngine {
                 self.evict_locally(&entry, &now)?;
                 continue;
             }
-            if let Some(transfer) = &self.transfer {
-                let object = ObjectTarget {
-                    bucket: entry.bucket.clone(),
-                    path: entry.reference.clone(),
-                };
-                let result = transfer.remove(&object).await;
-                // Local writes and token changes can race the remote removal.
-                if !self.can_vacuum(&entry)? {
-                    continue;
-                }
-                if let Err(error) = result {
-                    if self.gives_up_on_removal(&entry, &error, &now)? {
-                        self.evict_locally(&entry, &now)?;
-                    }
-                    continue;
-                }
+            if let Some(transfer) = &self.transfer
+                && !self.remove_object(transfer.as_ref(), &entry, &now).await?
+            {
+                continue;
             }
             // Bytes are host-side on wasm: no local sandbox file to remove.
             #[cfg(not(target_arch = "wasm32"))]
@@ -61,6 +53,49 @@ impl SyncEngine {
             self.store.purge_attachment(&entry.reference)?;
         }
         Ok(())
+    }
+
+    /// Ask whether the object of the orphaned `entry` may be deleted, delete it
+    /// when it may, and settle the row on any other outcome. Answers whether
+    /// the object is gone and the row is ready to be purged.
+    async fn remove_object(
+        &self,
+        transfer: &dyn Transfer,
+        entry: &AttachmentEntry,
+        now: &str,
+    ) -> Result<bool, EngineError> {
+        let object = ObjectTarget {
+            bucket: entry.bucket.clone(),
+            path: entry.reference.clone(),
+        };
+        let answer = transfer.removable(&object).await;
+        // Local writes and token changes can race both remote calls.
+        if !self.can_vacuum(entry)? {
+            return Ok(false);
+        }
+
+        let result = match answer {
+            Ok(Removal::Allowed) => {
+                let removed = transfer.remove(&object).await;
+                if !self.can_vacuum(entry)? {
+                    return Ok(false);
+                }
+                removed
+            }
+            Ok(Removal::Kept) => {
+                self.evict_locally(entry, now)?;
+                return Ok(false);
+            }
+            Ok(Removal::Unknown) => return Ok(false),
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else {
+            return Ok(true);
+        };
+        if self.gives_up_on_removal(entry, &error, now)? {
+            self.evict_locally(entry, now)?;
+        }
+        Ok(false)
     }
 
     fn can_vacuum(&self, entry: &AttachmentEntry) -> Result<bool, EngineError> {
@@ -126,7 +161,7 @@ impl SyncEngine {
     }
 
     /// Delete the sandbox file a row the vacuum owns cached, when it lies
-    /// under the attachment root and no live row shares it. A managed path
+    /// under the attachment root and no other row keeps it. A managed path
     /// recorded under an older root deletes the verified file at the current
     /// root instead, and never the old location. Best-effort: the row is the
     /// durable record, and a file the OS already reclaimed must not stop the
@@ -142,7 +177,7 @@ impl SyncEngine {
         else {
             return Ok(());
         };
-        if self.sandbox_file_is_shared(local_path, &target, entry)? {
+        if self.sandbox_file_is_shared(&target, entry)? {
             return Ok(());
         }
         super::remove_sandbox_file(root, &target);

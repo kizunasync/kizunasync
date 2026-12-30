@@ -13,26 +13,14 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { createRustEngine } from './rust-engine'
-import { noopLogger } from '../util/logger'
-import type { INapiAddon, INapiEngine } from './napi-loader'
+import { createIdleRemote } from '../fakes/remotes'
+import { openScriptedEngine } from '../fakes/scripted-engine'
 import type { IAppClientEngine } from './select-engine'
 import type { IFileStore } from '../ports/file-store'
-import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { ITransfer } from '../ports/transfer'
-import { EEngineErrorCode, TEngineError, type TEngineConfig } from '../wire/types'
+import { EEngineErrorCode, TEngineError } from '../wire/types'
 
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
-
-const NOW = '2024-01-01T00:00:00.000Z'
-
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake addon never calls the remote')),
-  push: () => Promise.reject(new Error('the fake addon never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake addon never calls the remote')
 
 /** The queue never reaches the byte ports here: the fake store lists no pending and no orphaned row. */
 const unusedFileStore = {} as unknown as IFileStore
@@ -85,26 +73,16 @@ const opened: IAppClientEngine[] = []
 
 const splitClient = async (script: TScript = {}): Promise<TSplitClient> => {
   const calls: string[] = []
-  const KizunaSyncEngine = function KizunaSyncEngine(this: INapiEngine): void {
-    this.call = (method: string) => {
+  const openedEngine = openScriptedEngine({
+    answer: (method) => {
       calls.push(method)
 
       return answer(method, script)
-    }
-    this.close = () => undefined
-  } as unknown as INapiAddon['KizunaSyncEngine']
-
-  const engine = createRustEngine({
-    addon: { ping: () => 'pong', KizunaSyncEngine },
-    databasePath: null,
+    },
     remote: idleRemote,
-    config: CONFIG,
-    clientId: '00000000-0000-4000-8000-000000000001',
-    now: () => NOW,
-    uuid: () => '00000000-0000-4000-8000-000000000002',
-    logger: noopLogger,
     deps: { pollIntervalMs: 0, fileStore: unusedFileStore, transfer: unusedTransfer },
   })
+  const engine = openedEngine.engine
 
   opened.push(engine)
   // The queue reaches Storage only under a session, so the client signs in the way a host does.

@@ -13,7 +13,7 @@
  * string literals here; the runtime values are the same strings.
  */
 export type TKizunaSyncEngineEvent =
-  | { tag: 'LocalChanged' }
+  | { tag: 'LocalChanged'; inner: { tables?: string[] } }
   | { tag: 'MutationRejected'; inner: { mutationId: string; reason: string } }
   | { tag: 'QueueDepth'; inner: { depth: number } }
   | { tag: 'ResetRequired'; inner: { reason?: string } }
@@ -31,6 +31,7 @@ export type TKizunaSyncEngineEvent =
         conflictMode: string
       }
     }
+  | { tag: 'RowUnreadable'; inner: { table: string; pk: string; reason: string } }
 
 /**
  * What `subscribe` registers. The engine calls `onEvent` from the handle's
@@ -167,12 +168,6 @@ export function tryLoadUniffiNativeEngine(): TUniffiLoadResult {
     return { ok: false, reason: 'invalid_module' }
   }
   return { ok: true, engine }
-}
-
-export function loadUniffiNativeEngine(): TKizunaSyncNativeEngine | null {
-  const result = tryLoadUniffiNativeEngine()
-
-  return result.ok ? result.engine : null
 }
 
 const LOAD_FAILURE_MESSAGE: Record<Exclude<TUniffiLoadFailureReason, 'install_failed'>, string> = {

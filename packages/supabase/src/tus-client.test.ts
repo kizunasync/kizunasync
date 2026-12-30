@@ -1,52 +1,44 @@
 /// <reference types="bun" />
 import { describe, expect, test } from 'bun:test'
 import { ETransferError } from '@kizunasync/core'
+import { createTusServer, failureOf, HANG_GUARD_MS, withFetch } from './test-helpers'
 import { SINGLE_SHOT_MAX_BYTES, TUS_CHUNK_SIZE, resolveTusLocation, tusEndpointFromSupabaseUrl, tusHeadOffset, tusPatchAll, tusUpload } from './tus-client'
-
-/**
- * Every async timeout/hang test runs under an explicit cap so a termination
- * regression fails loudly instead of hanging the suite.
- */
-const HANG_GUARD_MS = 5_000
 
 describe('tus client', () => {
   test('only explicit upserts overwrite on create, each PATCH and resume', async () => {
     const endpoint = 'https://storage.example/upload/resumable'
     const session = endpoint + '/session'
-    const original = globalThis.fetch
 
-    try {
-      for (const upsert of [true, false, undefined]) {
-        const data = new Uint8Array(TUS_CHUNK_SIZE + 1)
-        const args = { endpoint, accessToken: 'test', bucket: 'media', objectName: 'work.bin', contentType: 'application/octet-stream', data, upsert }
-        const calls: Array<[string, string | null]> = []
+    for (const upsert of [true, false, undefined]) {
+      const data = new Uint8Array(TUS_CHUNK_SIZE + 1)
+      const args = { endpoint, accessToken: 'test', bucket: 'media', objectName: 'work.bin', contentType: 'application/octet-stream', data, upsert }
+      const calls: Array<[string, string | null]> = []
+      const respond = async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers)
+        const method = init?.method ?? 'GET'
 
-        globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-          const headers = new Headers(init?.headers)
-          const method = init?.method ?? 'GET'
+        calls.push([method, headers.get('x-upsert')])
 
-          calls.push([method, headers.get('x-upsert')])
+        if (method === 'POST') {
+          return new Response(null, { status: 201, headers: { Location: session } })
+        }
+        if (method === 'HEAD') {
+          const metadata = 'objectName ' + btoa(args.objectName) + ',bucketName ' + btoa(args.bucket)
 
-          if (method === 'POST') {
-            return new Response(null, { status: 201, headers: { Location: session } })
-          }
-          if (method === 'HEAD') {
-            const metadata = 'objectName ' + btoa(args.objectName) + ',bucketName ' + btoa(args.bucket)
+          return new Response(null, { headers: { 'Upload-Length': String(data.length), 'Upload-Offset': String(TUS_CHUNK_SIZE), 'Upload-Metadata': metadata } })
+        }
+        const end = Number(headers.get('Upload-Offset')) + Number(headers.get('Content-Length'))
 
-            return new Response(null, { headers: { 'Upload-Length': String(data.length), 'Upload-Offset': String(TUS_CHUNK_SIZE), 'Upload-Metadata': metadata } })
-          }
-          const end = Number(headers.get('Upload-Offset')) + Number(headers.get('Content-Length'))
+        return new Response(null, { status: 204, headers: { 'Upload-Offset': String(end) } })
+      }
 
-          return new Response(null, { status: 204, headers: { 'Upload-Offset': String(end) } })
-        }) as typeof fetch
+      await withFetch(respond, async () => {
         await tusUpload(args)
         await tusUpload({ ...args, resumeUrl: session })
-        const value = upsert === true ? 'true' : null
+      })
+      const value = upsert === true ? 'true' : null
 
-        expect(calls).toEqual([['POST', value], ['PATCH', value], ['PATCH', value], ['HEAD', null], ['PATCH', value]])
-      }
-    } finally {
-      globalThis.fetch = original
+      expect(calls).toEqual([['POST', value], ['PATCH', value], ['PATCH', value], ['HEAD', null], ['PATCH', value]])
     }
   })
 
@@ -85,50 +77,11 @@ describe('tus client', () => {
   })
 
   test('tusUpload creates session and PATCHes chunks against a fake server', async () => {
-    const chunks: number[] = []
-    let offset = 0
     const total = 10
     const data = new Uint8Array(total).fill(7)
+    const server = createTusServer({ location: 'https://abc.storage.supabase.co/files/upload-1' })
 
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = (init?.method ?? 'GET').toUpperCase()
-
-      if (method === 'POST' && url.includes('/upload/resumable')) {
-        return new Response(null, {
-          status: 201,
-          headers: { Location: 'https://abc.storage.supabase.co/files/upload-1' },
-        })
-      }
-      if (method === 'HEAD' && url.includes('upload-1')) {
-        return new Response(null, {
-          status: 200,
-          headers: { 'Upload-Offset': String(offset) },
-        })
-      }
-      if (method === 'PATCH' && url.includes('upload-1')) {
-        const body = init?.body
-        const len =
-          body instanceof Uint8Array
-            ? body.byteLength
-            : body instanceof ArrayBuffer
-              ? body.byteLength
-              : 0
-
-        chunks.push(len)
-        offset += len
-
-        return new Response(null, {
-          status: 204,
-          headers: { 'Upload-Offset': String(offset) },
-        })
-      }
-      return new Response('unexpected', { status: 500 })
-    }) as typeof fetch
-
-    try {
+    await withFetch(server.fetch, async () => {
       const result = await tusUpload({
         endpoint: 'https://abc.storage.supabase.co/storage/v1/upload/resumable',
         accessToken: 'tok',
@@ -141,40 +94,15 @@ describe('tus client', () => {
 
       expect(result.uploadUrl).toContain('upload-1')
       expect(result.bytesUploaded).toBe(total)
-      expect(chunks.reduce((a, b) => a + b, 0)).toBe(total)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+      expect(server.chunks.reduce((a, b) => a + b, 0)).toBe(total)
+    })
   })
 
   test('tusUpload resumes from fingerprint offset', async () => {
-    let offset = 4
     const data = new Uint8Array(8).fill(1)
-    const originalFetch = globalThis.fetch
+    const server = createTusServer({ location: 'https://x/files/existing', offset: 4, length: data.byteLength })
 
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const method = (init?.method ?? 'GET').toUpperCase()
-
-      if (method === 'HEAD') {
-        return new Response(null, {
-          status: 200,
-          headers: { 'Upload-Offset': String(offset), 'Upload-Length': String(data.byteLength) },
-        })
-      }
-      if (method === 'PATCH') {
-        const body = init?.body as Uint8Array
-
-        offset += body.byteLength
-
-        return new Response(null, {
-          status: 204,
-          headers: { 'Upload-Offset': String(offset) },
-        })
-      }
-      return new Response('no', { status: 500 })
-    }) as typeof fetch
-
-    try {
+    await withFetch(server.fetch, async () => {
       const result = await tusUpload({
         endpoint: 'https://x/storage/v1/upload/resumable',
         accessToken: 't',
@@ -187,15 +115,12 @@ describe('tus client', () => {
 
       expect(result.bytesUploaded).toBe(8)
       expect(result.uploadUrl).toBe('https://x/files/existing')
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+      expect(server.calls.map((call) => call.method)).toEqual(['HEAD', 'PATCH'])
+    })
   })
 
   test('tusPatchAll throws when a 409 HEAD offset is not a number', async () => {
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
       const method = (init?.method ?? 'GET').toUpperCase()
 
       if (method === 'PATCH') {
@@ -208,21 +133,17 @@ describe('tus client', () => {
         })
       }
       return new Response('no', { status: 500 })
-    }) as typeof fetch
+    }
 
-    try {
+    await withFetch(respond, async () => {
       await expect(
         tusPatchAll({ uploadUrl: 'https://x/files/u', accessToken: 't', data: new Uint8Array(8), startOffset: 0 }),
       ).rejects.toThrow(/non-numeric Upload-Offset/)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    })
   })
 
   test('tusPatchAll throws when a 409 HEAD does not advance', async () => {
-    const originalFetch = globalThis.fetch
-
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
       const method = (init?.method ?? 'GET').toUpperCase()
 
       if (method === 'PATCH') {
@@ -235,15 +156,13 @@ describe('tus client', () => {
         })
       }
       return new Response('no', { status: 500 })
-    }) as typeof fetch
+    }
 
-    try {
+    await withFetch(respond, async () => {
       await expect(
         tusPatchAll({ uploadUrl: 'https://x/files/u', accessToken: 't', data: new Uint8Array(8), startOffset: 0 }),
       ).rejects.toThrow(/409 did not advance offset/)
-    } finally {
-      globalThis.fetch = originalFetch
-    }
+    })
   })
 })
 
@@ -256,9 +175,7 @@ describe('tusPatchAll timeout', () => {
       const uploadUrl = 'https://x/files/stall'
       let offset = 0
       let patchAttempt = 0
-      const originalFetch = globalThis.fetch
-
-      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
         const method = (init?.method ?? 'GET').toUpperCase()
 
         if (method === 'HEAD') {
@@ -281,9 +198,9 @@ describe('tusPatchAll timeout', () => {
           return new Response(null, { status: 204, headers: { 'Upload-Offset': String(offset) } })
         }
         return new Response('unexpected', { status: 500 })
-      }) as typeof fetch
+      }
 
-      try {
+      await withFetch(respond, async () => {
         const data = new Uint8Array(8).fill(1)
 
         const failure = await tusPatchAll({
@@ -307,9 +224,7 @@ describe('tusPatchAll timeout', () => {
         const result = await tusPatchAll({ uploadUrl, accessToken: 't', data, startOffset: probed })
 
         expect(result).toBe(8)
-      } finally {
-        globalThis.fetch = originalFetch
-      }
+      })
     },
     HANG_GUARD_MS,
   )
@@ -349,18 +264,6 @@ const fakeTusHost = (head: () => Response) => {
   return { requests, created, fetchImpl }
 }
 
-const withFetch = async <T>(fetchImpl: typeof fetch, run: () => Promise<T>): Promise<T> => {
-  const originalFetch = globalThis.fetch
-
-  globalThis.fetch = fetchImpl
-
-  try {
-    return await run()
-  } finally {
-    globalThis.fetch = originalFetch
-  }
-}
-
 const ENDPOINT = 'https://abc.storage.supabase.co/storage/v1/upload/resumable'
 const EXISTING = 'https://abc.storage.supabase.co/files/existing-1'
 
@@ -375,12 +278,6 @@ const resumeUpload = (resumeUrl: string) =>
     resumeUrl,
   })
 
-const failureOf = (pending: Promise<unknown>): Promise<{ code?: unknown; status?: unknown }> =>
-  pending.then(
-    () => ({}),
-    (error: { code?: unknown; status?: unknown }) => ({ code: error.code, status: error.status }),
-  )
-
 describe('tus resume and refusals', () => {
   test('a session the probe says is gone (404/410) is replaced by a new one', async () => {
     for (const status of [404, 410]) {
@@ -393,17 +290,17 @@ describe('tus resume and refusals', () => {
 
   test('any other refused probe drops the session: the upload-expired code and the status, no new session', async () => {
     const host = fakeTusHost(() => new Response(null, { status: 403 }))
-    const failure = await withFetch(host.fetchImpl, () => failureOf(resumeUpload(EXISTING)))
+    const { code, status } = await withFetch(host.fetchImpl, () => failureOf(resumeUpload(EXISTING)))
 
-    expect(failure).toEqual({ code: ETransferError.expired, status: 403 })
+    expect({ code, status }).toEqual({ code: ETransferError.expired, status: 403 })
     expect(host.requests).toEqual([`HEAD ${EXISTING}`])
   })
 
   test('a server error on the probe carries its status and keeps the session', async () => {
     const host = fakeTusHost(() => new Response(null, { status: 503 }))
-    const failure = await withFetch(host.fetchImpl, () => failureOf(resumeUpload(EXISTING)))
+    const { code, status } = await withFetch(host.fetchImpl, () => failureOf(resumeUpload(EXISTING)))
 
-    expect(failure).toEqual({ code: undefined, status: 503 })
+    expect({ code, status }).toEqual({ code: undefined, status: 503 })
   })
 
   test('a persisted session on another origin is never contacted: a new session replaces it', async () => {
@@ -462,14 +359,15 @@ describe('tus resume and refusals', () => {
         : new Response(null, { status: 200, headers: { 'Upload-Offset': '0', 'Upload-Length': '8' } })) as typeof fetch
     const refusedCreate = (async () => new Response('no', { status: 400 })) as unknown as typeof fetch
 
-    expect(await withFetch(refusedPatch, () => failureOf(resumeUpload(EXISTING)))).toEqual({ code: undefined, status: 403 })
-    expect(
-      await withFetch(refusedCreate, () =>
-        failureOf(
-          tusUpload({ endpoint: ENDPOINT, accessToken: 't', bucket: 'b', objectName: 'o', contentType: 'x', data: new Uint8Array(8) }),
-        ),
+    const patched = await withFetch(refusedPatch, () => failureOf(resumeUpload(EXISTING)))
+    const created = await withFetch(refusedCreate, () =>
+      failureOf(
+        tusUpload({ endpoint: ENDPOINT, accessToken: 't', bucket: 'b', objectName: 'o', contentType: 'x', data: new Uint8Array(8) }),
       ),
-    ).toEqual({ code: undefined, status: 400 })
+    )
+
+    expect({ code: patched.code, status: patched.status }).toEqual({ code: undefined, status: 403 })
+    expect({ code: created.code, status: created.status }).toEqual({ code: undefined, status: 400 })
   })
 
   test('a refusal whose body names the status Storage means carries that status', async () => {
@@ -483,15 +381,13 @@ describe('tus resume and refusals', () => {
     const create = () =>
       failureOf(tusUpload({ endpoint: ENDPOINT, accessToken: 't', bucket: 'b', objectName: 'o', contentType: 'x', data: new Uint8Array(8) }))
 
-    expect(
-      await withFetch(refusingPatchWith(() => storageRefusal('401', 'Unauthorized')), () => failureOf(resumeUpload(EXISTING))),
-    ).toEqual({ code: undefined, status: 401 })
-    expect(
-      await withFetch((async () => storageRefusal('403', 'AccessDenied')) as unknown as typeof fetch, create),
-    ).toEqual({ code: undefined, status: 403 })
-    expect(
-      await withFetch((async () => storageRefusal('400', 'InvalidJWT')) as unknown as typeof fetch, create),
-    ).toEqual({ code: undefined, status: 401 })
+    const patched = await withFetch(refusingPatchWith(() => storageRefusal('401', 'Unauthorized')), () => failureOf(resumeUpload(EXISTING)))
+    const denied = await withFetch((async () => storageRefusal('403', 'AccessDenied')) as unknown as typeof fetch, create)
+    const expired = await withFetch((async () => storageRefusal('400', 'InvalidJWT')) as unknown as typeof fetch, create)
+
+    expect({ code: patched.code, status: patched.status }).toEqual({ code: undefined, status: 401 })
+    expect({ code: denied.code, status: denied.status }).toEqual({ code: undefined, status: 403 })
+    expect({ code: expired.code, status: expired.status }).toEqual({ code: undefined, status: 401 })
   })
 
   test('a conflict re-probe the host refuses drops the session', async () => {
@@ -499,10 +395,10 @@ describe('tus resume and refusals', () => {
       (init?.method ?? 'GET').toUpperCase() === 'PATCH'
         ? new Response(null, { status: 409 })
         : new Response(null, { status: 403 })) as typeof fetch
-    const failure = await withFetch(conflicted, () =>
+    const { code, status } = await withFetch(conflicted, () =>
       failureOf(tusPatchAll({ uploadUrl: EXISTING, accessToken: 't', data: new Uint8Array(8), startOffset: 0 })),
     )
 
-    expect(failure).toEqual({ code: ETransferError.expired, status: 403 })
+    expect({ code, status }).toEqual({ code: ETransferError.expired, status: 403 })
   })
 })

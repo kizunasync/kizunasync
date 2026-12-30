@@ -15,9 +15,12 @@
  * so a failing case leaves nothing behind. Skips loudly when no DB is reachable.
  */
 
-import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { DB_URL, connectOrSkip } from './support/pg'
+import { asUser, beginAs, createSessionPool, provisionOwnedTable, purgeBookkeeping, sequenceTop } from './support/session'
+import { closeAfterAll, type TConn } from './support/transaction'
 
 /** Bounds every drain, so a regression fails instead of spinning. */
 const MAX_DRAIN_PAGES = 8
@@ -29,8 +32,6 @@ const BLOCK_POLL_MS = 10
 const { db, reachable } = await connectOrSkip('pull-fencing-seq-inversion')
 
 // MARK: - Types
-
-type TConn = Awaited<ReturnType<SQL['reserve']>>
 
 interface IVerdict {
   mutation_id: string
@@ -75,30 +76,11 @@ interface IDrained {
 
 // MARK: - Sessions and cleanup
 
-const sessions: Array<{ pool: SQL; conn: TConn }> = []
+const { connect, closeAll } = createSessionPool()
 const created = { pks: new Set<string>(), users: new Set<string>(), mutationIds: new Set<string>() }
 
 /** Bun binds a JS array as a JSON scalar; the Postgres text form `{a,b}` casts cleanly to uuid[]. */
 const uuidArray = (ids: Iterable<string>): string => `{${[...ids].join(',')}}`
-
-/** One reserved connection on its own pool, closed by `afterEach` whatever the case left open. */
-async function connect(): Promise<TConn> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  sessions.push({ pool, conn })
-
-  return conn
-}
-
-/** Rolls back and closes every session first: an open writer would otherwise block the cleanup's own writes. */
-async function closeSessions(): Promise<void> {
-  for (const { pool, conn } of sessions.splice(0)) {
-    await conn`rollback`.catch(() => undefined)
-    conn.release()
-    await pool.end()
-  }
-}
 
 async function removeCreated(): Promise<void> {
   const conn = db!
@@ -120,18 +102,14 @@ async function removeCreated(): Promise<void> {
 }
 
 afterEach(async () => {
-  await closeSessions()
+  await closeAll()
 
   if (db !== null) {
     await removeCreated()
   }
 })
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Helpers
 
@@ -152,12 +130,6 @@ const newPk = (): string => {
   return pk
 }
 
-async function beginAs(conn: TConn, user: string): Promise<void> {
-  await conn`begin`
-  await conn`select set_config('request.jwt.claims', ${JSON.stringify({ sub: user, role: 'authenticated' })}, true)`
-  await conn`set local role authenticated`
-}
-
 /** Bookkeeping is unreadable to `authenticated`: read it as the owner on the same connection, where that transaction's own rows are visible. */
 async function asOwner<T>(conn: TConn, read: () => Promise<T>): Promise<T> {
   await conn`reset role`
@@ -173,14 +145,6 @@ async function xidOf(conn: TConn): Promise<string | null> {
   const [row] = await conn`select pg_current_xact_id_if_assigned()::text as xid`
 
   return (row.xid as string | null) ?? null
-}
-
-async function committedTop(): Promise<string> {
-  const [row] = await db!`
-    select coalesce(max(seq), 0)::text as seq
-    from (select seq from kizunasync._changelog union all select seq from kizunasync._tombstones) s`
-
-  return row.seq as string
 }
 
 async function changelogSeqOf(pk: string): Promise<string | null> {
@@ -248,20 +212,11 @@ async function push(conn: TConn, mutations: Array<Record<string, unknown>>, clie
 
 /** One pull on a fresh session, in its own transaction, the way a client's request arrives. */
 async function pull(user: string, cursor: string): Promise<IPullPage> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const conn = await pool.reserve()
-
-  try {
-    await beginAs(conn, user)
+  return asUser(user, async (conn) => {
     const [row] = await conn`select kizunasync.pull(${[{ table: 'todos' }]}::jsonb, ${cursor}, 1, 500) as resp`
 
-    await conn`commit`
-
     return row.resp as IPullPage
-  } finally {
-    conn.release()
-    await pool.end()
-  }
+  })
 }
 
 async function drain(user: string, cursor: string): Promise<IDrained> {
@@ -331,7 +286,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [a1, a2, b1, b2] = [newPk(), newPk(), newPk(), newPk()]
     const a = await connect()
     const b = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(a, userA)
     await push(a, [insertTodo(a1, userA, 'A first push')])
@@ -357,7 +312,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [config] = await db!`select register_clients from kizunasync._config where table_name = 'todos'`
 
     expect(config?.register_clients, 'setup: todos registers clients, so the rejected push also writes _clients').toBe(true)
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(a, userA)
     const [rejected] = await push(a, [updateTodo(missing, { title: 'no such row' })], clientA)
@@ -382,7 +337,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const lock = await connect()
     const w0 = await connect()
     const w1 = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await lock`begin`
     await lock`select id from auth.users where id = ${user0}::uuid for update`
@@ -414,7 +369,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [rolledBack, committed] = [newPk(), newPk()]
     const r = await connect()
     const c = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(r, userR)
     await push(r, [insertTodo(rolledBack, userR, 'rolled back')])
@@ -437,7 +392,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [rolledBack, committed] = [newPk(), newPk()]
     const r = await connect()
     const c = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(r, userR)
     await r`set constraints all immediate`
@@ -470,7 +425,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [userH, userX, puller] = await Promise.all([newUser(), newUser(), newUser()])
     const [heldPk, otherPk] = [newPk(), newPk()]
     const held = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(held, userH)
     await push(held, [insertTodo(heldPk, userH, 'held open')])
@@ -492,7 +447,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     const [userW, puller] = await Promise.all([newUser(), newUser()])
     const heldPk = newPk()
     const w = await connect()
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     await beginAs(w, userW)
     await w`set constraints all immediate`
@@ -525,7 +480,7 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
 
     try {
       await db!`update kizunasync._config set conflict_journal = true where table_name = 'todos'`
-      const base = await committedTop()
+      const base = await sequenceTop(db!)
 
       await beginAs(w, owner)
       await push(w, [insertTodo(before, owner, 'first statement')])
@@ -557,10 +512,10 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
   test('tombstone re-delete: deleting a re-created row stamps a new, higher seq that the next pull delivers', async () => {
     const [owner, puller] = await Promise.all([newUser(), newUser()])
     const pk = newPk()
-    const beforeSeed = await committedTop()
+    const beforeSeed = await sequenceTop(db!)
 
     await seedTodo(pk, owner, 'first life')
-    const base = await committedTop()
+    const base = await sequenceTop(db!)
 
     // The puller receives the row first: a pull carries only the tombstones of a table it received a live row of.
     expect((await drain(puller, beforeSeed)).rows.has(pk)).toBe(true)
@@ -623,4 +578,205 @@ describe.skipIf(!reachable)('pull delivers every committed change when numbers a
     expect(await changelogSeqOf(kept)).not.toBeNull()
     expect(await tombstoneSeqOf(removed)).not.toBeNull()
   }, 30_000)
+})
+
+// MARK: - A carried cursor under any interleaving
+
+const CARRIED_TABLE = '_pull_carried_cursor'
+const CARRIED_SEED = 22101
+const ROW_POOL = 6
+
+type TCarriedStep =
+  | { kind: 'write' | 'remove'; writer: number; row: number }
+  | { kind: 'commit' | 'rollback'; writer: number }
+  | { kind: 'pull' }
+
+type TCarriedRun = { writers: number; steps: TCarriedStep[] }
+
+/** A writer's session and the changes of its open transaction: the title a row has after it, null for a delete. */
+type TCarriedWriter = { conn: TConn; open: boolean; changes: Map<string, string | null> }
+
+/** What the test committed, what it committed since the last pull, and the cursor the puller carries. */
+type TCarriedState = { puller: string; reader: TConn; writers: TCarriedWriter[]; ids: string[]; committed: Map<string, string>; fresh: Set<string>; cursor: string; writes: number }
+
+const carriedStep = (writers: number): fc.Arbitrary<TCarriedStep> => {
+  const writer = fc.nat({ max: writers - 1 })
+
+  return fc.oneof(
+    { weight: 5, arbitrary: fc.record({ kind: fc.constant('write' as const), writer, row: fc.nat({ max: ROW_POOL - 1 }) }) },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant('remove' as const), writer, row: fc.nat({ max: ROW_POOL - 1 }) }) },
+    { weight: 4, arbitrary: fc.record({ kind: fc.constant('commit' as const), writer }) },
+    { weight: 1, arbitrary: fc.record({ kind: fc.constant('rollback' as const), writer }) },
+    { weight: 3, arbitrary: fc.constant({ kind: 'pull' as const }) },
+  )
+}
+
+const carriedRun: fc.Arbitrary<TCarriedRun> = fc
+  .integer({ min: 2, max: 4 })
+  .chain((writers) => fc.record({ writers: fc.constant(writers), steps: fc.array(carriedStep(writers), { minLength: 6, maxLength: 20 }) }))
+
+/** A writes, B writes, B commits, a pull, A commits, a pull. */
+const commitAfterPull: [TCarriedRun] = [
+  {
+    writers: 2,
+    steps: [
+      { kind: 'write', writer: 0, row: 0 },
+      { kind: 'write', writer: 1, row: 1 },
+      { kind: 'commit', writer: 1 },
+      { kind: 'pull' },
+      { kind: 'commit', writer: 0 },
+      { kind: 'pull' },
+    ],
+  },
+]
+
+/** One drain from the carried cursor: exactly the changes committed since the previous one, each at its committed value. */
+async function pullFresh(state: TCarriedState): Promise<void> {
+  const rows: Array<[string, unknown]> = []
+  const tombstones: string[] = []
+
+  for (let hasMore = true; hasMore; ) {
+    await beginAs(state.reader, state.puller)
+    const [answer] = await state.reader`select kizunasync.pull(${[{ table: CARRIED_TABLE }]}::jsonb, ${state.cursor}, 1, 500) as resp`
+
+    await state.reader`commit`
+    const page = answer.resp as IPullPage
+
+    rows.push(...page.rows.map((row): [string, unknown] => [row.pk, row.row.title]))
+    tombstones.push(...page.tombstones.map((tombstone) => tombstone.pk))
+    state.cursor = page.cursor
+    hasMore = page.has_more
+  }
+  const fresh = [...state.fresh]
+
+  expect(Object.fromEntries(rows), 'rows delivered').toEqual(Object.fromEntries(fresh.flatMap((id) => (state.committed.has(id) ? [[id, state.committed.get(id)]] : []))))
+  expect([...tombstones].sort(), 'tombstones delivered').toEqual(fresh.filter((id) => !state.committed.has(id)).sort())
+  state.fresh.clear()
+}
+
+/** A write or delete in the writer's transaction. A row has one open writer, so no statement waits on a row lock. */
+async function change(state: TCarriedState, next: { kind: 'write' | 'remove'; writer: number; row: number }): Promise<void> {
+  const writer = state.writers[next.writer]!
+  const id = state.ids[next.row]!
+
+  if (state.writers.some((other) => other !== writer && other.changes.has(id))) {
+    return
+  }
+  const exists = writer.changes.has(id) ? writer.changes.get(id) !== null : state.committed.has(id)
+
+  if (next.kind === 'remove' && !exists) {
+    return
+  }
+  if (!writer.open) {
+    writer.open = true
+    await writer.conn`begin`
+  }
+  if (next.kind === 'remove') {
+    await writer.conn`delete from public.${writer.conn(CARRIED_TABLE)} where id = ${id}::uuid`
+    writer.changes.set(id, null)
+
+    return
+  }
+  state.writes += 1
+  const title = `write ${state.writes}`
+
+  await writer.conn`
+    insert into public.${writer.conn(CARRIED_TABLE)} (id, user_id, title) values (${id}::uuid, ${id}::uuid, ${title})
+    on conflict (id) do update set title = excluded.title`
+  writer.changes.set(id, title)
+}
+
+async function finish(state: TCarriedState, writer: TCarriedWriter, verb: 'commit' | 'rollback'): Promise<void> {
+  if (!writer.open) {
+    return
+  }
+  await writer.conn.unsafe(verb)
+
+  if (verb === 'commit') {
+    for (const [id, title] of writer.changes) {
+      state.fresh.add(id)
+
+      if (title === null) {
+        state.committed.delete(id)
+      } else {
+        state.committed.set(id, title)
+      }
+    }
+  }
+  writer.changes.clear()
+  writer.open = false
+}
+
+async function runCarriedStep(state: TCarriedState, next: TCarriedStep): Promise<void> {
+  if (next.kind === 'pull') {
+    await pullFresh(state)
+  } else if (next.kind === 'write' || next.kind === 'remove') {
+    await change(state, next)
+  } else {
+    await finish(state, state.writers[next.writer]!, next.kind)
+  }
+}
+
+/** A puller that holds one committed row, and with it the grant a tombstone needs, then the case's steps. */
+async function runCarried(sessions: { reader: TConn; writers: TCarriedWriter[] }, run: TCarriedRun): Promise<void> {
+  const state: TCarriedState = { ...sessions, writers: sessions.writers.slice(0, run.writers), puller: crypto.randomUUID(), ids: Array.from({ length: ROW_POOL }, () => crypto.randomUUID()), committed: new Map(), fresh: new Set(), cursor: '0', writes: 0 }
+  const seedRow = async (): Promise<string> => {
+    const id = crypto.randomUUID()
+
+    await db!`insert into public.${db!(CARRIED_TABLE)} (id, user_id, title) values (${id}::uuid, ${id}::uuid, 'seed')`
+
+    return id
+  }
+
+  // A row written first lifts the newest seq above any reaped one, so the cursor taken next never starts expired.
+  await seedRow()
+  state.cursor = await sequenceTop(db!)
+  const seed = await seedRow()
+
+  state.committed.set(seed, 'seed')
+  state.fresh.add(seed)
+  await pullFresh(state)
+
+  try {
+    for (const next of run.steps) {
+      await runCarriedStep(state, next)
+    }
+    for (const writer of state.writers) {
+      await finish(state, writer, 'commit')
+    }
+    await pullFresh(state)
+  } finally {
+    for (const writer of state.writers) {
+      await finish(state, writer, 'rollback')
+    }
+  }
+}
+
+describe.skipIf(!reachable)('a carried cursor under any interleaving of writers', () => {
+  test('a carried cursor misses no commit under any interleaving of writers', async () => {
+    try {
+      await provisionOwnedTable(db!, { table: CARRIED_TABLE, policy: 'pcc_all' })
+      await db!`
+        insert into kizunasync._config (table_name, sync_mode, bucket_column, min_schema_version, register_clients)
+        values (${CARRIED_TABLE}, 'read-write', null, 1, false)
+        on conflict (table_name) do nothing`
+      const reader = await connect()
+      const writers: TCarriedWriter[] = []
+
+      for (let index = 0; index < 4; index += 1) {
+        const conn = await connect()
+
+        await conn`set lock_timeout to '5s'`
+        writers.push({ conn, open: false, changes: new Map() })
+      }
+      await fc.assert(
+        fc.asyncProperty(carriedRun, async (run) => runCarried({ reader, writers }, run)),
+        { seed: CARRIED_SEED, numRuns: 30, examples: [commitAfterPull] },
+      )
+    } finally {
+      await closeAll()
+      await db!.unsafe(`drop table if exists public.${CARRIED_TABLE} cascade`)
+      await purgeBookkeeping(db!, [CARRIED_TABLE])
+    }
+  })
 })

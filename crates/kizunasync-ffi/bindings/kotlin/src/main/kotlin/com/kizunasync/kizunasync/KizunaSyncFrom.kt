@@ -604,9 +604,9 @@ class KizunaSyncWriteBuilder internal constructor(
     ): KizunaSyncWriteBuilder = refuse(KizunaSyncRefusal.EXPLAIN)
 
     /**
-     * Return the rows the write reaches, cut to [columns]: an update's as they
-     * read after it, a delete's as they read before it. A relational embed or a
-     * rename in [columns] throws `LOCAL_UNSUPPORTED` before anything is written.
+     * Return the selected columns after an update or before a delete.
+     * Relational embeds, renames and JSON paths (`->` or `->>`) in [columns]
+     * throw `LOCAL_UNSUPPORTED` before the write changes any row.
      */
     fun select(columns: String = "*"): KizunaSyncWriteSelectBuilder {
         val returned = KizunaSyncRowShaping.returnedColumns(columns)

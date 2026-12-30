@@ -3,27 +3,35 @@
 //! A pull renders every row under the reader's own policies, so a table whose
 //! row level security is disabled hands every row to any signed-in user. A run
 //! that read the catalog refuses such a table unless `--allow-no-rls` accepts
-//! it. A read-write table with neither a bucket column nor a soft-delete column
-//! is provisioned with a warning: its tombstones are table-scoped, so they reach
-//! every user who pulled any of its rows
-//! (@packages/protocol/decisions/D-tombstone-delivery.md).
+//! it. A table with neither a bucket column nor a soft-delete column is
+//! provisioned with a warning, `pull-only` or `read-write`: its tombstones are
+//! table-scoped, so they reach every user who pulled any of its rows
+//! (@packages/protocol/decisions/D-tombstone-delivery.md). A table whose only
+//! `select` policy is `using (true)` gets none, its rows being public already.
+//! A trigger or policy a pushed write gets past is warned about too
+//! ([`guards`]).
 //!
 //! The pack keys every change by the table's primary key, so a table without
 //! one is refused, and so is a key column whose type renders a different text
 //! on the device than on the server. A read-write table is refused over a key
 //! generated always as identity, since devices mint the key of every row they
-//! insert, and one whose key has a database default gets a note: offline
-//! inserts supply that value themselves (@packages/protocol/decisions/D-row-key.md).
+//! insert, and over a deferrable key, since a pushed insert uses `on conflict`,
+//! which Postgres refuses over a deferrable key. One whose key has a database
+//! default gets a note: offline inserts supply that value themselves
+//! (@packages/protocol/decisions/D-row-key.md).
+
+pub(crate) mod guards;
 
 use std::collections::BTreeSet;
 
 use crate::commands::UNUSABLE;
+use crate::commands::table_checks::guards::guard_findings;
 use crate::config::{KizunaSyncConfig, TableConfig};
 use crate::config_sql::ResolvedTableConfig;
 use crate::prompts::{Prompter, TableChoice};
 use crate::proposals::{
-    KeyColumn, PrimaryKey, SchemaCatalog, SyncMode, TableProposal, build_table_config,
-    describe_key_columns, listed,
+    GuardKind, GuardRow, KeyColumn, PrimaryKey, SchemaCatalog, SyncMode, TableProposal,
+    build_table_config, describe_key_columns, listed,
 };
 use crate::ui::Ui;
 
@@ -61,30 +69,60 @@ pub(crate) fn refuse_rls_disabled<'a>(
     Some(UNUSABLE)
 }
 
-/// Warn when `contract` leaves `table` read-write with neither a bucket column
-/// nor a soft-delete column.
-pub(crate) fn warn_unscoped_deletes(table: &str, contract: &TableConfig, ui: &mut Ui) {
-    if contract.sync != SyncMode::ReadWrite.as_str()
-        || contract.bucket_column().is_some()
+/// Warn when `contract` gives `table` neither a bucket column nor a soft-delete
+/// column, unless `guards` show its rows are public.
+fn warn_unscoped_deletes(table: &str, contract: &TableConfig, guards: &[GuardRow], ui: &mut Ui) {
+    if contract.bucket_column().is_some()
         || contract.soft_delete.is_some()
+        || has_public_rows(table, guards)
     {
         return;
     }
 
+    // A device cannot delete from a pull-only table, so the backend is who to tell.
+    let remedy = if contract.sync == SyncMode::PullOnly.as_str() {
+        "The backend should set a soft-delete column (--soft-delete <column>) instead of deleting the row, so each removal stays an ordinary row update under the reader's policies."
+    } else {
+        "A soft-delete column (--soft-delete <column>) keeps each removal an ordinary row update under the reader's policies."
+    };
+
     ui.warn(&format!(
-        "  {table} is read-write with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it, rows their policies hide included. A soft-delete column (--soft-delete <column>) keeps each removal an ordinary row update under the reader's policies."
+        "  {table} is {} with no bucket column and no soft-delete column: every user who pulls a row of it also receives the id of every row deleted from it, rows their policies hide included. {remedy}",
+        contract.sync
     ));
 }
 
-/// [`warn_unscoped_deletes`] for every proposal, as it resolves.
-pub(crate) fn warn_unscoped_proposals(proposals: &[TableProposal], ui: &mut Ui) {
+/// Every warning about `table` as `contract` provisions it, over the triggers
+/// and policies `guards` the run read, none for a run that read no catalog.
+pub(crate) fn warn_table(table: &str, contract: &TableConfig, guards: &[GuardRow], ui: &mut Ui) {
+    for finding in guard_findings(table, &contract.sync, guards) {
+        ui.warn(&format!("  {finding}"));
+    }
+    warn_unscoped_deletes(table, contract, guards, ui);
+}
+
+/// [`warn_table`] for every proposal, as it resolves.
+pub(crate) fn warn_proposals(proposals: &[TableProposal], guards: &[GuardRow], ui: &mut Ui) {
     for proposal in proposals {
-        warn_unscoped_deletes(
+        warn_table(
             &proposal.table,
             &ResolvedTableConfig::from_proposal(proposal).as_table_config(),
+            guards,
             ui,
         );
     }
+}
+
+/// Whether the only policy `select` runs under on `table` is `using (true)`.
+fn has_public_rows(table: &str, guards: &[GuardRow]) -> bool {
+    let mut read_policies = guards
+        .iter()
+        .filter(|guard| guard.table == table && guard.kind == GuardKind::ReadPolicy);
+
+    matches!(
+        (read_policies.next(), read_policies.next()),
+        (Some(only), None) if only.source.as_deref() == Some("true")
+    )
 }
 
 // MARK: - the sync key
@@ -176,24 +214,35 @@ pub(crate) fn unkeyed_refusal(table: &str, catalog: &SchemaCatalog) -> Option<St
 }
 
 /// The refusal for `table` synced read-write over `key` when a key column is
-/// generated always as identity, `None` when none is: a device mints the key
-/// of every row it inserts, and the database refuses a supplied value.
-pub(crate) fn generated_always_refusal(table: &str, key: &PrimaryKey) -> Option<String> {
+/// generated always as identity, then when the key is deferrable, `None` when
+/// neither holds: a device mints the key of every row it inserts, the database
+/// refuses a supplied value, and a pushed insert uses `on conflict`, which
+/// Postgres refuses over a deferrable key.
+pub(crate) fn read_write_refusal(table: &str, key: &PrimaryKey) -> Option<String> {
     let columns: Vec<String> = key
         .generated_always_columns()
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let (noun, verb, value, object) = match columns.as_slice() {
-        [] => return None,
-        [_] => ("column", "is", "its value", "it"),
-        _ => ("columns", "are", "their values", "them"),
-    };
+    if !columns.is_empty() {
+        let (noun, verb, value, object) = match columns.as_slice() {
+            [_] => ("column", "is", "its value", "it"),
+            _ => ("columns", "are", "their values", "them"),
+        };
 
-    Some(format!(
-        "refusing to sync {table} read-write: its key {noun} {} {verb} generated always as identity, so devices cannot supply {value}. Make {object} generated by default as identity, key the table by a uuid column, or sync it pull-only.",
-        listed(&columns)
-    ))
+        return Some(format!(
+            "refusing to sync {table} read-write: its key {noun} {} {verb} generated always as identity, so devices cannot supply {value}. Make {object} generated by default as identity, key the table by a uuid column, or sync it pull-only.",
+            listed(&columns)
+        ));
+    }
+    if key.deferrable {
+        return Some(format!(
+            "refusing to sync {table} read-write: its key {} is deferrable, and a pushed insert needs a key Postgres checks at once. Replace it with a key that is not deferrable, or sync the table pull-only.",
+            key.constraint
+        ));
+    }
+
+    None
 }
 
 /// The note for `table` synced read-write over `key` when a key column has a
@@ -244,10 +293,37 @@ pub(crate) fn unbumped_rekey_refusal(
     )
 }
 
+/// The refusal for a run that would move `table` from the recorded bucket
+/// column `recorded` to `proposed`: every label its changelog carries names
+/// the recorded column, so `sync` is the command that relabels it, or that
+/// records its rows again when the table would have none.
+fn bucket_column_refusal(
+    table: &str,
+    recorded: Option<&str>,
+    proposed: Option<&str>,
+    min_schema_version: i64,
+) -> String {
+    match proposed {
+        Some(column) => format!(
+            "  refusing to change the bucket column of {table} from {} to {column}: every label its changelog carries names the recorded one. Run `kizunasync sync --add {table} --bucket-column {column} --min-schema-version {}`, which relabels it.",
+            recorded.unwrap_or("none"),
+            min_schema_version + 1
+        ),
+        None => format!(
+            "  refusing to take the bucket column {} from {table}: every label its changelog carries names it. Run `kizunasync sync --remove {table}`, then `kizunasync sync --add {table} --min-schema-version {}`, which records its rows again.",
+            recorded.unwrap_or("none"),
+            min_schema_version + 1
+        ),
+    }
+}
+
 /// The tables among `proposals` whose primary key is no longer the key
 /// `recorded` records for them, each logged with [`rekey_line`]: the tables
-/// the migration re-keys. `Err(2)` once the refusal is on `ui`, when one of
-/// them does not raise its `min_schema_version` above the recorded one.
+/// the migration re-keys. `Err(2)` once the refusal is on `ui`, when a flag
+/// or an answer moves a recorded table to another bucket column, or when one
+/// of them does not raise its `min_schema_version` above the recorded one.
+/// Every label a changelog carries names the recorded bucket column, so a
+/// re-run of `init` refuses the move before anything is written.
 pub(crate) fn rekeyed_proposals(
     proposals: &[TableProposal],
     recorded: &KizunaSyncConfig,
@@ -258,6 +334,17 @@ pub(crate) fn rekeyed_proposals(
         let Some(live) = recorded.tables.get(&proposal.table) else {
             continue;
         };
+        let declared = ResolvedTableConfig::from_proposal(proposal).as_table_config();
+        if declared.bucket_column() != live.bucket_column() {
+            ui.error(&bucket_column_refusal(
+                &proposal.table,
+                live.bucket_column(),
+                declared.bucket_column(),
+                live.min_schema_version,
+            ));
+
+            return Err(UNUSABLE);
+        }
         let current = proposal.key_columns();
         if proposal.key.is_none() || current == live.key_columns {
             continue;
@@ -282,8 +369,9 @@ pub(crate) fn rekeyed_proposals(
 }
 
 /// `Some(2)` once every refusal is on `ui`, when a proposal resolves
-/// read-write over a key generated always as identity. Otherwise every
-/// read-write proposal whose key has a database default gets its note.
+/// read-write over a key generated always as identity or a deferrable key.
+/// Otherwise every read-write proposal whose key has a database default gets
+/// its note.
 pub(crate) fn review_proposal_keys(proposals: &[TableProposal], ui: &mut Ui) -> Option<i32> {
     let read_write: Vec<(&str, &PrimaryKey)> = proposals
         .iter()
@@ -292,7 +380,7 @@ pub(crate) fn review_proposal_keys(proposals: &[TableProposal], ui: &mut Ui) -> 
         .collect();
     let refusals: Vec<String> = read_write
         .iter()
-        .filter_map(|(table, key)| generated_always_refusal(table, key))
+        .filter_map(|(table, key)| read_write_refusal(table, key))
         .collect();
     if !refusals.is_empty() {
         for refusal in refusals {
@@ -382,6 +470,29 @@ pub(crate) fn indented(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::proposals::{Identity, KeyColumn, SyncMode};
+
+    fn policy(kind: GuardKind, source: &str) -> GuardRow {
+        GuardRow {
+            table: "countries".to_owned(),
+            kind,
+            name: "read".to_owned(),
+            source: Some(source.to_owned()),
+            condition: None,
+        }
+    }
+
+    #[test]
+    fn rows_are_public_only_under_one_select_policy_that_is_true() {
+        let public = policy(GuardKind::ReadPolicy, "true");
+        let write = policy(GuardKind::WritePolicy, "(owner = auth.uid())");
+        let narrow = policy(GuardKind::ReadPolicy, "(owner = auth.uid())");
+
+        assert!(has_public_rows("countries", &[public.clone(), write]));
+        assert!(!has_public_rows("todos", std::slice::from_ref(&public)));
+        assert!(!has_public_rows("countries", &[]));
+        assert!(!has_public_rows("countries", std::slice::from_ref(&narrow)));
+        assert!(!has_public_rows("countries", &[public, narrow]));
+    }
 
     /// A catalog holding `table` with `key`, beside a `todos` keyed by a
     /// uuid `id`.
@@ -572,6 +683,33 @@ mod tests {
         assert_eq!(
             capture.stderr(),
             "✗   refusing to sync events read-write: its key column id is generated always as identity, so devices cannot supply its value. Make it generated by default as identity, key the table by a uuid column, or sync it pull-only.\n"
+        );
+    }
+
+    /// A pushed insert uses `on conflict`, which Postgres refuses over a
+    /// deferrable key: read-write is refused, pull-only is not.
+    #[test]
+    fn a_read_write_table_keyed_by_a_deferrable_key_is_refused() {
+        let key = PrimaryKey {
+            deferrable: true,
+            ..PrimaryKey::of("events_pkey", &[("id", "uuid")])
+        };
+        let (mut ui, capture) = Ui::capture();
+
+        assert_eq!(
+            review_proposal_keys(
+                &[proposal("events", SyncMode::ReadWrite, key.clone())],
+                &mut ui
+            ),
+            Some(UNUSABLE)
+        );
+        assert_eq!(
+            review_proposal_keys(&[proposal("events", SyncMode::PullOnly, key)], &mut ui),
+            None
+        );
+        assert_eq!(
+            capture.stderr(),
+            "✗   refusing to sync events read-write: its key events_pkey is deferrable, and a pushed insert needs a key Postgres checks at once. Replace it with a key that is not deferrable, or sync the table pull-only.\n"
         );
     }
 

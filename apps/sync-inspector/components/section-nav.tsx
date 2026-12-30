@@ -58,7 +58,7 @@ export function SectionNav() {
   }, [])
 
   return (
-    <nav aria-label="Sections" className="flex items-center gap-1">
+    <nav aria-label="Sections" className="flex flex-wrap items-center gap-1">
       {INSPECTOR_SECTIONS.map((section) => (
         <a
           key={section.id}

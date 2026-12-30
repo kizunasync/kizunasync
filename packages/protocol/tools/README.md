@@ -11,7 +11,7 @@
 |---|---|
 | Version | TLA+ Tools 1.8.0 (`tla2tools.jar`) |
 | Download | `https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar` |
-| SHA-256 | `8836549e83db7f0b3f9fdde679ab56270d18e06198366d217d960738c02b9dbe` |
+| SHA-256 | `660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8` |
 | License | MIT (TLA+ Tools) |
 
 The jar is not committed (gitignored under `tools/.gitignore`). `run-tlc.sh` downloads it on first `check:tla` run and verifies the SHA-256 above. It is not a runtime dependency of `@kizunasync/protocol` and is never imported by published code. The `bun test` lane does not invoke it.
@@ -34,7 +34,7 @@ Expected success line: `Model checking completed. No error has been found.`
 
 ## Jar management
 
-On first run `run-tlc.sh` downloads the pinned v1.8.0 release and verifies the checksum. A mismatch exits non-zero. To upgrade, update the URL, `EXPECTED_SHA`, and the SHA-256 in this README together.
+`run-tlc.sh` checks the cached JAR before every run. If the file is missing or its checksum differs, the script downloads [TLA+ Tools 1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) and verifies the new file before replacing the cache. A failed download or checksum mismatch stops the run and leaves the cache intact. To upgrade, update the URL, `EXPECTED_SHA`, and the SHA-256 in this README together.
 
 ## Related
 

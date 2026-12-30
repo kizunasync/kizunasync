@@ -16,8 +16,6 @@ pub(crate) const ATTACHMENT_SELECT: &str =
 /// [`StoreError::UnknownVocabulary`] when the stored `state` falls outside
 /// [`crate::AttachmentState`].
 pub(crate) fn map_attachment(r: &kizunasync_db::Row<'_>) -> Result<AttachmentEntry, StoreError> {
-    let state: String = r.get(12)?;
-
     Ok(AttachmentEntry {
         reference: r.get(0)?,
         upload_id: r.get(1)?,
@@ -31,7 +29,7 @@ pub(crate) fn map_attachment(r: &kizunasync_db::Row<'_>) -> Result<AttachmentEnt
         size: r.get(9)?,
         local_path: r.get(10)?,
         direction: r.get(11)?,
-        state: stored("state", &state)?,
+        state: stored("state", r.text(12)?)?,
         in_flight: r.get::<_, i64>(13)? != 0,
         fingerprint: r.get(14)?,
         progress: r.get(15)?,
@@ -59,8 +57,6 @@ pub(crate) const OUTBOX_SELECT: &str = "SELECT seq, mutation_id, table_name, pk,
 /// wire set, or [`StoreError::Json`] when a stored JSON column cannot be
 /// decoded.
 pub(crate) fn map_outbox(r: &kizunasync_db::Row<'_>) -> Result<OutboxEntry, StoreError> {
-    let op: String = r.get(4)?;
-    let columns: String = r.get(5)?;
     let transforms: Option<String> = r.get(6)?;
     let precondition: Option<String> = r.get(7)?;
     let pre_image: Option<String> = r.get(9)?;
@@ -70,8 +66,8 @@ pub(crate) fn map_outbox(r: &kizunasync_db::Row<'_>) -> Result<OutboxEntry, Stor
         mutation_id: r.get(1)?,
         table: r.get(2)?,
         pk: r.get(3)?,
-        op: stored("op", &op)?,
-        columns: serde_json::from_str(&columns)?,
+        op: stored("op", r.text(4)?)?,
+        columns: serde_json::from_str(r.text(5)?)?,
         transforms: transforms
             .filter(|json| !json.is_empty())
             .map(|json| serde_json::from_str(&json))
@@ -95,8 +91,8 @@ pub(crate) fn map_outbox(r: &kizunasync_db::Row<'_>) -> Result<OutboxEntry, Stor
 pub(crate) fn sql_value(
     column: &str,
     value: &serde_json::Value,
-) -> Result<kizunasync_db::types::Value, StoreError> {
-    use kizunasync_db::types::Value as Sql;
+) -> Result<kizunasync_db::Value, StoreError> {
+    use kizunasync_db::Value as Sql;
     use serde_json::Value as Json;
     match value {
         Json::Null => Ok(Sql::Null),

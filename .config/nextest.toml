@@ -11,6 +11,14 @@ final-status-level = "slow"
 # The suite is in-memory SQLite and fake transports; anything this slow is a hang.
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# The Postgres tests share one database and one set of scheduled jobs.
+[test-groups]
+postgres = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(postgres)'
+test-group = 'postgres'
+
 [profile.ci]
 fail-fast = false
 failure-output = "immediate-final"

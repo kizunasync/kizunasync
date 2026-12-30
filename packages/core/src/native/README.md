@@ -32,11 +32,11 @@ bun run cargo:napi
 bun run cargo:napi:prebuild
 ```
 
-The copy script prefers the release library and falls back to debug. CI produces linux-x64, linux-arm64, darwin-arm64, and win32-x64 in this layout. `darwin-x64` is understood by the loader but sits outside that matrix.
+The copy script prefers the release library and falls back to debug. CI produces linux-x64, linux-arm64, darwin-arm64, darwin-x64, and win32-x64 in this layout.
 
 ## Published platform packages
 
-On a `v*` tag, `release-npm.yml` builds `kizunasync-napi` for each triple in `scripts/prepare-npm-release.ts` and stages `@kizunasync/darwin-arm64`, `@kizunasync/darwin-x64`, `@kizunasync/linux-x64-gnu`, `@kizunasync/linux-arm64-gnu`, and `@kizunasync/win32-x64-msvc`. The published `kizunasync` package lists the five platform packages as optional dependencies. The registry has no version, so a local build staged here is what resolves.
+On a `v*` tag, the `binaries` job of `ci.yml` builds `kizunasync-napi` for each triple in `scripts/prepare-npm-release.ts`, and the `package` job of the same workflow stages `@kizunasync/darwin-arm64`, `@kizunasync/darwin-x64`, `@kizunasync/linux-x64-gnu`, `@kizunasync/linux-arm64-gnu`, and `@kizunasync/win32-x64-msvc`. The published `kizunasync` package lists the five platform packages as optional dependencies. Inside this repository a local build staged here is what resolves.
 
 ## Engine selection
 

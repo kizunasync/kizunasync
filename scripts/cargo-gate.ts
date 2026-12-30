@@ -22,7 +22,7 @@ import { auditArgs } from './lib/turso-advisories'
 
 const root = resolve(import.meta.dir, '..')
 const skip = isRustSkipped()
-// Only force a missing-cargo failure when explicitly required (rust-ci sets this).
+// Only force a missing-cargo failure when explicitly required.
 const requireRust = isRustRequired()
 
 /** Cargo subcommands installed by `cargo install --root .cargo-tools` live here. */

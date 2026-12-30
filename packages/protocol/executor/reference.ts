@@ -31,7 +31,7 @@
 import { compareUtf8 } from '../harness/canonical'
 import { decodeCursor, encodeCursor } from '../spec/cursor-token'
 import type { TCursorToken } from '../spec/cursor-token'
-import { DEFAULT_MAX_PULL_SCAN, DEFAULT_PAGE_LIMIT, MAX_PULL_BUCKETS } from '../spec/limits'
+import { DEFAULT_MAX_PULL_SCAN, DEFAULT_PAGE_LIMIT, MAX_PULL_BUCKETS, MAX_ROW_KEY_BYTES } from '../spec/limits'
 import { EBatchOutcome, ERejectReason, ESignalType, EVerdictKind } from '../spec/wire-types'
 import type { TBatchAbort, TBucket, TColumnValue, TColumnValues, TConflict, TMutation, TPullRequest, TPullResponse, TPushRequest, TPushResponse, TRejectReason, TRowChange, TSignalType, TTransform, TTombstone, TVerdict } from '../spec/wire-types'
 import type { IProtocolServer, TFencing, THistoryOp, TServerChange, TServerSeed, TServerTableConfig } from './server-contract'
@@ -82,8 +82,8 @@ type TCandidate =
   | ({ kind: 'tombstone'; withheld: boolean } & TPendingTombstone)
 type TDeliverable = { candidates: TCandidate[]; responseCursor: TCursorToken; transferStart: bigint }
 
-/** A recorded verdict with the row it named, which a replay renders again (D-verdict-ownership). */
-type TRecordedVerdict = { verdict: TVerdict; table: string; pk: string }
+/** A recorded verdict with the row it named, which a replay renders again (D-verdict-ownership); `recorded_at` is the ledger clock when the verdict was recorded. */
+type TRecordedVerdict = { verdict: TVerdict; table: string; pk: string; recorded_at: number }
 
 type TJournalEntry = {
   table: string
@@ -93,6 +93,9 @@ type TJournalEntry = {
   winner_mutation_id: string
   conflict_mode: 'arrival' | 'hlc'
   winner_seq: bigint
+
+  /** The ledger clock when the overwrite was journaled. */
+  recorded_at: number
 }
 
 /**
@@ -124,6 +127,7 @@ type TSnapshot = {
   columnHlc: Map<string, Record<string, string>>
   journal: TJournalEntry[]
   verdicts: Map<string, TRecordedVerdict>
+  grants: Set<string>
   nextSeq: bigint
   maxCommittedSeq: bigint
 }
@@ -185,6 +189,17 @@ const clampHlc = (hlc: string, serverNowIso: string, maxSkewMs: number): string 
   // compareUtf8 mirrors compareHlc's bytewise ISO order: clamp only when the client physical part exceeds the ceiling.
   return compareUtf8(iso, ceilingIso) > 0 ? `${ceilingIso}|${logical}|${node}` : hlc
 }
+
+/** A clamped stamp from the node that already holds the ceiling is the later write, because a device pushes in issue order. */
+const isLaterClampedWrite = (hlc: string, prior: string, original: string): boolean => {
+  const [iso, , node] = hlc.split('|')
+  const [priorIso, , priorNode] = prior.split('|')
+
+  return hlc !== original && iso === priorIso && node === priorNode
+}
+
+const columnWins = (hlc: string, prior: string | undefined, original: string): boolean =>
+  prior === undefined || isLaterClampedWrite(hlc, prior, original) || compareHlc(hlc, prior) > 0
 
 // (seq, table, pk) page order with byte-wise table/pk compare (I-10 [P:keyset-pagination-and-delivery-bound])
 const byPageOrder = (a: { seq: bigint; table: string; pk: string }, b: { seq: bigint; table: string; pk: string }): number => {
@@ -332,6 +347,16 @@ function decodeCompositePk(pk: string, count: number): string[] | null {
   return parsed as string[] // every element was proven a string just above
 }
 
+/** What the push guard refuses in `pk` for a key of `count` columns, or null when it takes it. */
+function findKeyProblem(pk: unknown, count: number): string | null {
+  if (typeof pk === 'string' && new TextEncoder().encode(pk).length > MAX_ROW_KEY_BYTES) {
+    return `pk is longer than ${MAX_ROW_KEY_BYTES} bytes`
+  }
+  const wellFormed = typeof pk === 'string' && pk !== '' && (count === 1 || decodeCompositePk(pk, count) !== null)
+
+  return wellFormed ? null : `pk is not a key of ${count} column(s)`
+}
+
 /** A key column value as the component text it spells: a string as it is, an integer in plain decimal, anything else nothing. */
 function componentText(value: TColumnValue | undefined): string | null {
   if (typeof value === 'string') {
@@ -358,7 +383,7 @@ export class ReferenceServer implements IProtocolServer {
 
   private journal: TJournalEntry[] = []
 
-  /** The (table, bucket value) pairs the subject's pulls delivered a live row from, like `_bucket_grants` (D-tombstone-delivery). */
+  /** The (table, bucket value) pairs the subject holds, because a pull delivered a live row of the pair or the server accepted the subject's insert of a readable one, like `_bucket_grants` (D-tombstone-delivery). */
   private grants = new Set<string>()
 
   /** The rows the push in progress deleted, like a delete queued in the pushing transaction: a later mutation of one answers DELETE_WINS without a grant. */
@@ -372,17 +397,12 @@ export class ReferenceServer implements IProtocolServer {
   private verdicts = new Map<string, TRecordedVerdict>()
   private step = 0
 
-  /**
-   * Seed config (client_id / tombstone_ttl_days stored but behaviorally
-   * inert: identity is not wire bytes [D-client-identity]; TTL never elapses inside a
-   * ≤59-logical-second transcript: reaping happens only via elided history).
-   */
-  private clientId = ''
+  /** Orders verdicts against journal entries, as the pack's `recorded_at` columns do: each takes its own tick when it is recorded. */
+  private ledgerClock = 0
 
   private userId = ''
   private minSchemaVersion = 1
   private tables: Record<string, TServerTableConfig> = {}
-  private tombstoneTtlDays = 0
   private fencing: TFencing = 'visibility-horizon'
 
   // MARK: - IProtocolServer: seeding and the logical clock
@@ -399,11 +419,9 @@ export class ReferenceServer implements IProtocolServer {
     this.inflight = new Map()
     this.verdicts = new Map()
     this.step = 0
-    this.clientId = seed.client_id
     this.userId = seed.user_id
     this.minSchemaVersion = seed.min_schema_version
     this.tables = seed.tables
-    this.tombstoneTtlDays = seed.tombstone_ttl_days
     this.fencing = seed.fencing
     this.maxPullScan = seed.max_pull_scan ?? DEFAULT_MAX_PULL_SCAN
     this.nextSeq = BigInt(seed.next_seq)
@@ -660,7 +678,7 @@ export class ReferenceServer implements IProtocolServer {
   // MARK: - Mutation processing
 
   private processMutation(mutation: TMutation): TVerdict {
-    // 1. Replay: the recorded kind and reason return with no effect (P:verdict-completeness-transforms-and-conflict-rejection; push/003, the retry stamps nothing), and a server_row is rendered again as the row stands now (D-verdict-ownership; push/007).
+    // 1. Replay: the recorded kind and reason return with no effect (P:verdict-completeness-transforms-and-conflict-rejection; push/003, the retry stamps nothing), and a replayed applied answer carries the row as it stands now (D-verdict-ownership; push/007, push/009).
     const recorded = this.verdicts.get(mutation.mutation_id)
 
     if (recorded !== undefined) {
@@ -672,19 +690,25 @@ export class ReferenceServer implements IProtocolServer {
     // A mutation is one unit (P:verdict-completeness-transforms-and-conflict-rejection): a rejected verdict leaves no effect, so every write it made reverts before the verdict is recorded.
     if (verdict.verdict === EVerdictKind.rejected) {
       this.restore(before)
+    } else if (mutation.op === 'insert') {
+      const row = this.renderSubjectRow(mutation.table, mutation.pk)
+
+      if (row !== null) {
+        this.grants.add(grantKey(mutation.table, this.bucketOf(mutation.table, row) ?? ''))
+      }
     }
     // Record EVERY verdict (applied and rejected) for replay.
-    this.verdicts.set(mutation.mutation_id, { verdict, table: mutation.table, pk: mutation.pk })
+    this.verdicts.set(mutation.mutation_id, { verdict, table: mutation.table, pk: mutation.pk, recorded_at: ++this.ledgerClock })
 
     return verdict
   }
 
   /**
-   * The ledger keeps no row copy (D-verdict-ownership): a verdict that carried a server_row carries the recorded row as the subject's RLS analog renders it now.
-   * A rejection carries a row the subject cannot read at the replay as null; an applied verdict, whose server_row is column values only, leaves it out.
+   * The ledger keeps no row copy (D-verdict-ownership): a replayed applied answer always carries the row as the subject can read it now, whatever the first answer carried, because the row may have changed between the first answer and the retry.
+   * A rejection carries a row the subject cannot read at the replay as null; an applied verdict leaves server_row out only when the subject cannot read the row or the row is gone.
    */
   private replayVerdict({ verdict, table, pk }: TRecordedVerdict): TVerdict {
-    if (!('server_row' in verdict)) {
+    if (verdict.verdict === EVerdictKind.rejected && !('server_row' in verdict)) {
       return verdict
     }
     const serverRow = this.renderSubjectRow(table, pk)
@@ -764,7 +788,7 @@ export class ReferenceServer implements IProtocolServer {
   }
 
   /**
-   * 2. Delete-wins, checked after the table config and before RLS: the deleted row has no owner left to evaluate (tombstones/002; D-rejection-reasons note: revert = local delete). A subject that never received the row gets RLS_DENIED instead (D-tombstone-delivery).
+   * 2. Delete-wins, checked after the table config and before RLS: the deleted row has no owner left to evaluate (tombstones/002; D-rejection-reasons note: revert = local delete). A subject that holds no grant for the row's bucket value gets RLS_DENIED instead (D-tombstone-delivery).
    * The key-column rules follow, as the pack decides them before any apply (D-row-key).
    */
   private rejectBeforeRls(mutation: TMutation): TVerdict | null {
@@ -783,16 +807,16 @@ export class ReferenceServer implements IProtocolServer {
 
   /**
    * The pack's push guard on pk shape (D-row-key), before any mutation: every pk is a
-   * non-empty string, and a composite key's pk is a JSON array of exactly that many
-   * strings. A malformed pk refuses the whole batch with SQLSTATE 22023.
+   * non-empty string of at most MAX_ROW_KEY_BYTES bytes, and a composite key's pk is a
+   * JSON array of exactly that many strings. A malformed pk refuses the whole batch
+   * with SQLSTATE 22023.
    */
   private assertKeyShapes(mutations: TMutation[]): void {
     mutations.forEach((mutation, index) => {
-      const count = this.keyColumnsOf(mutation.table).length
-      const wellFormed = typeof mutation.pk === 'string' && mutation.pk !== '' && (count === 1 || decodeCompositePk(mutation.pk, count) !== null)
+      const problem = findKeyProblem(mutation.pk, this.keyColumnsOf(mutation.table).length)
 
-      if (!wellFormed) {
-        throw Object.assign(new Error(`kizunasync.push(): mutation ${index + 1} of the batch is malformed: pk is not a key of ${count} column(s)`), { code: '22023' })
+      if (problem !== null) {
+        throw Object.assign(new Error(`kizunasync.push(): mutation ${index + 1} of the batch is malformed: ${problem}`), { code: '22023' })
       }
     })
   }
@@ -937,15 +961,14 @@ export class ReferenceServer implements IProtocolServer {
     if (mutation.hlc === undefined) {
       throw new Error(`push: hlc-mode table "${mutation.table}" mutation carries no hlc (fail loud)`)
     }
+    const original = mutation.hlc
     // Clamp the incoming HLC's physical part to serverNow + maxSkew, so a far-future HLC cannot poison the column (SQL:hlc-skew-clamp). serverNow is the injected logical clock: stepTimestamp of the current step, the deterministic analog of SQL clock_timestamp(). The CLAMPED value drives both the compare and the stamp (otherwise the raw far-future value would be re-stored and the lockout would persist).
-    const hlc = clampHlc(mutation.hlc, stepTimestamp(this.step), MAX_CLOCK_SKEW_MS)
+    const hlc = clampHlc(original, stepTimestamp(this.step), MAX_CLOCK_SKEW_MS)
     const stamps = this.columnHlc.get(key) ?? {}
     const winning: TColumnValues = {}
 
     for (const [column, value] of Object.entries(mutation.columns)) {
-      const prior = stamps[column]
-
-      if (prior === undefined || compareHlc(hlc, prior) > 0) {
+      if (columnWins(hlc, stamps[column], original)) {
         winning[column] = value
       }
     }
@@ -1148,6 +1171,7 @@ export class ReferenceServer implements IProtocolServer {
       columnHlc,
       journal: this.journal.map((entry) => ({ ...entry })),
       verdicts: new Map(this.verdicts),
+      grants: new Set(this.grants),
       nextSeq: this.nextSeq,
       maxCommittedSeq: this.maxCommittedSeq,
     }
@@ -1160,6 +1184,7 @@ export class ReferenceServer implements IProtocolServer {
     this.columnHlc = s.columnHlc
     this.journal = s.journal
     this.verdicts = s.verdicts
+    this.grants = s.grants
     this.nextSeq = s.nextSeq
     this.maxCommittedSeq = s.maxCommittedSeq
   }
@@ -1327,14 +1352,23 @@ export class ReferenceServer implements IProtocolServer {
         winner_mutation_id: mutation.mutation_id,
         conflict_mode: mode,
         winner_seq: winnerSeq,
+        recorded_at: ++this.ledgerClock,
       })
     }
+  }
+
+  /** Whether the subject holds an applied write on the entry's row: the winning write, or one recorded before the overwrite (D-conflict-journal-visibility). */
+  private hadWritten(entry: TJournalEntry): boolean {
+    return [...this.verdicts.values()].some(
+      ({ verdict, table, pk, recorded_at }) =>
+        table === entry.table && pk === entry.pk && verdict.verdict === EVerdictKind.applied && (verdict.mutation_id === entry.winner_mutation_id || recorded_at < entry.recorded_at),
+    )
   }
 
   private withConflicts(page: TPullResponse): TPullResponse {
     const seqByRow = new Map(page.rows.map((row) => [`${row.table}/${row.pk}`, row.seq]))
     const conflicts: TConflict[] = this.journal
-      .filter((entry) => seqByRow.get(`${entry.table}/${entry.pk}`) === String(entry.winner_seq))
+      .filter((entry) => seqByRow.get(`${entry.table}/${entry.pk}`) === String(entry.winner_seq) && this.hadWritten(entry))
       .map((entry) => ({
         column_name: entry.column_name,
         conflict_mode: entry.conflict_mode,

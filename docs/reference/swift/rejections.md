@@ -1,7 +1,7 @@
 ---
 title: List rejections
 description: Read the journal of writes the server refused or the client dropped.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

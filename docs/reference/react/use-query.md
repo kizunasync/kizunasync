@@ -1,7 +1,7 @@
 ---
 title: useQuery
-description: Read the local database through a select builder and re-read on the engine events that can change a row.
-status: alpha
+description: Read the local database through a select builder and re-read when its table changes.
+status: stable
 docType: reference
 library: react
 pageKind: method
@@ -10,7 +10,7 @@ audience: app-developer
 
 # React: useQuery
 
-`useQuery` runs a local select on mount and again on every engine event that can change a row: a committed local write, a committed pull, or either [lifecycle signal](../../sync/protocol-overview.md#lifecycle-signals) (`CHECKPOINT_EXPIRED`, `RESET_REQUIRED`). Committed writes and pulled rows reach the component without a refetch call. The read answers from [local SQLite](https://grokipedia.com/page/SQLite) and reaches no network.
+`useQuery` runs a local select on mount and again on every engine event that can change its table: a committed local write to it, a pull that changed it, a [reset](../javascript/reset.md), or either [lifecycle signal](../../sync/protocol-overview.md#lifecycle-signals) (`CHECKPOINT_EXPIRED`, `RESET_REQUIRED`). Committed writes and pulled rows reach the component without a refetch call. The read answers from [local SQLite](https://grokipedia.com/page/SQLite) and reaches no network.
 
 ## Examples
 

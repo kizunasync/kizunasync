@@ -1,6 +1,6 @@
 ---
 title: Governance
-status: alpha
+status: stable
 docType: concept
 ---
 
@@ -30,7 +30,7 @@ A planned CLI adoption ping is the only telemetry Kizuna may ever add. This docu
 ## 4. Protocol & SPI stability
 
 - The [conformance corpus](./docs/resources/glossary.md#conformance-corpus) is the single oracle. Breaking protocol changes require an RFC with a public comment window. Nothing on the wire carries a protocol version field; `schema_version` is the application's table schema, not a Kizuna protocol version.
-- `IStoreLocator` is exported but is alpha and may change before the first stable release. Once an SPI is declared stable, additive capabilities use minor releases.
+- `IStoreLocator` is exported and [`experimental`](./docs/reference/status-taxonomy.md#maturity-labels), so a minor release can change it. Once an SPI is declared stable, additions use minor releases and a breaking change waits for a major version.
 - Driver certification and expiry badges are planned policy only: the repository has no driver registry and no certification report.
 
 ## 5. RFC process

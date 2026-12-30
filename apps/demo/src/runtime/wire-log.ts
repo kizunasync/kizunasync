@@ -8,7 +8,7 @@
  * written to the console. In memory only. A reload starts empty.
  */
 
-import { EEngineEventType, EWireEntryKind, type TEngineEvent, type TRpcKind, type TWireEntryKind } from 'kizunasync'
+import { EEngineEventType, EWireEntryKind, type TEngineEvent, type TRpcKind } from 'kizunasync'
 import { summarizeEngineEvent } from '@kizunasync/utilities'
 import type { TPaneId } from '@/runtime/demo-config'
 
@@ -54,8 +54,6 @@ export type TWireEntry = TWireDetail & {
   pane: TPaneId
   at: number
 }
-
-export type { TWireEntryKind }
 
 // MARK: - Public API
 

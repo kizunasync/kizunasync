@@ -4,7 +4,7 @@
 //!
 //! `params` names the request shape the arm deserializes (`{}` when it reads
 //! none) and `result` the JSON type of the envelope's `value`.
-//! `tests/rpc_methods.rs` fails when the table and `src/rpc.rs` drift apart.
+//! `tests/suite/rpc_methods.rs` fails when the table and `src/rpc.rs` drift apart.
 
 /// One dispatch method: its wire name and the shapes on either side of it.
 #[non_exhaustive]

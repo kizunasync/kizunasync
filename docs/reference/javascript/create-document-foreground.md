@@ -1,7 +1,7 @@
 ---
 title: Create the document foreground
 description: Build the app-became-visible port from a document, catching the returns visibilitychange alone misses.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

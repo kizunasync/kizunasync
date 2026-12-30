@@ -25,7 +25,7 @@ Substantive changes go through an RFC-labeled PR that touches `packages/protocol
 | `D-corpus-soft-delete-and-refusal` | decided | Corpus grammar: soft-delete column and expected local refusal |
 | `D-pull-bucket-required` | decided | A bucketed table refuses an unscoped pull with `KZL01` |
 | `D-bucket-move-out` | decided | A row that leaves a bucket leaves that bucket a tombstone |
-| `D-tombstone-delivery` | decided | A tombstone reaches only a caller who received a live row of its bucket |
+| `D-tombstone-delivery` | decided | A tombstone reaches only a caller who received a live row of its bucket or inserted one |
 | `D-verdict-ownership` | decided | A replayed mutation id answers only the user who pushed it |
 | `D-row-key` | decided | A row is keyed by its table's primary key, sent as canonical text |
 | `D-dedup-storage-model` | open | Dedup watermark versus per-mutation verdict storage |

@@ -1,7 +1,7 @@
 ---
 title: Recover an anonymous session
 description: Keep the same anonymous identity across a reload before minting a new one.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

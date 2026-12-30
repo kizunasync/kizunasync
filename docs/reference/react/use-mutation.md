@@ -1,7 +1,7 @@
 ---
 title: useMutation
 description: Run a local write against the client and track its pending state and failure.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method

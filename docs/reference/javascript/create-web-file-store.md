@@ -1,7 +1,7 @@
 ---
 title: Browser file store
 description: Open the browser sandbox that holds attachment bytes, backed by OPFS.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -79,7 +79,7 @@ Building the store touches no storage, so the module stays safe to import during
 | `list` | `(prefix: string) => Promise<string[]>` | — | Shallow listing of one directory. OPFS has no recursive match, so this does not walk subtrees. |
 | `sha256` | `(path: string) => Promise<string>` | — | Hashes the file by streaming it rather than buffering it. |
 | `importFromUri` | `(uri: string, replicaHash?: string) => Promise<{ path; sha256; size; contentType }>` | — | Fetches an externally picked file and writes it to a path derived from its hash, which is why two identical files share one local copy. This is the call [Attach a file](./from-file.md) makes. |
-| `toUri` | `(path: string) => Promise<string>` | — | Returns an object URL for the file, cached per path and revoked on delete. The caller must not assume it outlives the file. |
+| `toUri` | `(path: string, contentType?: string \| null) => Promise<string>` | — | Returns an object URL for the file, typed from `contentType` as [Display the attachment](../../attachments/media-and-attachments.md#7-display-the-attachment-with-useattachment) lists, with `text/plain` for anything else. The URL is cached per path and type, and every URL of a path is revoked when the path is deleted or rewritten. The caller must not assume it outlives the file. |
 | `capabilities` | `IFileStoreCapabilities` | — | All four are declared: atomic rename, streams, quota, and content URIs. |
 
 ## Errors

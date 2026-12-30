@@ -224,6 +224,129 @@ check(
 )
 busy.free()
 
+// MARK: - A free at any point
+
+const METHODS = ['ping', 'apply', 'outbox_depth', 'pull_once', 'push_once', 'sync', 'create'] as const
+const IN_FLIGHT = [1, 3]
+/** A number is the microtasks that pass before the free; `parked` waits for the held remote, `released` also opens it first. */
+const FREE_POINTS = [0, 1, 2, 4, 8, 'parked', 'released'] as const
+const REMOTE_METHODS: readonly string[] = ['pull_once', 'push_once', 'sync']
+const SETTLE_MS = 500
+const REFUSED = JSON.stringify({ ok: false, message: 'gate released', retryable: false })
+
+type TMethod = (typeof METHODS)[number]
+type TFreePoint = (typeof FREE_POINTS)[number]
+
+function insert(pk: string): string {
+  return JSON.stringify({ table: 'items', pk, op: 'insert', columns: { user_id: 'u1' } })
+}
+
+async function settleWithin<T>(work: Promise<T>): Promise<T | 'pending'> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<'pending'>((settle) => {
+    timer = setTimeout(() => settle('pending'), SETTLE_MS)
+  })
+  const first = await Promise.race([work, late])
+
+  clearTimeout(timer)
+
+  return first
+}
+
+/** Wait until the free point; a method that never reaches the remote has parked once a macrotask has passed. */
+async function reachFreePoint(point: TFreePoint, method: TMethod, reached: Promise<void>): Promise<boolean> {
+  if (typeof point === 'number') {
+    for (let turn = 0; turn < point; turn++) {
+      await Promise.resolve()
+    }
+    return true
+  }
+  if (!REMOTE_METHODS.includes(method)) {
+    await new Promise((settle) => setTimeout(settle, 0))
+
+    return true
+  }
+  return (await settleWithin(reached)) !== 'pending'
+}
+
+function isAnswer(method: TMethod, outcome: PromiseSettledResult<unknown>): boolean {
+  if (outcome.status === 'rejected') {
+    return false
+  }
+  return method === 'create' ? outcome.value === undefined : typeof envelope(outcome.value as string).ok === 'boolean'
+}
+
+/** What went wrong when the engine of `method` was freed at `point` with `inFlight` calls running. */
+async function findFreeFaults(method: TMethod, inFlight: number, point: TFreePoint): Promise<string[]> {
+  let release: () => void = () => {}
+  let enter: () => void = () => {}
+  const gate = new Promise<void>((settle) => {
+    release = settle
+  })
+  const reached = new Promise<void>((settle) => {
+    enter = settle
+  })
+  const remote: TRemoteCallback = async () => {
+    enter()
+    await gate
+
+    return REFUSED
+  }
+  const subject = new glue.KizunaSyncWasmEngine()
+
+  await subject.create(MEMORY_CONFIG, remote, remote)
+  await subject.call('apply', insert('queued'))
+
+  const calls = Array.from({ length: inFlight }, (_, index): Promise<unknown> =>
+    method === 'create' ? subject.create(MEMORY_CONFIG, remote, remote) : subject.call(method, method === 'apply' ? insert(`p-${index}`) : '{}'),
+  )
+  const faults: string[] = []
+
+  if (!(await reachFreePoint(point, method, reached))) {
+    faults.push('the call never reached the remote')
+  }
+  if (point === 'released') {
+    release()
+  }
+  try {
+    subject.free()
+  } catch (error: unknown) {
+    faults.push(`free threw ${String(error)}`)
+  }
+  release()
+
+  const outcomes = await settleWithin(Promise.allSettled(calls))
+
+  if (outcomes === 'pending') {
+    faults.push('a call never settled')
+  } else if (!outcomes.every((outcome) => isAnswer(method, outcome))) {
+    faults.push(`a call answered ${JSON.stringify(outcomes)}`)
+  }
+  if ((await settleWithin(engine.call('ping', '{}'))) !== PONG) {
+    faults.push('the other engine stopped answering')
+  }
+  return faults.map((fault) => `${method} x${inFlight}, free at ${point}: ${fault}`)
+}
+
+const freeFaults: string[] = []
+let freeCases = 0
+
+for (const method of METHODS) {
+  for (const inFlight of IN_FLIGHT) {
+    for (const point of FREE_POINTS) {
+      freeFaults.push(...(await findFreeFaults(method, inFlight, point)))
+      freeCases++
+    }
+  }
+}
+check('the free cases cover every method, load and point', freeCases, 98)
+check('a free at any point of any call leaves every promise settled and the instance alive', freeFaults, [])
+
+// Printed at once: a fault that also breaks a check below ends the script before the summary.
+for (const fault of freeFaults) {
+  console.log(`[wasm-smoke]      ${fault}`)
+}
+
 /**
  * The page may drop its last reference to an engine while a call is running,
  * and the finalizer frees the wrapper. The in-flight future has to own what it

@@ -7,6 +7,8 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
+import { validateAgainst } from '@kizunasync/protocol/harness/ajv-validate'
 import { attachment, byColumn, byOwner, defineConfig, type TKizunaSyncConfig } from '../config/config'
 import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { createKizunaSync, type IKizunaSync, type IKizunaSyncOptions } from './kizunasync'
@@ -90,20 +92,137 @@ describe('createKizunaSync config refusals', () => {
     expect(error.message).toContain('schemaVersion')
   })
 
-  test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, '15000'])('a config pollIntervalMs of %p is refused', (pollIntervalMs) => {
-    const error = refusalOf(() => build(withConfig({ pollIntervalMs })))
+  test('a config pollIntervalMs of "15000" is refused', () => {
+    const error = refusalOf(() => build(withConfig({ pollIntervalMs: '15000' })))
 
     expect(error.code).toBe(EEngineErrorCode.CONFIG_INVALID)
     expect(error.message).toContain('pollIntervalMs')
   })
 
-  test('an option pollIntervalMs below 0 is refused', () => {
-    const error = refusalOf(() =>
-      createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs: -1 }),
-    )
+  test('pollIntervalMs is accepted from 0 to 2147483647 and refused outside', async () => {
+    const limit = 2_147_483_647
+    const listed = [
+      Number.NEGATIVE_INFINITY,
+      -1,
+      -Number.MIN_VALUE,
+      -0,
+      0,
+      0.5,
+      1,
+      15_000,
+      2_147_483_646,
+      limit,
+      limit + 0.0000005,
+      limit + 0.5,
+      limit + 1,
+      3e9,
+      3_000_000_000,
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_VALUE,
+      Number.POSITIVE_INFINITY,
+      Number.NaN,
+    ]
+    const check = (pollIntervalMs: number, via: 'config' | 'options'): void => {
+      const refused = !Number.isFinite(pollIntervalMs) || pollIntervalMs < 0 || pollIntervalMs > limit
+      const run = (): IKizunaSync =>
+        via === 'config'
+          ? build(withConfig({ pollIntervalMs }))
+          : createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs })
 
-    expect(error.code).toBe(EEngineErrorCode.CONFIG_INVALID)
-    expect(error.message).toContain('pollIntervalMs')
+      if (refused) {
+        const error = refusalOf(run)
+
+        expect(error.code).toBe(EEngineErrorCode.CONFIG_INVALID)
+        expect(error.message).toContain('pollIntervalMs')
+
+        return
+      }
+      const client = run()
+
+      client.dispose()
+    }
+
+    for (const value of listed) {
+      check(value, 'config')
+      check(value, 'options')
+    }
+    await fc.assert(
+      fc.property(fc.double({ noNaN: false }), fc.constantFrom<'config' | 'options'>('config', 'options'), (pollIntervalMs, via) => {
+        check(pollIntervalMs, via)
+      }),
+      { seed: 12, numRuns: 200 },
+    )
+  })
+
+  test('a client id is accepted exactly when it has the uuid shape', async () => {
+    const hex = fc.integer({ min: 0, max: 15 }).chain((n) => fc.constantFrom(n.toString(16), n.toString(16).toUpperCase()))
+    const group = (length: number) => fc.array(hex, { minLength: length, maxLength: length }).map((digits) => digits.join(''))
+    const validId = fc.tuple(group(8), group(4), group(4), group(4), group(12)).map(([a, b, c, d, e]) => `${a}-${b}-${c}-${d}-${e}`)
+    const pinned = [
+      '00000000-0000-4000-8000-000000000001',
+      '00000000-0000-7000-8000-000000000001',
+      '00000000-0000-0000-0000-000000000000',
+      'ffffffff-ffff-ffff-ffff-ffffffffffff',
+      'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF',
+    ]
+    const mutate = (id: string, kind: number): string => {
+      switch (kind) {
+        case 0:
+          return id.slice(1)
+        case 1:
+          return `${id}a`
+        case 2:
+          return `${id.slice(0, 8)}${id.slice(9)}`
+        case 3:
+          return `${id.slice(0, 9)}${id.slice(10)}`
+        case 4:
+          return `${id.slice(0, 13)}${id.slice(14, 18)}-${id.slice(18)}`
+        case 13:
+          return `\n${id}`
+        case 5:
+          return `${id.slice(0, 10)}g${id.slice(11)}`
+        case 6:
+          return `${id.slice(0, 10)} ${id.slice(11)}`
+        case 7:
+          return `${id.slice(0, 10)}１${id.slice(11)}`
+        case 8:
+          return `{${id}}`
+        case 9:
+          return ` ${id}`
+        case 10:
+          return `${id} `
+        case 11:
+          return `${id}\n`
+        default:
+          return ''
+      }
+    }
+
+    // Whether the wire schema of a pull request takes this `client_id`.
+    const wireTakes = (clientId: string): boolean =>
+      validateAgainst('pull-request', { client_id: clientId }).every((issue) => issue.path !== '/client_id')
+
+    for (const clientId of pinned) {
+      const client = createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs: 0, clientId })
+
+      client.dispose()
+      expect(wireTakes(clientId)).toBe(true)
+    }
+    await fc.assert(
+      fc.property(validId, fc.integer({ min: 0, max: 13 }), (clientId, kind) => {
+        const accepted = createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs: 0, clientId })
+
+        accepted.dispose()
+        expect(wireTakes(clientId)).toBe(true)
+        const broken = mutate(clientId, kind)
+        const error = refusalOf(() => createKizunaSync(IN_MEMORY, remote, BASE, { inspector: false, pollIntervalMs: 0, clientId: broken }))
+
+        expect(error.code).toBe(EEngineErrorCode.CONFIG_INVALID)
+        expect(error.message).toContain(`"${broken}"`)
+        expect(wireTakes(broken)).toBe(false)
+      }),
+      { seed: 13, numRuns: 500, examples: pinned.map((id): [string, number] => [id, 0]) },
+    )
   })
 
   test('an attachment column with no owner column is refused with CONFIG_INVALID', () => {

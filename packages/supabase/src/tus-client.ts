@@ -10,7 +10,7 @@
  * No tus-js-client dependency: pure fetch so web, Node, and RN share one path.
  */
 
-import { createRequestSignal, createTransferTimeoutError, ETransferError, storageResponseStatus, type TTransferErrorCode } from '@kizunasync/core'
+import { createRequestSignal, createTransferTimeoutError, ETransferError, storageResponseStatus, type ITimerPair, type TTransferErrorCode } from '@kizunasync/core'
 
 export const TUS_CHUNK_SIZE = 6 * 1024 * 1024
 export const SINGLE_SHOT_MAX_BYTES = TUS_CHUNK_SIZE
@@ -55,15 +55,7 @@ export type TTusUploadOptions = {
    * request.
    */
   bytesTimeoutMs?: number
-
-  /**
-   * Injectable timer pair (testability): defaults to the platform
-   * setTimeout/clearTimeout. Threaded into every deadline this client arms.
-   */
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-
-  clearTimer?: (handle: unknown) => void
-}
+} & ITimerPair
 
 export type TTusUploadResult = {
   uploadUrl: string
@@ -74,11 +66,9 @@ export type TTusUploadResult = {
  * Per-request signal options shared by `tusHeadOffset` and `tusPatchAll`,
  * built by {@link createRequestSignal}.
  */
-interface ITusRequestOptions {
+interface ITusRequestOptions extends ITimerPair {
   signal?: AbortSignal
   timeoutMs?: number
-  setTimer?: (callback: () => void, delayMs: number) => unknown
-  clearTimer?: (handle: unknown) => void
 }
 
 const b64 = (value: string): string => {

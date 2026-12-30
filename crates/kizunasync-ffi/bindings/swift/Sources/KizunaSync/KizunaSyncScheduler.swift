@@ -183,8 +183,16 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   public var monitorPath: Bool {
     get { locked { storedMonitorPath } }
     set {
-      locked { storedMonitorPath = newValue }
-      applyMonitorPath()
+      stateLock.lock()
+      guard storedMonitorPath != newValue else {
+        stateLock.unlock()
+        return
+      }
+      storedMonitorPath = newValue
+      let resumed = updatePathGate()
+      stateLock.unlock()
+      if resumed { wake(reason: .path) }
+      applySources()
     }
   }
 
@@ -205,17 +213,15 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   private let realtimeTopics: [String]
   private let needsResetSource: (@Sendable () async -> Bool)?
   private let jitterSource: @Sendable () -> Double
-  private var inFlight = false
+  /// The current attempt and any wake it owes change together under healthLock.
   private var trailing = false
   /// Open until the monitor starts; the monitor owns the gate while it runs.
   private var pathSatisfied = true
-  private let inFlightLock = NSLock()
   private let healthLock = NSLock()
   private var consecutiveFailures = 0
   private var attemptStartedAt: Date?
   private var lastSuccessAt: Date?
   private var lastError: KizunaSyncSyncHealthError?
-  private var isAttemptStalled = false
   private var stallTicks = 0
   private var nextAttemptAt: Date?
   private var needsReset = false
@@ -234,11 +240,14 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   private var storedMonitorPath: Bool
   private var storedOnError: ((Error) -> Void)?
   private var timer: Timer?
-  private var running = false
-  private var monitorArmed = false
-  private var foregroundArmed = false
+  private var running: Bool { subscriptionGeneration != nil }
+  private var generation: UInt64 = 0
+  private var subscriptionGeneration: UInt64?
+  private var monitorGeneration: UInt64?
+  private var installedSubscriptions: UInt64?
+  private var installedMonitor: UInt64?
+  private var changingSources = false
   private var realtimeSubscription: KizunaSyncRealtimeSubscription?
-  private var localWritesGeneration: UInt64 = 0
   private var releaseLocalWrites: (@Sendable () -> Void)?
 
   /**
@@ -307,27 +316,22 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
       stateLock.unlock()
       return
     }
-    running = true
+    generation &+= 1
+    subscriptionGeneration = generation
+    updatePathGate()
     stateLock.unlock()
     restartTimer()
-    startPathMonitor()
-    startForegroundSource()
-    startRealtime()
-    startLocalWrites()
-    wake(reason: .start)
+    applySources()
   }
 
   /// Disarm every source and publish the disarmed health.
   public func stop() {
     stateLock.lock()
-    running = false
+    subscriptionGeneration = nil
+    updatePathGate()
     stateLock.unlock()
     restartTimer()
-    stopPathMonitor()
-    stopForegroundSource()
-    stopRealtime()
-    stopLocalWrites()
-    setPathSatisfied(true)
+    applySources()
   }
 
   /// Request an attempt now. Every reason other than `poll` is fresh external
@@ -394,20 +398,21 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
    */
   private func installTimer() {
     var armedAt: Date?
-    stateLock.lock()
     timer?.invalidate()
     timer = nil
-    if running, storedPollInterval > 0 {
-      let delay = armDelay(interval: storedPollInterval)
+    let (current, interval) = locked { (subscriptionGeneration, storedPollInterval) }
+    if let current, interval > 0 {
+      // The app's jitter source can read settings or stop the scheduler.
+      let delay = armDelay(interval: interval)
+      guard timer == nil, locked({ subscriptionGeneration == current && storedPollInterval == interval }) else { return }
       armedAt = Date().addingTimeInterval(delay)
       let armed = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-        guard let self, self.isRunning() else { return }
+        guard let self, self.isCurrent(current) else { return }
         self.tick()
       }
       RunLoop.main.add(armed, forMode: .common)
       timer = armed
     }
-    stateLock.unlock()
     healthLock.lock()
     nextAttemptAt = armedAt
     healthLock.unlock()
@@ -440,194 +445,135 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     return grown / 2 + jitterSource() * (grown / 2)
   }
 
-  private func startPathMonitor() {
-    guard monitorPath, let monitor = pathMonitor else { return }
+  /**
+   * Update the gate and invalidate retired callbacks under stateLock. The new
+   * setting takes effect even if a previous monitor is still inside cancel().
+   */
+  @discardableResult
+  private func updatePathGate() -> Bool {
+    guard pathMonitor != nil else { return false }
+    if running && storedMonitorPath {
+      generation &+= 1
+      monitorGeneration = generation
+      setPathSatisfied(false)
+      return false
+    }
+    monitorGeneration = nil
+    return setPathSatisfied(true) && running
+  }
+
+  /**
+   * One caller finishes each start or cancellation before installing a replacement.
+   * Sources can call back synchronously, so we drop the lock around every operation
+   * and read the latest requested generation when it returns.
+   */
+  private func applySources() {
     stateLock.lock()
-    if !running || monitorArmed {
+    if changingSources {
       stateLock.unlock()
       return
     }
-    monitorArmed = true
-    stateLock.unlock()
-    setPathSatisfied(false)
-    monitor.start { [weak self] satisfied in
-      guard let self, self.isMonitorArmed() else { return }
-      self.reportPath(satisfied)
-    }
-  }
-
-  private func stopPathMonitor() {
-    stateLock.lock()
-    let armed = monitorArmed
-    monitorArmed = false
-    stateLock.unlock()
-    guard armed else { return }
-    pathMonitor?.cancel()
-  }
-
-  private func isMonitorArmed() -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return monitorArmed
-  }
-
-  private func startForegroundSource() {
-    guard let source = foregroundSource else { return }
-    stateLock.lock()
-    if !running || foregroundArmed {
+    changingSources = true
+    while let change = nextSourceChange() {
       stateLock.unlock()
-      return
+      change()
+      stateLock.lock()
     }
-    foregroundArmed = true
+    changingSources = false
     stateLock.unlock()
-    source.start { [weak self] in
-      guard let self, self.isForegroundArmed() else { return }
+  }
+
+  private func nextSourceChange() -> (() -> Void)? {
+    if let monitor = pathMonitor, installedMonitor != monitorGeneration {
+      if installedMonitor != nil {
+        installedMonitor = nil
+        return monitor.cancel
+      }
+      if let current = monitorGeneration {
+        installedMonitor = current
+        return { [self] in
+          monitor.start { [weak self] satisfied in
+            self?.reportPath(satisfied, generation: current)
+          }
+        }
+      }
+    }
+    guard installedSubscriptions != subscriptionGeneration else { return nil }
+    if installedSubscriptions != nil {
+      installedSubscriptions = nil
+      let release = releaseLocalWrites
+      releaseLocalWrites = nil
+      return {
+        self.foregroundSource?.stop()
+        self.realtimeSubscription?.cancel()
+        self.realtimeSubscription = nil
+        release?()
+      }
+    }
+    guard let current = subscriptionGeneration else { return nil }
+    installedSubscriptions = current
+    return { self.startSubscriptions(generation: current) }
+  }
+
+  private func startSubscriptions(generation: UInt64) {
+    foregroundSource?.start { [weak self] in
+      guard let self, self.isCurrent(generation) else { return }
       self.notifyForeground()
     }
+    if let realtime, !realtimeTopics.isEmpty {
+      realtimeSubscription = realtime.subscribe(topics: realtimeTopics) { [weak self] in
+        guard let self, self.isCurrent(generation) else { return }
+        self.wake(reason: .doorbell)
+      }
+    }
+    guard isCurrent(generation) else { return }
+    startLocalWrites(generation: generation)
+    wake(reason: .start)
   }
 
-  private func stopForegroundSource() {
-    stateLock.lock()
-    let armed = foregroundArmed
-    foregroundArmed = false
-    stateLock.unlock()
-    guard armed else { return }
-    foregroundSource?.stop()
-  }
-
-  private func isForegroundArmed() -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return foregroundArmed
+  private func isCurrent(_ generation: UInt64) -> Bool {
+    locked { subscriptionGeneration == generation }
   }
 
   /**
-   * Subscribe the doorbell to every configured table's topic. A port with no
-   * table to watch is not subscribed at all, because a subscription to nothing
-   * would hold a channel open for messages that cannot arrive.
+   * The subscription can finish after stop() or a later start(). In that case
+   * its events wake nothing and the client gets its handle back immediately.
    */
-  private func startRealtime() {
-    guard let realtime, !realtimeTopics.isEmpty else { return }
-    stateLock.lock()
-    if !running || realtimeSubscription != nil {
-      stateLock.unlock()
-      return
-    }
-    stateLock.unlock()
-    let handle = realtime.subscribe(topics: realtimeTopics) { [weak self] in
-      self?.wake(reason: .doorbell)
-    }
-    stateLock.lock()
-    let duplicate = realtimeSubscription != nil || !running
-    if !duplicate {
-      realtimeSubscription = handle
-    }
-    stateLock.unlock()
-    if duplicate {
-      handle.cancel()
-    }
-  }
-
-  private func stopRealtime() {
-    stateLock.lock()
-    let handle = realtimeSubscription
-    realtimeSubscription = nil
-    stateLock.unlock()
-    handle?.cancel()
-  }
-
-  /**
-   * Subscribe to the client's queue depth: a local write then syncs without
-   * waiting for the next tick. `on` answers asynchronously, so each start takes
-   * a generation: a subscription that resolves after `stop()` or a later
-   * `start()` is released at once, and its events wake nothing. A refused
-   * subscription reaches `onError` while the timer and the other sources keep
-   * the loop going.
-   */
-  private func startLocalWrites() {
-    stateLock.lock()
-    localWritesGeneration &+= 1
-    let generation = localWritesGeneration
-    stateLock.unlock()
+  private func startLocalWrites(generation: UInt64) {
     Task { [self] in
       do {
         let release = try await self.client.on { [weak self] event in
           guard case .queueDepth(let depth) = event, depth > 0 else { return }
-          guard let self, self.isLocalWritesGeneration(generation) else { return }
+          guard let self, self.isCurrent(generation) else { return }
           self.wake(reason: .localWrite)
         }
-        self.adoptLocalWrites(release, generation: generation)
+        let adopted = locked {
+          guard subscriptionGeneration == generation else { return false }
+          releaseLocalWrites = release
+          return true
+        }
+        if !adopted { release() }
       } catch {
-        if self.isLocalWritesGeneration(generation) {
+        if self.isCurrent(generation) {
           self.onError?(error)
         }
       }
     }
   }
 
-  private func adoptLocalWrites(_ release: @escaping @Sendable () -> Void, generation: UInt64) {
-    stateLock.lock()
-    let isCurrent = localWritesGeneration == generation && releaseLocalWrites == nil
-    if isCurrent {
-      releaseLocalWrites = release
+  private func reportPath(_ satisfied: Bool, generation: UInt64) {
+    // A callback in flight at cancel() can arrive after the next monitor has taken over.
+    let resumed = locked {
+      monitorGeneration == generation && setPathSatisfied(satisfied)
     }
-    stateLock.unlock()
-    if !isCurrent {
-      release()
-    }
-  }
-
-  private func stopLocalWrites() {
-    stateLock.lock()
-    localWritesGeneration &+= 1
-    let release = releaseLocalWrites
-    releaseLocalWrites = nil
-    stateLock.unlock()
-    release?()
-  }
-
-  private func isLocalWritesGeneration(_ generation: UInt64) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return localWritesGeneration == generation
-  }
-
-  /**
-   * Turning the flag on a running scheduler arms the monitor; turning it off
-   * cancels it and reopens the gate, because an app that asked for no gate
-   * must not stay held offline.
-   */
-  private func applyMonitorPath() {
-    stateLock.lock()
-    let isRunning = running
-    stateLock.unlock()
-    guard isRunning else { return }
-    if monitorPath {
-      startPathMonitor()
-    } else {
-      stopPathMonitor()
-      reportPath(true)
-    }
-  }
-
-  /**
-   * The path gate, and the seam a host test drives in place of a live monitor.
-   * An unsatisfied path holds every run; the first satisfied report after that
-   * resumes the loop and wakes one.
-   */
-  internal func reportPath(_ satisfied: Bool) {
-    if setPathSatisfied(satisfied) {
+    if resumed {
       wake(reason: .path)
     }
   }
 
   private func run(reason: KizunaSyncWakeReason) async {
-    guard isPathSatisfied() else {
-      publishHealth()
-      return
-    }
     guard beginRun(reason: reason) else { return }
-    markAttemptStarted()
+    publishHealth()
     var failure: Error?
     var attempted = false
     let hasSession = await refreshSession()
@@ -668,42 +614,36 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
    * sync that merely takes longer than the interval into a back-to-back loop.
    */
   private func beginRun(reason: KizunaSyncWakeReason) -> Bool {
-    inFlightLock.lock()
-    if !inFlight {
-      inFlight = true
-      inFlightLock.unlock()
+    healthLock.lock()
+    if !pathSatisfied {
+      healthLock.unlock()
+      publishHealth()
+      return false
+    }
+    if attemptStartedAt == nil {
+      attemptStartedAt = Date()
+      healthLock.unlock()
       return true
     }
     if reason != .poll {
       trailing = true
+      healthLock.unlock()
+      return false
     }
-    inFlightLock.unlock()
-    if reason == .poll {
-      notePollTickOnBusyAttempt()
+    // Count a stall only once, and keep the slot until the request settles.
+    if stallTicks >= kizunasyncStalledAttemptTicks {
+      healthLock.unlock()
+      return false
     }
-    return false
-  }
-
-  /**
-   * Two ticks on one attempt call it wedged: the eventual settlement is not
-   * progress, so it counts a failure, books one catch-up run, and re-arms with
-   * the grown backoff. It does not free the slot, because the request is still
-   * out there.
-   */
-  private func notePollTickOnBusyAttempt() {
-    healthLock.lock()
     stallTicks += 1
-    let crossed = stallTicks >= kizunasyncStalledAttemptTicks && !isAttemptStalled
+    let crossed = stallTicks == kizunasyncStalledAttemptTicks
     if crossed {
-      isAttemptStalled = true
       consecutiveFailures += 1
+      trailing = true
     }
     healthLock.unlock()
-    guard crossed else { return }
-    inFlightLock.lock()
-    trailing = true
-    inFlightLock.unlock()
-    restartTimer()
+    if crossed { restartTimer() }
+    return false
   }
 
   /// A `KizunaSyncError` carries its catalog code across; anything else the app's
@@ -716,14 +656,13 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
   }
 
   private func snapshotHealth() -> KizunaSyncSyncHealth {
-    let offline = !isPathSatisfied()
     healthLock.lock()
     defer { healthLock.unlock() }
     let phase: KizunaSyncSyncPhase
-    if offline {
+    if !pathSatisfied {
       phase = .offline
     } else if attemptStartedAt != nil {
-      phase = isAttemptStalled ? .stalled : .syncing
+      phase = stallTicks >= kizunasyncStalledAttemptTicks ? .stalled : .syncing
     } else if consecutiveFailures > 0 {
       phase = .backoff
     } else {
@@ -752,10 +691,8 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
 
   private func clearFailures() {
     healthLock.lock()
-    let moved = consecutiveFailures > 0 || isAttemptStalled || lastError != nil
+    let moved = consecutiveFailures > 0 || lastError != nil
     consecutiveFailures = 0
-    isAttemptStalled = false
-    stallTicks = 0
     lastError = nil
     healthLock.unlock()
     /// The streak decides the armed delay, so clearing it re-arms at the base.
@@ -766,25 +703,18 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     }
   }
 
-  private func markAttemptStarted() {
-    healthLock.lock()
-    attemptStartedAt = Date()
-    isAttemptStalled = false
-    stallTicks = 0
-    healthLock.unlock()
-    publishHealth()
-  }
-
   private func finishRun(failure: Error?, attempted: Bool) {
+    let error = failure.map(effectiveHealthError)
     healthLock.lock()
     attemptStartedAt = nil
-    isAttemptStalled = false
     stallTicks = 0
+    let catchUp = trailing
+    trailing = false
     var streakMoved = false
     if attempted {
-      if let failure {
+      if let error {
         consecutiveFailures += 1
-        lastError = effectiveHealthError(failure)
+        lastError = error
         streakMoved = true
       } else {
         streakMoved = consecutiveFailures > 0
@@ -794,12 +724,6 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
       }
     }
     healthLock.unlock()
-
-    inFlightLock.lock()
-    inFlight = false
-    let catchUp = trailing
-    trailing = false
-    inFlightLock.unlock()
 
     if catchUp {
       /**
@@ -817,12 +741,6 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     }
   }
 
-  private func isRunning() -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return running
-  }
-
   /// `stateLock` is not reentrant, so a caller that already holds it reads the stored field instead.
   private func locked<T>(_ body: () -> T) -> T {
     stateLock.lock()
@@ -830,17 +748,11 @@ public final class KizunaSyncScheduler: @unchecked Sendable {
     return body()
   }
 
-  private func isPathSatisfied() -> Bool {
-    inFlightLock.lock()
-    defer { inFlightLock.unlock() }
-    return pathSatisfied
-  }
-
   /// Answers true when the path just came back, which is the caller's cue to wake a run.
   @discardableResult
   private func setPathSatisfied(_ satisfied: Bool) -> Bool {
-    inFlightLock.lock()
-    defer { inFlightLock.unlock() }
+    healthLock.lock()
+    defer { healthLock.unlock() }
     let resumed = satisfied && !pathSatisfied
     pathSatisfied = satisfied
     return resumed

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { closeStorage, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, flushStorageLease, markReady, openStorage } from '../src/browser-storage.js'
+import { closeStorage, discardImportedStore, fileRead, fileSize, fileSync, fileTruncate, fileWrite, flushStorage, flushStorageLease, markReady, openMemoryStorage, openStorage } from '../src/browser-storage.js'
 
 const fixture = (name) =>
   readFileSync(
@@ -238,10 +238,14 @@ function createOpfs() {
 
         return fileHandle(child, `${path}/${name}`)
       },
-      async removeEntry(name) {
+      async removeEntry(name, options = {}) {
         if (hooks.failRemove === name) throw new Error("removal denied")
 
         if (!node.children.has(name)) throw notFound()
+
+        if (node.children.get(name).children?.size && !options.recursive) {
+          throw new Error('directory is not empty')
+        }
 
         node.children.delete(name)
         ops.push({ type: 'remove', path: `${path}/${name}` })
@@ -304,6 +308,24 @@ function createIdb() {
 
   function storeApi(store, tx) {
     return {
+      openCursor() {
+        const request = {}
+        const entries = [...store.entries()]
+        let index = 0
+        const step = () =>
+          queueMicrotask(() => {
+            const entry = entries[index++]
+
+            request.result = entry
+              ? { value: clone(entry[1]), delete: () => storeApi(store, tx).delete(entry[0]), continue: step }
+              : null
+            request.onsuccess?.()
+          })
+
+        step()
+
+        return request
+      },
       get(key) {
         gets.push(String(key))
         const request = {}
@@ -1343,29 +1365,6 @@ test('an unreadable preparation without a marker is preserved', async () => {
   }
 })
 
-test('IndexedDB is not created when Web Locks are absent and OPFS is unavailable', async () => {
-  const env = install(false)
-
-  try {
-    env.idb.drop(placementDb)
-    globalThis.navigator.locks = undefined
-    let caught = null
-
-    try {
-      await openStorage(env.name, env.path, 'no-lock')
-    } catch (error) {
-      caught = error
-    }
-    expect(String(caught)).toContain('Web Locks')
-    expect(String(caught).match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
-    expect(env.idb.names().includes(`kizunasync-turso-v1:no-lock:${env.name}`)).toBe(false)
-    expect(env.idb.has(placementDb)).toBe(false)
-    expect(env.opfs.openCount).toBe(0)
-  } finally {
-    env.restore()
-  }
-})
-
 test('OPFS still opens when Web Locks are absent and records placement', async () => {
   const env = install()
 
@@ -1380,30 +1379,6 @@ test('OPFS still opens when Web Locks are absent and records placement', async (
     await closeSettled(opened.id)
     expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
     expect(env.idb.has(env.modern)).toBe(false)
-  } finally {
-    env.restore()
-  }
-})
-
-test('an unknown OPFS root stays on the volatile path and creates no IndexedDB', async () => {
-  const env = install()
-
-  try {
-    env.idb.drop(placementDb)
-    globalThis.navigator.locks = undefined
-    globalThis.navigator.storage.getDirectory = async () => {
-      const error = new Error('unknown')
-
-      error.name = 'UnknownError'
-
-      throw error
-    }
-    const opened = await openStorage(env.name, env.path, env.legacy)
-
-    expect(opened.kind).toBe(0)
-    expect(env.idb.has(placementDb)).toBe(false)
-    expect(env.idb.has(env.modern)).toBe(false)
-    await closeSettled(opened.id)
   } finally {
     env.restore()
   }
@@ -1635,11 +1610,11 @@ test('a later IndexedDB flush leaves a preparation record that survived the comm
 function place(env, kind) {
   env.idb.seed(placementDb, 'databases', [[env.key, kind]])
 }
-function rootRefused() {
+function rootRefused(name = 'SecurityError') {
   globalThis.navigator.storage.getDirectory = async () => {
     const error = new Error('refused')
 
-    error.name = 'SecurityError'
+    error.name = name
 
     throw error
   }
@@ -1683,20 +1658,6 @@ for (const [label, hook, value] of [
     }
   })
 }
-
-test('a recorded OPFS database does not fall back when the root is refused', async () => {
-  const env = install()
-
-  try {
-    place(env, 1)
-    rootRefused()
-    await expectRefusal(env, 'existing OPFS database is inaccessible', 1)
-    expect(env.idb.has(env.modern)).toBe(false)
-    expect(mutations(env)).toEqual([])
-  } finally {
-    env.restore()
-  }
-})
 
 test('the app inventory protects a hidden OPFS database after both placement records disappear', async () => {
   const env = install()
@@ -1781,46 +1742,6 @@ for (const [backend, expected] of [['OPFS', 1], ['IndexedDB', 2]]) {
   })
 }
 
-test('a fresh SecurityError on the OPFS root still uses IndexedDB when locks exist', async () => {
-  const env = install()
-
-  try {
-    env.idb.drop(placementDb)
-    rootRefused()
-    const opened = await openStorage(env.name, env.path, env.legacy)
-
-    expect(opened.kind).toBe(2)
-    expect(opened.ready).toBe(false)
-    expect(env.idb.has(env.modern)).toBe(true)
-    await closeSettled(opened.id)
-  } finally {
-    env.restore()
-  }
-})
-
-test('a lockless browser does not create IndexedDB when the OPFS root is refused', async () => {
-  const env = install()
-
-  try {
-    env.idb.drop(placementDb)
-    globalThis.navigator.locks = undefined
-    rootRefused()
-    let caught = null
-
-    try {
-      await openStorage(env.name, env.path, env.legacy)
-    } catch (error) {
-      caught = error
-    }
-    expect(String(caught)).toContain('Web Locks')
-    expect(String(caught).match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
-    expect(env.idb.has(env.modern)).toBe(false)
-    expect(env.idb.has(placementDb)).toBe(false)
-  } finally {
-    env.restore()
-  }
-})
-
 test('a permission change during an OPFS upgrade preserves the preparation and the legacy bytes', async () => {
   const env = install()
 
@@ -1850,25 +1771,6 @@ test('a permission change during an OPFS upgrade preserves the preparation and t
     expect(same(env.opfs.read(legacyPath), legacy)).toBe(true)
     expect(env.idb.has(env.modern)).toBe(false)
     await closeSettled(opened.id)
-  } finally {
-    env.restore()
-  }
-})
-
-test('a recorded OPFS placement with no image does not create a database', async () => {
-  const env = install()
-
-  try {
-    place(env, 1)
-    await expectRefusal(env, 'no committed database or preparation', 1)
-    expect(capture(env).lengths).toEqual({
-      database: null,
-      'database-wal': null,
-      ready: null,
-      'prepare-v1': null,
-    })
-    expect(env.idb.has(env.modern)).toBe(false)
-    expect(mutations(env)).toEqual([])
   } finally {
     env.restore()
   }
@@ -2044,40 +1946,6 @@ test('a recorded IndexedDB open reads its payload once', async () => {
     env.restore()
   }
 })
-
-test('a busy sync handle on a recorded OPFS store retries into STORE_BUSY', async () => {
-  const env = install()
-
-  try {
-    place(env, 1)
-    env.opfs.seed(turso(env, 'database'), closed)
-    env.opfs.seed(turso(env, 'ready'), Uint8Array.of(1))
-    const before = capture(env)
-
-    env.opfs.hooks.busySync = true
-    env.opfs.ops.length = 0
-    let caught = null
-
-    try {
-      await openStorage(env.name, env.path, env.legacy)
-    } catch (error) {
-      caught = error
-    }
-    expect(String(caught)).toContain('STORE_BUSY')
-    expect(String(caught)).toContain(env.name)
-    expect(String(caught).match(/STORE_BUSY/g)).toHaveLength(1)
-    expect(String(caught)).not.toContain('STORE_UNAVAILABLE')
-    expectSameCapture(before, capture(env))
-    expect(mutations(env)).toEqual([])
-    expect(env.idb.has(env.modern)).toBe(false)
-    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
-    expect(env.opfs.openCount).toBe(0)
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(env.locks.held.size).toBe(0)
-  } finally {
-    env.restore()
-  }
-}, 10_000)
 
 test('a missing placement accepts one image and refuses two', async () => {
   const opfs = install()
@@ -2976,3 +2844,393 @@ for (const failure of ['failKey', 'throwKey']) {
     })
   })
 }
+
+// MARK: - Families over every state
+
+const historyDb = 'kizunasync-turso-history-v1'
+
+async function tryOpen(env, expected = 0) {
+  try {
+    return { opened: await openStorage(env.name, env.path, env.legacy, expected) }
+  } catch (error) {
+    return { refused: String(error) }
+  }
+}
+async function collect(failures, label, run) {
+  try {
+    await run()
+  } catch (error) {
+    failures.push(`${label}: ${error.message}`)
+  }
+}
+function subsets(names) {
+  return names.reduce((sets, name) => [...sets, ...sets.map((set) => [...set, name])], [[]])
+}
+
+function seedReplica(env, kind, lost) {
+  if (!lost.has('placement')) place(env, kind)
+
+  if (!lost.has('history')) env.idb.seed(historyDb, 'databases', [[env.key, kind]])
+
+  const files = []
+
+  if (!lost.has('database')) files.push(['database', closed.slice()])
+
+  if (!lost.has('ready')) files.push(['ready', kind === 1 ? Uint8Array.of(1) : true])
+
+  if (kind === 2) env.idb.seed(env.modern, 'files', files)
+  else for (const [name, bytes] of files) env.opfs.seed(turso(env, name), bytes)
+}
+async function expectReplica(opened, kind) {
+  expect(opened.refused).toBeUndefined()
+  const { id } = opened.opened
+  const output = new Uint8Array(closed.length)
+
+  expect(opened.opened.kind).toBe(kind)
+  expect(opened.opened.ready).toBe(true)
+  expect(fileSize(id, 'database')).toBe(closed.length)
+  expect(fileRead(id, 'database', 0, output)).toBe(closed.length)
+  expect(same(output, closed)).toBe(true)
+  await closeSettled(id)
+}
+async function knownReplicaCase({ kind, expected, lost, root }) {
+  const env = install()
+
+  try {
+    seedReplica(env, kind, lost)
+    const getDirectory = globalThis.navigator.storage.getDirectory
+
+    if (root) rootRefused(root)
+
+    if (lost.has('api')) globalThis.indexedDB = undefined
+
+    const recorded = !lost.has('placement') || !lost.has('history')
+    const known = expected !== 0 || (!lost.has('api') && recorded)
+    const before = { opfs: capture(env), idb: idbCapture(env) }
+    const first = await tryOpen(env, expected)
+
+    if (first.refused) expect(first.refused).toContain('STORE_UNAVAILABLE')
+
+    if (!known) {
+      if (first.opened) await closeSettled(first.opened.id)
+
+      return
+    }
+
+    if (first.opened) await expectReplica(first, kind)
+    else {
+      expectSameCapture(before.opfs, capture(env))
+      expectSameCapture(before.idb, idbCapture(env))
+      expect(first.refused.match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
+      expect(env.opfs.openCount).toBe(0)
+      expect(env.idb.has(env.modern)).toBe(kind === 2)
+      expect(mutations(env)).toEqual([])
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(env.locks.held.size).toBe(0)
+
+      if (root === null && !lost.has('api') && recorded && lost.has('database') && lost.has('ready')) expect(first.refused).toContain('no committed database or preparation')
+
+      if (root === 'SecurityError' && kind === 1 && !lost.has('api') && recorded) expect(first.refused).toContain('existing OPFS database is inaccessible')
+    }
+    globalThis.navigator.storage.getDirectory = getDirectory
+    globalThis.indexedDB = env.idb.api
+    const second = await tryOpen(env, expected)
+
+    if (!lost.has('database') && !lost.has('ready')) await expectReplica(second, kind)
+    else expect(second.refused).toContain('STORE_UNAVAILABLE')
+  } finally {
+    env.restore()
+  }
+}
+
+test('a known replica opens with its own bytes or is refused, whatever records were lost', async () => {
+  const failures = []
+  let cases = 0
+
+  for (const kind of [1, 2]) {
+    for (const expected of [kind, 0]) {
+      for (const losses of subsets(['placement', 'history', 'ready', 'database', 'api'])) {
+        for (const root of [null, 'SecurityError', 'UnknownError']) {
+          const label = `kind ${kind}, expected ${expected}, lost [${losses}], root ${root ?? 'available'}`
+
+          cases += 1
+          await collect(failures, label, () => knownReplicaCase({ kind, expected, lost: new Set(losses), root }))
+        }
+      }
+    }
+  }
+  expect(cases).toBe(384)
+  expect(failures).toEqual([])
+}, 60_000)
+
+// The documented choice for a new replica (packages/web/README.md, "Storage and durability"): OPFS, IndexedDB without synchronous access handles or on a `SecurityError`, memory on an `UnknownError`, and IndexedDB only under Web Locks.
+const opfsShapes = [
+  { shape: 'OPFS works', reach: 'opfs', change: () => {} },
+  { shape: 'navigator.storage absent', reach: 'idb', change: () => delete globalThis.navigator.storage },
+  { shape: 'getDirectory absent', reach: 'idb', change: () => delete globalThis.navigator.storage.getDirectory },
+  { shape: 'FileSystemFileHandle absent', reach: 'idb', change: () => delete globalThis.FileSystemFileHandle },
+  {
+    shape: 'createSyncAccessHandle absent',
+    reach: 'idb',
+    change: () => delete globalThis.FileSystemFileHandle.prototype.createSyncAccessHandle,
+  },
+  { shape: 'getDirectory rejects with SecurityError', reach: 'idb', change: () => rootRefused() },
+  { shape: 'getDirectory rejects with UnknownError', reach: 'memory', change: () => rootRefused('UnknownError') },
+  { shape: 'getDirectory rejects with another error', reach: 'refused', change: () => rootRefused('QuotaExceededError') },
+]
+
+async function shapeCase({ reach, change }, locked) {
+  const env = install()
+
+  try {
+    change()
+
+    if (!locked) globalThis.navigator.locks = undefined
+    const { opened, refused } = await tryOpen(env)
+
+    if (reach === 'refused' || (reach === 'idb' && !locked)) {
+      expect(refused).toContain('STORE_UNAVAILABLE')
+      expect(refused.match(/STORE_UNAVAILABLE/g)).toHaveLength(1)
+
+      if (reach === 'idb') expect(refused).toContain('Web Locks')
+      expect(env.opfs.openCount).toBe(0)
+      expect(env.idb.has(env.modern)).toBe(false)
+
+      if (!locked) expect(env.idb.has(placementDb)).toBe(false)
+
+      return
+    }
+    expect(refused).toBeUndefined()
+    expect(opened.kind).toBe({ opfs: 1, idb: 2, memory: 0 }[reach])
+    expect(opened.ready).toBe(false)
+    expect(env.idb.has(env.modern)).toBe(reach === 'idb')
+
+    if (reach === 'memory' && !locked) expect(env.idb.has(placementDb)).toBe(false)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+}
+
+test('every shape of OPFS support opens the documented backend, with and without Web Locks', async () => {
+  const failures = []
+  let cases = 0
+
+  for (const shape of opfsShapes) {
+    for (const locked of [true, false]) {
+      cases += 1
+      await collect(failures, `${shape.shape}, ${locked ? 'with' : 'without'} Web Locks`, () => shapeCase(shape, locked))
+    }
+  }
+  expect(cases).toBe(16)
+  expect(failures).toEqual([])
+})
+
+/** Refuses the first `count` attempts of one of the two retry loops and counts them. */
+function holdFor(env, held, count) {
+  const attempts = { refused: 0 }
+  const refuse = () => {
+    if (attempts.refused >= count) return false
+    attempts.refused += 1
+
+    return true
+  }
+
+  if (held === 'sync handle') Object.defineProperty(env.opfs.hooks, 'busySync', { get: refuse })
+  else {
+    const request = env.locks.api.request
+
+    env.locks.api.request = (name, options, callback) => (refuse() ? callback(null) : request(name, options, callback))
+  }
+
+  return attempts
+}
+async function busyCase(held, k) {
+  const env = install()
+  const realSetTimeout = globalThis.setTimeout
+  let waits = 0
+
+  try {
+    seedReplica(env, 1, new Set())
+    const before = capture(env)
+    const attempts = holdFor(env, held, k)
+
+    env.opfs.ops.length = 0
+    globalThis.setTimeout = (run, delay) => {
+      if (delay === 200) waits += 1
+
+      return realSetTimeout(run, delay === 200 ? 0 : delay)
+    }
+    const { opened, refused } = await tryOpen(env)
+
+    globalThis.setTimeout = realSetTimeout
+
+    // Ten attempts and the nine waits between them.
+    expect(attempts.refused).toBe(Math.min(k, 10))
+    expect(waits).toBe(Math.min(k, 9))
+
+    if (k < 10) {
+      expect(refused).toBeUndefined()
+      expect(opened.kind).toBe(1)
+      expect(fileSize(opened.id, 'database')).toBe(closed.length)
+      await closeSettled(opened.id)
+
+      return
+    }
+    expect(refused).toContain('STORE_BUSY')
+    expect(refused).toContain(env.name)
+    expect(refused.match(/STORE_BUSY/g)).toHaveLength(1)
+    expect(refused).not.toContain('STORE_UNAVAILABLE')
+    expectSameCapture(before, capture(env))
+    expect(mutations(env)).toEqual([])
+    expect(env.idb.has(env.modern)).toBe(false)
+    expect(env.idb.read(placementDb, 'databases', env.key)).toBe(1)
+    expect(env.opfs.openCount).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(env.locks.held.size).toBe(0)
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    env.restore()
+  }
+}
+
+test('a busy sync handle opens after any wait inside the documented budget and is refused after it', async () => {
+  const failures = []
+
+  for (const held of ['sync handle', 'Web Lock']) {
+    for (let k = 0; k <= 12; k++) {
+      await collect(failures, `${held} held for k = ${k}`, () => busyCase(held, k))
+    }
+  }
+  expect(failures).toEqual([])
+}, 30_000)
+
+// MARK: - Discarding the imported store
+
+async function publish(env) {
+  const opened = await openStorage(env.name, env.path, env.legacy)
+
+  markReady(opened.id)
+  await flushStorage()
+
+  return opened
+}
+function seedBlocks(env) {
+  env.idb.seed(env.legacy, 'blocks', [
+    ['main', { path: `/${env.name}`, offset: 0, data: closed.slice() }],
+    ['wal', { path: `/${env.name}-wal`, offset: 0, data: filled(16, 9) }],
+    ['neighbour', { path: '/neighbour', offset: 0, data: filled(8) }],
+  ])
+}
+
+test('a discard removes the imported OPFS pool of its own database and the replica reopens', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    env.opfs.seed('.kizunasync/neighbour-abcd/.opaque/legacy-0', opaque('neighbour', '', closed))
+    const opened = await publish(env)
+
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).toBeNull()
+    expect(env.opfs.read('.kizunasync/neighbour-abcd/.opaque/legacy-0')).not.toBeNull()
+    expect(same(env.opfs.read(turso(env, 'database')), closed)).toBe(true)
+    await discardImportedStore(opened.id)
+    await closeSettled(opened.id)
+    const again = await openStorage(env.name, env.path, env.legacy)
+
+    expect(again.ready).toBe(true)
+    expect(fileSize(again.id, 'database')).toBe(closed.length)
+    await closeSettled(again.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard removes the imported IndexedDB blocks of its own database only', async () => {
+  const env = install()
+
+  try {
+    seedBlocks(env)
+    const opened = await publish(env)
+
+    await discardImportedStore(opened.id)
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeUndefined()
+    expect(env.idb.read(env.legacy, 'blocks', 'wal')).toBeUndefined()
+    expect(env.idb.read(env.legacy, 'blocks', 'neighbour')).toBeDefined()
+    expect(same(env.idb.read(env.modern, 'files', 'database'), closed)).toBe(true)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard keeps the older store until the placement records name the replica', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    const opened = await openStorage(env.name, env.path, env.legacy)
+
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).not.toBeNull()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a failed removal of the OPFS pool rejects and the next discard removes it', async () => {
+  const env = install()
+
+  try {
+    env.opfs.seed(`${env.path}/.opaque/legacy-0`, opaque(env.name, '', closed))
+    const opened = await publish(env)
+
+    env.opfs.hooks.failRemove = '.opaque'
+    await expect(discardImportedStore(opened.id)).rejects.toThrow('removal denied')
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).not.toBeNull()
+    env.opfs.hooks.failRemove = null
+    await discardImportedStore(opened.id)
+    expect(env.opfs.read(`${env.path}/.opaque/legacy-0`)).toBeNull()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a failed removal of the IndexedDB blocks rejects and the next discard removes them', async () => {
+  const env = install()
+
+  try {
+    seedBlocks(env)
+    const opened = await publish(env)
+
+    env.idb.hooks.failDelete = 'wal'
+    await expect(discardImportedStore(opened.id)).rejects.toThrow('cleanup failed')
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeDefined()
+    env.idb.hooks.failDelete = null
+    await discardImportedStore(opened.id)
+    expect(env.idb.read(env.legacy, 'blocks', 'main')).toBeUndefined()
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})
+
+test('a discard on a memory store or a database never imported changes nothing', async () => {
+  const env = install()
+
+  try {
+    await discardImportedStore(openMemoryStorage())
+    const opened = await publish(env)
+
+    env.opfs.ops.length = 0
+    await discardImportedStore(opened.id)
+    expect(mutations(env)).toEqual([])
+    expect(env.idb.has(env.legacy)).toBe(false)
+    await closeSettled(opened.id)
+  } finally {
+    env.restore()
+  }
+})

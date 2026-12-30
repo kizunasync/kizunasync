@@ -8,10 +8,10 @@
 
 use async_trait::async_trait;
 use js_sys::{Function, Promise};
+use kizunasync_engine::remote_reply::WireReply;
 use kizunasync_engine::{EngineError, ProtocolRemote, remote_envelope};
 use kizunasync_protocol::{PullRequest, PullResponse, PushRequest, PushResponse};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
@@ -41,17 +41,20 @@ impl JsRemote {
     }
 
     /// Marshal `request`, await the promise the page returns, and decode the
-    /// envelope. A callback that throws or rejects is environmental, so the
-    /// queued write stays queued.
-    async fn round_trip<Response: DeserializeOwned>(
+    /// envelope. `owner` is the callback's second argument, outside the wire
+    /// body. A callback that throws or rejects is environmental, so the queued
+    /// write stays queued.
+    async fn round_trip<Response: WireReply>(
         callback: &Function,
         operation: &str,
         request: &impl Serialize,
+        owner: Option<&str>,
     ) -> Result<Response, EngineError> {
         let payload = serde_json::to_string(request)?;
+        let owner = owner.map_or(JsValue::NULL, JsValue::from_str);
 
         let returned = callback
-            .call1(&JsValue::NULL, &JsValue::from_str(&payload))
+            .call2(&JsValue::NULL, &JsValue::from_str(&payload), &owner)
             .map_err(|error| {
                 EngineError::remote(format!(
                     "{operation}: js remote unavailable ({})",
@@ -80,10 +83,26 @@ impl JsRemote {
 #[async_trait(?Send)]
 impl ProtocolRemote for JsRemote {
     async fn pull(&self, req: PullRequest) -> Result<PullResponse, EngineError> {
-        Self::round_trip(&self.pull, "pull", &req).await
+        self.pull_for(None, req).await
     }
 
     async fn push(&self, req: PushRequest) -> Result<PushResponse, EngineError> {
-        Self::round_trip(&self.push, "push", &req).await
+        self.push_for(None, req).await
+    }
+
+    async fn pull_for(
+        &self,
+        owner: Option<&str>,
+        req: PullRequest,
+    ) -> Result<PullResponse, EngineError> {
+        Self::round_trip(&self.pull, "pull", &req, owner).await
+    }
+
+    async fn push_for(
+        &self,
+        owner: Option<&str>,
+        req: PushRequest,
+    ) -> Result<PushResponse, EngineError> {
+        Self::round_trip(&self.push, "push", &req, owner).await
     }
 }

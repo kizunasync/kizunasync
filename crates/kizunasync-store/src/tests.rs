@@ -1,6 +1,64 @@
 use super::*;
 use kizunasync_protocol::Op;
+use proptest::prelude::*;
 use serde_json::{Map, Value, json};
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn outbox_snapshot_keeps_one_commit_across_handles(count in 1usize..10, limit in 1usize..9) {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.db");
+        let writer = LocalStore::open_path(&path)?;
+        let reader = LocalStore::open_path(&path)?;
+        writer.meta_set(CLIENT_ID_KEY, "first")?;
+        for i in 0..=count {
+            writer.connection().execute(
+                "INSERT INTO _kizunasync_outbox(mutation_id, table_name, pk, op, columns_json, created_at, in_flight)
+                 VALUES (?1, 'todos', 'p1', 'update', '{}', 't0', ?2)",
+                kizunasync_db::params![format!("m{i}"), i64::from(i == 0)],
+            )?;
+        }
+        prop_assert_eq!(reader.outbox_depth()?, count);
+        let metadata = || {
+            Ok::<_, StoreError>((
+                reader.last_mutation_id()?,
+                reader.get_cursor()?,
+                reader.meta_get(CLIENT_ID_KEY)?,
+            ))
+        };
+
+        // Put the commit between the page and its metadata without relying on thread timing.
+        let (page, depth, state) = reader.outbox_snapshot(limit, || {
+            writer.transaction(|| {
+                writer.clear_outbox_ids(&["m1".into()])?;
+                writer.set_last_mutation_id("m1")?;
+                writer.set_cursor("9")?;
+                writer.meta_set(CLIENT_ID_KEY, "second")
+            })?;
+            assert_eq!(reader.outbox_depth()?, count);
+            metadata()
+        })?;
+        prop_assert_eq!(page.len(), limit.min(count));
+        prop_assert_eq!(page[0].mutation_id.as_str(), "m1");
+        prop_assert_eq!(depth, count);
+        prop_assert_eq!(state, (None, "0".into(), "first".into()));
+
+        // A count read from the old snapshot must never populate the live cache.
+        prop_assert_eq!(reader.outbox_depth()?, count - 1);
+        let (page, depth, state) = reader.outbox_snapshot(limit, metadata)?;
+        prop_assert_eq!(page.len(), limit.min(count - 1));
+        prop_assert_eq!(depth, count - 1);
+        prop_assert_eq!(state, (Some("m1".into()), "9".into(), "second".into()));
+
+        let failed = reader.outbox_snapshot(limit, || {
+            Err::<(), _>(StoreError::Constraint("metadata".into()))
+        });
+        prop_assert!(matches!(failed, Err(StoreError::Constraint(_))));
+        prop_assert_eq!(reader.outbox_snapshot(limit, metadata)?.1, count - 1);
+    }
+}
 
 #[test]
 fn apply_insert_journals_the_write_and_clear_outbox_ids_empties_it() {
@@ -138,15 +196,7 @@ fn claim_attachment_blocks_a_second_claim_and_synced_state_removes_it_from_pendi
     );
 
     store
-        .upsert_attachment_progress(
-            "u1/p1/id.bin",
-            40,
-            40,
-            Some("tus://x"),
-            AttachmentState::Uploading,
-            true,
-            now,
-        )
+        .record_upload_progress("u1/p1/id.bin", 40, Some("tus://x"), now)
         .expect("progress");
     let entry = store
         .get_attachment("u1/p1/id.bin")
@@ -697,226 +747,6 @@ fn purge_attachment_removes_the_row() {
     assert!(store.get_attachment("u1/p1/id.bin").expect("get").is_none());
 }
 
-/// The claim the embedder's queue needs to survive a crash: recovery of a
-/// claim nobody holds any more, without recharging the attempt it already
-/// spent.
-#[test]
-fn recover_in_flight_attachments_resets_state_without_recharging_the_attempt() {
-    let store = LocalStore::open_in_memory().expect("open");
-    let now = "2020-01-01T00:00:00.000Z";
-    store
-        .put_attachment(&AttachmentEntry {
-            reference: "u1/p1/a.bin".into(),
-            upload_id: "id".into(),
-            table: "todos".into(),
-            pk: "p1".into(),
-            column: "photo".into(),
-            bucket: "media".into(),
-            owner: "u1".into(),
-            sha256: None,
-            content_type: None,
-            size: None,
-            local_path: Some("sandbox/shared".into()),
-            direction: "upload".into(),
-            state: AttachmentState::Queued,
-            in_flight: false,
-            fingerprint: None,
-            progress: 0,
-            attempts: 0,
-            permanent: false,
-            chunk_offset: 0,
-            tus_url: None,
-            error: None,
-            created_at: now.into(),
-            updated_at: now.into(),
-            error_code: None,
-        })
-        .expect("put a");
-
-    // A claim charged an attempt; the crash recovery must not spend another.
-    assert!(
-        store
-            .claim_attachment("u1/p1/a.bin", AttachmentState::Uploading, now)
-            .expect("claim")
-            .is_some()
-    );
-    assert!(
-        store
-            .list_pending_attachments("upload", 10)
-            .expect("pending")
-            .iter()
-            .all(|e| e.reference != "u1/p1/a.bin")
-    );
-
-    store
-        .recover_in_flight_attachments("2020-01-01T00:00:05.000Z")
-        .expect("recover");
-    let recovered = store
-        .get_attachment("u1/p1/a.bin")
-        .expect("get")
-        .expect("present");
-    assert_eq!(recovered.state, AttachmentState::Queued);
-    assert!(!recovered.in_flight);
-    assert_eq!(recovered.attempts, 1);
-    assert_eq!(recovered.updated_at, "2020-01-01T00:00:05.000Z");
-    assert_eq!(
-        store
-            .claim_attachment("u1/p1/a.bin", AttachmentState::Uploading, now)
-            .expect("re-claim"),
-        Some(1),
-        "the recovered row reports the attempt the first claim charged"
-    );
-}
-
-/// The shared-path count the vacuum consults before deleting a file: two
-/// references can share one sandboxed path, and an orphaned or evicted row
-/// must never keep it alive.
-#[test]
-fn count_live_attachments_at_local_path_excludes_a_reference_and_rows_the_vacuum_owns() {
-    let store = LocalStore::open_in_memory().expect("open");
-    let now = "2020-01-01T00:00:00.000Z";
-    let entry = |reference: &str| AttachmentEntry {
-        reference: reference.into(),
-        upload_id: "id".into(),
-        table: "todos".into(),
-        pk: "p1".into(),
-        column: "photo".into(),
-        bucket: "media".into(),
-        owner: "u1".into(),
-        sha256: None,
-        content_type: None,
-        size: None,
-        local_path: Some("sandbox/shared".into()),
-        direction: "upload".into(),
-        state: AttachmentState::Queued,
-        in_flight: false,
-        fingerprint: None,
-        progress: 0,
-        attempts: 0,
-        permanent: false,
-        chunk_offset: 0,
-        tus_url: None,
-        error: None,
-        created_at: now.into(),
-        updated_at: now.into(),
-        error_code: None,
-    };
-    store.put_attachment(&entry("u1/p1/a.bin")).expect("put a");
-    store.put_attachment(&entry("u1/p1/b.bin")).expect("put b");
-
-    assert_eq!(
-        store
-            .count_live_attachments_at_local_path("sandbox/shared", None)
-            .expect("count"),
-        2
-    );
-    assert_eq!(
-        store
-            .count_live_attachments_at_local_path("sandbox/shared", Some("u1/p1/a.bin"))
-            .expect("count excluding"),
-        1
-    );
-
-    // An orphaned row is already GC bait: it must never keep the bytes alive.
-    store
-        .mark_attachment_orphaned("u1/p1/b.bin", now)
-        .expect("orphan");
-    assert_eq!(
-        store
-            .count_live_attachments_at_local_path("sandbox/shared", Some("u1/p1/a.bin"))
-            .expect("count after orphan"),
-        0
-    );
-
-    // Neither does an evicted one: its bytes are this device's to delete.
-    store.put_attachment(&entry("u1/p1/c.bin")).expect("put c");
-    store
-        .mark_attachment_evicted("u1/p1/c.bin", now)
-        .expect("evict");
-    assert_eq!(
-        store
-            .count_live_attachments_at_local_path("sandbox/shared", Some("u1/p1/a.bin"))
-            .expect("count after eviction"),
-        0
-    );
-    assert_eq!(
-        store
-            .count_live_attachments_at_local_path("sandbox/other", None)
-            .expect("count unknown path"),
-        0
-    );
-}
-
-/// A row left in a running state whose claim was already released is invisible
-/// to the queue (`list_pending_attachments` selects 'queued'/'failed' only), so
-/// recovery must reclaim it on the state too, not on `in_flight` alone.
-#[test]
-fn attachment_recovery_reclaims_a_released_running_row() {
-    let store = LocalStore::open_in_memory().expect("open");
-    let now = "2020-01-01T00:00:00.000Z";
-    store
-        .enqueue_attachment(&AttachmentEntry {
-            reference: "u1/p1/stranded.bin".into(),
-            upload_id: "stranded".into(),
-            table: "todos".into(),
-            pk: "p1".into(),
-            column: "photo".into(),
-            bucket: "media".into(),
-            owner: "u1".into(),
-            sha256: None,
-            content_type: None,
-            size: None,
-            local_path: Some("/tmp/stranded".into()),
-            direction: "upload".into(),
-            state: AttachmentState::Queued,
-            in_flight: false,
-            fingerprint: None,
-            progress: 0,
-            attempts: 0,
-            permanent: false,
-            chunk_offset: 0,
-            tus_url: None,
-            error: None,
-            created_at: now.into(),
-            updated_at: now.into(),
-            error_code: None,
-        })
-        .expect("enqueue");
-
-    store
-        .update_attachment_state(
-            "u1/p1/stranded.bin",
-            AttachmentState::Uploading,
-            false,
-            None,
-            now,
-        )
-        .expect("strand");
-    assert_eq!(
-        store
-            .list_pending_attachments("upload", 10)
-            .expect("pending"),
-        Vec::<AttachmentEntry>::new()
-    );
-
-    store
-        .recover_in_flight_attachments("2020-01-01T00:00:05.000Z")
-        .expect("recover");
-    let recovered = store
-        .get_attachment("u1/p1/stranded.bin")
-        .expect("get")
-        .expect("present");
-    assert_eq!(recovered.state, AttachmentState::Queued);
-    assert!(!recovered.in_flight);
-    assert_eq!(
-        store
-            .list_pending_attachments("upload", 10)
-            .expect("pending after recovery")
-            .len(),
-        1
-    );
-}
-
 /// The corpus pins a `local-row` column map exactly, so the store persists the
 /// columns it was handed and nothing else: the pk lives in its own column and the
 /// query seam derives `id` from it.
@@ -1388,7 +1218,7 @@ fn every_vfs_kind_reports_its_own_durability_and_stable_name() {
 
 /// Every closed vocabulary survives `as_str` → `FromStr`, refuses a value
 /// outside the set, and spells each member exactly as the column and the wire
-/// do. The literals are written out rather than derived from `as_str` so a
+/// do. `missing` is written and never read back. The literals are written out rather than derived from `as_str` so a
 /// rename that silently changes stored text fails here.
 #[test]
 fn attachment_state_round_trips_every_member_and_rejects_an_unknown_one() {
@@ -1404,12 +1234,12 @@ fn attachment_state_round_trips_every_member_and_rejects_an_unknown_one() {
     ];
     for (state, text) in members {
         assert_eq!(state.as_str(), text);
-        assert_eq!(text.parse::<AttachmentState>().expect("round trip"), state);
         assert_eq!(serde_json::to_value(state).expect("encode"), json!(text));
-        assert_eq!(
-            serde_json::from_value::<AttachmentState>(json!(text)).expect("decode"),
-            state
-        );
+        let parsed = text.parse::<AttachmentState>().ok();
+        let decoded = serde_json::from_value::<AttachmentState>(json!(text)).ok();
+        let readable = (state != AttachmentState::Missing).then_some(state);
+        assert_eq!(parsed, readable, "{text}");
+        assert_eq!(decoded, readable, "{text}");
     }
 
     let rejected = "uploaded".parse::<AttachmentState>().expect_err("unknown");

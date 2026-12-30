@@ -64,7 +64,7 @@ export function getDocsNavEntries(): IDocNavEntry[] {
     subgroup: 'Client libraries',
     description: library.description,
     href: referenceHref(library.id, 'introduction'),
-    status: 'alpha',
+    status: 'stable',
   }))
 
   const regularEntries: IDocNavEntry[] = navDocs.map((entry) => {

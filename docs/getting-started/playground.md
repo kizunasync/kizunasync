@@ -1,7 +1,7 @@
 ---
 title: Playground
 description: Run the hosted demo, then the five in-repository reference apps against the local Supabase stack.
-status: alpha
+status: stable
 docType: tutorial
 audience: app-developer
 ---
@@ -27,7 +27,7 @@ The hosted demo does not demonstrate attachments, [buckets](../sync/sync-rules-a
 The local apps need these tools:
 
 - [Git](https://git-scm.com/downloads)
-- [Bun](https://bun.sh/docs/installation) `1.4.5` (pinned by the root `packageManager` field)
+- [Bun](https://bun.sh/docs/installation) `1.5.0` (pinned by the root `packageManager` field)
 - [Docker](https://docs.docker.com/get-started/get-docker/) for the [local Supabase stack](https://supabase.com/docs/guides/local-development#quickstart), unless it runs on the stack's [native runtime](../cli/local-supabase.md#1-start-the-stack) on Linux or on macOS on Apple silicon
 - [Rust and Cargo](https://www.rust-lang.org/tools/install) for the native iOS and Android examples
 
@@ -119,6 +119,8 @@ bun test examples/todo-expo
 
 ## Native iOS
 
+In both native examples, leave the Supabase settings blank to try the app offline. Add a todo and reopen the app to see it again. The device-only board stores its rows and pending writes in a separate database. Connecting to Supabase opens the synced board and leaves those local todos on the device.
+
 Path: [`examples/todo-ios`](../../examples/todo-ios)
 
 This project is a Swift package plus a SwiftUI app definition. It does not use a JavaScript runtime.
@@ -139,13 +141,13 @@ xcodegen generate
 xcodebuild -project TodoIos.xcodeproj -scheme TodoIos -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-`project.yml` is the source of truth for the generated Xcode project. The example depends on the local Swift package at `crates/kizunasync-ffi/bindings/swift`. It exercises file-backed create, apply, and reopen behavior and the typed [`KizunaSyncClient`](../reference/swift/introduction.md) app client. Thin-client attachments are opt-in through [`attachmentRoot`](../reference/swift/initializing.md); the example's host tests do not require that path.
+`project.yml` is the source of truth for the generated Xcode project. The example depends on the local Swift package at `crates/kizunasync-ffi/bindings/swift`. It exercises file-backed create, apply, and reopen behavior through the typed [`KizunaSyncClient`](../reference/swift/introduction.md) app client. Thin-client attachments are opt-in through [`attachmentRoot`](../reference/swift/initializing.md); the example's host tests do not require that path.
 
 ## Native Android
 
 Path: [`examples/todo-android`](../../examples/todo-android)
 
-This [Gradle](https://gradle.org) project includes a host-test module unconditionally and the Android app only when `ANDROID_HOME` or `ANDROID_SDK_ROOT` is available. The wrapper is Gradle 8.7; Android Gradle Plugin 8.6.1 is the pinned plugin.
+This [Gradle](https://gradle.org) project includes a host-test module unconditionally and the Android app only when `ANDROID_HOME` or `ANDROID_SDK_ROOT` is available. The wrapper is Gradle 9.9.4; Android Gradle Plugin 9.5.3 is the pinned plugin.
 
 Host test:
 
@@ -155,7 +157,7 @@ cd examples/todo-android
 env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :app-core:test
 ```
 
-Unsetting `ANDROID_HOME` and `ANDROID_SDK_ROOT` omits the Android modules. That leaves the host lane, which runs on the plain JVM with [JNA](https://grokipedia.com/page/Java_Native_Access). The artifact lane builds the Android app itself, under Gradle wrapper 8.7 and Android Gradle Plugin 8.6.1:
+Unsetting `ANDROID_HOME` and `ANDROID_SDK_ROOT` omits the Android modules. That leaves the host lane, which runs on the plain JVM with [JNA](https://grokipedia.com/page/Java_Native_Access). The artifact lane builds the Android app itself, under Gradle wrapper 9.9.4 and Android Gradle Plugin 9.5.3:
 
 ```bash
 bun run cargo:aar
@@ -163,7 +165,7 @@ cd examples/todo-android
 ./gradlew :app:assembleDebug
 ```
 
-That artifact lane configures under Gradle wrapper 8.7 and Android Gradle Plugin 8.6.1 when the Android SDK is present. A successful assemble is evidence that CI can package the app. It is not a published AAR or APK. The project depends on the local Kotlin binding project at `crates/kizunasync-ffi/bindings/kotlin`. The app consumes that binding's Android module through a Gradle path dependency rather than a published coordinate. It points [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) at an application files path. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`, and the host tests do not need one.
+The app uses the local Android module in `crates/kizunasync-ffi/bindings/kotlin`. It sets [`KizunaSyncClientConfig.databasePath`](../reference/kotlin/initializing.md) to a path in the app’s files directory. Attachments on the Kotlin [thin client](../resources/architecture.md) are opt-in through `attachmentRoot`. The host tests run without an attachment directory.
 
 ## Two-pane browser demo
 
@@ -198,19 +200,19 @@ Do not copy the demo fixture migrations into production. Provision the installab
 
 :::tabs{group=pm}
 ```bash tab=npm
-SUPABASE_ACCESS_TOKEN=... npx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... npx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=pnpm
-SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... pnpm dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=yarn
-SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... yarn dlx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 
 ```bash tab=bun
-SUPABASE_ACCESS_TOKEN=... bunx kizunasync init --project-ref <your-project-ref> --dry-run
+SUPABASE_ACCESS_TOKEN=... bunx kizunasync@1.0.0-rc.1 init --project-ref <your-project-ref> --dry-run
 ```
 :::
 

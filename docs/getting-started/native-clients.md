@@ -1,7 +1,7 @@
 ---
 title: Swift and Kotlin
 description: Open KizunaSyncClient once when a native iOS or Android app starts, start the host scheduler, and read and write locally.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

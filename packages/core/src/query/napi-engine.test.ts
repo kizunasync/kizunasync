@@ -17,13 +17,14 @@ import { attachment, byOwner, defineConfig } from '../config/config'
 import { EInspectorVerdictKind } from './inspector'
 import { createKizunaSync, type IKizunaSync } from './kizunasync'
 import { loadNapiAddon } from './napi-loader'
+import { MEMORY_STORE } from '../fakes/memory-store'
+import { createMemoryFileStore, createMemoryTransfer, objectKey, type IMemoryTransfer } from '../fakes/attachments'
+import { accessTokenOf, applyEveryMutation, createRecordingRemote, EMPTY_PULL } from '../fakes/remotes'
 import { createTempDatabase } from '../testing/temp-database'
 import type { IStoreLocator } from '../ports/store-locator'
 import { sha256Hex } from '../util/sha256'
-import type { IFileStore } from '../ports/file-store'
 import type { IProtocolRemote } from '../ports/protocol-remote'
-import type { ITransfer } from '../ports/transfer'
-import { EAttachmentState, EConflictMode, EEngineErrorCode, EEngineEventType, EOp, ERejectionKind, ERejectReason, ESignalType, EVerdictKind, TEngineError, type TColumnValues, type TEngineEvent, type TPullRequest, type TPullResponse, type TPushRequest, type TPushResponse, type TRejectReason } from '../wire/types'
+import { EAttachmentState, EConflictMode, EEngineErrorCode, EEngineEventType, EOp, ERejectionKind, ERejectReason, ESignalType, EVerdictKind, TEngineError, type TColumnValues, type TEngineDeps, type TEngineEvent, type TPullResponse, type TPushRequest, type TPushResponse, type TRejectReason } from '../wire/types'
 
 const hasAddon = loadNapiAddon() !== null
 
@@ -31,31 +32,11 @@ const config = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
 })
 
-const EMPTY_PULL: TPullResponse = {
-  cursor: '0',
-  has_more: false,
-  rows: [],
-  signal: null,
-  tombstones: [],
-}
-
 /**
  * Engine events cross the FFI on the event loop, so they land a tick after the
  * call that produced them.
  */
 const flushEvents = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20))
-
-interface IRecordingRemote extends IProtocolRemote {
-  readonly pulls: TPullRequest[]
-  readonly pushes: TPushRequest[]
-}
-
-const applyAll = (request: TPushRequest): TPushResponse => ({
-  verdicts: request.batch.mutations.map((mutation) => ({
-    mutation_id: mutation.mutation_id,
-    verdict: EVerdictKind.applied,
-  })),
-})
 
 const rejectAll = (request: TPushRequest, reason: TRejectReason, serverRow: TColumnValues | null = null): TPushResponse => ({
   verdicts: request.batch.mutations.map((mutation) => ({
@@ -65,29 +46,6 @@ const rejectAll = (request: TPushRequest, reason: TRejectReason, serverRow: TCol
     server_row: serverRow,
   })),
 })
-
-const recordingRemote = (
-  push: (request: TPushRequest) => Promise<TPushResponse> = async (request) => applyAll(request),
-  pull: (request: TPullRequest) => Promise<TPullResponse> = async () => EMPTY_PULL,
-): IRecordingRemote => {
-  const pulls: TPullRequest[] = []
-  const pushes: TPushRequest[] = []
-
-  return {
-    pulls,
-    pushes,
-    pull: async (request) => {
-      pulls.push(request)
-
-      return pull(request)
-    },
-    push: async (request) => {
-      pushes.push(request)
-
-      return push(request)
-    },
-  }
-}
 
 describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   const open: Array<() => void> = []
@@ -100,7 +58,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
 
   const start = (
     remote: IProtocolRemote,
-    db: IStoreLocator = createTempDatabase().driver,
+    db: IStoreLocator = MEMORY_STORE,
   ): IKizunaSync => {
     const kizunasync = createKizunaSync(db, remote, config, { pollIntervalMs: 0, shouldSyncAutomatically: () => false })
 
@@ -113,13 +71,13 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   // MARK: - Selection
 
   test('the engine createKizunaSync reports is Rust', () => {
-    expect(start(recordingRemote()).engine).toBe('rust')
+    expect(start(createRecordingRemote()).engine).toBe('rust')
   })
 
   // MARK: - The port bridge
 
   test('the Rust engine reaches the INJECTED TypeScript remote', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const kizunasync = start(remote)
 
     await kizunasync.from('items').insert({ title: 'bridged', user_id: 'u1' })
@@ -143,8 +101,8 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   test('a table with no bucket() pulls and pushes like any other', async () => {
     // A global/shared table carries an EMPTY bucket-param map, which is not the same as a bucket nobody filled. Conflating the two would refuse to pull a whole class of configs, invisible to the core suites because they all declare `byOwner`.
     const globalConfig = defineConfig({ tables: { items: { sync: 'read-write' } } })
-    const remote = recordingRemote()
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, globalConfig, {
+    const remote = createRecordingRemote()
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, globalConfig, {
       pollIntervalMs: 0,
       shouldSyncAutomatically: () => false,
     })
@@ -160,7 +118,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('the exactly-once watermark advances across the bridge', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const kizunasync = start(remote)
 
     await kizunasync.from('items').insert({ title: 'first', user_id: 'u1' })
@@ -176,13 +134,13 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
 
   test('a transient remote failure keeps the write queued and retries', async () => {
     let attempts = 0
-    const remote = recordingRemote(async (request) => {
+    const remote = createRecordingRemote(async (request) => {
       attempts += 1
 
       if (attempts === 1) {
         throw new Error('network down')
       }
-      return applyAll(request)
+      return applyEveryMutation(request)
     })
     const kizunasync = start(remote)
 
@@ -196,7 +154,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('a PERMANENT remote failure dead-letters the write once the budget runs out', async () => {
-    const remote = recordingRemote(async () => {
+    const remote = createRecordingRemote(async () => {
       const error = new Error('duplicate key')
 
       ;(error as { retryable?: boolean }).retryable = false
@@ -238,7 +196,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   // MARK: - Events, journal, checkpoint, inspector
 
   test('a rejected verdict reaches the client as MUTATION_REJECTED', async () => {
-    const remote = recordingRemote(async (request) => rejectAll(request, ERejectReason.CONSTRAINT))
+    const remote = createRecordingRemote(async (request) => rejectAll(request, ERejectReason.CONSTRAINT))
     const kizunasync = start(remote)
     const events: TEngineEvent[] = []
 
@@ -262,7 +220,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('the rejection journal lists and dismisses from the Rust store', async () => {
-    const remote = recordingRemote(async (request) => rejectAll(request, ERejectReason.RLS_DENIED))
+    const remote = createRecordingRemote(async (request) => rejectAll(request, ERejectReason.RLS_DENIED))
     const kizunasync = start(remote)
     const draft = { title: 'denied', user_id: 'u1', body: 'an hour of offline writing', done: false, notes: null }
 
@@ -294,9 +252,9 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   test('each refused edit keeps its own patch separate from the server row', async () => {
     const id = crypto.randomUUID()
     const serverRow = { id, title: 'original', user_id: 'u1', done: true }
-    const remote = recordingRemote(async (request) =>
+    const remote = createRecordingRemote(async (request) =>
       request.batch.mutations[0]?.op === EOp.insert
-        ? applyAll(request)
+        ? applyEveryMutation(request)
         : rejectAll(request, ERejectReason.PRECONDITION, serverRow),
     )
     const kizunasync = start(remote)
@@ -322,7 +280,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('seedCheckpoint honors its argument and the next pull carries it', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const kizunasync = start(remote)
 
     await kizunasync.seedCheckpoint('42')
@@ -333,7 +291,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('the inspector reads the Rust command queue', async () => {
-    const kizunasync = start(recordingRemote())
+    const kizunasync = start(createRecordingRemote())
 
     await kizunasync.from('items').insert({ title: 'queued', user_id: 'u1' })
 
@@ -352,7 +310,7 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
   })
 
   test('a reset mints the client identity the next pull registers under', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const kizunasync = start(remote)
 
     const before = await kizunasync.inspector!.snapshot()
@@ -375,14 +333,14 @@ describe.skipIf(!hasAddon)('createKizunaSync runs the Rust engine', () => {
 
   test('the shared scheduler drives the Rust engine back to health after an outage', async () => {
     let online = false
-    const remote = recordingRemote(async (request) => {
+    const remote = createRecordingRemote(async (request) => {
       if (!online) {
         throw new Error('offline')
       }
-      return applyAll(request)
+      return applyEveryMutation(request)
     })
     const timers: Array<() => void> = []
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 1_000,
       setTimer: (callback) => {
         timers.push(callback)
@@ -454,109 +412,14 @@ const PK = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const PEER = '3f2504e0-4f89-41d3-9a0c-0305e82c3301'
 const PEER_PK = '9a7b6c5d-4e3f-4a1b-8c2d-1e0f9a8b7c6d'
 
-/** Unpadded base64url JSON, the encoding a JWT's header and claims take. */
-const base64url = (value: object): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+const makeFileStore = (): ReturnType<typeof createMemoryFileStore> =>
+  createMemoryFileStore({ imports: () => PNG })
 
-/** The access token Supabase Auth issues to `sub`. The engine reads the claim and never checks the signature. */
-const tokenOf = (sub: string): string =>
-  `${base64url({ alg: 'HS256', typ: 'JWT' })}.${base64url({ sub, role: 'authenticated' })}.c2lnbmF0dXJl`
+const makeTransfer = (files: Map<string, Uint8Array>): IMemoryTransfer => createMemoryTransfer(files)
 
-const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
-  const buffer = new ArrayBuffer(bytes.byteLength)
-
-  new Uint8Array(buffer).set(bytes)
-
-  return buffer
-}
-
-/**
- * A Map-backed sandbox: the queue only ever reaches bytes through this port, so
- * a Map is a complete implementation of it for a test.
- */
-const makeFileStore = (): { fileStore: IFileStore; files: Map<string, Uint8Array> } => {
-  const files = new Map<string, Uint8Array>()
-  const fileStore: IFileStore = {
-    capabilities: { atomicRename: true, streams: true, quota: false, contentUris: true },
-    writeAtomic: async (path, data) => {
-      files.set(path, new Uint8Array(data))
-    },
-    read: async (path) => toArrayBuffer(files.get(path)!),
-    readRange: async (path, offset, length) =>
-      toArrayBuffer(files.get(path)!.subarray(offset, offset + length)),
-    exists: async (path) => files.has(path),
-    stat: async (path) => {
-      const bytes = files.get(path)
-
-      return bytes === undefined ? null : { size: bytes.length, modifiedAt: 0 }
-    },
-    delete: async (path) => {
-      files.delete(path)
-    },
-    list: async (prefix) => [...files.keys()].filter((key) => key.startsWith(prefix)),
-    sha256: async (path) => sha256Hex(files.get(path)!),
-    importFromUri: async () => {
-      const sha = sha256Hex(PNG.bytes)
-      const path = `sandbox/${sha}`
-
-      files.set(path, PNG.bytes)
-
-      return { path, sha256: sha, size: PNG.bytes.length, contentType: PNG.contentType }
-    },
-    toUri: async (path) => `mem://${path}`,
-  }
-
-  return { fileStore, files }
-}
-
-type TFakeTransfer = ITransfer & {
-  objects: Map<string, Uint8Array>
-  meta: Map<string, { sha256: string }>
-
-  /** Every Storage key a removal was asked for, in order. */
-  removed: string[]
-}
-
-const objectKey = (bucket: string, path: string): string => `${bucket}/${path}`
-
-const makeTransfer = (files: Map<string, Uint8Array>): TFakeTransfer => {
-  const objects = new Map<string, Uint8Array>()
-  const meta = new Map<string, { sha256: string }>()
-  const removed: string[] = []
-
-  return {
-    objects,
-    meta,
-    removed,
-    createUpload: async (localPath, target) => {
-      objects.set(objectKey(target.bucket, target.path), files.get(localPath)!)
-
-      return {
-        resumable: false,
-        fingerprint: '',
-        progress: (async function* () {
-          yield 100
-        })(),
-        done: Promise.resolve(),
-        abort: async () => undefined,
-      }
-    },
-    download: async (target, toLocalPath) => {
-      const bytes = objects.get(objectKey(target.bucket, target.path))
-
-      if (bytes === undefined) {
-        throw new Error(`no object at ${objectKey(target.bucket, target.path)}`)
-      }
-      files.set(toLocalPath, bytes)
-    },
-    confirm: async (target, integrity) => {
-      meta.set(target.path, { sha256: integrity.sha256 })
-    },
-    metadata: async (target) => meta.get(target.path) ?? null,
-    remove: async (target) => {
-      removed.push(target.path)
-      objects.delete(objectKey(target.bucket, target.path))
-    },
-  }
+const storePeerObject = (transfer: IMemoryTransfer, ref: string): void => {
+  transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+  transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
 }
 
 const pullPages = (...pages: TPullResponse[]) => {
@@ -601,21 +464,23 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   const start = async (
     remote: IProtocolRemote,
     session: string | null = OWNER,
-  ): Promise<{ kizunasync: IKizunaSync; files: Map<string, Uint8Array>; transfer: TFakeTransfer }> => {
+    overrides: Partial<TEngineDeps> = {},
+  ): Promise<{ kizunasync: IKizunaSync; files: Map<string, Uint8Array>; transfer: IMemoryTransfer }> => {
     const { fileStore, files } = makeFileStore()
     const transfer = makeTransfer(files)
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, attachmentConfig, {
       pollIntervalMs: 0,
       shouldSyncAutomatically: () => false,
       fileStore,
       transfer,
+      ...overrides,
     })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: OWNER })
 
     if (session !== null) {
-      await kizunasync.setRemoteAccessToken(tokenOf(session))
+      await kizunasync.setRemoteAccessToken(accessTokenOf(session))
     }
     return { kizunasync, files, transfer }
   }
@@ -623,7 +488,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   // MARK: - Selection
 
   test('a config with attachment() and both ports picks Rust', async () => {
-    const { kizunasync } = await start(recordingRemote())
+    const { kizunasync } = await start(createRecordingRemote())
 
     expect(kizunasync.engine).toBe('rust')
     expect(kizunasync.attachments).not.toBeNull()
@@ -633,7 +498,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     let caught: unknown
 
     try {
-      createKizunaSync(createTempDatabase().driver, recordingRemote(), attachmentConfig)
+      createKizunaSync(MEMORY_STORE, createRecordingRemote(), attachmentConfig)
     } catch (error) {
       caught = error
     }
@@ -644,7 +509,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   // MARK: - Upload: fromFile → push → drive
 
   test('fromFile writes the ref onto the row, and a sync alone uploads the bytes and marks the ref synced', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     const { kizunasync, transfer } = await start(remote)
 
     await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
@@ -675,7 +540,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   })
 
   test('a ref replaced before its bytes move is never uploaded and is dropped after the verdict', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote())
+    const { kizunasync, transfer } = await start(createRecordingRemote())
 
     await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
     const picked = await kizunasync.attachments.fromFile({
@@ -701,14 +566,13 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
   test('a pulled peer ref is scheduled for a lazy download and resolves on first use', async () => {
     const ref = peerRef('peer-1')
-    const remote = recordingRemote(
-      async (request) => applyAll(request),
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
       pullPages(rowPage('1', ref)),
     )
     const { kizunasync, transfer } = await start(remote)
 
-    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
-    transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+    storePeerObject(transfer, ref)
 
     await kizunasync.sync()
 
@@ -729,20 +593,22 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     const ref = peerRef('reopen')
     const { fileStore, files } = makeFileStore()
     const transfer = makeTransfer(files)
-    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
     const deps = { fileStore, transfer, pollIntervalMs: 0, shouldSyncAutomatically: () => false }
     const seed = createKizunaSync(database.driver, remote, attachmentConfig, deps)
 
-    await seed.setRemoteAccessToken(tokenOf(OWNER))
+    await seed.setRemoteAccessToken(accessTokenOf(OWNER))
     seed.setBucket({ user_id: OWNER })
     await seed.sync()
     seed.dispose()
     const client = createKizunaSync(database.driver, remote, attachmentConfig, deps)
 
-    open.push(() => client.dispose())
-    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
-    transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
-    await client.setRemoteAccessToken(tokenOf(OWNER))
+    open.push(() => {
+      client.dispose()
+      database.remove()
+    })
+    storePeerObject(transfer, ref)
+    await client.setRemoteAccessToken(accessTokenOf(OWNER))
     expect(await client.attachments.resolveDownload(ref)).toBe(`mem://downloads/${sha256Hex(PEER_BYTES)}`)
   })
 
@@ -751,24 +617,17 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     const page = rowPage('1', refs[0]!)
     const other = rowPage('2', refs[1]!).rows[0]!
     const rows = [...page.rows, { ...other, pk: PK, row: { ...other.row, id: PK } }]
-    const remote = recordingRemote(async (request) => applyAll(request), pullPages({ ...page, cursor: '2', rows }))
-    const { fileStore, files } = makeFileStore()
-    const transfer = makeTransfer(files)
-    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
-      fileStore,
-      transfer,
-      pollIntervalMs: 0,
-      shouldSyncAutomatically: () => false,
-      beforeNetwork: async () => { await client.setRemoteAccessToken(tokenOf(OWNER)) },
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages({ ...page, cursor: '2', rows }))
+    let client: IKizunaSync
+    const started = await start(remote, OWNER, {
+      beforeNetwork: async () => { await client.setRemoteAccessToken(accessTokenOf(OWNER)) },
     })
 
-    open.push(() => client.dispose())
-    await client.setRemoteAccessToken(tokenOf(OWNER))
-    client.setBucket({ user_id: OWNER })
+    client = started.kizunasync
+    const { transfer } = started
 
     for (const ref of refs) {
-      transfer.objects.set(objectKey('media', ref), PEER_BYTES)
-      transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+      storePeerObject(transfer, ref)
     }
     await client.sync()
     const uri = `mem://downloads/${sha256Hex(PEER_BYTES)}`
@@ -778,11 +637,17 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
   test('a missing cache entry stays offline or signed out and refetches only once after reconnect', async () => {
     const ref = peerRef('lost-cache')
-    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
-    const { fileStore, files } = makeFileStore()
-    const transfer = makeTransfer(files)
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
     let online = true
     let calls = 0
+    let client: IKizunaSync
+    const started = await start(remote, OWNER, {
+      beforeNetwork: async () => { await client.setRemoteAccessToken(accessTokenOf(OWNER)) },
+      connectivity: { isOnline: () => online, subscribe: () => () => {} },
+    })
+
+    client = started.kizunasync
+    const { files, transfer } = started
     const metadata = transfer.metadata
 
     transfer.metadata = async (target) => {
@@ -790,23 +655,10 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
       return metadata(target)
     }
-    const client: IKizunaSync = createKizunaSync(createTempDatabase().driver, remote, attachmentConfig, {
-      fileStore,
-      transfer,
-      pollIntervalMs: 0,
-      shouldSyncAutomatically: () => false,
-      beforeNetwork: async () => { await client.setRemoteAccessToken(tokenOf(OWNER)) },
-      connectivity: { isOnline: () => online, subscribe: () => () => {} },
-    })
-
-    open.push(() => client.dispose())
-    await client.setRemoteAccessToken(tokenOf(OWNER))
-    client.setBucket({ user_id: OWNER })
     const sha = sha256Hex(PEER_BYTES)
     const path = `downloads/${sha}`
 
-    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
-    transfer.meta.set(ref, { sha256: sha })
+    storePeerObject(transfer, ref)
     await client.sync()
     online = false
     expect(await client.attachments.resolveDownload(ref)).toBeNull()
@@ -822,7 +674,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     online = true
     expect(await client.attachments.resolveDownload(ref)).toBeNull()
     expect(calls).toBe(1)
-    await client.setRemoteAccessToken(tokenOf(OWNER))
+    await client.setRemoteAccessToken(accessTokenOf(OWNER))
     expect(await client.attachments.resolveDownload(ref)).toBe(`mem://${path}`)
     expect(files.get(path)).toEqual(PEER_BYTES)
     expect(await client.attachments.resolveDownload(ref)).toBe(`mem://${path}`)
@@ -832,8 +684,8 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   test('a pulled replacement evicts a peer ref locally', async () => {
     const first = peerRef('peer-1')
     const second = peerRef('peer-2')
-    const remote = recordingRemote(
-      async (request) => applyAll(request),
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
       pullPages(rowPage('1', first), rowPage('2', second)),
     )
     const { kizunasync, transfer } = await start(remote)
@@ -851,8 +703,8 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
 
   test('a pulled delete evicts the peer refs the row was holding', async () => {
     const ref = peerRef('peer-1')
-    const remote = recordingRemote(
-      async (request) => applyAll(request),
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
       pullPages(rowPage('1', ref), {
         ...EMPTY_PULL,
         cursor: '2',
@@ -870,11 +722,136 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     expect(transfer.removed).toEqual([])
   })
 
+  test('a copied reference that is cleared leaves an object the server keeps', async () => {
+    const copied = `${OWNER}/another-row/own-1.png`
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
+      pullPages(rowPage('1', copied), rowPage('2', null)),
+    )
+    const { kizunasync, transfer } = await start(remote)
+
+    transfer.removable = async () => 'kept'
+    transfer.objects.set(objectKey('media', copied), PNG.bytes)
+    await kizunasync.sync()
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(copied)).toMatchObject({ state: EAttachmentState.orphaned })
+
+    await kizunasync.attachments.vacuum()
+
+    expect(transfer.removed).toEqual([])
+    expect(transfer.objects.has(objectKey('media', copied))).toBe(true)
+    expect(await kizunasync.attachments.getStatus(copied)).toMatchObject({ state: EAttachmentState.evicted })
+  })
+
+  // A row of the signed-in user's pulled with their own object and then pulled cleared, so the object is orphaned.
+  const orphanOwnObject = async () => {
+    const own = `${OWNER}/${PEER_PK}/own-1.png`
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
+      pullPages(rowPage('1', own, OWNER), rowPage('2', null, OWNER)),
+    )
+    const started = await start(remote)
+    const { kizunasync, transfer } = started
+
+    transfer.objects.set(objectKey('media', own), PNG.bytes)
+    await kizunasync.sync()
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(own)).toMatchObject({ state: EAttachmentState.orphaned })
+
+    const writeBack = async (): Promise<void> => {
+      await kizunasync.from('items').update({ image_path: own }).eq('id', PEER_PK)
+      expect((await kizunasync.from('items').select('image_path').eq('id', PEER_PK)).data).toEqual([{ image_path: own }])
+    }
+
+    return { ...started, own, writeBack }
+  }
+
+  test('a local write that names the reference again while the question is out stops the removal', async () => {
+    const { kizunasync, transfer, own, writeBack } = await orphanOwnObject()
+    const asked: string[] = []
+
+    transfer.removable = async (target) => {
+      asked.push(target.path)
+      await writeBack()
+
+      return 'allowed'
+    }
+    await kizunasync.attachments.vacuum()
+
+    expect(asked).toEqual([own])
+    expect(transfer.removed).toEqual([])
+  })
+
+  test('a local write that names the reference again before the vacuum stops the removal', async () => {
+    const { kizunasync, transfer, writeBack } = await orphanOwnObject()
+
+    transfer.removable = async () => 'allowed'
+    await writeBack()
+    await kizunasync.attachments.vacuum()
+
+    expect(transfer.removed).toEqual([])
+  })
+
+  test('a local write that names the reference again while the removal is out keeps the sandbox file and the row', async () => {
+    const { kizunasync, transfer, files } = await start(createRecordingRemote(async (request) => applyEveryMutation(request)))
+    const removed: string[] = []
+
+    transfer.removable = async () => 'unknown'
+    await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
+    const { ref } = await kizunasync.attachments.fromFile({ table: 'items', column: 'image_path', pk: PK, uri: 'pick://a' })
+
+    await kizunasync.sync()
+    await kizunasync.from('items').update({ image_path: null }).eq('id', PK)
+    await kizunasync.sync()
+    expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.orphaned })
+    const sandbox = [...files.keys()]
+
+    expect(sandbox).toHaveLength(1)
+    transfer.removable = async () => 'allowed'
+    transfer.remove = async (target) => {
+      removed.push(target.path)
+      await kizunasync.from('items').update({ image_path: ref }).eq('id', PK)
+    }
+    await kizunasync.attachments.vacuum()
+
+    expect(removed).toEqual([ref])
+    expect([...files.keys()]).toEqual(sandbox)
+    expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.orphaned })
+    expect((await kizunasync.from('items').select('image_path').eq('id', PK)).data).toEqual([{ image_path: ref }])
+  })
+
+  test('the media type the server names is stored on the row and reaches every URI', async () => {
+    const ref = peerRef('peer-1')
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
+    const { fileStore, files } = makeFileStore()
+    const transfer = makeTransfer(files)
+    const types: Array<string | null | undefined> = []
+    const { kizunasync } = await start(remote, OWNER, {
+      transfer,
+      fileStore: {
+        ...fileStore,
+        toUri: async (path, contentType) => {
+          types.push(contentType)
+
+          return fileStore.toUri(path)
+        },
+      },
+    })
+
+    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
+    transfer.metadata = async () => ({ sha256: sha256Hex(PEER_BYTES), mediaType: 'application/pdf' })
+    await kizunasync.sync()
+    await kizunasync.attachments.resolveDownload(ref)
+    await kizunasync.attachments.resolveDownload(ref)
+
+    expect(types).toEqual(['application/pdf', 'application/pdf'])
+  })
+
   test('a pulled replacement of the signed-in user\'s own object makes it remote garbage', async () => {
     const own = `${OWNER}/${PK}/own-1.png`
     const next = `${OWNER}/${PK}/own-2.png`
-    const remote = recordingRemote(
-      async (request) => applyAll(request),
+    const remote = createRecordingRemote(
+      async (request) => applyEveryMutation(request),
       pullPages(rowPage('1', own, OWNER), rowPage('2', next, OWNER)),
     )
     const { kizunasync, transfer } = await start(remote)
@@ -894,7 +871,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   // MARK: - The session the queue runs under
 
   test('without a session token a sync uploads nothing', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote(), null)
+    const { kizunasync, transfer } = await start(createRecordingRemote(), null)
 
     await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
     const picked = await kizunasync.attachments.fromFile({ table: 'items', column: 'image_path', pk: PK, uri: 'pick://a' })
@@ -907,25 +884,25 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   })
 
   test('an unreadable replacement token cannot reuse a previous attachment session', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote())
+    const { kizunasync, transfer } = await start(createRecordingRemote())
 
     await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
     const picked = await kizunasync.attachments.fromFile({ table: 'items', column: 'image_path', pk: PK, uri: 'pick://a' })
 
-    for (const token of ['opaque', 'a.!!.b', tokenOf(''), `a.${base64url({ role: 'authenticated' })}.b`]) {
+    for (const token of ['opaque', 'a.!!.b', accessTokenOf(''), `a.${Buffer.from(JSON.stringify({ role: 'authenticated' })).toString('base64url')}.b`]) {
       await kizunasync.setRemoteAccessToken(token)
       await kizunasync.sync()
       expect(transfer.objects.size).toBe(0)
       expect(await kizunasync.attachments.getStatus(picked.ref)).toMatchObject({ state: EAttachmentState.queued, attempts: 0 })
     }
-    await kizunasync.setRemoteAccessToken(tokenOf(OWNER))
+    await kizunasync.setRemoteAccessToken(accessTokenOf(OWNER))
     await kizunasync.sync()
     expect(transfer.meta.get(picked.ref)?.sha256).toBe(picked.sha256)
   })
 
   test('signing out during metadata lookup prevents the byte request and leaves the claim retryable', async () => {
     const ref = peerRef('logout')
-    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
     const { kizunasync, transfer } = await start(remote)
     const download = transfer.download
     let downloads = 0
@@ -946,22 +923,21 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     expect(downloads).toBe(0)
     expect(await kizunasync.attachments.getStatus(ref)).toMatchObject({ state: EAttachmentState.queued, attempts: 0 })
     transfer.metadata = async () => ({ sha256: sha256Hex(PEER_BYTES) })
-    await kizunasync.setRemoteAccessToken(tokenOf(OWNER))
+    await kizunasync.setRemoteAccessToken(accessTokenOf(OWNER))
     expect(await kizunasync.attachments.resolveDownload(ref)).toBe(`mem://downloads/${sha256Hex(PEER_BYTES)}`)
     expect(downloads).toBe(1)
   })
 
   test('changing accounts during a download fences both pending resolutions', async () => {
     const ref = peerRef('switch')
-    const remote = recordingRemote(async (request) => applyAll(request), pullPages(rowPage('1', ref)))
+    const remote = createRecordingRemote(async (request) => applyEveryMutation(request), pullPages(rowPage('1', ref)))
     const { kizunasync, transfer } = await start(remote)
     const download = transfer.download
     const concurrent: Array<Promise<string | null>> = []
 
-    transfer.objects.set(objectKey('media', ref), PEER_BYTES)
-    transfer.meta.set(ref, { sha256: sha256Hex(PEER_BYTES) })
+    storePeerObject(transfer, ref)
     transfer.download = async (...args) => {
-      await kizunasync.setRemoteAccessToken(tokenOf(PEER))
+      await kizunasync.setRemoteAccessToken(accessTokenOf(PEER))
       concurrent.push(kizunasync.attachments.resolveDownload(ref))
 
       return download(...args)
@@ -976,13 +952,13 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   })
 
   test('changing accounts during upload prevents confirmation with the next account', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote())
+    const { kizunasync, transfer } = await start(createRecordingRemote())
     const send = transfer.createUpload
 
     transfer.createUpload = async (...args) => {
       const handle = await send(...args)
 
-      await kizunasync.setRemoteAccessToken(tokenOf(PEER))
+      await kizunasync.setRemoteAccessToken(accessTokenOf(PEER))
 
       return handle
     }
@@ -995,7 +971,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   })
 
   test('a store soft-blocked for another user uploads and vacuums nothing', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote())
+    const { kizunasync, transfer } = await start(createRecordingRemote())
     const upload = transfer.createUpload
     let refuseUploads = true
 
@@ -1011,7 +987,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
     await kizunasync.sync()
     expect(await kizunasync.attachments.getStatus(picked.ref)).toMatchObject({ state: EAttachmentState.failed, attempts: 1 })
 
-    await kizunasync.setRemoteAccessToken(tokenOf(PEER))
+    await kizunasync.setRemoteAccessToken(accessTokenOf(PEER))
     refuseUploads = false
     await kizunasync.sync()
     await kizunasync.attachments.vacuum()
@@ -1023,7 +999,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   })
 
   test('an upload the host refuses with a client error ends for good across the bridge', async () => {
-    const { kizunasync, transfer } = await start(recordingRemote())
+    const { kizunasync, transfer } = await start(createRecordingRemote())
 
     transfer.createUpload = async () => {
       throw Object.assign(new Error('bucket not found'), { status: 404 })
@@ -1046,7 +1022,7 @@ describe.skipIf(!hasAddon)('attachments run on the Rust engine', () => {
   // MARK: - reset
 
   test('reset wipes the sandbox bytes the Rust store just dropped rows for', async () => {
-    const { kizunasync, files } = await start(recordingRemote())
+    const { kizunasync, files } = await start(createRecordingRemote())
 
     await kizunasync.from('items').insert({ id: PK, title: 'holiday', user_id: OWNER })
     const picked = await kizunasync.attachments.fromFile({
@@ -1114,7 +1090,7 @@ describe.skipIf(!hasAddon)('the overwrite journal on the Rust engine', () => {
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1123,7 +1099,7 @@ describe.skipIf(!hasAddon)('the overwrite journal on the Rust engine', () => {
   }
 
   test('a pulled conflict is journalled, readable, and dismissable', async () => {
-    const kizunasync = start(recordingRemote(undefined, pullPages(conflictPage('1', 'mine'))))
+    const kizunasync = start(createRecordingRemote(undefined, pullPages(conflictPage('1', 'mine'))))
 
     await kizunasync.sync()
 
@@ -1151,14 +1127,14 @@ describe.skipIf(!hasAddon)('the overwrite journal on the Rust engine', () => {
   })
 
   test('the journal is empty on a client nothing overwrote', async () => {
-    const kizunasync = start(recordingRemote())
+    const kizunasync = start(createRecordingRemote())
 
     await kizunasync.sync()
     expect(await kizunasync.overwrites()).toEqual([])
   })
 
   test('COLUMN_OVERWRITTEN reaches the inspector ring beside the rejections', async () => {
-    const kizunasync = start(recordingRemote(undefined, pullPages(conflictPage('1', 'mine'))))
+    const kizunasync = start(createRecordingRemote(undefined, pullPages(conflictPage('1', 'mine'))))
 
     await kizunasync.sync()
 
@@ -1187,8 +1163,8 @@ describe.skipIf(!hasAddon)('attachment controls on the Rust engine', () => {
   const start = (): { kizunasync: IKizunaSync; files: Map<string, Uint8Array> } => {
     const { fileStore, files } = makeFileStore()
     const kizunasync = createKizunaSync(
-      createTempDatabase().driver,
-      recordingRemote(),
+      MEMORY_STORE,
+      createRecordingRemote(),
       attachmentConfig,
       { pollIntervalMs: 0, fileStore, transfer: makeTransfer(files) },
     )
@@ -1246,7 +1222,7 @@ describe.skipIf(!hasAddon)('attachment controls on the Rust engine', () => {
     const ref = await pick(kizunasync)
 
     expect((await kizunasync.attachments.getStatus(ref))?.localUri).toStartWith('mem://')
-    await kizunasync.setRemoteAccessToken(tokenOf(OWNER))
+    await kizunasync.setRemoteAccessToken(accessTokenOf(OWNER))
     expect((await kizunasync.attachments.getStatus(ref))?.localUri).toStartWith('mem://')
     await kizunasync.setRemoteAccessToken(null)
     expect((await kizunasync.attachments.getStatus(ref))?.localUri).toBeNull()
@@ -1294,7 +1270,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
   })
 
   const start = (remote: IProtocolRemote): IKizunaSync => {
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1304,7 +1280,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
 
   test('a RESET_REQUIRED pull soft-blocks the checkpoint and lands in the health snapshot', async () => {
     const kizunasync = start(
-      recordingRemote(undefined, async () => ({
+      createRecordingRemote(undefined, async () => ({
         ...EMPTY_PULL,
         signal: { type: ESignalType.RESET_REQUIRED },
       })),
@@ -1324,7 +1300,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
   })
 
   test('a clean sync leaves the checkpoint unblocked and the health snapshot clear', async () => {
-    const kizunasync = start(recordingRemote())
+    const kizunasync = start(createRecordingRemote())
 
     await kizunasync.sync()
     await flushEvents()
@@ -1336,7 +1312,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
 
   test('the RESET_REQUIRED event and the health snapshot name the reason, and reset() clears it', async () => {
     const kizunasync = start(
-      recordingRemote(undefined, async () => ({
+      createRecordingRemote(undefined, async () => ({
         ...EMPTY_PULL,
         signal: { type: ESignalType.RESET_REQUIRED },
       })),
@@ -1357,7 +1333,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
 
   test('a store reopened while still soft-blocked names the reason in the health snapshot at open', async () => {
     const database = createTempDatabase()
-    const blockingRemote = recordingRemote(undefined, async () => ({
+    const blockingRemote = createRecordingRemote(undefined, async () => ({
       ...EMPTY_PULL,
       signal: { type: ESignalType.RESET_REQUIRED },
     }))
@@ -1368,7 +1344,7 @@ describe.skipIf(!hasAddon)('the reset signal on the Rust engine', () => {
     first.dispose()
     await flushEvents()
 
-    const reopened = createKizunaSync(database.driver, recordingRemote(), config, { pollIntervalMs: 0 })
+    const reopened = createKizunaSync(database.driver, createRecordingRemote(), config, { pollIntervalMs: 0 })
 
     open.push(() => {
       reopened.dispose()
@@ -1397,8 +1373,8 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   })
 
   test('an app that passes no clientId gets a minted uuid on the wire', async () => {
-    const remote = recordingRemote()
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, { pollIntervalMs: 0 })
+    const remote = createRecordingRemote()
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, { pollIntervalMs: 0 })
 
     open.push(() => kizunasync.dispose())
     kizunasync.setBucket({ user_id: 'u1' })
@@ -1411,42 +1387,13 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
     expect(sent).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   })
 
-  test('a caller-supplied uuid is the identity on the wire', async () => {
-    const remote = recordingRemote()
-    const clientId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
-      pollIntervalMs: 0,
-      clientId,
-    })
-
-    open.push(() => kizunasync.dispose())
-    kizunasync.setBucket({ user_id: 'u1' })
-
-    await kizunasync.pullOnce()
-
-    expect(remote.pulls[0]?.client_id).toBe(clientId)
-  })
-
-  test('a v7 uuid clientId is accepted (the pattern constrains no version nibble)', async () => {
-    const remote = recordingRemote()
-    const clientId = '01890a5d-ac96-774b-bcce-b302099a8057'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
-      pollIntervalMs: 0,
-      clientId,
-    })
-
-    open.push(() => kizunasync.dispose())
-    kizunasync.setBucket({ user_id: 'u1' })
-
-    await kizunasync.pullOnce()
-
-    expect(remote.pulls[0]?.client_id).toBe(clientId)
-  })
-
-  test('the nil uuid clientId is accepted (the pattern constrains no variant nibble)', async () => {
-    const remote = recordingRemote()
-    const clientId = '00000000-0000-0000-0000-000000000000'
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+  test.each([
+    ['a caller-supplied uuid is the identity on the wire', '3f2504e0-4f89-41d3-9a0c-0305e82c3301'],
+    ['a v7 uuid clientId is accepted (the pattern constrains no version nibble)', '01890a5d-ac96-774b-bcce-b302099a8057'],
+    ['the nil uuid clientId is accepted (the pattern constrains no variant nibble)', '00000000-0000-0000-0000-000000000000'],
+  ])('%s', async (_name, clientId) => {
+    const remote = createRecordingRemote()
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       clientId,
     })
@@ -1463,7 +1410,7 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
     let caught: unknown
 
     try {
-      createKizunaSync(createTempDatabase().driver, recordingRemote(), config, {
+      createKizunaSync(MEMORY_STORE, createRecordingRemote(), config, {
         pollIntervalMs: 0,
         clientId: 'device-a',
       })
@@ -1476,9 +1423,9 @@ describe.skipIf(!hasAddon)('createKizunaSync client identity', () => {
   })
 
   test('an injected uuid generator does not become the client identity', async () => {
-    const remote = recordingRemote()
+    const remote = createRecordingRemote()
     let minted = 0
-    const kizunasync = createKizunaSync(createTempDatabase().driver, remote, config, {
+    const kizunasync = createKizunaSync(MEMORY_STORE, remote, config, {
       pollIntervalMs: 0,
       uuid: () => `mutation-${(minted += 1)}`,
     })

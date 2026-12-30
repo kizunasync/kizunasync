@@ -24,7 +24,7 @@
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { CITE_PATTERN, CITE_PREFIXES, CITE_TOKEN } from '../harness/invariants'
+import { CITE_PATTERN, CITE_TOKEN } from '../harness/invariants'
 import { headingSlug } from './heading-slug'
 
 // MARK: - Registry

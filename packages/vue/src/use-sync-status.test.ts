@@ -10,59 +10,13 @@
 
 import { describe, expect, test } from 'bun:test'
 import { effectScope } from 'vue'
-import { alwaysOnline, ESoftBlockReason, ESyncPhase, INITIAL_CHECKPOINT_STATE, type IConnectivity, type IKizunaSync, type ISyncHealth, type TCheckpointState } from '@kizunasync/core'
+import { ESoftBlockReason, ESyncPhase, INITIAL_CHECKPOINT_STATE, type IKizunaSync, type ISyncHealth, type TCheckpointState } from '@kizunasync/core'
+import { createHealthClient, createNetworkSwitch, IDLE_HEALTH, STALLED_HEALTH } from '@kizunasync/core/fakes'
 import { useSyncStatus } from './use-sync-status'
-
-const IDLE: ISyncHealth = {
-  phase: ESyncPhase.idle,
-  consecutiveFailures: 0,
-  nextAttemptAt: 15_000,
-  attemptStartedAt: null,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
-
-const STALLED: ISyncHealth = {
-  phase: ESyncPhase.stalled,
-  consecutiveFailures: 1,
-  nextAttemptAt: 45_000,
-  attemptStartedAt: 12_000,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
-
-const makeFakeKizunaSync = (
-  initial: ISyncHealth,
-): {
-  client: IKizunaSync
-  emit: (health: ISyncHealth) => void
-  listeners: () => number
-} => {
-  const listeners = new Set<(health: ISyncHealth) => void>()
-  const client = {
-    on: () => () => undefined,
-    getOutboxDepth: () => Promise.resolve(0),
-    getCheckpoint: () => Promise.resolve(INITIAL_CHECKPOINT_STATE),
-    sync: () => Promise.resolve(),
-    connectivity: alwaysOnline,
-    getSyncHealth: () => initial,
-    onSyncHealth: (listener: (health: ISyncHealth) => void) => {
-      listeners.add(listener)
-
-      return () => listeners.delete(listener)
-    },
-  } as unknown as IKizunaSync
-
-  return {
-    client,
-    emit: (health) => listeners.forEach((listener) => listener(health)),
-    listeners: () => listeners.size,
-  }
-}
 
 describe('useSyncStatus health', () => {
   test('reads the current health when the scope starts', () => {
-    const { client } = makeFakeKizunaSync(IDLE)
+    const { client } = createHealthClient(IDLE_HEALTH)
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 
@@ -76,7 +30,7 @@ describe('useSyncStatus health', () => {
   })
 
   test('every published transition updates the refs', () => {
-    const { client, emit } = makeFakeKizunaSync(IDLE)
+    const { client, emit } = createHealthClient(IDLE_HEALTH)
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 
@@ -84,7 +38,7 @@ describe('useSyncStatus health', () => {
       result = useSyncStatus({ client })
     })
 
-    emit(STALLED)
+    emit(STALLED_HEALTH)
     expect(result.health.value.phase).toBe(ESyncPhase.stalled)
     expect(result.isStalled.value).toBe(true)
     expect(result.nextRetryAt.value).toBe(45_000)
@@ -93,7 +47,7 @@ describe('useSyncStatus health', () => {
   })
 
   test('a failure surfaces its code without touching lastError', () => {
-    const { client, emit } = makeFakeKizunaSync(IDLE)
+    const { client, emit } = createHealthClient(IDLE_HEALTH)
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 
@@ -102,7 +56,7 @@ describe('useSyncStatus health', () => {
     })
 
     emit({
-      ...IDLE,
+      ...IDLE_HEALTH,
       phase: ESyncPhase.backoff,
       consecutiveFailures: 2,
       lastError: { code: 'AUTH_SESSION_TIMEOUT', message: 'the session timed out', at: 20_000 },
@@ -114,7 +68,7 @@ describe('useSyncStatus health', () => {
   })
 
   test('stopping the scope unsubscribes from the loop', () => {
-    const { client, listeners } = makeFakeKizunaSync(IDLE)
+    const { client, listeners } = createHealthClient(IDLE_HEALTH)
     const scope = effectScope()
 
     scope.run(() => {
@@ -135,14 +89,10 @@ describe('useSyncStatus health', () => {
  */
 const makeBlockedKizunaSync = (softBlocked: boolean): IKizunaSync =>
   ({
-    on: () => () => undefined,
+    ...createHealthClient(IDLE_HEALTH).client,
     getOutboxDepth: () => Promise.resolve(3),
     getCheckpoint: (): Promise<TCheckpointState> => Promise.resolve({ ...INITIAL_CHECKPOINT_STATE, softBlocked }),
-    sync: () => Promise.resolve(),
-    connectivity: alwaysOnline,
-    getSyncHealth: () => IDLE,
-    onSyncHealth: () => () => undefined,
-  }) as unknown as IKizunaSync
+  }) as IKizunaSync
 
 describe('useSyncStatus reset signal', () => {
   test('needsReset is false while the checkpoint is not soft-blocked', async () => {
@@ -181,7 +131,7 @@ describe('useSyncStatus reset signal', () => {
  */
 describe('useSyncStatus soft-block reason', () => {
   const blockedCheckpointClient = (health: ISyncHealth): { client: IKizunaSync; emit: (health: ISyncHealth) => void } => {
-    const fake = makeFakeKizunaSync(health)
+    const fake = createHealthClient(health)
     const client = {
       ...fake.client,
       getCheckpoint: (): Promise<TCheckpointState> =>
@@ -196,7 +146,7 @@ describe('useSyncStatus soft-block reason', () => {
     let result!: ReturnType<typeof useSyncStatus>
 
     scope.run(() => {
-      result = useSyncStatus({ client: blockedCheckpointClient(IDLE).client })
+      result = useSyncStatus({ client: blockedCheckpointClient(IDLE_HEALTH).client })
     })
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(result.needsReset.value).toBe(true)
@@ -211,7 +161,7 @@ describe('useSyncStatus soft-block reason', () => {
       let result!: ReturnType<typeof useSyncStatus>
 
       scope.run(() => {
-        result = useSyncStatus({ client: makeFakeKizunaSync({ ...IDLE, softBlockReason: reason }).client })
+        result = useSyncStatus({ client: createHealthClient({ ...IDLE_HEALTH, softBlockReason: reason }).client })
       })
       expect(result.softBlockReason.value).toBe(reason)
       scope.stop()
@@ -219,7 +169,7 @@ describe('useSyncStatus soft-block reason', () => {
   )
 
   test('softBlockReason follows a published health transition', () => {
-    const { client, emit } = blockedCheckpointClient(IDLE)
+    const { client, emit } = blockedCheckpointClient(IDLE_HEALTH)
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 
@@ -227,10 +177,10 @@ describe('useSyncStatus soft-block reason', () => {
       result = useSyncStatus({ client })
     })
 
-    emit({ ...IDLE, softBlockReason: ESoftBlockReason.identityChanged })
+    emit({ ...IDLE_HEALTH, softBlockReason: ESoftBlockReason.identityChanged })
     expect(result.softBlockReason.value).toBe(ESoftBlockReason.identityChanged)
 
-    emit({ ...IDLE, softBlockReason: null })
+    emit({ ...IDLE_HEALTH, softBlockReason: null })
     expect(result.softBlockReason.value).toBeNull()
     scope.stop()
   })
@@ -238,34 +188,10 @@ describe('useSyncStatus soft-block reason', () => {
 
 // MARK: - Connectivity
 
-/** A network signal the test switches by hand, counting who listens to it. */
-const makeNetwork = (initial: boolean): { port: IConnectivity; switchTo: (online: boolean) => void; listeners: () => number } => {
-  let online = initial
-  const listeners = new Set<(online: boolean) => void>()
-
-  return {
-    port: {
-      isOnline: () => online,
-      subscribe: (onChange) => {
-        listeners.add(onChange)
-
-        return () => {
-          listeners.delete(onChange)
-        }
-      },
-    },
-    switchTo: (next) => {
-      online = next
-      listeners.forEach((listener) => listener(next))
-    },
-    listeners: () => listeners.size,
-  }
-}
-
 describe('useSyncStatus connectivity', () => {
   test('follows the app client connectivity when no connectivity option is passed', () => {
-    const network = makeNetwork(false)
-    const client = { ...makeFakeKizunaSync(IDLE).client, connectivity: network.port } as IKizunaSync
+    const network = createNetworkSwitch(false)
+    const client = { ...createHealthClient(IDLE_HEALTH).client, connectivity: network.port } as IKizunaSync
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 
@@ -282,9 +208,9 @@ describe('useSyncStatus connectivity', () => {
   })
 
   test('an explicit connectivity option wins over the app client one', () => {
-    const clientNetwork = makeNetwork(false)
-    const optionNetwork = makeNetwork(true)
-    const client = { ...makeFakeKizunaSync(IDLE).client, connectivity: clientNetwork.port } as IKizunaSync
+    const clientNetwork = createNetworkSwitch(false)
+    const optionNetwork = createNetworkSwitch(true)
+    const client = { ...createHealthClient(IDLE_HEALTH).client, connectivity: clientNetwork.port } as IKizunaSync
     const scope = effectScope()
     let result!: ReturnType<typeof useSyncStatus>
 

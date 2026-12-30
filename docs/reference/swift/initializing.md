@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Open the Swift client against a provisioned Supabase project.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: initializing
@@ -77,19 +77,23 @@ import KizunaSync
 import XCTest
 
 final class TodoClientTests: XCTestCase {
-  func testOpensWithoutARemote() async throws {
-    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("todos-test.sqlite")
+  func testWritesOffline() async throws {
+    let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).sqlite")
     let client = KizunaSyncClient()
     try await client.create(KizunaSyncClientConfig(
       tables: ["todos": KizunaSyncTableConfig()],
-      databasePath: databaseURL.path
+      databasePath: databaseURL.path,
+      remote: KizunaSyncRemoteConfig(url: "http://127.0.0.1:9", publishableKey: "test")
     ))
+    try await client.from("todos").insert(["title": "works on a plane", "done": false])
+    let rows = try await client.from("todos").select().execute() as? [[String: Any]]
+    XCTAssertEqual(rows?.count, 1)
     await client.dispose()
   }
 }
 ```
 
-`clientId` is left unset here, so the client mints its own uuid for the device. A packaged build of `KizunaSync` (the xcframework an app links) refuses a missing `remote` with `CONFIG_INVALID`; only a build without the `http` feature, such as this package's own test target, falls back to an offline scripted remote.
+`clientId` is left unset here, so the client mints its own uuid for the device. `remote` is required, so the test names an address where nothing listens. Opening a client, writing, and reading send no request, and the test never calls [Sync](./sync.md).
 
 ## Parameters
 
@@ -108,7 +112,7 @@ final class TodoClientTests: XCTestCase {
 | `config.tables.<name>.syncMode` | `KizunaSyncSyncMode` | No | Which directions this table syncs in. `.readWrite` pulls the table and pushes its local writes. `.pullOnly` makes it a read-only local cache: the engine refuses every local write to it with `LOCAL_UNSUPPORTED` before the write reaches the outbox. Only `.pullOnly` reaches the engine, as `sync_mode`. See [Set the sync mode](../../sync/sync-rules-and-buckets.md#4-set-the-sync-mode). Default: `.readWrite`. |
 | `config.tables.<name>.key` | `[String]` | No | The table's primary-key columns in key order. Their values name each row on the device and on the server, so the list matches the primary key `kizunasync sync` records for the table. [Row keys](../../sync/sync-rules-and-buckets.md#row-keys) lists the column types a key accepts. The engine receives it only when it differs from `["id"]`, and a table with `attachments` keeps that default. Default: `["id"]`. |
 | `config.databasePath` | `String?` | No | Path of the [SQLite](https://grokipedia.com/page/SQLite) file. `":memory:"` opens a throwaway database, and a parent directory that does not exist is an error rather than a silent fallback. Default: `nil`, which is an in-memory database. |
-| `config.remote` | `KizunaSyncRemoteConfig?` | No | The [PostgREST](https://postgrest.org/) remote. A packaged build of `KizunaSync` refuses `nil` with `CONFIG_INVALID`; only a build without the `http` Cargo feature falls back to a scripted remote that reaches no network, which suits offline host tests only. Default: `nil`. |
+| `config.remote` | `KizunaSyncRemoteConfig?` | Yes in packaged builds | The [PostgREST](https://postgrest.org/) remote. The published package returns `CONFIG_INVALID` if you omit the remote or pass `nil`. Only a custom build without the `http` Cargo feature can use a scripted remote by default. |
 | `config.remote.url` | `String` | Yes with a remote | Project URL such as `https://abc.supabase.co`, without the `/rest/v1` suffix. Must be `https`; plain `http` is accepted on a loopback or local-network host only (`localhost`, a `.local` name, or an IP address in a loopback, private, or link-local range, such as the `192.168.x.x` address a device uses to reach a local stack), and anything else is `CONFIG_INVALID`. |
 | `config.remote.publishableKey` | `String` | Yes with a remote | The project's publishable key, sent as `apikey` on every call. JSON also accepts `anon_key`. |
 | `config.remote.accessToken` | `String?` | No | A signed-in user's JWT, issued by Supabase [Auth](https://supabase.com/docs/guides/auth), when one is at hand at create time. Pull and push need a token, because the `kizunasync` functions are granted to the `authenticated` role. The engine reads this token for its user exactly as [Set access token](./set-access-token.md) does: on a new database it records the owner and fills the owner buckets, and a token of another user than the stored owner soft-blocks sync with `identity_changed`. Leave it `nil` to open without a session; the [Host scheduler](./scheduler.md) hands the client a token before every sync. Default: `nil`. |
@@ -128,7 +132,9 @@ final class TodoClientTests: XCTestCase {
 |---|---|
 | `ATTACHMENT_PORTS_MISSING` | A table declares `attachments` and `attachmentRoot` is `nil`. The client raises this before the configuration reaches the engine. |
 | `CONFIG_INVALID` | `clientId` is not a uuid. The client raises this before the configuration reaches the engine. |
-| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `databasePath` that cannot be opened, a `remote` that is `nil` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `.byOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `CONFIG_INVALID` | The engine refused the configuration. The message names the field: an attachment spec without `storageBucket` or `ownerColumn`, a `remote` that is `nil` in a packaged build, that is not an object, or that is missing `url` or `publishableKey`, a `remote.url` that is not `https` and not on a loopback or local-network host, a `localOnlyColumns` that is not an array of strings, an `attachmentRoot` the process cannot create, a `conflict_mode` outside `"arrival"` or `"hlc"`, a `.byOwner` bucket whose column is empty (`tables.<name>.bucket_owner needs a non-empty bucket_column`) or is a key column (`tables.<name>.bucket_owner cannot fill the key column "id"` for the default key), a `key` that is empty, holds something other than a column name, or repeats a column, or a `key` other than `["id"]` on a table with `attachments`. |
+| `STORE_BUSY` | Another process holds the database file. The message says so, and the open can be tried again. |
+| `STORE` | The database at `databasePath` cannot be opened or migrated. |
 
 Errors arrive as `KizunaSyncError.engine(code:message:)`; `description` reads `"CODE: message"`, but a caller switches on `code` directly.
 

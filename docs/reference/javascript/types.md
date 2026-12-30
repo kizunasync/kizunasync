@@ -1,7 +1,7 @@
 ---
 title: Types
 description: The exported types an application annotates against.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: type
@@ -47,7 +47,7 @@ import type { IKizunaSync, ISyncHealth, TKizunaSyncConfig, TOverwriteRecord, TRe
 | `ILocalFromBuilder` | `interface` | — | What `from(table)` returns. |
 | `ILocalSelectBuilder<TRow, THead>` | `interface` | — | The read chain on [Fetch data](./fetch-data.md), generic over its row type (default `TColumnValues`) and over whether `select()` asked for `head` (default `false`). `returns()` and `overrideTypes()` change `TRow`; nothing changes at runtime. |
 | `ISelectOptions` | `interface` | — | The `count` and `head` options `select()` takes. |
-| `ISelectSingleQuery<TRow>` and `ISelectMaybeSingleQuery<TRow>` | `interface` | — | What `single()` and `maybeSingle()` return: a query evaluated only when awaited, carrying `cardinality` (`'single'` or `'maybeSingle'`) so a binding can pick its initial data before the read runs. |
+| `ISelectSingleQuery<TRow>` and `ISelectMaybeSingleQuery<TRow>` | `interface` | — | What `single()` and `maybeSingle()` return: a query evaluated only when awaited, carrying `cardinality` (`'single'` or `'maybeSingle'`) so a binding can pick its initial data before the read runs, and `table`, the table it reads. |
 | `ISelectCsvQuery` | `interface` | — | What `csv()` returns, evaluated when awaited. |
 | `ISelectResult`, `ISelectOneResult`, `ISelectMaybeOneResult`, `ISelectCsvResult` | `interface` | — | The read envelopes, for the default await, the two one-row terminals, and `csv()`. Each carries `count`, `null` unless `select()` asked for one. |
 | `ITypeMismatch` | `interface` | — | What `returns()` and `overrideTypes()` produce when the new type contradicts the result shape, such as a row type on a list. It is no query, so a mismatch fails to compile where the result is used. |
@@ -97,6 +97,7 @@ import type { IKizunaSync, ISyncHealth, TKizunaSyncConfig, TOverwriteRecord, TRe
 | `IStoreLocator`, `TNativeEngineLoadResult`, and `TStoreDurability` | `interface` / `type` | — | The store locator port: the database file the Rust kernel opens, or `null` for a private in-memory store, implemented by [Open the browser driver](./create-web-worker-driver.md) and [Expo: Open the Expo driver](../expo/open-expo-driver.md). Its optional `platformPorts` carries the platform's own `connectivity` and `foreground` signals, which the app client uses when the options pass none. Its optional `loadNativeEngine` loads the engine a React Native build links and answers a `TNativeEngineLoadResult`, `{ ok: true, handle }` or `{ ok: false, message }`. `TStoreDurability` is how a locator reports what an acknowledged write survives. |
 | `IEngineTransport` and `TEngineTransportFactory` | `interface` / `type` | — | The engine a locator carries directly, for a driver such as the browser worker that runs its own transport instead of only naming a file. |
 | `IProtocolRemote` | `interface` | — | The pull and push pair, implemented by [Create the RPC remote](./create-rpc-remote.md). |
+| `IRemoteContext` | `interface` | — | The optional second argument of `pull` and `push`: `owner`, the user the local store belongs to or `null`, and `accessToken`, the token the request goes out with. It is never part of the request body. |
 | `IFileStore` and `IFileStoreCapabilities` | `interface` | — | The byte sandbox, implemented by [Browser file store](./create-web-file-store.md). |
 | `IFileStat` | `interface` | — | What `IFileStore.stat` returns: `size` and `modifiedAt`. |
 | `ITransfer`, `IUploadHandle`, `IUploadTarget` | `interface` | — | The byte mover, implemented by [Create the Storage transfer](./create-supabase-transfer.md). |

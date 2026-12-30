@@ -12,55 +12,9 @@ import '../happydom'
 import { describe, expect, test } from 'bun:test'
 import * as React from 'react'
 import { act, render } from '@testing-library/react'
-import { alwaysOnline, ESoftBlockReason, ESyncPhase, INITIAL_CHECKPOINT_STATE, type IConnectivity, type IKizunaSync, type ISyncHealth, type TCheckpointState } from '@kizunasync/core'
+import { ESoftBlockReason, ESyncPhase, INITIAL_CHECKPOINT_STATE, type IConnectivity, type IKizunaSync, type ISyncHealth, type TCheckpointState } from '@kizunasync/core'
+import { createHealthClient, createNetworkSwitch, IDLE_HEALTH, STALLED_HEALTH } from '@kizunasync/core/fakes'
 import { useSyncStatus, type ISyncStatusResult } from './use-sync-status'
-
-const IDLE: ISyncHealth = {
-  phase: ESyncPhase.idle,
-  consecutiveFailures: 0,
-  nextAttemptAt: 15_000,
-  attemptStartedAt: null,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
-
-const STALLED: ISyncHealth = {
-  phase: ESyncPhase.stalled,
-  consecutiveFailures: 1,
-  nextAttemptAt: 45_000,
-  attemptStartedAt: 12_000,
-  lastSuccessAt: 1_000,
-  lastError: null,
-}
-
-const makeClient = (
-  initial: ISyncHealth,
-): {
-  client: IKizunaSync
-  emit: (health: ISyncHealth) => void
-  listeners: () => number
-} => {
-  const listeners = new Set<(health: ISyncHealth) => void>()
-  const client = {
-    on: () => () => undefined,
-    getOutboxDepth: () => Promise.resolve(0),
-    getCheckpoint: () => Promise.resolve(INITIAL_CHECKPOINT_STATE),
-    sync: () => Promise.resolve(),
-    connectivity: alwaysOnline,
-    getSyncHealth: () => initial,
-    onSyncHealth: (listener: (health: ISyncHealth) => void) => {
-      listeners.add(listener)
-
-      return () => listeners.delete(listener)
-    },
-  } as unknown as IKizunaSync
-
-  return {
-    client,
-    emit: (health) => listeners.forEach((listener) => listener(health)),
-    listeners: () => listeners.size,
-  }
-}
 
 let latest: ISyncStatusResult | undefined
 
@@ -72,7 +26,7 @@ function Probe({ client, connectivity }: { client: IKizunaSync; connectivity?: I
 
 describe('useSyncStatus health', () => {
   test('reads the current health on mount', async () => {
-    const { client } = makeClient(IDLE)
+    const { client } = createHealthClient(IDLE_HEALTH)
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -83,14 +37,14 @@ describe('useSyncStatus health', () => {
   })
 
   test('re-renders on every published transition', async () => {
-    const { client, emit } = makeClient(IDLE)
+    const { client, emit } = createHealthClient(IDLE_HEALTH)
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
     })
 
     await act(async () => {
-      emit(STALLED)
+      emit(STALLED_HEALTH)
     })
     expect(latest?.health.phase).toBe(ESyncPhase.stalled)
     expect(latest?.isStalled).toBe(true)
@@ -99,7 +53,7 @@ describe('useSyncStatus health', () => {
   })
 
   test('a failure surfaces its code without touching lastError', async () => {
-    const { client, emit } = makeClient(IDLE)
+    const { client, emit } = createHealthClient(IDLE_HEALTH)
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -107,7 +61,7 @@ describe('useSyncStatus health', () => {
 
     await act(async () => {
       emit({
-        ...IDLE,
+        ...IDLE_HEALTH,
         phase: ESyncPhase.backoff,
         consecutiveFailures: 2,
         lastError: { code: 'AUTH_SESSION_TIMEOUT', message: 'the session timed out', at: 20_000 },
@@ -119,7 +73,7 @@ describe('useSyncStatus health', () => {
   })
 
   test('unmounting unsubscribes from the loop', async () => {
-    const { client, listeners } = makeClient(IDLE)
+    const { client, listeners } = createHealthClient(IDLE_HEALTH)
     let unmount!: () => void
 
     await act(async () => {
@@ -142,14 +96,10 @@ describe('useSyncStatus health', () => {
  */
 const makeBlockedClient = (softBlocked: boolean): IKizunaSync =>
   ({
-    on: () => () => undefined,
+    ...createHealthClient(IDLE_HEALTH).client,
     getOutboxDepth: () => Promise.resolve(3),
     getCheckpoint: (): Promise<TCheckpointState> => Promise.resolve({ ...INITIAL_CHECKPOINT_STATE, softBlocked }),
-    sync: () => Promise.resolve(),
-    connectivity: alwaysOnline,
-    getSyncHealth: () => IDLE,
-    onSyncHealth: () => () => undefined,
-  }) as unknown as IKizunaSync
+  }) as IKizunaSync
 
 describe('useSyncStatus reset signal', () => {
   test('needsReset is false while the checkpoint is not soft-blocked', async () => {
@@ -178,7 +128,7 @@ describe('useSyncStatus reset signal', () => {
  */
 describe('useSyncStatus soft-block reason', () => {
   const blockedCheckpointClient = (health: ISyncHealth): { client: IKizunaSync; emit: (health: ISyncHealth) => void } => {
-    const fake = makeClient(health)
+    const fake = createHealthClient(health)
     const client = {
       ...fake.client,
       getCheckpoint: (): Promise<TCheckpointState> =>
@@ -189,7 +139,7 @@ describe('useSyncStatus soft-block reason', () => {
   }
 
   test('softBlockReason is null while the health snapshot names none, whatever the checkpoint says', async () => {
-    const { client } = blockedCheckpointClient(IDLE)
+    const { client } = blockedCheckpointClient(IDLE_HEALTH)
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -201,7 +151,7 @@ describe('useSyncStatus soft-block reason', () => {
   test.each([ESoftBlockReason.resetRequired, ESoftBlockReason.identityChanged])(
     'softBlockReason follows the health snapshot reason %s',
     async (reason) => {
-      const { client } = makeClient({ ...IDLE, softBlockReason: reason })
+      const { client } = createHealthClient({ ...IDLE_HEALTH, softBlockReason: reason })
 
       await act(async () => {
         render(React.createElement(Probe, { client }))
@@ -211,19 +161,19 @@ describe('useSyncStatus soft-block reason', () => {
   )
 
   test('softBlockReason follows a published health transition', async () => {
-    const { client, emit } = blockedCheckpointClient(IDLE)
+    const { client, emit } = blockedCheckpointClient(IDLE_HEALTH)
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
     })
 
     await act(async () => {
-      emit({ ...IDLE, softBlockReason: ESoftBlockReason.identityChanged })
+      emit({ ...IDLE_HEALTH, softBlockReason: ESoftBlockReason.identityChanged })
     })
     expect(latest?.softBlockReason).toBe(ESoftBlockReason.identityChanged)
 
     await act(async () => {
-      emit({ ...IDLE, softBlockReason: null })
+      emit({ ...IDLE_HEALTH, softBlockReason: null })
     })
     expect(latest?.softBlockReason).toBeNull()
   })
@@ -231,34 +181,10 @@ describe('useSyncStatus soft-block reason', () => {
 
 // MARK: - Connectivity
 
-/** A network signal the test switches by hand, counting who listens to it. */
-const makeNetwork = (initial: boolean): { port: IConnectivity; switchTo: (online: boolean) => void; listeners: () => number } => {
-  let online = initial
-  const listeners = new Set<(online: boolean) => void>()
-
-  return {
-    port: {
-      isOnline: () => online,
-      subscribe: (onChange) => {
-        listeners.add(onChange)
-
-        return () => {
-          listeners.delete(onChange)
-        }
-      },
-    },
-    switchTo: (next) => {
-      online = next
-      listeners.forEach((listener) => listener(next))
-    },
-    listeners: () => listeners.size,
-  }
-}
-
 describe('useSyncStatus connectivity', () => {
   test('follows the app client connectivity when no connectivity option is passed', async () => {
-    const network = makeNetwork(false)
-    const client = { ...makeClient(IDLE).client, connectivity: network.port } as IKizunaSync
+    const network = createNetworkSwitch(false)
+    const client = { ...createHealthClient(IDLE_HEALTH).client, connectivity: network.port } as IKizunaSync
 
     await act(async () => {
       render(React.createElement(Probe, { client }))
@@ -272,9 +198,9 @@ describe('useSyncStatus connectivity', () => {
   })
 
   test('an explicit connectivity option wins over the app client one', async () => {
-    const clientNetwork = makeNetwork(false)
-    const optionNetwork = makeNetwork(true)
-    const client = { ...makeClient(IDLE).client, connectivity: clientNetwork.port } as IKizunaSync
+    const clientNetwork = createNetworkSwitch(false)
+    const optionNetwork = createNetworkSwitch(true)
+    const client = { ...createHealthClient(IDLE_HEALTH).client, connectivity: clientNetwork.port } as IKizunaSync
 
     await act(async () => {
       render(React.createElement(Probe, { client, connectivity: optionNetwork.port }))

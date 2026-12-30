@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Build the client once at module scope, then hand it to the app with createKizunaSyncPlugin or provideKizunaSync.
-status: alpha
+status: stable
 docType: reference
 library: vue
 pageKind: initializing

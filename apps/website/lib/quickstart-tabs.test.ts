@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseDocBlocks } from './doc-code-blocks'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '../../..')
@@ -21,6 +22,24 @@ function parseSnippets(source: string): Array<[string, string]> {
   const pattern = /label:\s*'([^']+)'[\s\S]*?code:\s*`([\s\S]*?)`,\n {2}\},/g
 
   return [...source.matchAll(pattern)].map((match) => [match[1]!, match[2]!])
+}
+
+/** The text a template literal holds, with its escapes undone. */
+const unescapeTemplate = (code: string): string => code.replace(/\\([`$\\])/g, '$1')
+
+/** A JavaScript tab holds one file per `// path.ext` label line. */
+const splitFiles = (code: string): string[] => code.split(/\n+(?=\/\/ [\w./-]+\.\w+\n)/)
+
+const findMissingLine = (lines: string[], block: string[]): string | undefined => {
+  let next = 0
+
+  return lines.find((line) => {
+    const found = block.indexOf(line, next)
+
+    next = found + 1
+
+    return found < 0
+  })
 }
 
 /** camelCase, PascalCase, or snake_case tokens; skips plain lowercase prose words. */
@@ -59,4 +78,29 @@ describe('quickstart tabs follow their runtime guides', () => {
       }
     })
   }
+  test('each file in a homepage tab is the block its runtime guide shows for the same path', () => {
+    expect(snippets.map(([label]) => label).sort()).toEqual(Object.keys(GUIDE_FILES).sort())
+
+    for (const [label, template] of snippets) {
+      const guideFile = GUIDE_FILES[label] ?? ''
+      const blocks = parseDocBlocks(guideFile, readFileSync(resolve(repo, guideFile), 'utf8'))
+      const code = unescapeTemplate(template)
+
+      if (label === 'Swift' || label === 'Kotlin') {
+        const file = label === 'Swift' ? 'TodoSync.swift' : 'TodoSync.kt'
+        const final = blocks.findLast((block) => block.lines[0]?.endsWith(file))?.lines ?? []
+
+        expect({ label, lineTheGuideLacks: findMissingLine(code.split('\n'), final) }).toEqual({ label, lineTheGuideLacks: undefined })
+        continue
+      }
+      for (const segment of splitFiles(code)) {
+        const path = segment.split('\n')[0] ?? ''
+        const shown = blocks.filter((block) => block.lines[0] === path).map((block) => block.lines.join('\n').trimEnd())
+
+        expect(path).toStartWith('// ')
+        expect(shown.length).toBeGreaterThan(0)
+        expect(shown.includes(segment) ? segment : shown[0]).toBe(segment)
+      }
+    }
+  })
 })

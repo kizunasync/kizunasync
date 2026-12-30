@@ -29,7 +29,9 @@ create table public.todos (
   deleted_at timestamptz,
   created_at timestamptz not null default now(),
   archived_at timestamptz,
-  constraint todos_title_length check (char_length(title) <= 50)
+  constraint todos_title_length check (char_length(title) <= 50),
+  constraint todos_labels_size check (octet_length(labels::text) <= 2048),
+  constraint todos_image_path_length check (octet_length(image_path) <= 200)
 );
 
 comment on column public.todos.archived_at is
@@ -102,6 +104,37 @@ begin
   ) then
     alter table public.todos
       add constraint todos_title_length check (char_length(title) <= 50);
+  end if;
+end $$;
+
+-- MARK: - Labels and image path size
+--
+-- Every visitor downloads every row, so one row's size is everyone's cost. The
+-- limits are in bytes, of the array as text and of the path: pg_column_size
+-- reads a stored value compressed, and would admit a large compressible array
+-- when the constraint is validated. A path of two uuids, an upload id and an
+-- extension fits in 200. The create table above declares both checks; this
+-- block adds them to a todos table that lacks them.
+
+do $$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_labels_size'
+  ) then
+    alter table public.todos
+      add constraint todos_labels_size check (octet_length(labels::text) <= 2048);
+  end if;
+  if not exists (
+    select 1
+      from pg_constraint
+     where conrelid = 'public.todos'::regclass
+       and conname = 'todos_image_path_length'
+  ) then
+    alter table public.todos
+      add constraint todos_image_path_length check (octet_length(image_path) <= 200);
   end if;
 end $$;
 
@@ -462,12 +495,17 @@ create trigger kizunasync_track_delete
   after delete on public.todos
   for each row execute function kizunasync.track_delete();
 
+create trigger kizunasync_track_truncate
+  before truncate on public.todos
+  for each statement execute function kizunasync.track_truncate();
+
 -- Ledger the per-project provisioning so a future deprovision is exact.
 insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
 values
-  ('config',  'public.todos',                        md5('todos:read-write:'),       '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'),            '0.3.0-alpha.1'),
-  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'),            '0.3.0-alpha.1')
+  ('config',  'public.todos',                        md5('todos:read-write:'),       '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_change', md5('track_change'),            '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_delete', md5('track_delete'),            '1.0.0-rc.1'),
+  ('trigger', 'public.todos.kizunasync_track_truncate', md5('track_truncate'),        '1.0.0-rc.1')
 on conflict (object_kind, object_name) do nothing;
 
 -- Todos written before the triggers above existed have no changelog entry, so

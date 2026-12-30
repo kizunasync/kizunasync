@@ -128,12 +128,6 @@ impl Ui {
         self.write_err_line(text);
     }
 
-    /// A section heading.
-    pub fn heading(&mut self, text: &str) {
-        let line = self.paint(text, BOLD);
-        self.write_err_line(&line);
-    }
-
     /// A passing check or a completed step.
     pub fn success(&mut self, text: &str) {
         let line = self.paint(&format!("✔ {text}"), GREEN);
@@ -171,10 +165,49 @@ impl Ui {
     }
 }
 
-const BOLD: &str = "1";
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
 const RED: &str = "31";
+
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) mod says {
+    use super::Capture;
+
+    /// Assertions on printed text. A failure prints the whole text.
+    pub(crate) trait Says {
+        /// The text holds `needle`.
+        #[track_caller]
+        fn says(&self, needle: &str);
+
+        /// The text does not hold `needle`.
+        #[track_caller]
+        fn never_says(&self, needle: &str);
+    }
+
+    impl Says for str {
+        fn says(&self, needle: &str) {
+            assert!(self.contains(needle), "missing {needle:?} in:\n{self}");
+        }
+
+        fn never_says(&self, needle: &str) {
+            assert!(!self.contains(needle), "unexpected {needle:?} in:\n{self}");
+        }
+    }
+
+    /// Reads stderr, where every human line goes.
+    impl Says for Capture {
+        fn says(&self, needle: &str) {
+            self.stderr().says(needle);
+        }
+
+        fn never_says(&self, needle: &str) {
+            self.stderr().never_says(needle);
+        }
+    }
+}
 
 // Test assertions: an unwrap, expect, or panic here reports a broken test,
 // not a runtime fault.

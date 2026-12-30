@@ -12,6 +12,7 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { TPullRequest, TPushRequest } from '@kizunasync/core'
+import { EMPTY_PULL } from '@kizunasync/core/fakes'
 import { createRpcRemote, DEFAULT_REQUEST_TIMEOUT_MS } from './rpc-remote'
 
 type TRpcResult = { data: unknown; error: { message: string; code?: string } | null }
@@ -19,10 +20,7 @@ type TRpcResult = { data: unknown; error: { message: string; code?: string } | n
 const PULL: TPullRequest = { buckets: [], cursor: '0', schema_version: 1 }
 const PUSH: TPushRequest = { batch: { atomic: false, mutations: [] }, last_mutation_id: null, schema_version: 1 }
 
-const EMPTY_PULL: TRpcResult = {
-  data: { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] },
-  error: null,
-}
+const PULLED_NOTHING: TRpcResult = { data: EMPTY_PULL, error: null }
 
 // MARK: - Fake supabase-js
 
@@ -117,7 +115,7 @@ const timerDelays = async (run: () => Promise<unknown>): Promise<unknown[]> => {
 
 describe('rpc-remote request deadline', () => {
   test('pull binds the request to an abort signal', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
 
     await createRpcRemote(supabase.client).pull(PULL)
     expect(supabase.signals).toHaveLength(1)
@@ -133,7 +131,7 @@ describe('rpc-remote request deadline', () => {
   })
 
   test('every request gets its own controller', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
     const remote = createRpcRemote(supabase.client)
 
     await remote.pull(PULL)
@@ -176,7 +174,7 @@ describe('rpc-remote request deadline', () => {
   })
 
   test('the default deadline is the scheduler backoff ceiling', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
     const delays = await timerDelays(() => createRpcRemote(supabase.client).pull(PULL))
 
     expect(delays).toContain(DEFAULT_REQUEST_TIMEOUT_MS)
@@ -184,15 +182,29 @@ describe('rpc-remote request deadline', () => {
   })
 
   test('a custom requestTimeoutMs arms the timer with exactly that delay', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
     const delays = await timerDelays(() => createRpcRemote(supabase.client, { requestTimeoutMs: 250 }).pull(PULL))
 
     expect(delays).toContain(250)
     expect(delays).not.toContain(DEFAULT_REQUEST_TIMEOUT_MS)
   })
 
+  test('no deadline arms a delay the timer cannot hold', async () => {
+    const limit = 2_147_483_647
+    const listed = [1, 30_000, limit, limit + 1, 3e9, Number.MAX_SAFE_INTEGER, Number.POSITIVE_INFINITY]
+
+    for (const timeoutMs of listed) {
+      const supabase = spyClient(answer(PULLED_NOTHING))
+      const delays = await timerDelays(() => createRpcRemote(supabase.client, { requestTimeoutMs: timeoutMs }).pull(PULL))
+      const armed = delays.filter((delay) => delay !== 0)
+
+      expect(armed).toContain(Math.min(timeoutMs, limit))
+      expect(Math.max(...armed.map((delay) => Number(delay)))).toBeLessThanOrEqual(limit)
+    }
+  })
+
   test('requestTimeoutMs 0 arms no timer and attaches no signal', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
     const delays = await timerDelays(() => createRpcRemote(supabase.client, { requestTimeoutMs: 0 }).pull(PULL))
 
     expect(delays).toEqual([])
@@ -208,7 +220,7 @@ describe('rpc-remote request deadline', () => {
   })
 
   test('the deadline timer is cleared once the request settles', async () => {
-    const supabase = spyClient(answer(EMPTY_PULL))
+    const supabase = spyClient(answer(PULLED_NOTHING))
     const cleared = spyOn(globalThis, 'clearTimeout')
 
     try {

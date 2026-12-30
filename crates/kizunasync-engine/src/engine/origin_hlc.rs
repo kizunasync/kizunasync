@@ -119,14 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn the_wire_stamp_renders_the_physical_part_as_rfc3339_milliseconds() {
-        assert_eq!(
-            clock(NOW_MS + 5, 2).to_wire(),
-            "2024-01-01T00:00:00.005Z|2|node"
-        );
-    }
-
-    #[test]
     fn an_absent_or_unreadable_value_reads_as_no_stamp() {
         for value in [
             "",
@@ -181,6 +173,125 @@ mod tests {
             OriginClock::next(Some(clock(ahead + 1, 3)), NOW_MS, no_mint),
             clock(NOW_MS, 0)
         );
+    }
+
+    // MARK: - Properties
+
+    use crate::engine::tests::check_cases;
+    use proptest::prelude::*;
+    use proptest::sample::select;
+    use proptest::test_runner::TestCaseResult;
+
+    /// 9999-12-31T23:59:59.999Z.
+    const LAST_MS: i64 = 253_402_300_799_999;
+
+    /// The UTC text of an instant from 1970 on, counted off in whole years, then
+    /// whole months.
+    fn utc_text(physical_ms: i64) -> String {
+        let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let mut days = physical_ms / 86_400_000;
+        let of_day = physical_ms % 86_400_000;
+        let mut year = 1970;
+        while days >= 365 + i64::from(leap(year)) {
+            days -= 365 + i64::from(leap(year));
+            year += 1;
+        }
+        let february = 28 + i64::from(leap(year));
+        let mut month = 1;
+        for length in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+            if days < length {
+                break;
+            }
+            days -= length;
+            month += 1;
+        }
+        format!(
+            "{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            days + 1,
+            of_day / 3_600_000,
+            of_day / 60_000 % 60,
+            of_day / 1_000 % 60,
+            of_day % 1_000,
+        )
+    }
+
+    type Stamp = (i64, i64, String);
+
+    fn physical_ms() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            select(vec![0, LAST_MS, 951_782_400_000, 4_107_542_399_999]),
+            (1..=253_402_300_800_i64).prop_map(|second| second * 1_000 - 1),
+            (1..=2_932_897_i64).prop_map(|day| day * 86_400_000 - 1),
+            0..=LAST_MS,
+        ]
+    }
+
+    fn counter() -> impl Strategy<Value = i64> {
+        prop_oneof![select(vec![0, 9, 10, i64::MAX]), 0..=i64::MAX]
+    }
+
+    fn node() -> impl Strategy<Value = String> {
+        let printable = any::<char>().prop_filter("printable", |c| !c.is_control());
+        proptest::collection::vec(prop_oneof![1 => Just('|'), 8 => printable], 1..=40)
+            .prop_map(String::from_iter)
+    }
+
+    fn stamp_pair() -> impl Strategy<Value = (Stamp, Stamp)> {
+        let apart = (physical_ms(), counter(), physical_ms(), counter());
+        let same_time = (physical_ms(), counter(), counter()).prop_map(|(at, a, b)| (at, a, at, b));
+        let one_digit_apart = (physical_ms(), 1..=18_u32)
+            .prop_map(|(at, digits)| (at, 10_i64.pow(digits) - 1, at, 10_i64.pow(digits)));
+        (
+            prop_oneof![apart, same_time, one_digit_apart],
+            node(),
+            node(),
+        )
+            .prop_map(|((at_a, a, at_b, b), node_a, node_b)| ((at_a, a, node_a), (at_b, b, node_b)))
+    }
+
+    /// The `(iso text, counter)` a wire stamp sorts by, once the stamp spells
+    /// its own clock and survives the store.
+    fn wire_order((physical_ms, counter, node): &Stamp) -> Result<(String, u64), TestCaseError> {
+        let clock = OriginClock {
+            physical_ms: *physical_ms,
+            counter: u64::try_from(*counter).unwrap(),
+            node: node.clone(),
+        };
+        let wire = clock.to_wire();
+        prop_assert_eq!(
+            &wire,
+            &format!("{}|{counter}|{node}", utc_text(*physical_ms))
+        );
+        let mut parts = wire.splitn(3, '|');
+        let iso = parts.next().unwrap().to_string();
+        prop_assert_eq!(iso.len(), 24);
+        let wire_counter = parts.next().unwrap().parse().unwrap();
+        prop_assert_eq!(OriginClock::from_meta(&clock.to_meta()), Some(clock));
+        Ok((iso, wire_counter))
+    }
+
+    fn check_stamp_order((a, b): (Stamp, Stamp)) -> TestCaseResult {
+        let order = wire_order(&a)?.cmp(&wire_order(&b)?);
+        prop_assert_eq!(order, (a.0, a.1).cmp(&(b.0, b.1)));
+        Ok(())
+    }
+
+    #[test]
+    fn stamps_sort_as_their_clocks_and_survive_the_store() {
+        let pin = |a: (i64, i64), b: (i64, i64)| {
+            (
+                (a.0, a.1, "node".to_string()),
+                (b.0, b.1, "a|b|".to_string()),
+            )
+        };
+        let pinned = vec![
+            pin((0, 0), (9, 0)),
+            pin((9, 0), (10, 0)),
+            pin((1_704_067_200_005, 2), (1_704_067_200_005, 10)),
+            pin((951_782_400_000, 9), (4_107_542_399_999, i64::MAX)),
+            pin((LAST_MS, i64::MAX), (LAST_MS, 0)),
+        ];
+        check_cases(2000, pinned, &stamp_pair(), check_stamp_order);
     }
 }
 

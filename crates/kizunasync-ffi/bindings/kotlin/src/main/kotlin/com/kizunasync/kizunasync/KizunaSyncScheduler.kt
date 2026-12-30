@@ -2,9 +2,7 @@ package com.kizunasync.kizunasync
 
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -178,16 +176,18 @@ class KizunaSyncScheduler(
     @Volatile
     private var pathSatisfied = true
 
-    private val inFlight = AtomicBoolean(false)
-    private val trailing = AtomicBoolean(false)
+    /** A wake must either take the slot or book its catch-up before the owner releases it. */
+    private val runLock = Any()
+    private var attemptStartedAt: Long? = null
+    private var trailing = false
+    private var stallTicks = 0
+    private var consecutiveFailures = 0
+    private var lastSuccessAt: Long? = null
+    private var lastError: KizunaSyncSyncHealthError? = null
+
     private var pollJob: Job? = null
     private var monitorRunning = false
-    private val consecutiveFailures = AtomicInteger(0)
-    private val attemptStartedAt = AtomicLong(0)
-    private val lastSuccessAt = AtomicLong(0)
-    private val lastError = AtomicReference<KizunaSyncSyncHealthError?>(null)
-    private val isAttemptStalled = AtomicBoolean(false)
-    private val stallTicks = AtomicInteger(0)
+    private var monitorGeneration = 0L
     private val nextAttemptAt = AtomicLong(0)
     private val needsReset = AtomicBoolean(false)
     private var foregroundRunning = false
@@ -321,7 +321,7 @@ class KizunaSyncScheduler(
      */
     private fun armDelayMs(): Long {
         val base = pollIntervalMs
-        val failures = consecutiveFailures.get()
+        val failures = synchronized(runLock) { consecutiveFailures }
         val ceiling = maxOf(base, KSYNC_MAX_BACKOFF_MS)
         val grown =
             if (failures <= 0) {
@@ -340,9 +340,11 @@ class KizunaSyncScheduler(
             return
         }
         monitorRunning = true
+        monitorGeneration += 1
+        val generation = monitorGeneration
         pathSatisfied = false
         try {
-            monitor.start { satisfied -> updatePath(satisfied) }
+            monitor.start { satisfied -> updatePath(satisfied, generation) }
         } catch (error: Throwable) {
             monitorRunning = false
             pathSatisfied = true
@@ -457,9 +459,9 @@ class KizunaSyncScheduler(
     }
 
     @Synchronized
-    private fun updatePath(satisfied: Boolean) {
-        // A callback already in flight when stop() ran must not shut a gate nothing can reopen.
-        if (!monitorRunning) {
+    private fun updatePath(satisfied: Boolean, generation: Long) {
+        // A callback in flight at stop() can arrive after the next monitor has taken over.
+        if (!monitorRunning || generation != monitorGeneration) {
             return
         }
         val resumed = satisfied && !pathSatisfied
@@ -477,14 +479,10 @@ class KizunaSyncScheduler(
         if (!beginRun(reason)) {
             return
         }
-        attemptStartedAt.set(System.currentTimeMillis())
-        isAttemptStalled.set(false)
-        stallTicks.set(0)
-        publishHealth()
-
-        var failure: Throwable? = null
+        var failure: KizunaSyncSyncHealthError? = null
         var attempted = false
         try {
+            publishHealth()
             val hasSession =
                 try {
                     refreshSession()
@@ -499,15 +497,21 @@ class KizunaSyncScheduler(
                 try {
                     sync()
                 } catch (cancelled: CancellationException) {
+                    // Cancellation has no sync result. Keep the previous success and failure streak.
+                    attempted = false
                     throw cancelled
                 } catch (error: Throwable) {
-                    failure = error
+                    failure = healthError(error)
                     onError?.invoke(error)
                 }
             }
         } finally {
-            readNeedsReset()
-            finishRun(failure, attempted)
+            // A cancelled checkpoint read must release the slot even when the scheduler's scope is still live.
+            try {
+                readNeedsReset()
+            } finally {
+                finishRun(failure, attempted)
+            }
         }
     }
 
@@ -534,64 +538,56 @@ class KizunaSyncScheduler(
      * sync that merely takes longer than the interval into a back-to-back loop.
      */
     private fun beginRun(reason: KizunaSyncWakeReason): Boolean {
-        if (inFlight.compareAndSet(false, true)) {
-            return true
+        synchronized(runLock) {
+            if (attemptStartedAt == null) {
+                attemptStartedAt = System.currentTimeMillis()
+                return true
+            }
+            if (reason != KizunaSyncWakeReason.Poll) {
+                trailing = true
+                return false
+            }
+            // Count a stall only once, and keep the slot until the request settles.
+            if (stallTicks >= KSYNC_STALLED_ATTEMPT_TICKS || ++stallTicks < KSYNC_STALLED_ATTEMPT_TICKS) {
+                return false
+            }
+            consecutiveFailures += 1
+            trailing = true
         }
-        if (reason != KizunaSyncWakeReason.Poll) {
-            trailing.set(true)
-        } else {
-            notePollTickOnBusyAttempt()
-        }
+        restartTimerIfRunning()
+        publishHealth()
         return false
     }
 
-    /**
-     * Two ticks on one attempt call it wedged: the eventual settlement is not
-     * progress, so it counts a failure, books one catch-up run, and re-arms with
-     * the grown backoff. It does not free the slot, because the request is still
-     * out there.
-     */
-    private fun notePollTickOnBusyAttempt() {
-        val crossed =
-            stallTicks.incrementAndGet() >= KSYNC_STALLED_ATTEMPT_TICKS &&
-                isAttemptStalled.compareAndSet(false, true)
-        if (!crossed) {
-            return
-        }
-        consecutiveFailures.incrementAndGet()
-        trailing.set(true)
-        restartTimerIfRunning()
-        publishHealth()
-    }
-
-    private fun finishRun(failure: Throwable?, attempted: Boolean) {
-        attemptStartedAt.set(0)
-        isAttemptStalled.set(false)
-        stallTicks.set(0)
-        var streakMoved = false
-        if (attempted) {
-            if (failure != null) {
-                consecutiveFailures.incrementAndGet()
-                lastError.set(healthError(failure))
-                streakMoved = true
-            } else {
-                streakMoved = consecutiveFailures.getAndSet(0) > 0
-                lastSuccessAt.set(System.currentTimeMillis())
-                lastError.set(null)
+    private fun finishRun(failure: KizunaSyncSyncHealthError?, attempted: Boolean) {
+        val catchUp: Boolean
+        val streakMoved: Boolean
+        synchronized(runLock) {
+            attemptStartedAt = null
+            stallTicks = 0
+            catchUp = trailing
+            trailing = false
+            streakMoved = attempted && (failure != null || consecutiveFailures > 0)
+            if (attempted) {
+                lastError = failure
+                if (failure != null) {
+                    consecutiveFailures += 1
+                } else {
+                    consecutiveFailures = 0
+                    lastSuccessAt = System.currentTimeMillis()
+                }
             }
         }
-        inFlight.set(false)
-        val catchUp = trailing.compareAndSet(true, false)
-        if (streakMoved || catchUp) {
-            restartTimerIfRunning()
-        }
-        publishHealth()
-        if (catchUp) {
-            /**
-             * The catch-up run is owed to a wake or a stall, not to fresh
-             * evidence of its own, so it runs without clearing the streak.
-             */
-            scope.launch { run(KizunaSyncWakeReason.Doorbell) }
+        try {
+            if (streakMoved || catchUp) {
+                restartTimerIfRunning()
+            }
+            publishHealth()
+        } finally {
+            // A listener failure cannot cancel an owed run. Keep the streak until it settles.
+            if (catchUp) {
+                scope.launch { run(KizunaSyncWakeReason.Doorbell) }
+            }
         }
     }
 
@@ -602,12 +598,12 @@ class KizunaSyncScheduler(
     }
 
     private fun clearFailures() {
-        // Every flag is cleared, so none of these three reads may short-circuit.
-        val hadFailures = consecutiveFailures.getAndSet(0) > 0
-        val wasStalled = isAttemptStalled.getAndSet(false)
-        val hadError = lastError.getAndSet(null) != null
-        val moved = hadFailures || wasStalled || hadError
-        stallTicks.set(0)
+        val moved: Boolean
+        synchronized(runLock) {
+            moved = consecutiveFailures > 0 || lastError != null
+            consecutiveFailures = 0
+            lastError = null
+        }
         // The streak decides the armed delay, so clearing it re-arms at the base.
         if (moved) {
             restartTimerIfRunning()
@@ -615,23 +611,22 @@ class KizunaSyncScheduler(
         publishHealth()
     }
 
-    private fun snapshotHealth(): KizunaSyncSyncHealth {
-        val started = attemptStartedAt.get().takeIf { it != 0L }
+    private fun snapshotHealth(): KizunaSyncSyncHealth = synchronized(runLock) {
         val phase =
             when {
                 !pathSatisfied -> KizunaSyncSyncPhase.Offline
-                started != null && isAttemptStalled.get() -> KizunaSyncSyncPhase.Stalled
-                started != null -> KizunaSyncSyncPhase.Syncing
-                consecutiveFailures.get() > 0 -> KizunaSyncSyncPhase.Backoff
+                stallTicks >= KSYNC_STALLED_ATTEMPT_TICKS -> KizunaSyncSyncPhase.Stalled
+                attemptStartedAt != null -> KizunaSyncSyncPhase.Syncing
+                consecutiveFailures > 0 -> KizunaSyncSyncPhase.Backoff
                 else -> KizunaSyncSyncPhase.Idle
             }
-        return KizunaSyncSyncHealth(
+        KizunaSyncSyncHealth(
             phase = phase,
-            consecutiveFailures = consecutiveFailures.get(),
+            consecutiveFailures = consecutiveFailures,
             nextAttemptAt = nextAttemptAt.get().takeIf { it != 0L },
-            attemptStartedAt = started,
-            lastSuccessAt = lastSuccessAt.get().takeIf { it != 0L },
-            lastError = lastError.get(),
+            attemptStartedAt = attemptStartedAt,
+            lastSuccessAt = lastSuccessAt,
+            lastError = lastError,
             needsReset = needsReset.get(),
         )
     }

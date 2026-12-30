@@ -1,7 +1,7 @@
 ---
 title: Set bucket
 description: Fill the runtime value of a byColumn bucket that every pull and push request carries.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

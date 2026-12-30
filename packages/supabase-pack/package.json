@@ -1,6 +1,6 @@
 {
   "name": "@kizunasync/supabase-pack",
-  "version": "0.3.0-alpha.1",
+  "version": "1.0.0-rc.1",
   "private": true,
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "description": "The Kizuna SQL pack, the readable migrations `kizunasync init` provisions into the customer's Supabase project, plus the local development stack (config.toml, seed, and the db-tests harness). Publishes nothing: this workspace has no runtime entry point. The fenced pull/push bodies (the Postgres transaction-visibility horizon, D-visibility-horizon) live in 0001_kizuna_init.sql.",
@@ -18,8 +18,9 @@
   },
   "devDependencies": {
     "@kizunasync/core": "workspace:*",
-    "@types/bun": "^1.4.5",
-    "@types/node": "^24.19.5",
-    "supabase": "3.6.0"
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
+    "supabase": "3.7.0"
   }
 }

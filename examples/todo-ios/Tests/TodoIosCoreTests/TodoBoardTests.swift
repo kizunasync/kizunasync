@@ -4,6 +4,39 @@ import TodoIosCore
 import XCTest
 
 final class TodoBoardTests: XCTestCase {
+  func testOnlyEmptySettingsUseTheIsolatedLocalBoard() async throws {
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+    func board(_ url: String, _ key: String, _ token: String) -> (config: KizunaSyncClientConfig, localOnly: Bool) {
+      TodoBoard.appConfig(
+        clientId: todoTestClientId, databasePath: path, supabaseURL: url, publishableKey: key, accessToken: token
+      )
+    }
+    for (url, key, token) in [("url", "", ""), ("", "key", ""), ("", "", "token")] {
+      let partial = board(url, key, token)
+      XCTAssertFalse(partial.localOnly)
+      XCTAssertNil(partial.config.remote)
+    }
+    let local = board("", "", "")
+    let synced = board(todoTestRemoteURL, todoTestRemotePublishableKey, "")
+    XCTAssertTrue(local.localOnly)
+    XCTAssertNil(local.config.remote?.accessToken)
+    XCTAssertFalse(synced.localOnly)
+    XCTAssertEqual(synced.config.databasePath, path)
+    XCTAssertNotEqual(local.config.databasePath, synced.config.databasePath)
+    let client = KizunaSyncClient()
+    try await client.create(local.config)
+    try await client.from(TodoBoard.table).insert(["title": "works on a plane"])
+    await client.dispose()
+    for (config, expected) in [(synced.config, 0), (local.config, 1)] {
+      try await client.create(config)
+      let rows = try await client.query(table: TodoBoard.table) as? [[String: Any]]
+      let depth = try await client.outboxDepth()
+      XCTAssertEqual(rows?.count, expected)
+      XCTAssertEqual(depth, expected)
+      await client.dispose()
+    }
+  }
+
   func testSharedBoardOmitsRemoteWithoutCredentials() {
     let config = TodoBoard.clientConfig(
       clientId: todoTestClientId,

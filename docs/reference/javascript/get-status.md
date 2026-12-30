@@ -1,7 +1,7 @@
 ---
 title: Get attachment status
 description: Read the queue state, progress, local URI, and last error for one attachment.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -71,8 +71,8 @@ A failed row whose budget is not spent goes back out on the next run, so `sync()
 | `downloading` | `TAttachmentState` | — | Bytes are moving in, under the same claim. |
 | `synced` | `TAttachmentState` | — | The upload was confirmed or the download passed verification. If the cached file disappears, [Resolve a download](./resolve-download.md) can fetch it again. |
 | `failed` | `TAttachmentState` | — | The last attempt failed, with the reason in `error` and the attempt count recorded. While `permanent` is `false`, the next [Sync](./sync.md) retries an upload and the next resolve retries a download; once it is `true`, the transfer budget is spent and nothing claims the row until [`retry`](./attachment-retry.md) forgives it. |
-| `orphaned` | `TAttachmentState` | — | The object is not referenced by any local row or queued write, on evidence from the server: a pulled tombstone for its row, a pulled row that now carries a different object, an applied push verdict that removed or replaced it, or a rejected verdict for the write that introduced it. [Vacuum attachments](./vacuum.md) removes the object next. |
-| `evicted` | `TAttachmentState` | — | This device dropped the reference: a rehydration or a bucket-scope change left it with no server evidence of remote garbage, the object belongs to a peer, or a removal this device attempted could not complete before the attachment budget ran out. [Vacuum attachments](./vacuum.md) deletes the cached bytes without asking Storage. |
+| `orphaned` | `TAttachmentState` | — | The object is not referenced by any local row or queued write, on evidence from the server: a pulled tombstone for its row, a pulled row that now carries a different object, an applied push verdict that removed or replaced it, or a rejected verdict for the write that introduced it. [Vacuum attachments](./vacuum.md) asks the project whether the object is removable before it removes it. |
+| `evicted` | `TAttachmentState` | — | This device dropped the reference: a rehydration or a bucket-scope change left it with no server evidence of remote garbage, the object belongs to a peer, the project answered that an `orphaned` object stays, or a removal this device attempted could not complete before the attachment budget ran out. [Vacuum attachments](./vacuum.md) deletes the cached bytes without asking Storage. |
 
 ## Errors
 

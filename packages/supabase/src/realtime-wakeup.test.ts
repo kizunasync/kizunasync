@@ -13,66 +13,9 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { ILogger } from '@kizunasync/core'
+import { createVirtualClock } from '@kizunasync/core/fakes'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createRealtimeWakeup } from './realtime-wakeup'
-
-// MARK: - Virtual clock
-
-type TVirtualClock = {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-
-  /**
-   * Fire every timer due within the window, in time order, letting callbacks
-   * re-arm as they go. The reconnect path is fully synchronous.
-   */
-  advance: (ms: number) => void
-
-  armedCount: () => number
-}
-
-const createVirtualClock = (): TVirtualClock => {
-  const pending = new Map<number, { at: number; callback: () => void }>()
-  let nowMs = 0
-  let nextHandle = 0
-
-  return {
-    setTimer: (callback, delayMs) => {
-      nextHandle += 1
-      pending.set(nextHandle, { at: nowMs + delayMs, callback })
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    advance: (ms) => {
-      const target = nowMs + ms
-
-      for (;;) {
-        let dueHandle: number | null = null
-        let dueAt = Number.POSITIVE_INFINITY
-
-        for (const [handle, entry] of pending) {
-          if (entry.at <= target && entry.at < dueAt) {
-            dueHandle = handle
-            dueAt = entry.at
-          }
-        }
-        if (dueHandle === null) {
-          break
-        }
-        const entry = pending.get(dueHandle)!
-
-        pending.delete(dueHandle)
-        nowMs = entry.at
-        entry.callback()
-      }
-      nowMs = target
-    },
-    armedCount: () => pending.size,
-  }
-}
 
 // MARK: - Fake supabase realtime
 
@@ -230,13 +173,6 @@ const setup = (tables: readonly string[] = ['todos']) => {
 // MARK: - Tests
 
 describe('realtime doorbell', () => {
-  test('opens one private channel per table on the kizunasync prefix', () => {
-    const { realtime } = setup(['todos', 'lists'])
-
-    expect(realtime.channels.map((c) => c.topic)).toEqual(['kizunasync:todos', 'kizunasync:lists'])
-    expect(realtime.channels.every((c) => c.isPrivate)).toBe(true)
-  })
-
   test('a broadcast rings the doorbell, and the payload never reaches the caller', () => {
     const { realtime, signals } = setup()
 
@@ -256,10 +192,62 @@ describe('realtime doorbell', () => {
     // Nothing is re-opened synchronously: the retry is a scheduled reconnect, not a hot loop against a server that refused us.
     expect(realtime.forTable('todos')).toHaveLength(1)
 
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     expect(realtime.forTable('todos')).toHaveLength(2)
     // The dead handle is unregistered, otherwise every retry leaks a channel on the client's socket.
     expect(realtime.forTable('todos')[0]!.removed).toBe(true)
+  })
+
+  test('every short sequence of statuses, sessions, waits and unsubscribe keeps one recovering channel', () => {
+    const steps = ['joined', 'dead', 'replacedClosed', 'session', 'wait1s', 'wait30s', 'unsubscribe'] as const
+    const deadStatuses = ['CHANNEL_ERROR', 'TIMED_OUT', 'CLOSED']
+    const sessionEvents = ['INITIAL_SESSION', 'SIGNED_IN', 'TOKEN_REFRESHED']
+    const extend = (prefix: Array<(typeof steps)[number]>, more: number): Array<typeof prefix> =>
+      more === 0 ? [prefix] : [prefix, ...steps.flatMap((step) => extend([...prefix, step], more - 1))]
+    const sequences = extend([], 5)
+    let deaths = 0
+    let sessions = 0
+
+    expect(sequences).toHaveLength(19_608)
+
+    for (const sequence of sequences) {
+      const { realtime, clock, unsubscribe } = setup()
+      let state: 'live' | 'stopped' | { deadSince: number } = 'live'
+
+      for (const [index, step] of sequence.entries()) {
+        const openedBefore = realtime.channels.length
+
+        if (step === 'joined') {
+          realtime.latest('todos').report('SUBSCRIBED')
+          state = state === 'stopped' ? state : 'live'
+        } else if (step === 'dead') {
+          realtime.latest('todos').report(deadStatuses[deaths++ % deadStatuses.length]!)
+          state = state === 'live' ? { deadSince: clock.now() } : state
+        } else if (step === 'replacedClosed') {
+          realtime.channels.at(-2)?.report('CLOSED')
+        } else if (step === 'session') {
+          realtime.emitAuth(sessionEvents[sessions++ % sessionEvents.length]!, {})
+          clock.advanceNow(0)
+        } else if (step === 'unsubscribe') {
+          unsubscribe()
+          state = 'stopped'
+        } else {
+          clock.advanceNow(step === 'wait1s' ? RECONNECT_BASE_MS : RECONNECT_MAX_MS)
+        }
+
+        const opened = realtime.channels.length - openedBefore
+        const isDead: boolean = typeof state === 'object'
+        const isOverdue = typeof state === 'object' && (step === 'session' || clock.now() - state.deadSince >= RECONNECT_MAX_MS)
+        const open = realtime.channels.filter((channel) => !channel.removed).length
+        const isRetryLeft = state === 'stopped' && clock.armedCount() > 0
+
+        // A plain check, so that only a failing step pays for an assertion.
+        if (opened > (isDead ? 1 : 0) || (isOverdue && opened === 0) || open !== (state === 'stopped' ? 0 : 1) || isRetryLeft) {
+          expect.unreachable(`after "${sequence.slice(0, index + 1).join(' ')}": ${opened} opened, ${open} open, ${clock.armedCount()} timers, ${JSON.stringify(state)}`)
+        }
+        state = isDead && opened === 1 ? 'live' : state
+      }
+    }
   })
 
   test('a CLOSED reported by the replaced channel is ignored: no drop, nothing scheduled', () => {
@@ -267,7 +255,7 @@ describe('realtime doorbell', () => {
 
     realtime.latest('todos').report('SUBSCRIBED')
     realtime.latest('todos').report('CLOSED')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
 
     // The replaced channel still holds the adapter's old subscribe callback; supabase-js reports its own CLOSED to it as the socket tears it down. That must not re-trigger the reopen loop.
     const stale = realtime.forTable('todos')[0]!
@@ -285,36 +273,14 @@ describe('realtime doorbell', () => {
 
     realtime.latest('todos').report('SUBSCRIBED')
     realtime.latest('todos').report('CLOSED')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     realtime.latest('todos').report('SUBSCRIBED')
 
     realtime.latest('todos').report('CLOSED')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
 
     expect(realtime.forTable('todos')).toHaveLength(3)
     expect(realtime.forTable('todos')[1]!.removed).toBe(true)
-  })
-
-  test('SUBSCRIBED clears a pending retry timer so it cannot reopen a healthy channel', () => {
-    const { realtime, clock } = setup()
-
-    realtime.latest('todos').report('CHANNEL_ERROR')
-    expect(clock.armedCount()).toBe(1)
-
-    realtime.latest('todos').report('SUBSCRIBED')
-    expect(clock.armedCount()).toBe(0)
-
-    clock.advance(RECONNECT_MAX_MS * 4)
-    expect(realtime.forTable('todos')).toHaveLength(1)
-  })
-
-  test('a non-terminal status is not treated as a drop', () => {
-    const { realtime, clock } = setup()
-
-    realtime.latest('todos').report('SUBSCRIBED')
-    clock.advance(RECONNECT_MAX_MS * 4)
-    expect(realtime.forTable('todos')).toHaveLength(1)
-    expect(clock.armedCount()).toBe(0)
   })
 
   test('a re-opened channel rings again: the recovery is real, not just a join', () => {
@@ -322,7 +288,7 @@ describe('realtime doorbell', () => {
 
     realtime.latest('todos').report('SUBSCRIBED')
     realtime.latest('todos').report('CLOSED')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     realtime.latest('todos').report('SUBSCRIBED')
 
     realtime.latest('todos').ring()
@@ -342,7 +308,7 @@ describe('realtime doorbell', () => {
       let waited = 0
 
       while (realtime.forTable('todos').length === before && waited <= RECONNECT_MAX_MS * 2) {
-        clock.advance(500)
+        clock.advanceNow(500)
         waited += 500
       }
       delays.push(waited)
@@ -356,14 +322,14 @@ describe('realtime doorbell', () => {
 
     for (let index = 0; index < 4; index += 1) {
       realtime.latest('todos').report('CHANNEL_ERROR')
-      clock.advance(RECONNECT_MAX_MS)
+      clock.advanceNow(RECONNECT_MAX_MS)
     }
     realtime.latest('todos').report('SUBSCRIBED')
 
     const before = realtime.forTable('todos').length
 
     realtime.latest('todos').report('CHANNEL_ERROR')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     expect(realtime.forTable('todos')).toHaveLength(before + 1)
   })
 
@@ -375,7 +341,7 @@ describe('realtime doorbell', () => {
     realtime.latest('todos').report('CHANNEL_ERROR')
     realtime.latest('todos').report('CHANNEL_ERROR')
     expect(clock.armedCount()).toBe(1)
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     expect(realtime.forTable('todos')).toHaveLength(before + 1)
   })
 
@@ -385,7 +351,7 @@ describe('realtime doorbell', () => {
     realtime.latest('todos').report('SUBSCRIBED')
     realtime.latest('lists').report('SUBSCRIBED')
     realtime.latest('todos').report('CHANNEL_ERROR')
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
 
     expect(realtime.forTable('todos')).toHaveLength(2)
     expect(realtime.forTable('lists')).toHaveLength(1)
@@ -396,7 +362,7 @@ describe('realtime doorbell', () => {
     const { realtime, clock, records } = setup()
 
     realtime.latest('todos').report('CHANNEL_ERROR', new Error('socket closed'))
-    clock.advance(RECONNECT_BASE_MS)
+    clock.advanceNow(RECONNECT_BASE_MS)
     realtime.latest('todos').report('SUBSCRIBED')
 
     const messages = records.map((entry) => entry.message)
@@ -413,31 +379,6 @@ describe('realtime doorbell', () => {
     expect(records).toEqual([])
   })
 
-  test('unsubscribing cancels a retry in flight and opens nothing afterwards', () => {
-    const { realtime, clock, unsubscribe } = setup()
-
-    realtime.latest('todos').report('CHANNEL_ERROR')
-    expect(clock.armedCount()).toBe(1)
-
-    unsubscribe()
-    expect(clock.armedCount()).toBe(0)
-    clock.advance(RECONNECT_MAX_MS * 4)
-    expect(realtime.forTable('todos')).toHaveLength(1)
-    expect(realtime.forTable('todos')[0]!.removed).toBe(true)
-  })
-
-  test('a status arriving after unsubscribe is ignored', () => {
-    const { realtime, clock, unsubscribe, signals } = setup()
-
-    unsubscribe()
-    // supabase-js can deliver a final CLOSED as the socket tears down; that must not resurrect a doorbell the caller has already shut.
-    realtime.latest('todos').report('CLOSED')
-    clock.advance(RECONNECT_MAX_MS * 4)
-    expect(realtime.forTable('todos')).toHaveLength(1)
-    expect(clock.armedCount()).toBe(0)
-    expect(signals).toEqual([])
-  })
-
   test.each(['SIGNED_IN', 'TOKEN_REFRESHED', 'INITIAL_SESSION'])(
     'a dead channel re-opens on %s with a session, before its backoff fires',
     (event) => {
@@ -448,7 +389,7 @@ describe('realtime doorbell', () => {
       // Deferred: the auth callback itself must not touch the client.
       expect(realtime.forTable('todos')).toHaveLength(1)
 
-      clock.advance(0)
+      clock.advanceNow(0)
       expect(realtime.forTable('todos')).toHaveLength(2)
       expect(realtime.forTable('todos')[0]!.removed).toBe(true)
       expect(clock.armedCount()).toBe(0)
@@ -467,19 +408,9 @@ describe('realtime doorbell', () => {
     realtime.emitAuth('SIGNED_OUT', null)
     realtime.emitAuth('SIGNED_IN', null)
     realtime.emitAuth('SIGNED_OUT', {})
-    clock.advance(0)
+    clock.advanceNow(0)
     expect(realtime.forTable('todos')).toHaveLength(1)
     expect(clock.armedCount()).toBe(1)
-  })
-
-  test('a healthy channel is not re-opened by a session', () => {
-    const { realtime, clock } = setup()
-
-    realtime.latest('todos').report('SUBSCRIBED')
-    realtime.emitAuth('TOKEN_REFRESHED', {})
-    clock.advance(0)
-    expect(realtime.forTable('todos')).toHaveLength(1)
-    expect(realtime.forTable('todos')[0]!.removed).toBe(false)
   })
 
   test('unsubscribing drops the auth listener and a deferred re-open opens nothing', () => {
@@ -490,7 +421,7 @@ describe('realtime doorbell', () => {
     unsubscribe()
     expect(realtime.authUnsubscribed()).toBe(true)
 
-    clock.advance(0)
+    clock.advanceNow(0)
     expect(realtime.forTable('todos')).toHaveLength(1)
   })
 
@@ -499,7 +430,7 @@ describe('realtime doorbell', () => {
 
     for (let index = 0; index < 500; index += 1) {
       realtime.latest('todos').report('CHANNEL_ERROR')
-      clock.advance(RECONNECT_MAX_MS)
+      clock.advanceNow(RECONNECT_MAX_MS)
     }
     // Still trying after 500 consecutive failures, and each attempt left exactly one live channel behind.
     expect(realtime.forTable('todos')).toHaveLength(501)

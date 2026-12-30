@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
+import { build } from 'esbuild'
 
 interface IPackageJson {
   exports: Record<string, string>
@@ -76,5 +77,50 @@ describe('kizunasync entry facades', () => {
     const source: Record<string, unknown> = await import(specifierOf(key))
 
     expect(Object.keys(facade)).toEqual(Object.keys(source))
+  })
+})
+
+// MARK: - Bundles without Node
+
+/** What only the Node addon loader carries. */
+const NODE_LOADER_MARKS = ['createRequire', '.dlopen', 'KSYNC_NAPI_PATH']
+
+/** The peers of every private workspace the package ships, which the app installs and its bundler resolves. */
+const peerPackagesOf = (manifestPath: string): string[] => {
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { dependencies?: Record<string, string>; peerDependencies?: Record<string, string> }
+  const workspaces = Object.keys(manifest.dependencies ?? {}).filter((name) => name.startsWith('@kizunasync/'))
+
+  return [...Object.keys(manifest.peerDependencies ?? {}), ...workspaces.flatMap((name) => peerPackagesOf(join(PACKAGE_ROOT, '..', name.slice('@kizunasync/'.length), 'package.json')))]
+}
+
+/** The entry bundled in memory under one export condition; a Node builtin does not resolve on the neutral platform unless it is external. */
+const bundleEntry = async (key: string, condition: string, external: string[] = []): Promise<string> => {
+  const bundle = await build({
+    entryPoints: [facadePathOf(key)],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    conditions: [condition],
+    external: [...new Set(peerPackagesOf(join(PACKAGE_ROOT, 'package.json'))), ...external],
+    logLevel: 'silent',
+  })
+
+  return bundle.outputFiles[0]!.text
+}
+
+const BUNDLED_CASES = FACADE_ENTRIES.filter(([key]) => key !== './testing').flatMap(([key]) => ['browser', 'react-native'].map((condition) => [key, condition] as const))
+
+describe('kizunasync entry bundles', () => {
+  test.each(BUNDLED_CASES)('%s bundles for %s without Node', async (key, condition) => {
+    const output = await bundleEntry(key, condition)
+
+    expect(NODE_LOADER_MARKS.filter((mark) => output.includes(mark))).toEqual([])
+  })
+
+  test('the main entry bundled for node carries the addon loader those marks name', async () => {
+    const output = await bundleEntry('.', 'node', ['node:*'])
+
+    expect(NODE_LOADER_MARKS.filter((mark) => output.includes(mark))).toEqual(NODE_LOADER_MARKS)
   })
 })

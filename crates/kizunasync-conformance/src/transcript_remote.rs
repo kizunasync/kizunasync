@@ -99,3 +99,58 @@ impl ProtocolRemote for TranscriptRemote {
         Err(error)
     }
 }
+
+// Test assertions: an unwrap, expect, or panic here reports a broken test,
+// not a runtime fault.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::VecDeque;
+
+    fn push_of(mutation_id: &str) -> PushRequest {
+        serde_json::from_value(json!({"schema_version": 1, "last_mutation_id": null,
+        "batch": {"atomic": false, "mutations": [
+            {"mutation_id": mutation_id, "table": "todos", "pk": "p1", "op": "insert"}
+        ]}}))
+        .unwrap()
+    }
+
+    /// Every sequence of up to six "queue a failure" and "push" operations.
+    #[tokio::test]
+    async fn push_failures_are_returned_first_in_first_out() {
+        let mut sequences = 0;
+        for length in 1..=6_u32 {
+            for queues in 0..1_u32 << length {
+                let remote = TranscriptRemote::new();
+                let mut queued = VecDeque::new();
+                for place in 0..length {
+                    let message = format!("operation {place}");
+                    if queues & (1 << place) != 0 {
+                        remote.fail_next_push(message.clone());
+                        queued.push_back(message);
+                        continue;
+                    }
+
+                    let sent = push_of(&message);
+                    let answer = remote.push(sent.clone()).await;
+                    assert_eq!(*remote.inner().last_push.lock().unwrap(), Some(sent));
+                    let cell = format!("{queues:b} of {length}, at {place}");
+                    match (queued.pop_front(), answer) {
+                        (Some(oldest), Err(EngineError::Remote { message, .. })) => {
+                            assert_eq!(message, oldest, "{cell}");
+                        }
+                        (None, Ok(reply)) => {
+                            let verdicts = reply.verdicts.expect("scripted verdicts");
+                            assert_eq!(verdicts[0].mutation_id, message, "{cell}");
+                        }
+                        (oldest, answer) => panic!("{cell}: {oldest:?} queued, got {answer:?}"),
+                    }
+                }
+                sequences += 1;
+            }
+        }
+        assert_eq!(sequences, 126);
+    }
+}

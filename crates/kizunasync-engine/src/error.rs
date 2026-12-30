@@ -235,7 +235,9 @@ impl EngineError {
             Self::Store(StoreError::UnknownVocabulary { column: "op", .. }) => {
                 catalog::UNKNOWN_OP.into()
             }
-            Self::Store(StoreError::VfsBusy { .. }) => catalog::STORE_BUSY.into(),
+            Self::Store(StoreError::VfsBusy { .. } | StoreError::Busy(_)) => {
+                catalog::STORE_BUSY.into()
+            }
             Self::Store(StoreError::VfsUnavailable { .. }) => catalog::STORE_UNAVAILABLE.into(),
             Self::SoftDeleteViolation { .. } => catalog::SOFT_DELETE_VIOLATION.into(),
             Self::Config(_) => catalog::CONFIG_INVALID.into(),
@@ -270,6 +272,7 @@ impl EngineError {
 pub(crate) mod tests {
     use super::EngineError;
     use crate::error_catalog::{self, PROTOCOL_CODES};
+    use kizunasync_transfer::{TransferError, every_transfer_error};
 
     /// Exhaustive by construction: a new `EngineError` variant fails to compile
     /// here until [`every_variant`] is extended to build one.
@@ -312,6 +315,9 @@ pub(crate) mod tests {
             EngineError::Store(kizunasync_store::StoreError::VfsBusy {
                 name: "todos.db".into(),
             }),
+            EngineError::Store(kizunasync_store::StoreError::Busy(
+                "database is locked".into(),
+            )),
             EngineError::Store(kizunasync_store::StoreError::VfsUnavailable {
                 sahpool: "no sync access handles".into(),
                 relaxed_idb: "no IndexedDB".into(),
@@ -354,6 +360,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_transfer_faults_a_replay_leaves_unchanged_are_permanent() {
+        for fault in every_transfer_error() {
+            let unchanged_by_a_replay = matches!(
+                fault,
+                TransferError::FilesystemUnavailable
+                    | TransferError::LocalBytesMissing { .. }
+                    | TransferError::TooLarge { .. }
+                    | TransferError::OriginMismatch
+            );
+            let label = fault.to_string();
+            let exempt = EngineError::Transfer(fault).is_budget_exempt();
+            assert_eq!(exempt, !unchanged_by_a_replay, "{label}");
+        }
+    }
+
+    #[test]
     fn every_code_is_a_catalog_member() {
         for error in every_variant() {
             assert_every_variant_listed(&error);
@@ -366,19 +388,22 @@ pub(crate) mod tests {
     }
 
     /// The store codes are the ones a host reads to decide whether to open again,
-    /// so the catalog's answer and the engine's must be the same one. `VfsBusy` is
-    /// released by whoever holds it; no persistent VFS never appears.
+    /// so the catalog's answer and the engine's must be the same one. `VfsBusy`
+    /// and `Busy` are released by whoever holds them; no persistent VFS never appears.
     #[test]
     fn the_store_codes_answer_retryable_the_same_way_as_the_catalog() {
         let busy = EngineError::Store(kizunasync_store::StoreError::VfsBusy {
             name: "todos.db".into(),
         });
+        let held = EngineError::Store(kizunasync_store::StoreError::Busy(
+            "database is locked".into(),
+        ));
         let unavailable = EngineError::Store(kizunasync_store::StoreError::VfsUnavailable {
             sahpool: "no sync access handles".into(),
             relaxed_idb: "no IndexedDB".into(),
         });
 
-        for error in [busy, unavailable] {
+        for error in [busy, held, unavailable] {
             assert_eq!(
                 error.is_budget_exempt(),
                 error_catalog::catalog_retryable(&error.code()),
@@ -414,6 +439,13 @@ pub(crate) mod tests {
     #[test]
     fn the_variant_codes_and_the_catalog_codes_are_the_same_set() {
         let mut codes: Vec<String> = every_variant().iter().map(EngineError::code).collect();
+        // The one code no error carries: it is reported on an event of the same name.
+        let reported = crate::EngineEvent::RowUnreadable {
+            table: String::new(),
+            pk: String::new(),
+            reason: String::new(),
+        };
+        codes.push(reported.name().to_owned());
         codes.sort_unstable();
         codes.dedup();
         let catalog: Vec<&str> = error_catalog::CATALOG
@@ -422,7 +454,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             codes, catalog,
-            "a catalog code has no EngineError producing it"
+            "a catalog code has no EngineError or event producing it"
         );
     }
 }

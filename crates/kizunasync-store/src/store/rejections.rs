@@ -74,35 +74,26 @@ impl LocalStore {
         };
         let sql = format!("{REJECTION_SELECT}{filter} ORDER BY at DESC");
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![DEAD_LETTER_KIND], |r| {
-            <(
-                String,
-                String,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                i64,
-                i64,
-                Option<String>,
-            )>::try_from(r)
-        })?;
+        let mut rows = stmt.query(params![DEAD_LETTER_KIND])?;
         let mut out = Vec::new();
-        for item in rows {
-            let (mutation_id, table, pk, kind, reason, changed, server_row, at, dismissed, columns) =
-                item?;
+        while let Some(row) = rows.next()? {
             out.push(RejectionRecord {
-                mutation_id,
-                table,
-                pk,
-                kind: stored("kind", &kind)?,
-                reason,
-                changed_columns: serde_json::from_str(&changed)?,
-                columns: columns.map(|s| serde_json::from_str(&s)).transpose()?,
-                server_row: server_row.map(|s| serde_json::from_str(&s)).transpose()?,
-                at,
-                dismissed: dismissed != 0,
+                mutation_id: row.get(0)?,
+                table: row.get(1)?,
+                pk: row.get(2)?,
+                kind: stored("kind", row.text(3)?)?,
+                reason: row.get(4)?,
+                changed_columns: serde_json::from_str(row.text(5)?)?,
+                columns: row
+                    .get::<_, Option<String>>(9)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?,
+                server_row: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?,
+                at: row.get(7)?,
+                dismissed: row.get::<_, i64>(8)? != 0,
             });
         }
         Ok(out)

@@ -12,7 +12,7 @@ const PENDING: &str = "direction = ?1 AND state IN ('queued', 'failed')
 fn attachment_predicate(
     reference: &str,
     expected: Option<&AttachmentGuard>,
-    values: &mut Vec<kizunasync_db::types::Value>,
+    values: &mut Vec<kizunasync_db::Value>,
 ) -> Result<String, StoreError> {
     values.push(reference.to_value()?);
     let reference_index = values.len();
@@ -31,43 +31,25 @@ fn attachment_predicate(
 }
 
 impl LocalStore {
-    /// Records how far a transfer has moved, so a resumed one restarts from the
-    /// last chunk instead of from zero.
-    ///
-    /// `in_flight` is the claim the row keeps AFTER this write. A progress write
-    /// made mid-transfer must pass `true`: releasing the claim before the
-    /// transfer settles leaves a process kill in that window with a row no
-    /// candidate SELECT and no recovery arm would ever return to. A terminal
-    /// write ('synced', 'failed') passes `false`.
+    /// Record how many bytes of a claimed upload the server holds, and the URL of
+    /// the session it continues when `session` names a new one. The claim stays: a
+    /// process killed after this write leaves a row that crash recovery finds.
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlite`] when the row cannot be written.
-    // Each parameter is an independent column of the progress row; one struct
-    // parameter would only rename this same field count.
-    #[expect(clippy::too_many_arguments)]
-    pub fn upsert_attachment_progress(
+    pub fn record_upload_progress(
         &self,
         reference: &str,
-        progress: i64,
-        chunk_offset: i64,
-        tus_url: Option<&str>,
-        state: AttachmentState,
-        in_flight: bool,
+        sent: i64,
+        session: Option<&str>,
         now: &str,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE _kizunasync_attachments SET progress = ?1, chunk_offset = ?2, tus_url = COALESCE(?3, tus_url),
-             state = ?4, in_flight = ?5, updated_at = ?6 WHERE ref = ?7",
-            params![
-                progress,
-                chunk_offset,
-                tus_url,
-                state.as_str(),
-                i64::from(in_flight),
-                now,
-                reference
-            ],
+            "UPDATE _kizunasync_attachments
+             SET progress = ?1, chunk_offset = ?1, tus_url = COALESCE(?2, tus_url), updated_at = ?3
+             WHERE ref = ?4",
+            params![sent, session, now, reference],
         )?;
         Ok(())
     }
@@ -156,7 +138,7 @@ impl LocalStore {
         let sql = format!("{ATTACHMENT_SELECT} WHERE ref = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![reference])?;
-        rows.next()?.map(map_attachment).transpose()
+        rows.next()?.map(|row| map_attachment(&row)).transpose()
     }
 
     /// Checks the original job after an await without decoding the entire queue row.
@@ -178,15 +160,15 @@ impl LocalStore {
                 params![entry.reference],
                 |row| {
                     Ok(row.get::<_, i64>(0)? == 1
-                        && row.get::<_, String>(1)? == state.as_str()
+                        && row.text(1)? == state.as_str()
                         && row.get::<_, i64>(2)? == entry.attempts.saturating_add(1)
-                        && row.get::<_, String>(3)? == entry.upload_id
-                        && row.get::<_, String>(4)? == entry.bucket
-                        && row.get::<_, String>(5)? == entry.owner
+                        && row.text(3)? == entry.upload_id
+                        && row.text(4)? == entry.bucket
+                        && row.text(5)? == entry.owner
                         && row.get::<_, Option<String>>(6)? == entry.sha256
-                        && row.get::<_, String>(7)? == entry.table
-                        && row.get::<_, String>(8)? == entry.pk
-                        && row.get::<_, String>(9)? == entry.column)
+                        && row.text(7)? == entry.table
+                        && row.text(8)? == entry.pk
+                        && row.text(9)? == entry.column)
                 },
             )
             .optional()?
@@ -283,7 +265,7 @@ impl LocalStore {
         ])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_attachment(row)?);
+            out.push(map_attachment(&row)?);
         }
         Ok(out)
     }
@@ -328,7 +310,7 @@ impl LocalStore {
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(map_attachment(row)?);
+            out.push(map_attachment(&row)?);
         }
         Ok(out)
     }
@@ -349,6 +331,24 @@ impl LocalStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// The sandbox path of every row besides `reference` that keeps its bytes,
+    /// which is every row not evicted: the files a vacuum of that row must not
+    /// delete. An orphaned row counts until its own vacuum, because a pulled
+    /// row can bring its reference back.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] when the query fails.
+    pub fn kept_attachment_paths(&self, reference: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_path FROM _kizunasync_attachments
+             WHERE local_path IS NOT NULL AND ref != ?1 AND state != 'evicted'",
+        )?;
+        let paths = stmt.query_map([reference], |row| row.get(0))?;
+
+        Ok(paths.collect::<Result<_, _>>()?)
     }
 
     /// Delete the queue row for `reference`.
@@ -514,8 +514,9 @@ impl LocalStore {
     }
 
     /// Hand one row back to the queue by hand: the budget is forgiven, the
-    /// attempts start over and the row is `queued` again. `false` when no row
-    /// carries `reference`.
+    /// attempts start over and the row is `queued` again. A `synced`,
+    /// `orphaned` or `evicted` row has no transfer to retry and stays as it is.
+    /// `false` when no row carries `reference`.
     ///
     /// # Errors
     ///
@@ -525,27 +526,38 @@ impl LocalStore {
             "UPDATE _kizunasync_attachments
              SET state = 'queued', permanent = 0, attempts = 0, in_flight = 0, error = NULL,
                  error_code = NULL, updated_at = ?1
-             WHERE ref = ?2",
+             WHERE ref = ?2 AND state NOT IN ('orphaned', 'evicted', 'synced')",
             params![now, reference],
         )?;
-        Ok(n == 1)
+        Ok(n == 1 || self.attempts_consumed(reference)?.is_some())
     }
 
     /// Stop a transfer at the app's request: the row lands in `failed` with no
-    /// claim, and stays retryable, because cancelling is the app saying
-    /// "not now", never "never again". `false` when no row carries `reference`.
+    /// claim. `permanent` stays as it is: a row the budget left retryable is
+    /// taken again, because cancelling is the app saying "not now", and a row
+    /// stopped for good waits for a retry. With `refund`, a row in flight gets
+    /// back the attempt its claim charged. A `synced`, `orphaned` or `evicted`
+    /// row has no transfer to stop and stays as it is. `false` when no row
+    /// carries `reference`.
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlite`] when the row cannot be written.
-    pub fn cancel_attachment(&self, reference: &str, now: &str) -> Result<bool, StoreError> {
+    pub fn cancel_attachment(
+        &self,
+        reference: &str,
+        refund: bool,
+        now: &str,
+    ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE _kizunasync_attachments
-             SET state = 'failed', in_flight = 0, permanent = 0, updated_at = ?1
-             WHERE ref = ?2",
-            params![now, reference],
+             SET state = 'failed', updated_at = ?1,
+                 attempts = CASE WHEN ?3 AND in_flight = 1 THEN MAX(attempts - 1, 0) ELSE attempts END,
+                 in_flight = 0
+             WHERE ref = ?2 AND state NOT IN ('orphaned', 'evicted', 'synced')",
+            params![now, reference, i64::from(refund)],
         )?;
-        Ok(n == 1)
+        Ok(n == 1 || self.attempts_consumed(reference)?.is_some())
     }
 
     /// Delete one queue row and answer the sandbox path it held, which is the
@@ -623,7 +635,7 @@ impl LocalStore {
             "direction",
         ];
         let mut sets = Vec::with_capacity(patch.len() + 1);
-        let mut values: Vec<kizunasync_db::types::Value> = Vec::with_capacity(patch.len() + 2);
+        let mut values: Vec<kizunasync_db::Value> = Vec::with_capacity(patch.len() + 2);
         for (column, value) in patch {
             if !PATCHABLE.contains(&column.as_str()) {
                 return Err(StoreError::Constraint(format!(
@@ -645,7 +657,7 @@ impl LocalStore {
             values.push(sql_value(column, value)?);
             sets.push(format!("{column} = ?{}", values.len()));
         }
-        values.push(kizunasync_db::types::Value::Text(now.to_string()));
+        values.push(kizunasync_db::Value::Text(now.to_string()));
         sets.push(format!("updated_at = ?{}", values.len()));
         let predicate = attachment_predicate(reference, expected, &mut values)?;
         let sql = format!(
@@ -782,11 +794,11 @@ impl LocalStore {
             "SELECT COUNT(*) FROM _kizunasync_attachments
              WHERE local_path = ?1 AND state NOT IN ('orphaned', 'evicted')",
         );
-        let mut values: Vec<kizunasync_db::types::Value> =
-            vec![kizunasync_db::types::Value::Text(local_path.to_string())];
+        let mut values: Vec<kizunasync_db::Value> =
+            vec![kizunasync_db::Value::Text(local_path.to_string())];
         if let Some(reference) = excluding_reference {
             sql.push_str(" AND ref != ?2");
-            values.push(kizunasync_db::types::Value::Text(reference.to_string()));
+            values.push(kizunasync_db::Value::Text(reference.to_string()));
         }
 
         let count: i64 =

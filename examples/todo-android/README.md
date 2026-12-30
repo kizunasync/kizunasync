@@ -5,6 +5,8 @@
 
 Gradle project for the direct Kizuna Kotlin app client. Not a Bun/Turbo workspace. Uses the in-repository Kotlin binding rather than the Maven artifact.
 
+Launch the app with all three connection fields empty to try the local board. Add a todo and check **Cache** for the queued write. The local board uses its own database and runs without a scheduler, so connecting to Supabase leaves those todos on this device.
+
 [settings.gradle.kts](./settings.gradle.kts) includes binding projects by local path:
 
 - `:kizunasync` → `../../crates/kizunasync-ffi/bindings/kotlin` (always present for JVM host tests)
@@ -24,7 +26,7 @@ Opt-in attachments exist on the Kotlin app client. This example declares no atta
 
 ## Toolchain and layout
 
-Committed wrapper: Gradle 8.7 with AGP 8.6.1. Kotlin 1.9.25, Java 17. Android module: compile/target SDK 35, min SDK 26. Those declarations are not evidence of a successful current APK build.
+Committed wrapper: Gradle 9.9.4 with AGP 9.5.3. Kotlin 2.5.0, Java 17. Android module: compile SDK 37.1, target SDK 36, min SDK 26. Those declarations are not evidence of a successful current APK build.
 
 | Path | Role |
 |---|---|
@@ -32,7 +34,7 @@ Committed wrapper: Gradle 8.7 with AGP 8.6.1. Kotlin 1.9.25, Java 17. Android mo
 | [app-core/.../test](./app-core/src/test/kotlin/com/kizunasync/todo) | JVM/JNA host tests for board and scheduler |
 | [app/.../MainActivity.kt](./app/src/main/kotlin/com/kizunasync/todo/MainActivity.kt) | Compose Board, Cache, and Settings shell |
 | [settings.gradle.kts](./settings.gradle.kts) | Conditional module inclusion |
-| [gradle/wrapper/gradle-wrapper.properties](./gradle/wrapper/gradle-wrapper.properties) | Gradle 8.7 pin |
+| [gradle/wrapper/gradle-wrapper.properties](./gradle/wrapper/gradle-wrapper.properties) | Gradle 9.9.4 pin |
 
 ## Get started
 
@@ -50,7 +52,7 @@ Unsetting the Android SDK variables is intentional: settings then omit `:app` an
 
 ### Android artifact lane
 
-Requires Android SDK 35, NDK, `ANDROID_HOME` or `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` (or discoverable NDK), `cargo-ndk`, and the repository Rust toolchain:
+Requires Android SDK 37.1, NDK, `ANDROID_HOME` or `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` (or discoverable NDK), `cargo-ndk`, and the repository Rust toolchain:
 
 ```bash
 bun run cargo:aar
@@ -58,11 +60,13 @@ cd examples/todo-android
 ./gradlew :app:assembleDebug
 ```
 
-Packaging evidence, not a published artifact. Neither command installs an APK, starts an emulator, or launches the app.
+These commands build a debug APK. The [`android-device` job](../../.github/workflows/ci.yml) also builds the shrunk release APK with `-PksyncTodoSmoke=true`. On API 35, [the device check](../../scripts/test-android-device.sh) launches that APK, adds a unique todo in a temporary database, and checks that the board reads it back and the outbox grows by one. Regular builds ignore the test launch argument.
 
 ## Remote configuration
 
-Settings accepts Supabase URL, publishable key, and session JWT from the process environment (or editable fields). No Supabase authentication flow is implemented.
+In **Settings**, enter your Supabase URL, publishable key, and session JWT, then tap **Reconnect**. The app reads initial values from `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), and `SUPABASE_ACCESS_TOKEN`. Supply the JWT from your own sign-in flow. Without it, the synced board can open but the scheduler waits for a session.
+
+Clear all three fields and tap **Reconnect** to return to the local board. The packaged engine requires a remote configuration, so the local board supplies a loopback address and a placeholder key. It never calls that address.
 
 Adapt the inserted `user_id` to the session subject before expecting live writes to pass the demo [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security) policies.
 

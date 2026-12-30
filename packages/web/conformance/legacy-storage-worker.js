@@ -69,10 +69,58 @@ async function idb(name, files) {
   database.close()
 }
 
+/** How many pool files the older layout still holds for `name`. */
+async function countOpfs(name) {
+  let directory = await navigator.storage.getDirectory()
+
+  try {
+    for (const component of namespace(name).path.split('/')) {
+      directory = await directory.getDirectoryHandle(component)
+    }
+  } catch (error) {
+    if (error.name === 'NotFoundError') {
+      return 0
+    }
+
+    throw error
+  }
+
+  let count = 0
+
+  for await (const _entry of directory.keys()) {
+    count += 1
+  }
+
+  return count
+}
+
+/** How many blocks the older layout still holds for `name`. */
+async function countIdb(name) {
+  const opening = indexedDB.open(namespace(name).idb)
+  const database = await new Promise((resolve, reject) => {
+    opening.onsuccess = () => resolve(opening.result)
+    opening.onerror = () => reject(opening.error)
+  })
+  const counting = database.transaction('blocks').objectStore('blocks').count()
+
+  await new Promise((resolve, reject) => {
+    counting.onsuccess = resolve
+    counting.onerror = () => reject(counting.error)
+  })
+  database.close()
+
+  return counting.result
+}
+
 self.onmessage = async ({ data }) => {
   try {
-    await (data.backend === 'opfs' ? opfs : idb)(data.name, data.files)
-    self.postMessage({ ok: true })
+    if (data.files) {
+      await (data.backend === 'opfs' ? opfs : idb)(data.name, data.files)
+    }
+
+    const count = await (data.backend === 'opfs' ? countOpfs : countIdb)(data.name)
+
+    self.postMessage({ ok: true, count })
   } catch (error) {
     self.postMessage({ ok: false, message: String(error) })
   }

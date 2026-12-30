@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { ESoftBlockReason, ESyncPhase, type ISyncHealth, type TSoftBlockReason } from 'kizunasync'
 import { resetOnIdentityChange } from './identity-recovery'
 
@@ -22,163 +23,254 @@ const IDLE_HEALTH: ISyncHealth = {
 
 const healthBlockedBy = (reason: TSoftBlockReason | null): ISyncHealth => ({ ...IDLE_HEALTH, softBlockReason: reason })
 
-const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 
-interface IFakeOptions {
-  initial?: TSoftBlockReason | null
-  outboxDepth?: number
-  resetError?: string
-  keepQueuedWrites?: boolean
+// MARK: - Model
+
+type TEvent = 'userReplaced' | 'plain' | 'repeated' | 'resetRequiredSet' | 'resetRequiredCleared' | 'tick'
+
+/** How one `reset` or `sync` call ends: after how many ticks, and whether it fails. */
+type TAttempt = { ticks: number; fails: boolean }
+
+interface IRun {
+  initial: TSoftBlockReason | null
+  events: TEvent[]
+
+  /** Consumed in call order, from the start again when they run out. */
+  attempts: TAttempt[]
+
+  keepQueuedWrites: boolean
+  outboxDepth: number
 }
 
-const watch = (options: IFakeOptions = {}) => {
+/** Drives the watch over a fake client that keeps a latch, and answers what broke and what was called. */
+const driveRecoveries = async ({ initial, events, attempts, keepQueuedWrites, outboxDepth }: IRun) => {
+  const isKeeping = keepQueuedWrites && outboxDepth > 0
   const listeners = new Set<(health: ISyncHealth) => void>()
   const calls: string[] = []
-  const failures: unknown[] = []
-  let releaseReset: () => void = () => undefined
-  const resetGate = new Promise<void>((resolve) => {
-    releaseReset = resolve
-  })
-  let holdsReset = false
+  const violations: string[] = []
+  const thrown: Error[] = []
+  const reported: unknown[] = []
+  let waiting: Array<{ ticksLeft: number; finish: () => void }> = []
+  let latch = initial
+  let episodes = initial === ESoftBlockReason.identityChanged ? 1 : 0
+  let isRecovery = false
+  let used = 0
 
-  const unsubscribe = resetOnIdentityChange({
-    client: {
-      getSyncHealth: () => healthBlockedBy(options.initial ?? null),
-      onSyncHealth: (listener) => {
-        listeners.add(listener)
+  const perform = (name: 'reset' | 'sync', succeed: () => void): Promise<void> => {
+    const { ticks, fails } = attempts[used++ % attempts.length]!
 
-        return () => {
-          listeners.delete(listener)
+    calls.push(name)
+
+    return new Promise((resolve, reject) => {
+      const finish = (): void => {
+        if (fails) {
+          const failure = new Error(`${name} failed`)
+
+          thrown.push(failure)
+          reject(failure)
+
+          return
         }
-      },
-      getOutboxDepth: () => {
-        calls.push('getOutboxDepth')
-
-        return Promise.resolve(options.outboxDepth ?? 0)
-      },
-    },
-    reset: async () => {
-      calls.push('reset')
-
-      if (holdsReset) {
-        await resetGate
+        succeed()
+        resolve()
       }
-      if (options.resetError !== undefined) {
-        throw new Error(options.resetError)
-      }
-    },
-    sync: () => {
-      calls.push('sync')
 
-      return Promise.resolve()
-    },
-    keepQueuedWrites: options.keepQueuedWrites ?? false,
-    onRecovered: () => {
-      calls.push('onRecovered')
-    },
-    onFailed: (cause) => {
-      failures.push(cause)
-    },
+      if (ticks === 0) {
+        finish()
+
+        return
+      }
+      waiting.push({ ticksLeft: ticks, finish })
+    })
+  }
+  const resets = (): number => calls.filter((call) => call === 'reset').length
+
+  // Lets the watch start whatever it is going to, and checks that an idle watch took up a latch it may clear.
+  const expectRecovery = async (deliver: () => void): Promise<void> => {
+    const isDue = !isRecovery && !isKeeping && latch === ESoftBlockReason.identityChanged
+    const before = resets()
+
+    deliver()
+    await settle()
+
+    if (isDue && resets() === before) {
+      violations.push('a health event left the latch alone')
+    }
+  }
+  const publish = (times = 1): Promise<void> =>
+    expectRecovery(() => {
+      for (let time = 0; time < times; time += 1) {
+        for (const listener of listeners) {
+          listener(healthBlockedBy(latch))
+        }
+      }
+    })
+  const tick = async (): Promise<void> => {
+    const due = waiting.filter((attempt) => (attempt.ticksLeft -= 1) === 0)
+
+    waiting = waiting.filter((attempt) => attempt.ticksLeft > 0)
+
+    for (const attempt of due) {
+      attempt.finish()
+    }
+    await settle()
+  }
+  const finishRecovery = async (): Promise<void> => {
+    while (waiting.length > 0) {
+      await tick()
+    }
+  }
+
+  await expectRecovery(() => {
+    resetOnIdentityChange({
+      client: {
+        getSyncHealth: () => healthBlockedBy(latch),
+        onSyncHealth: (listener) => {
+          listeners.add(listener)
+
+          return () => {
+            listeners.delete(listener)
+          }
+        },
+        getOutboxDepth: () => {
+          if (latch !== ESoftBlockReason.identityChanged) {
+            violations.push(`the outbox was read under ${latch}`)
+          }
+          return Promise.resolve(outboxDepth)
+        },
+      },
+      reset: () => {
+        if (isRecovery) {
+          violations.push('reset started during a recovery')
+        }
+        if (latch !== ESoftBlockReason.identityChanged) {
+          violations.push(`reset started under ${latch}`)
+        }
+        isRecovery = true
+
+        return perform('reset', () => {
+          latch = null
+        })
+      },
+      sync: () => {
+        if (latch !== null) {
+          violations.push('sync started after a reset that did not finish')
+        }
+        return perform('sync', () => undefined)
+      },
+      keepQueuedWrites,
+      onRecovered: () => {
+        calls.push('onRecovered')
+        isRecovery = false
+      },
+      onFailed: (cause) => {
+        reported.push(cause)
+        isRecovery = false
+      },
+    })
   })
 
-  return {
-    calls,
-    failures,
-    unsubscribe,
-    emit: (reason: TSoftBlockReason | null) => {
-      for (const listener of [...listeners]) {
-        listener(healthBlockedBy(reason))
-      }
-    },
-    holdReset: () => {
-      holdsReset = true
-    },
-    releaseReset: () => {
-      releaseReset()
-    },
-    listenerCount: () => listeners.size,
+  for (const event of events) {
+    if (event === 'tick') {
+      await tick()
+      continue
+    }
+    if (event === 'userReplaced' && latch !== ESoftBlockReason.identityChanged) {
+      episodes += 1
+      latch = ESoftBlockReason.identityChanged
+    }
+    if (event === 'resetRequiredSet') {
+      latch ??= ESoftBlockReason.resetRequired
+    }
+    if (event === 'resetRequiredCleared' && latch === ESoftBlockReason.resetRequired) {
+      latch = null
+    }
+    await publish(event === 'repeated' ? 2 : 1)
   }
+  // An event that arrives during a recovery is dropped by design, so the run ends with one that finds the watch idle.
+  await finishRecovery()
+  await publish()
+  await finishRecovery()
+
+  return { isKeeping, calls, violations, thrown, reported, latch, episodes }
 }
 
+const run = fc.record<IRun>({
+  initial: fc.constantFrom(null, ESoftBlockReason.identityChanged, ESoftBlockReason.resetRequired),
+  events: fc.array(fc.constantFrom<TEvent>('userReplaced', 'plain', 'repeated', 'resetRequiredSet', 'resetRequiredCleared', 'tick'), { minLength: 1, maxLength: 30, size: 'max' }),
+  attempts: fc.array(fc.record({ ticks: fc.constantFrom(0, 1, 2, 3), fails: fc.constantFrom(false, false, false, false, true) }), { minLength: 1, maxLength: 8, size: 'max' }),
+  keepQueuedWrites: fc.boolean(),
+  outboxDepth: fc.constantFrom(0, 1, 2),
+})
+
+/** An initial latch with events repeated while its reset runs, and a `reset_required` block that is never anything else. */
+const PINNED: Array<[IRun]> = [
+  [{ initial: ESoftBlockReason.identityChanged, events: ['repeated', 'plain', 'repeated'], attempts: [{ ticks: 3, fails: false }], keepQueuedWrites: false, outboxDepth: 0 }],
+  [{ initial: ESoftBlockReason.resetRequired, events: ['plain', 'repeated', 'tick'], attempts: [{ ticks: 0, fails: false }], keepQueuedWrites: false, outboxDepth: 0 }],
+]
+
+// MARK: - Tests
+
 describe('resetOnIdentityChange', () => {
-  test('an identity_changed latch resets, then syncs, then reports the recovery', async () => {
-    const watched = watch()
+  test('any sequence of health events resets once per identity change, one at a time, and never for another block reason', async () => {
+    await fc.assert(
+      fc.asyncProperty(run, async (generated) => {
+        const { isKeeping, calls, violations, thrown, reported, latch, episodes } = await driveRecoveries(generated)
 
-    watched.emit(ESoftBlockReason.identityChanged)
-    await settle()
+        expect(violations).toEqual([])
+        expect(reported).toEqual(thrown)
 
-    expect(watched.calls).toEqual(['reset', 'sync', 'onRecovered'])
-    expect(watched.failures).toEqual([])
-  })
-
-  test('a client already latched when the watch starts recovers without waiting for the next health event', async () => {
-    const watched = watch({ initial: ESoftBlockReason.identityChanged })
-
-    await settle()
-
-    expect(watched.calls).toEqual(['reset', 'sync', 'onRecovered'])
-  })
-
-  test('a second latch heard while the first recovery runs starts no second recovery', async () => {
-    const watched = watch()
-
-    watched.holdReset()
-    watched.emit(ESoftBlockReason.identityChanged)
-    watched.emit(ESoftBlockReason.identityChanged)
-    await settle()
-    watched.releaseReset()
-    await settle()
-
-    expect(watched.calls).toEqual(['reset', 'sync', 'onRecovered'])
-  })
-
-  test('a reset_required block is left to the app', async () => {
-    const watched = watch({ initial: ESoftBlockReason.resetRequired })
-
-    watched.emit(ESoftBlockReason.resetRequired)
-    await settle()
-
-    expect(watched.calls).toEqual([])
-    expect(watched.failures).toEqual([])
-  })
-
-  test('a failing reset reaches onFailed instead of throwing, and skips the sync', async () => {
-    const watched = watch({ resetError: 'store is locked' })
-
-    watched.emit(ESoftBlockReason.identityChanged)
-    await settle()
-
-    expect(watched.calls).toEqual(['reset'])
-    expect(watched.failures.map((cause) => (cause instanceof Error ? cause.message : cause))).toEqual(['store is locked'])
+        if (isKeeping) {
+          expect(calls).toEqual([])
+        } else if (thrown.length === 0) {
+          expect(latch).not.toBe(ESoftBlockReason.identityChanged)
+          expect(calls).toEqual(Array.from({ length: episodes }, () => ['reset', 'sync', 'onRecovered']).flat())
+        }
+      }),
+      { seed: 20_417, numRuns: 200, examples: PINNED },
+    )
   })
 
   test('the returned function stops the watch', async () => {
-    const watched = watch()
+    const listeners = new Set<(health: ISyncHealth) => void>()
+    const calls: string[] = []
+    const call = (name: string) => (): Promise<void> => {
+      calls.push(name)
 
-    watched.unsubscribe()
-    watched.emit(ESoftBlockReason.identityChanged)
+      return Promise.resolve()
+    }
+    const unsubscribe = resetOnIdentityChange({
+      client: {
+        getSyncHealth: () => healthBlockedBy(null),
+        onSyncHealth: (listener) => {
+          listeners.add(listener)
+
+          return () => {
+            listeners.delete(listener)
+          }
+        },
+        getOutboxDepth: () => Promise.resolve(0),
+      },
+      reset: call('reset'),
+      sync: call('sync'),
+      keepQueuedWrites: false,
+      onRecovered: () => {
+        calls.push('onRecovered')
+      },
+      onFailed: (cause) => {
+        calls.push(`onFailed ${String(cause)}`)
+      },
+    })
+
+    unsubscribe()
+
+    for (const listener of listeners) {
+      listener(healthBlockedBy(ESoftBlockReason.identityChanged))
+    }
     await settle()
 
-    expect(watched.listenerCount()).toBe(0)
-    expect(watched.calls).toEqual([])
-  })
-
-  test('keepQueuedWrites leaves the block in place while writes are queued', async () => {
-    const watched = watch({ keepQueuedWrites: true, outboxDepth: 2 })
-
-    watched.emit(ESoftBlockReason.identityChanged)
-    await settle()
-
-    expect(watched.calls).toEqual(['getOutboxDepth'])
-    expect(watched.failures).toEqual([])
-  })
-
-  test('keepQueuedWrites with an empty outbox resets and syncs once', async () => {
-    const watched = watch({ keepQueuedWrites: true, outboxDepth: 0 })
-
-    watched.emit(ESoftBlockReason.identityChanged)
-    await settle()
-
-    expect(watched.calls).toEqual(['getOutboxDepth', 'reset', 'sync', 'onRecovered'])
+    expect(listeners.size).toBe(0)
+    expect(calls).toEqual([])
   })
 })

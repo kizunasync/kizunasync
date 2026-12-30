@@ -2,7 +2,7 @@
 //! facts the attachment queue reads.
 
 use super::{BUCKET_SCOPE_KEY, OWNER_SUBJECT_KEY, SyncEngine};
-use crate::config::{EngineEvent, TableConfig};
+use crate::config::TableConfig;
 use crate::error::EngineError;
 use kizunasync_protocol::ColumnValues;
 use serde_json::Value;
@@ -299,7 +299,7 @@ impl SyncEngine {
         seq: &str,
     ) -> Result<(), EngineError> {
         self.store.put_server_row(table, pk, columns, seq)?;
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(BTreeSet::from([table.to_string()]));
         Ok(())
     }
 
@@ -311,7 +311,7 @@ impl SyncEngine {
     pub fn seed_tombstone(&self, table: &str, pk: &str, seq: &str) -> Result<(), EngineError> {
         let now = (self.deps.now)();
         self.store.apply_tombstone(table, pk, seq, &now)?;
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(BTreeSet::from([table.to_string()]));
         Ok(())
     }
 

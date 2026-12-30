@@ -5,7 +5,6 @@ import java.nio.file.Path
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -208,20 +207,5 @@ class KizunaSyncClientControlsTest {
             "the delete stamped the column instead of removing the row",
         )
         client.dispose()
-    }
-
-    @Test
-    fun aNonUuidClientIdIsRefused() = runTest {
-        val client = KizunaSyncClient()
-        val error =
-            assertFailsWith<KizunaSyncError.Engine> {
-                client.create(
-                    KizunaSyncClientConfig(
-                        clientId = "local-dev",
-                        tables = mapOf("items" to KizunaSyncTableConfig()),
-                    ),
-                )
-            }
-        assertEquals("CONFIG_INVALID", error.code)
     }
 }

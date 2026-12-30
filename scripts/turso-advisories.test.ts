@@ -1,94 +1,80 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+/// <reference types="bun" />
 import { expect, test } from 'bun:test'
-import { auditArgs, auditConfig } from './lib/turso-advisories'
+import { readRepoText, readRootManifest } from './lib/repository'
+import { auditConfig, type ILockedCrate } from './lib/turso-advisories'
+import { parseWorkflow } from './lib/workflows'
 
-const root = resolve(import.meta.dir, '..')
-const read = (file: string): string => readFileSync(resolve(root, file), 'utf8')
-const policy = read('deny.toml')
-const alpha = '0.2.7-turso.2'
-const source = 'registry+https://github.com/rust-lang/crates.io-index'
+const CANDIDATE = '1.0.0-rc.1'
+const POLICY = readRepoText('deny.toml')
+const LOCK = (Bun.TOML.parse(readRepoText('Cargo.lock')) as { package: ILockedCrate[] }).package
+const NOTICES = ['RUSTSEC-2026-0374', 'RUSTSEC-2026-0543']
 
-/** Only the edges into the reviewed crates from v0.2.7-turso.2. The live lockfile moves on with every release. */
-const pilot: Parameters<typeof auditConfig>[1] = [
-  { name: 'askama', version: '0.14.0', source, dependencies: ['askama_derive'] },
-  { name: 'askama_derive', version: '0.14.0', source, dependencies: ['basic-toml'] },
-  { name: 'basic-toml', version: '0.1.10', source, checksum: 'ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a' },
-  { name: 'chrono', version: '0.4.45', source, checksum: '1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327' },
-  { name: 'kizunasync-bindgen', version: alpha, dependencies: ['uniffi'] },
-  { name: 'kizunasync-db', version: alpha, dependencies: ['turso', 'turso_core'] },
-  { name: 'kizunasync-ffi', version: alpha, dependencies: ['uniffi'] },
-  { name: 'turso', version: '0.8.3', source, dependencies: ['turso_core', 'turso_sdk_kit', 'turso_sync_sdk_kit'] },
-  { name: 'turso_core', version: '0.8.3', dependencies: ['chrono', 'turso_ext'] },
-  { name: 'turso_ext', version: '0.8.3', source, dependencies: ['chrono'] },
-  { name: 'turso_sdk_kit', version: '0.8.3', source, dependencies: ['turso_core', 'turso_ext'] },
-  { name: 'turso_sync_engine', version: '0.8.3', source, dependencies: ['turso_core'] },
-  { name: 'turso_sync_sdk_kit', version: '0.8.3', source, dependencies: ['turso_core', 'turso_sdk_kit', 'turso_sync_engine'] },
-  { name: 'uniffi', version: '0.31.2', source, dependencies: ['uniffi_bindgen'] },
-  { name: 'uniffi_bindgen', version: '0.31.2', source, dependencies: ['askama'] },
-]
-
-const mainline = '0.3.0-alpha.1'
-const lock = Bun.TOML.parse(read('Cargo.lock')) as { package: Parameters<typeof auditConfig>[1] }
-const manifest = Bun.TOML.parse(read('Cargo.toml')) as { workspace: { package: { version: string } } }
-
-test('the locked audit loads the policy for the workspace version', () => {
-  const version = manifest.workspace.package.version
-  const args = auditArgs(root)
-
-  if (version === mainline || version === alpha) {
-    expect(args).toEqual(['--locked', '--config', expect.any(String), 'check'])
-    expect(readFileSync(args[2]!, 'utf8')).toBe(auditConfig(version, lock.package, policy))
-  } else {
-    expect(args).toEqual(['--locked', 'check'])
-  }
-})
-
-test('the pilot and mainline dependency graphs cannot be interchanged', () => {
-  expect(() => auditConfig(mainline, pilot, policy)).toThrow('chrono')
-
-  if (manifest.workspace.package.version === mainline) {
-    expect(() => auditConfig(alpha, lock.package, policy)).toThrow('chrono')
-  }
-})
-
-test('unreviewed releases use the strict policy', () => {
-  for (const version of ['0.2.7', '0.2.7-turso.3', '0.3.0-alpha.2', '0.3.0']) {
-    expect(auditConfig(version, lock.package, policy)).toBe(policy)
-  }
-})
-
-const reviewed: [string, typeof pilot][] = [[alpha, pilot]]
-
-if (manifest.workspace.package.version === mainline) reviewed.push([mainline, lock.package])
-
-for (const [version, packages] of reviewed) {
-  test(version + ' changes only the two maintenance IDs', () => {
-    const parsed = (config: string): { advisories: { ignore: { id: string }[] } } =>
-      Bun.TOML.parse(config) as { advisories: { ignore: { id: string }[] } }
-    const config = parsed(auditConfig(version, packages, policy))
-
-    expect(config.advisories.ignore.map(entry => entry.id).sort()).toEqual(['RUSTSEC-2026-0374', 'RUSTSEC-2026-0543'])
-    config.advisories.ignore = []
-    expect(config).toEqual(parsed(policy))
-  })
-
-  test(version + ' rejects a different checksum, source, version, duplicate or caller', () => {
-    for (const change of [
-      { name: 'chrono', checksum: 'changed' },
-      { name: 'basic-toml', checksum: 'changed' },
-      { name: 'turso_ext', source: 'other' },
-      { name: 'askama', version: '0.15.0' },
-    ]) {
-      const changed = packages.map(pkg => pkg.name === change.name ? { ...pkg, ...change } : pkg)
-
-      expect(() => auditConfig(version, changed, policy)).toThrow(change.name)
-    }
-    for (const name of ['chrono', 'basic-toml', 'turso', 'uniffi']) {
-      const added = { name: 'other', version: '1', dependencies: [name] }
-
-      expect(() => auditConfig(version, [...packages, added], policy)).toThrow(name)
-    }
-    expect(() => auditConfig(version, [...packages, { name: 'chrono', version: '0.5.0' }], policy)).toThrow('chrono')
-  })
+interface IAdvisoryPolicy {
+  unmaintained: string
+  yanked: string
+  ignore: { id: string; reason: string }[]
 }
+
+function advisories(config: string): IAdvisoryPolicy {
+  return (Bun.TOML.parse(config) as { advisories: IAdvisoryPolicy }).advisories
+}
+
+test('the checked-in policy grants no exceptions, including for stable and future candidates', () => {
+  expect(advisories(POLICY)).toMatchObject({ unmaintained: 'all', yanked: 'deny', ignore: [] })
+
+  for (const version of ['0.3.0-alpha.1', '1.0.0', '1.0.0-rc.2', '1.0.0-rc.10', '1.0.0-rc.1+test', '1.0.1', '']) {
+    expect(auditConfig(version, LOCK, POLICY)).toBe(POLICY)
+  }
+})
+
+test('only the reviewed candidate receives both documented notices', () => {
+  const version = readRootManifest().version ?? ''
+  const { ignore } = advisories(auditConfig(version, LOCK, POLICY))
+  const documented = new Set(readRepoText('docs/operations/ci-cd.md').match(/RUSTSEC-\d{4}-\d{4}/g))
+
+  expect(ignore.map(({ id }) => id).sort()).toEqual(version === CANDIDATE ? NOTICES : [])
+  expect(ignore.every(({ reason }) => reason.trim().length > 0)).toBe(true)
+  expect([...documented].sort()).toEqual(ignore.map(({ id }) => id).sort())
+})
+
+test('a changed source, checksum, version, duplicate, missing crate or new caller closes the exception', () => {
+  for (const name of ['chrono', 'turso_core', 'turso_ext', 'basic-toml', 'askama_derive', 'askama', 'uniffi_bindgen', 'uniffi']) {
+    const original = LOCK.find((pkg) => pkg.name === name)
+
+    if (!original) {
+      throw new Error(`Missing reviewed dependency ${name}`)
+    }
+
+    const others = LOCK.filter((pkg) => pkg !== original)
+    const extra = { name: 'other', version: '1.0.0', dependencies: [`${name} ${original.version}`] }
+
+    for (const changed of [
+      [...others, { ...original, checksum: '0'.repeat(64) }],
+      [...others, { ...original, source: 'registry+https://example.invalid' }],
+      [...others, { ...original, version: '99.0.0' }],
+      [...LOCK, original],
+      others,
+      [...LOCK, extra],
+    ]) {
+      expect(() => auditConfig(CANDIDATE, changed, POLICY)).toThrow('Review the maintenance exceptions')
+    }
+  }
+})
+
+test('the callers at the workspace boundary must be local crates at the reviewed version', () => {
+  for (const name of ['kizunasync-db', 'kizunasync-ffi', 'kizunasync-bindgen']) {
+    for (const change of [{ source: 'git+https://example.invalid' }, { version: '1.0.0' }, { dependencies: [] }]) {
+      const changed = LOCK.map((pkg) => pkg.name === name ? { ...pkg, ...change } : pkg)
+
+      expect(() => auditConfig(CANDIDATE, changed, POLICY)).toThrow('Review the maintenance exceptions')
+    }
+  }
+})
+
+test('the required CI audit cannot inherit a Rust skip from another job', () => {
+  const job = parseWorkflow('ci.yml').jobs['rust-lint']
+  const audit = job?.steps?.find((step) => step.run === 'bun run cargo:deny')
+
+  expect(audit?.env).toMatchObject({ KSYNC_REQUIRE_RUST: '1', KSYNC_SKIP_RUST: '0' })
+  expect(audit?.if).toBeUndefined()
+})

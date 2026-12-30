@@ -10,6 +10,8 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { REPO_ROOT } from './doc-code-blocks'
+import { readTableRows } from './markdown-tables'
+import { listNativeSources, type TNativeLanguage } from './native-sources'
 
 // MARK: - Sources
 
@@ -19,13 +21,6 @@ const PAGE = 'docs/reference/query-operators.md'
 const ADAPTER_PACKAGE = 'packages/supabase/package.json'
 
 const REFUSALS_SOURCE = 'packages/core/src/query/refusals.ts'
-
-const NATIVE_SOURCES = {
-  swift: ['crates/kizunasync-ffi/bindings/swift/Sources/KizunaSync/KizunaSyncFrom.swift', 'crates/kizunasync-ffi/bindings/swift/Sources/KizunaSync/KizunaSyncClient.swift'],
-  kotlin: ['crates/kizunasync-ffi/bindings/kotlin/src/main/kotlin/com/kizunasync/kizunasync/KizunaSyncFrom.kt', 'crates/kizunasync-ffi/bindings/kotlin/src/main/kotlin/com/kizunasync/kizunasync/KizunaSyncClient.kt'],
-} as const
-
-type TNativeLibrary = keyof typeof NATIVE_SOURCES
 
 /** Members every JavaScript class carries or every thenable implements; they are not query methods. */
 const NOT_QUERY_METHODS = new Set(['constructor', 'toJSON', 'then'])
@@ -42,37 +37,15 @@ interface IRow {
   notes: string
 }
 
-/** Splits a Markdown table row on the pipes that are not escaped as `\|`. */
-const cellsOf = (line: string): string[] => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((cell) => cell.trim())
-
-/** The body rows of the first table whose header starts with `firstHeader`, one cell array per row. */
-function tableRows(markdown: string, firstHeader: string): string[][] {
-  const lines = markdown.split('\n')
-  const header = lines.findIndex((line) => line.startsWith('|') && cellsOf(line)[0] === firstHeader)
-
-  if (header < 0) {
-    return []
-  }
-  const rows: string[][] = []
-
-  for (const line of lines.slice(header + 2)) {
-    if (!line.startsWith('|')) {
-      break
-    }
-    rows.push(cellsOf(line))
-  }
-  return rows
-}
-
 /** The code-font name a row's first cell carries, linked or not. */
 const nameOf = (cell: string): string => /`([A-Za-z]+)/.exec(cell)?.[1] ?? cell
 
 function methodRows(markdown: string, firstHeader: string): IRow[] {
-  return tableRows(markdown, firstHeader).map(([method = '', javascript = '', swift = '', kotlin = '', notes = '']) => ({ method: nameOf(method), javascript, swift, kotlin, notes }))
+  return readTableRows(markdown, firstHeader).map(([method = '', javascript = '', swift = '', kotlin = '', notes = '']) => ({ method: nameOf(method), javascript, swift, kotlin, notes }))
 }
 
 /** The native name a row's Notes give, as `Swift \`match(_:pattern:)\``, `Kotlin \`ilikeAll\``, or `Swift and Kotlin \`dryRun\``; else the method's own. */
-function nativeName(row: IRow, library: TNativeLibrary): string {
+function nativeName(row: IRow, library: TNativeLanguage): string {
   const pattern = library === 'swift' ? /Swift(?: and Kotlin)? `(\w+)/ : /Kotlin `(\w+)/
 
   return pattern.exec(row.notes)?.[1] ?? row.method
@@ -162,9 +135,9 @@ function isRefusedEverywhere(method: string, refusals: IRefusals): boolean {
 // MARK: - Native sources
 
 /** Public function names: Swift `public func`, Kotlin `fun` without `private` or `internal`. */
-function nativeFunctions(library: TNativeLibrary): Set<string> {
+function nativeFunctions(library: TNativeLanguage): Set<string> {
   const pattern = library === 'swift' ? /\bpublic\s+(?:static\s+)?func\s+`?(\w+)`?/g : /^\s*(?:(?:override|suspend|inline|operator)\s+)*fun\s+(?:<[^>]*>\s*)?(\w+)\s*\(/gm
-  const names = NATIVE_SOURCES[library].flatMap((path) => [...read(path).matchAll(pattern)].map((match) => match[1] ?? ''))
+  const names = listNativeSources(library).flatMap((path) => [...read(path).matchAll(pattern)].map((match) => match[1] ?? ''))
 
   return new Set(names)
 }

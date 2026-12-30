@@ -1,12 +1,14 @@
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { consumeRateLimit, MAX_TRACKED_KEYS, rateLimitTrackedKeyCountForTests, resetRateLimitForTests } from './rate-limit'
-
-/** Filling MAX_TRACKED_KEYS keys sweeps the whole map on every call, so this case is quadratic in the cap and outlasts Bun's 5 s default on slow CI runners. */
-const CAP_CASE_TIMEOUT_MS = 30_000
 
 describe('consumeRateLimit', () => {
   beforeEach(() => {
     resetRateLimitForTests()
+  })
+
+  afterEach(() => {
+    setSystemTime()
   })
 
   test('allows requests up to the limit within the window', async () => {
@@ -72,5 +74,46 @@ describe('consumeRateLimit', () => {
     expect(rateLimitTrackedKeyCountForTests()).toBe(MAX_TRACKED_KEYS)
     // The oldest key ('test:cap-0') was dropped, so it is treated as fresh again.
     expect(await consumeRateLimit('test:cap-0', 60_000, 1)).toBe(true)
-  }, CAP_CASE_TIMEOUT_MS)
+  })
+
+  test('answers like a limiter that checks every key on every call', async () => {
+    const calls = fc.array(
+      fc.record({
+        elapsedMs: fc.nat({ max: 60 }),
+        // A caller always asks about one key with the same window.
+        bucket: fc.constantFrom({ key: 'a', windowMs: 20 }, { key: 'b', windowMs: 50 }, { key: 'c', windowMs: 50 }, { key: 'd', windowMs: 100 }),
+        limit: fc.integer({ min: 0, max: 3 }),
+      }),
+      { maxLength: 40, size: 'max' },
+    )
+
+    await fc.assert(
+      fc.asyncProperty(calls, async (steps) => {
+        const tracked = new Map<string, { at: number[]; windowMs: number }>()
+        let now = Date.UTC(2026, 0, 1)
+
+        resetRateLimitForTests()
+
+        for (const { elapsedMs, bucket: { key, windowMs }, limit } of steps) {
+          now += elapsedMs
+          setSystemTime(new Date(now))
+
+          for (const [trackedKey, entry] of tracked) {
+            entry.at = entry.at.filter((at) => at > now - entry.windowMs)
+
+            if (entry.at.length === 0) {
+              tracked.delete(trackedKey)
+            }
+          }
+          const recent = (tracked.get(key)?.at ?? []).filter((at) => at > now - windowMs)
+          const allowed = recent.length < limit
+
+          tracked.set(key, { at: allowed ? [...recent, now] : recent, windowMs })
+          expect(await consumeRateLimit(key, windowMs, limit)).toBe(allowed)
+          expect(rateLimitTrackedKeyCountForTests()).toBe(tracked.size)
+        }
+      }),
+      { seed: 1, numRuns: 500 },
+    )
+  })
 })

@@ -1,6 +1,7 @@
 /**
  * sync-release-secrets: push the release credentials from a local, gitignored
- * env file into the `kizunasync/kizunasync` GitHub Actions secrets, and
+ * env file into the secrets of the `release` GitHub Environment of
+ * `kizunasync/kizunasync`, creating the environment when it is missing, and
  * optionally add the Sonatype namespace-verification TXT record on Cloudflare.
  * Never prints a secret value. Run from the repository root:
  *
@@ -11,6 +12,9 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 
 const GITHUB_REPO = 'kizunasync/kizunasync'
+/** The publishing jobs of release.yml name this environment: only a job that names it reads the secrets. */
+const GITHUB_ENVIRONMENT = 'release'
+const ENVIRONMENT_PATH = `repos/${GITHUB_REPO}/environments/${GITHUB_ENVIRONMENT}`
 const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4'
 const CLOUDFLARE_ZONE_NAME = 'kizunasync.com'
 
@@ -117,8 +121,31 @@ function parseEnvFile(path: string): TEnvMap {
 
 // MARK: - GitHub Actions secrets
 
+/** The PUT that creates an environment also rewrites an existing one, so it runs only when the read answers 404. */
+function ensureEnvironment(dryRun: boolean): void {
+  if (dryRun) {
+    console.log(`would run: gh api -X PUT ${ENVIRONMENT_PATH} (only when the environment is missing)`)
+
+    return
+  }
+  const found = spawnSync('gh', ['api', ENVIRONMENT_PATH], { encoding: 'utf8' })
+
+  if (found.status === 0) {
+    return
+  }
+  if (!found.stderr.includes('HTTP 404')) {
+    failWith(`gh api ${ENVIRONMENT_PATH} failed: ${found.stderr.trim()}`)
+  }
+  const created = spawnSync('gh', ['api', '-X', 'PUT', ENVIRONMENT_PATH], { encoding: 'utf8' })
+
+  if (created.status !== 0) {
+    failWith(`gh api -X PUT ${ENVIRONMENT_PATH} failed: ${created.stderr.trim()}`)
+  }
+  console.log(`created environment ${GITHUB_ENVIRONMENT}`)
+}
+
 function setGithubSecret(name: string, value: string): void {
-  const result = spawnSync('gh', ['secret', 'set', name, '-R', GITHUB_REPO], { input: value, encoding: 'utf8' })
+  const result = spawnSync('gh', ['secret', 'set', name, '--env', GITHUB_ENVIRONMENT, '-R', GITHUB_REPO], { input: value, encoding: 'utf8' })
 
   if (result.status !== 0) {
     failWith(`gh secret set ${name} failed: ${result.stderr.trim()}`)
@@ -129,6 +156,9 @@ function setGithubSecret(name: string, value: string): void {
 function syncGithubSecrets(envValues: TEnvMap, dryRun: boolean): boolean {
   let usedGh = false
 
+  if (SECRET_NAMES.some((name) => (envValues[name] ?? '').length > 0)) {
+    ensureEnvironment(dryRun)
+  }
   for (const name of SECRET_NAMES) {
     const value = envValues[name]
 
@@ -137,7 +167,7 @@ function syncGithubSecrets(envValues: TEnvMap, dryRun: boolean): boolean {
       continue
     }
     if (dryRun) {
-      console.log(`would set ${name}`)
+      console.log(`would run: gh secret set ${name} --env ${GITHUB_ENVIRONMENT} -R ${GITHUB_REPO}`)
       continue
     }
     setGithubSecret(name, value)
@@ -147,7 +177,7 @@ function syncGithubSecrets(envValues: TEnvMap, dryRun: boolean): boolean {
 }
 
 function printGithubSecretNames(): void {
-  const result = spawnSync('gh', ['secret', 'list', '-R', GITHUB_REPO], { encoding: 'utf8' })
+  const result = spawnSync('gh', ['secret', 'list', '--env', GITHUB_ENVIRONMENT, '-R', GITHUB_REPO], { encoding: 'utf8' })
 
   if (result.status !== 0) {
     failWith(`gh secret list failed: ${result.stderr.trim()}`)

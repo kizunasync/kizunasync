@@ -1,7 +1,7 @@
 ---
 title: Set bucket
 description: Fill the bucket parameters the pull request is scoped by.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

@@ -1,7 +1,7 @@
 ---
 title: Get attachment status
 description: Read one attachment's queue state, progress, and last error.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

@@ -1,28 +1,13 @@
 import { RuleTester } from 'eslint'
-import { test } from 'bun:test'
-import babelParser from '@babel/eslint-parser'
 import rule from './documented-member-spacing.js'
-
-const languageOptions = {
-  parser: babelParser,
-  ecmaVersion: 'latest',
-  sourceType: 'module',
-  parserOptions: {
-    requireConfigFile: false,
-    babelOptions: {
-      presets: [['@babel/preset-typescript', { ignoreExtensions: true }]],
-      plugins: [],
-    },
-  },
-}
+import { languageOptions } from './test-support.js'
 
 const ruleTester = new RuleTester({ languageOptions })
 
-test('documented-member-spacing', () => {
-  ruleTester.run('documented-member-spacing', rule, {
-    valid: [
-      // First documented member needs no blank line above its doc block.
-      `interface I {
+ruleTester.run('documented-member-spacing', rule, {
+  valid: [
+    // First documented member needs no blank line above its doc block.
+    `interface I {
   /**
    * doc
    */
@@ -30,8 +15,8 @@ test('documented-member-spacing', () => {
 
   b(): void
 }`,
-      // Last documented member needs no blank line below it.
-      `interface I {
+    // Last documented member needs no blank line below it.
+    `interface I {
   a(): void
 
   /**
@@ -39,17 +24,17 @@ test('documented-member-spacing', () => {
    */
   b(): void
 }`,
-      // Undocumented members keep touching.
-      `interface I {
+    // Undocumented members keep touching.
+    `interface I {
   a(): void
   b(): void
   c(): void
 }`,
-    ],
-    invalid: [
-      {
-        // Documented member in the middle of an interface, packed on both sides.
-        code: `interface I {
+  ],
+  invalid: [
+    {
+      // Documented member in the middle of an interface, packed on both sides.
+      code: `interface I {
   a(): void
   /**
    * doc
@@ -57,7 +42,7 @@ test('documented-member-spacing', () => {
   b(): void
   c(): void
 }`,
-        output: `interface I {
+      output: `interface I {
   a(): void
 
   /**
@@ -67,11 +52,11 @@ test('documented-member-spacing', () => {
 
   c(): void
 }`,
-        errors: [{ messageId: 'before' }, { messageId: 'after' }],
-      },
-      {
-        // Documented method between two properties in a class body.
-        code: `class C {
+      errors: [{ messageId: 'before' }, { messageId: 'after' }],
+    },
+    {
+      // Documented method between two properties in a class body.
+      code: `class C {
   a: number
   /**
    * doc
@@ -79,7 +64,7 @@ test('documented-member-spacing', () => {
   b(): void
   c: number
 }`,
-        output: `class C {
+      output: `class C {
   a: number
 
   /**
@@ -89,11 +74,11 @@ test('documented-member-spacing', () => {
 
   c: number
 }`,
-        errors: [{ messageId: 'before' }, { messageId: 'after' }],
-      },
-      {
-        // Same shape inside a type literal.
-        code: `type T = {
+      errors: [{ messageId: 'before' }, { messageId: 'after' }],
+    },
+    {
+      // Same shape inside a type literal.
+      code: `type T = {
   a: number
   /**
    * doc
@@ -101,7 +86,7 @@ test('documented-member-spacing', () => {
   b: number
   c: number
 }`,
-        output: `type T = {
+      output: `type T = {
   a: number
 
   /**
@@ -111,18 +96,18 @@ test('documented-member-spacing', () => {
 
   c: number
 }`,
-        errors: [{ messageId: 'before' }, { messageId: 'after' }],
-      },
-      {
-        // A trailing `// note` stays on the previous member's line; the blank line lands after the note, not before it.
-        code: `interface I {
+      errors: [{ messageId: 'before' }, { messageId: 'after' }],
+    },
+    {
+      // A trailing `// note` stays on the previous member's line; the blank line lands after the note, not before it.
+      code: `interface I {
   a(): void // note
   /**
    * doc
    */
   b(): void
 }`,
-        output: `interface I {
+      output: `interface I {
   a(): void // note
 
   /**
@@ -130,11 +115,11 @@ test('documented-member-spacing', () => {
    */
   b(): void
 }`,
-        errors: [{ messageId: 'before' }],
-      },
-      {
-        // A trailing `;` stays on the member's own line on both sides.
-        code: `interface I {
+      errors: [{ messageId: 'before' }],
+    },
+    {
+      // A trailing `;` stays on the member's own line on both sides.
+      code: `interface I {
   a(): void;
   /**
    * doc
@@ -142,7 +127,7 @@ test('documented-member-spacing', () => {
   b(): void;
   c(): void;
 }`,
-        output: `interface I {
+      output: `interface I {
   a(): void;
 
   /**
@@ -152,11 +137,11 @@ test('documented-member-spacing', () => {
 
   c(): void;
 }`,
-        errors: [{ messageId: 'before' }, { messageId: 'after' }],
-      },
-      {
-        // A trailing `,` stays on the member's own line on both sides.
-        code: `type T = {
+      errors: [{ messageId: 'before' }, { messageId: 'after' }],
+    },
+    {
+      // A trailing `,` stays on the member's own line on both sides.
+      code: `type T = {
   a: number,
   /**
    * doc
@@ -164,7 +149,7 @@ test('documented-member-spacing', () => {
   b: number,
   c: number,
 }`,
-        output: `type T = {
+      output: `type T = {
   a: number,
 
   /**
@@ -174,8 +159,7 @@ test('documented-member-spacing', () => {
 
   c: number,
 }`,
-        errors: [{ messageId: 'before' }, { messageId: 'after' }],
-      },
-    ],
-  })
+      errors: [{ messageId: 'before' }, { messageId: 'after' }],
+    },
+  ],
 })

@@ -1,0 +1,32 @@
+{
+  "jobs": [
+    {
+      "active": true,
+      "drift": false,
+      "lastMessage": "",
+      "lastStart": "2026-09-11 03:16:00.007+00",
+      "lastStatus": "succeeded",
+      "name": "kizunasync-reap-tombstones",
+      "schedule": "16 3 * * *",
+      "settingsSchedule": "16 3 * * *"
+    },
+    {
+      "active": true,
+      "drift": false,
+      "lastMessage": "",
+      "lastStart": "2026-09-11 03:47:00.101+00",
+      "lastStatus": "succeeded",
+      "name": "kizunasync-compact-changelog",
+      "schedule": "47 3 * * *",
+      "settingsSchedule": "47 3 * * *"
+    },
+    {
+      "active": true,
+      "drift": false,
+      "name": "kizunasync-prune-clients",
+      "schedule": "31 3 * * *",
+      "settingsSchedule": "31 3 * * *"
+    }
+  ],
+  "pgCron": true
+}

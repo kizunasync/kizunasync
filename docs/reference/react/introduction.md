@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: What the React reference covers, its version, and which concerns Supabase's own SDK handles.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: introduction
@@ -14,7 +14,7 @@ audience: app-developer
 
 ## Version
 
-`kizunasync/react` `0.3.0-alpha.1` (Alpha). npm package `kizunasync`, import path `kizunasync/react`; React 19 optional peer. See [Installing](./installing.md).
+`kizunasync/react` `1.0.0-rc.1`. npm package `kizunasync`, import path `kizunasync/react`; React 19 optional peer. See [Installing](./installing.md).
 
 ## What this reference covers
 

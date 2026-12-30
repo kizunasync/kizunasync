@@ -25,7 +25,9 @@ import type { IProtocolRemote } from '../ports/protocol-remote'
 import { alwaysOnline, type IConnectivity } from '../ports/connectivity'
 import type { IForeground } from '../ports/foreground'
 import { EBucketKind, type IResolvedTableConfig, type TAttachmentSpec, type TBucketSpec, type TKizunaSyncConfig } from '../config/config'
+import { MAX_TIMER_DELAY_MS } from '../util/deadline'
 import { createLogger, type ILogger, type ILoggerOptions } from '../util/logger'
+import { UUID_PATTERN } from '../util/uuid'
 import { EConflictMode, EEngineErrorCode, ESyncMode, TEngineError, type TBucketParams, type TCheckpointState, type TEngineConfig, type TEngineDeps, type TEngineEvent, type TOverwriteRecord, type TRejectionRecord, type TTableConfig, type TUuid } from '../wire/types'
 
 // MARK: - Public surface
@@ -168,13 +170,6 @@ export interface IKizunaSyncOptions extends TEngineDeps {
 }
 
 const DEFAULT_SCHEMA_VERSION = 1
-
-/**
- * RFC 4122 textual layout, any version and variant nibble, case-insensitive:
- * the shape `kizunasync._clients.client_id` accepts. Identical to the pattern
- * `packages/protocol/harness/ajv-validate.ts` registers for the wire key.
- */
-const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
 /**
  * The poll fallback is the client's last-resort recovery path. The app-facing
@@ -375,6 +370,7 @@ function resolveSetup(config: TKizunaSyncConfig, options: IKizunaSyncOptions): T
   // Minted with the built-in uuid rather than the injected one: `options.uuid` is the mutation-id source a test freezes to a counter, and a counter is not an identity the server's uuid column can hold.
   const clientId = options.clientId ?? defaultUuid()
 
+  // RFC 4122 textual layout, any version and variant nibble, case-insensitive: the shape `kizunasync._clients.client_id` accepts. Identical to the pattern `packages/protocol/harness/ajv-validate.ts` registers for the wire key.
   if (!UUID_PATTERN.test(clientId)) {
     throw new TEngineError(
       EEngineErrorCode.CONFIG_INVALID,
@@ -403,8 +399,10 @@ function assertClientConfig(input: { config: TKizunaSyncConfig; schemaVersion: n
   if (!Number.isSafeInteger(schemaVersion)) {
     throw configInvalid(`schemaVersion must be an integer, got ${quoteValue(schemaVersion)}`)
   }
-  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 0) {
-    throw configInvalid(`pollIntervalMs must be 0 or a positive number of milliseconds, got ${quoteValue(pollIntervalMs)}`)
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 0 || pollIntervalMs > MAX_TIMER_DELAY_MS) {
+    throw configInvalid(
+      `pollIntervalMs must be 0 or a positive number of milliseconds up to ${MAX_TIMER_DELAY_MS}, got ${quoteValue(pollIntervalMs)}`,
+    )
   }
 }
 
