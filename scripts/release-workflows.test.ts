@@ -98,6 +98,20 @@ afterAll(() => {
   rmSync(fakeBin, { recursive: true, force: true })
 })
 
+test('the iOS build rejects a changed XcodeGen download before unpacking it', () => {
+  const step = readJob('ci.yml', 'apple-xcframework').steps?.find(({ run }) => run?.includes('xcodegen.artifactbundle'))?.run ?? ''
+  const script = [
+    'curl() { printf "changed" > "$work/xcodegen.zip"; }',
+    'unzip() { echo "unpacked"; exit 0; }',
+    step
+  ].join('\n')
+  const result = spawnSync('bash', ['-c', script], { env: { ...process.env, RUNNER_TEMP: fakeBin }, encoding: 'utf8' })
+
+  expect(result.status).toBe(1)
+  expect(result.stdout).toContain('xcodegen.zip: FAILED')
+  expect(result.stdout).not.toContain('unpacked')
+})
+
 const TAG_RUN = { event: 'push', path: '.github/workflows/release.yml', head_branch: 'v1.0.0', head_sha: APPROVED_SHA }
 
 const RECOVERY_JOBS = requiredChecks({ full: true, release: true, recovery: true, changes: {} })

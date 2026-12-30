@@ -747,11 +747,18 @@ jobs:
           path: dist/apple
           if-no-files-found: error
           retention-days: 30
-      - name: Install XcodeGen
-        run: brew install xcodegen
       - name: Generate Xcode project
         working-directory: examples/todo-ios
-        run: xcodegen generate
+        run: |
+          set -euo pipefail
+          version=2.49.1
+          sha256=ff0f326038509375ba0406181d6c3c395250c0a451e0a4cf4e7f918a6ee27529
+          work=$(mktemp -d "$RUNNER_TEMP/xcodegen.XXXXXX")
+          curl -fsSL --retry 3 --max-time 90 --proto '=https' \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.artifactbundle.zip" -o "$work/xcodegen.zip"
+          printf '%s  %s\n' "$sha256" "$work/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$work/xcodegen.zip" -d "$work"
+          "$work/xcodegen.artifactbundle/xcodegen-$version-macosx/bin/xcodegen" generate
       - name: xcodebuild (Debug, iphonesimulator)
         working-directory: examples/todo-ios
         run: |

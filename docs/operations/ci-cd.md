@@ -192,7 +192,11 @@ On `ubuntu-24.04` the job also passes `--apps` and `--database`. `--apps` type-c
 
 With path filters, a successful workflow may skip jobs that aren't relevant to a given change. Any N-API, XCFramework, AAR, or APK produced here is a temporary CI artifact, not a public release. Simulator, emulator, and assembly jobs do not serve as evidence of running on real physical devices.
 
-Both `bun run test:swift` and `bun run test:todo-ios` execute `scripts/check-xcframework-fresh.sh` before running `swift test`. That shell script halts execution with a clear message prompting you to `bun run cargo:xcframework` if the built `KizunaSyncFfi.xcframework` is out of date compared to the Rust source. This means a stale local framework cannot quietly pass the tests. The `apple-xcframework` job installs XcodeGen, runs `xcodegen generate`, and then invokes `xcodebuild build` with the relevant scheme and platform for the iOS Simulator, making sure the SwiftUI app shell builds against the current `TodoIosCore` and `KizunaSync` products. The `android` job runs `./gradlew :android:testDebugUnitTest` to exercise `KizunaSyncConnectivityPathMonitor` and `KizunaSyncProcessForegroundSource` in a JVM environment using Robolectric.
+Before `bun run test:swift` or `bun run test:todo-ios` starts the Swift tests, `scripts/check-xcframework-fresh.sh` compares `KizunaSyncFfi.xcframework` with the Rust source. If the framework is stale, rebuild it with `bun run cargo:xcframework`.
+
+The `apple-xcframework` job downloads the prebuilt [XcodeGen](https://github.com/yonaskolb/XcodeGen) archive and checks its SHA-256 digest before unpacking it. It generates the Xcode project and builds the SwiftUI example for the iOS Simulator against `TodoIosCore` and `KizunaSync`.
+
+The `android` job runs `./gradlew :android:testDebugUnitTest` to test `KizunaSyncConnectivityPathMonitor` and `KizunaSyncProcessForegroundSource` on the JVM with Robolectric.
 
 ## Release workflows
 
