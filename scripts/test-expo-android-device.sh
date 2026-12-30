@@ -10,24 +10,35 @@ PACKAGE="com.kizunasync.exampletodo"
 # Written by writeEngineProbe in examples/todo-expo/src/kizunasync-shim.ts.
 PROBE="/data/data/$PACKAGE/files/kizunasync-engine.txt"
 
+pid=""
 fail() {
   echo "error: $1" >&2
-  adb logcat -d | tail -200 >&2
+  adb logcat -b crash -d -t 80 >&2 || true
+  if [[ -n "$pid" ]]; then
+    adb logcat -d --pid="$pid" | tail -100 >&2 || true
+  fi
   exit 1
 }
 
 adb root
 adb wait-for-device
 adb install -r "$APK"
-adb shell monkey -p "$PACKAGE" -c android.intent.category.LAUNCHER 1 || fail "$PACKAGE did not start"
+adb shell test ! -e "$PROBE" || fail "could not confirm a clean launch of $PACKAGE"
 
-deadline=$((SECONDS + 60))
-engine=""
-until [[ "$engine" == *rust* ]]; do
-  if ((SECONDS >= deadline)); then
-    fail "$PROBE did not report the rust engine within 60 seconds (read: '$engine')"
-  fi
+# An injected launcher event can succeed before the activity starts.
+launch="$(adb shell am start -W -n "$PACKAGE/.MainActivity" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER)" || fail "$PACKAGE did not start"
+echo "$launch"
+grep -qx 'Status: ok' <<< "$launch" || fail "$PACKAGE did not finish launching"
+pid="$(adb shell pidof "$PACKAGE" || true)"
+[[ "$pid" =~ ^[0-9]+$ ]] || fail "$PACKAGE has no running process"
+
+for _ in {1..30}; do
   sleep 2
   engine="$(adb shell cat "$PROBE" 2>/dev/null || true)"
+  [[ "$(adb shell pidof "$PACKAGE" || true)" == "$pid" ]] || fail "$PACKAGE stopped or restarted"
+  if [[ "$engine" == rust ]]; then
+    echo "$PACKAGE runs the rust engine"
+    exit 0
+  fi
 done
-echo "$PACKAGE runs the rust engine"
+fail "$PROBE did not report the rust engine within 60 seconds"

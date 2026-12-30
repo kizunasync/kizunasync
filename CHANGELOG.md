@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Made the Android Expo test wait for the app to launch and confirm that the same process opened the Rust engine.
+
 ## [1.0.0-rc.1] - 2026-12-30
 
 ### Added

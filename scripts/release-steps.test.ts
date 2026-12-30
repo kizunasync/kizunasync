@@ -196,3 +196,52 @@ test('staging requires every asset before publication and checks each one again 
     }
   }
 }, 20_000)
+
+// MARK: - Expo release launch
+
+const ADB_STUB = `#!/bin/bash
+set -eu
+case "$*" in
+  root|wait-for-device|"install -r app.apk") ;;
+  "shell test ! -e $PROBE") [[ "$CASE" != stale ]] ;;
+  "shell am start -W -n $APP/.MainActivity"*)
+    touch started
+    if [[ "$CASE" == timeout ]]; then echo 'Status: timeout'; else echo 'Status: ok'; fi ;;
+  "shell pidof $APP")
+    [[ -f started && "$CASE" != crash ]] || exit 1
+    if [[ -f read && "$CASE" == restart ]]; then echo 43; else echo 42; fi ;;
+  "shell cat $PROBE")
+    if [[ ! -f read ]]; then touch read; exit 1; fi
+    case "$CASE" in
+      missing) exit 1 ;;
+      invalid) echo not-rust ;;
+      *) echo rust ;;
+    esac ;;
+  logcat*) echo "diagnostics $*" ;;
+  *) exit 2 ;;
+esac
+`
+
+test('the Expo APK must report the Rust engine on this launch and keep its process', () => {
+  const app = 'com.kizunasync.exampletodo'
+  const probe = `/data/data/${app}/files/kizunasync-engine.txt`
+
+  writeFileSync(join(root, 'adb'), ADB_STUB, { mode: 0o700 })
+  writeFileSync(join(root, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+
+  for (const scenario of ['fresh', 'timeout', 'stale', 'crash', 'restart', 'invalid', 'missing']) {
+    const cwd = join(root, `expo-${scenario}`)
+    const env = { PATH: `${root}:/usr/bin:/bin`, CASE: scenario, APP: app, PROBE: probe }
+
+    mkdirSync(cwd)
+    const result = Bun.spawnSync(['bash', join(import.meta.dir, 'test-expo-android-device.sh'), 'app.apk'], { cwd, env, timeout: 4000 })
+
+    expect(result.exitCode).toBe(scenario === 'fresh' ? 0 : 1)
+
+    if (scenario === 'fresh') {
+      expect(result.stdout.toString()).toContain('runs the rust engine')
+    } else {
+      expect(result.stderr.toString()).toContain('diagnostics')
+    }
+  }
+}, 10_000)
