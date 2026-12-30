@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-
-- Made the Android Expo test wait for the app to launch and confirm that the same process opened the Rust engine.
-
 ## [1.0.0-rc.1] - 2026-12-30
 
 ### Added
@@ -68,6 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Made the Android Expo test wait for the app to launch and confirm that the same process opened the Rust engine.
 - Restored fast filtered reads after a table shrank or earlier filters filled the index slots.
 - Blocked publication if a release file was missing or empty or if the Swift archive failed its checksum.
 - Kept all Inspector links and React tabs visible on narrow screens and increased the contrast of selected tabs in the React and Vue examples.
