@@ -51,6 +51,24 @@ import com.kizunasync.kizunasync.KizunaSyncClient
 
 The module should now resolve the [types](./types.md) this reference documents, starting with `KizunaSyncClient`, `KizunaSyncClientConfig`, `KizunaSyncQuery`, and `KizunaSyncScheduler` from `com.kizunasync.kizunasync`. The next step is [Initializing](./initializing.md), which opens the local database and points the client at the [Supabase](https://supabase.com) project.
 
+## Configure the offline test
+
+To run the [offline reopen test](./initializing.md#reopen-offline-on-android), add the Android test runner and JUnit 4 to the app module. These dependencies apply only to instrumented tests.
+
+```kotlin
+// app/build.gradle.kts (excerpt)
+android {
+    defaultConfig {
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+}
+
+dependencies {
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("junit:junit:4.13.2")
+}
+```
+
 ## Related reference
 
 - [Introduction](./introduction.md)

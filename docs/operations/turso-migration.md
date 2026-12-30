@@ -8,7 +8,7 @@ audience: app-developer
 
 # Upgrade and recover local data
 
-An app update keeps the database on the device. The new version opens the same file or browser store, with its rows, queued writes, rejections, and uploads, and sync continues from the same position. This page covers the upgrade of a database written by `0.2.6-alpha.3`, which stored it with SQLite, to [Turso](https://github.com/tursodatabase/turso), the local store of every later release. It also covers recovery on every platform.
+An app update keeps local rows, queued writes, rejections, attachment uploads, and the sync checkpoint. When you upgrade a SQLite database from `0.2.6-alpha.3` to [Turso](https://github.com/tursodatabase/turso), allow time for a full download. The [first pull](#registering-tables-after-a-pull) starts at zero because that checkpoint doesn't record which tables the app synced.
 
 The database in your Supabase project has its own upgrade, [`kizunasync upgrade`](../cli/upgrading.md). [Versions and compatibility](../resources/compatibility.md#upgrade-a-live-app) gives the order of the two.
 

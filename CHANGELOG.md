@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Clarified when an upgrade downloads all rows and showed how to reopen a pending write in an Android test.
 - Blocked publication if a release file was missing or empty or if the Swift archive failed its checksum.
 - Verified the prebuilt XcodeGen archive and used it to generate the iOS example in CI.
 

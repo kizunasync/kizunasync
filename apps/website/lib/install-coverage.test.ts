@@ -76,6 +76,7 @@ const KOTLIN_ARTIFACTS: Array<[string, string]> = [
   ['io.github.jan.supabase.auth.', 'auth-kt'],
   ['io.github.jan.supabase.realtime.', 'realtime-kt'],
   ['io.github.jan.supabase.', 'io.github.jan-tennert.supabase:bom'],
+  ['org.junit.Test', 'junit:junit'],
 ]
 
 // MARK: - Installing pages
@@ -235,6 +236,7 @@ describe('install coverage checks', () => {
       'import kotlinx.coroutines.launch',
       'import androidx.compose.ui.Modifier',
       'import io.ktor.client.HttpClient',
+      'import org.junit.Test',
     ]
 
     expect(namesIn('ts', javascript).map(packageOf)).toEqual(['react-native-url-polyfill', 'kizunasync/expo', null, null, 'expo'])
@@ -248,6 +250,7 @@ describe('install coverage checks', () => {
       null,
       null,
       'io.ktor.client.HttpClient',
+      'junit:junit',
     ])
     expect(requiredName('javascript', '@supabase/supabase-js')).toBe('@supabase/supabase-js')
     expect(requiredName('react', 'react-dom/client')).toBeNull()

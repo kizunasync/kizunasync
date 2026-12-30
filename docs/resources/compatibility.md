@@ -42,7 +42,7 @@ The test suite runs these mixes for the five newest releases and for the first s
 
 The other order also works. The app then lacks whatever the newer SQL pack adds until step 1 is done.
 
-The new client opens the existing database on the device. Rows, queued writes, rejections, attachment uploads, and the sync position stay where they were, and the app doesn't download everything again. [Upgrade and recover local data](../operations/turso-migration.md) covers what the first open does with a database written by `0.2.6-alpha.3`.
+The new client reopens the database on the device with its rows, queued writes, rejections, and attachment uploads. Sync can resume from the saved checkpoint if the registered tables, primary keys, and bucket definitions still match. If they change or the checkpoint lacks a registration record, as in `0.2.6-alpha.3`, [plan for a full download](../operations/turso-migration.md#registering-tables-after-a-pull).
 
 Plan to move forward only. The suite does open an upgraded database with the previous release, and natively the rows and the queue are intact, but later releases may drop that. In a browser, an app rolled back to `0.2.6-alpha.3` shows the data from before the update.
 
