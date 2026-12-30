@@ -6,9 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- Checked the Android process again after the first engine report and ran the Expo iOS simulator on Intel first.
-- Fixed a crash when the Expo example drew its Android tab icons on launch.
-
 ## [1.0.0-rc.1] - 2026-12-30
 
 ### Added
@@ -31,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Checked the Android process again after the first engine report and ran the Expo iOS simulator on Intel first.
 - Rechecked indexes after sync added distinct values, counting repeated filters on one column only once per query.
 - Clarified when an upgrade downloads all rows and showed how to reopen a pending write in an Android test.
 - Verified the prebuilt XcodeGen archive and used it to generate the iOS example in CI.
@@ -67,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed a crash when the Expo example drew its Android tab icons on launch.
 - Made the Android Expo test wait for the app to launch and confirm that the same process opened the Rust engine.
 - Restored fast filtered reads after a table shrank or earlier filters filled the index slots.
 - Blocked publication if a release file was missing or empty or if the Swift archive failed its checksum.
