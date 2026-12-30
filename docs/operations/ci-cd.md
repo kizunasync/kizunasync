@@ -200,7 +200,11 @@ The `android` job runs `./gradlew :android:testDebugUnitTest` to test `KizunaSyn
 
 ## Release workflows
 
-A pushed `v*` tag runs `release.yml`. The workflow must run from the same tag and commit it publishes, including on a manual retry. `guard` checks out `refs/tags/<tag>` and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, `prerelease`, and `commit`. `stage`, `swift`, and `kotlin` check out that `commit`, so a branch or a moved tag of the same name cannot replace what `guard` checked. `ci` then runs `ci.yml` with `full: true`. `stage` downloads that run's artifacts, names the GitHub Release files, creates the release when it is missing, and compares the published files with the staged ones. `swift` and `kotlin` publish next. `npm` publishes after both succeed. It publishes the tarballs of that run's `npm-packages` artifact, the files `installed` tested, in the order of `publish-order.txt`, and skips a version npm already has. `demo` and `website` deploy after `npm` succeeds.
+A pushed `v*` tag runs `release.yml`. The workflow must run from the same tag and commit it publishes, including on a manual retry. `guard` checks out `refs/tags/<tag>` and runs `bash scripts/release-guard.sh "$TAG"`, which writes `version`, `npm_tag`, `prerelease`, and `commit`. `stage`, `swift`, and `kotlin` check out that `commit`, so a branch or a moved tag of the same name cannot replace what `guard` checked. `ci` then runs `ci.yml` with `full: true`.
+
+Before creating the GitHub release, `stage` checks that the run produced five CLI binaries, both Android AARs, the XCFramework archive and its checksum. It rejects missing or empty files and verifies the archive against the checksum. Every run compares all nine published files with the staged copies, including on a retry.
+
+`swift` and `kotlin` publish next. `npm` publishes after both succeed. It publishes the tarballs of that run's `npm-packages` artifact, the files `installed` tested, in the order of `publish-order.txt`, and skips a version npm already has. `demo` and `website` deploy after `npm` succeeds.
 
 A maintainer finishes a stopped release from the same workflow:
 
@@ -216,7 +220,7 @@ A maintainer finishes a stopped release from the same workflow:
 
 | Job | Builds | Publishes to | Secrets |
 |---|---|---|---|
-| `stage` | Release files from the run: CLI binaries, XCFramework zip, and both AARs | The matching GitHub Release | none beyond `GITHUB_TOKEN` |
+| `stage` | Release files from the run: CLI binaries, XCFramework zip and checksum, and both AARs | The matching GitHub Release | none beyond `GITHUB_TOKEN` |
 | `swift` | The checksum already attached to the GitHub Release | A version tag on `kizunasync/kizunasync-swift`, which is the coordinate [Swift: Installing](../reference/swift/installing.md) gives readers; that package exports the `KizunaSync` and `KizunaSyncEngine` products | `KSYNC_SWIFT_DEPLOY_KEY` |
 | `kotlin` | The client and engine AARs through `scripts/build-android-aar.sh --prebuilt` | Maven Central as `com.kizunasync:kizunasync`, which is the coordinate [Kotlin: Installing](../reference/kotlin/installing.md) gives readers, and `com.kizunasync:kizunasync-engine`, which it depends on | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_SIGNING_KEY`, `MAVEN_SIGNING_KEY_ID`, `MAVEN_SIGNING_PASSWORD` |
 | `npm` | Nothing. It takes the tarballs `package` packed | npm for the five `@kizunasync/<platform>` packages and then `kizunasync`, the coordinate [JavaScript: Installing](../reference/javascript/installing.md) and [Install](../cli/install.md) give readers | none |

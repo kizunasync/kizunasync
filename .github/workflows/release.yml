@@ -60,15 +60,22 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" | bun scripts/check-ci-results.ts --recovery
       - { uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, with: { path: dist/run, run-id: '${{ inputs.run_id || github.run_id }}', github-token: '${{ github.token }}' } } # v8
       - run: |
-          mkdir -p dist/binaries && cp -R dist/run/binaries-*/. dist/binaries/
-          mkdir -p dist/release
-          for file in dist/binaries/*/kizunasync dist/binaries/*/kizunasync.exe; do
-            triple="$(basename "$(dirname "$file")")" name="$(basename "$file")"
-            cp "$file" "dist/release/kizunasync-$VERSION-$triple${name#kizunasync}"
+          set -euo pipefail
+          mkdir dist/release
+          for triple in darwin-arm64 darwin-x64 linux-arm64-gnu linux-x64-gnu win32-x64-msvc; do
+            extension=""
+            if [[ "$triple" == win32-* ]]; then extension=.exe; fi
+            cp dist/run/binaries-*/"$triple/kizunasync$extension" "dist/release/kizunasync-$VERSION-$triple$extension"
           done
-          cp dist/run/xcframework/* dist/release/
+          cp dist/run/xcframework/KizunaSyncFfi.xcframework.zip{,.checksum} dist/release/
           cp dist/run/aar/engine/build/outputs/aar/engine-release.aar "dist/release/kizunasync-engine-$VERSION.aar"
           cp dist/run/aar/android/build/outputs/aar/android-release.aar "dist/release/kizunasync-$VERSION.aar"
+          for file in dist/release/*; do
+            test -s "$file" || { echo "::error::Empty release asset $file"; exit 1; }
+          done
+          zip=dist/release/KizunaSyncFfi.xcframework.zip
+          digest="$(shasum -a 256 "$zip")"
+          [[ "${digest%% *}" == "$(cat "$zip.checksum")" ]] || { echo "::error::XCFramework checksum mismatch"; exit 1; }
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" dist/release/* --verify-tag --title "$TAG" --generate-notes --prerelease=${{ needs.guard.outputs.prerelease }}
           gh release download "$TAG" --dir dist/published && diff -r dist/release dist/published
   swift:
@@ -92,7 +99,7 @@ jobs:
           fi
           (cd ../.. && bash scripts/sync-swift-package.sh dist/kizunasync-swift --version "$VERSION" --checksum "$checksum")
           git config user.name kizunasync-release && git config user.email kizunasync@smartsquad.io
-          git add -A && { git diff --cached --quiet || git commit -s -m "chore: release $VERSION"; }
+          git add -A && { git diff --cached --quiet || git commit -m "chore: release $VERSION"; }
           git tag -a "$VERSION" -m "Release $VERSION" && git push --atomic origin HEAD:refs/heads/main "refs/tags/$VERSION"
   kotlin:
     needs: [guard, stage]

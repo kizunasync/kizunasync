@@ -1,4 +1,5 @@
 /// <reference types="bun" />
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -139,11 +140,14 @@ function releaseAssets(): Map<string, string> {
   return assets
 }
 
-test('staging creates a release once and rejects any missing, extra or changed asset on retry', () => {
+test('staging requires every asset before publication and checks each one again on retry', () => {
   const command = parseWorkflow('release.yml').jobs.stage?.steps?.find(({ run }) => run?.includes('gh release create'))?.run
   const step = command?.replace(/\$\{\{\s*needs\.guard\.outputs\.prerelease\s*\}\}/g, 'true') ?? ''
   const assets = releaseAssets()
-  const cases = ['new', 'same', 'extra', ...[...assets.keys()].flatMap((name) => [`missing-${name}`, `changed-${name}`])]
+  const cases = ['new', 'same', 'extra', 'wrong-checksum', ...[...assets.keys()].flatMap((name) => [`absent-${name}`, `empty-${name}`, `missing-${name}`, `changed-${name}`])]
+  const contents = (file: string): string => file.endsWith('.checksum')
+    ? createHash('sha256').update(file.slice(0, -'.checksum'.length)).digest('hex') + '\n'
+    : file
 
   expect(assets.size).toBe(9)
   expect(step).not.toContain('--clobber')
@@ -153,29 +157,42 @@ test('staging creates a release once and rejects any missing, extra or changed a
     const cwd = join(root, scenario)
     const env = { PATH: `${root}:/usr/bin:/bin`, VERSION, TAG: `v${VERSION}` }
     const published = join(cwd, 'published')
+    const invalidSource = scenario.startsWith('absent-') || scenario.startsWith('empty-') || scenario === 'wrong-checksum'
 
     for (const [name, file] of assets) {
       const source = join(cwd, 'dist/run', file)
+      const value = contents(file)
 
-      mkdirSync(dirname(source), { recursive: true })
-      writeFileSync(source, file)
+      if (scenario !== `absent-${name}`) {
+        mkdirSync(dirname(source), { recursive: true })
+        const corrupted = scenario === 'wrong-checksum' && file.endsWith('.zip')
 
-      if (scenario !== 'new' && scenario !== `missing-${name}`) {
+        writeFileSync(source, scenario === `empty-${name}` ? '' : corrupted ? 'corrupt' : value)
+      }
+
+      if (!invalidSource && scenario !== 'new' && scenario !== `missing-${name}`) {
         mkdirSync(published, { recursive: true })
-        writeFileSync(join(published, name), scenario === `changed-${name}` ? 'different' : file)
+        writeFileSync(join(published, name), scenario === `changed-${name}` ? 'different' : value)
       }
     }
     if (scenario === 'extra') {
       writeFileSync(join(published, 'extra'), 'extra')
     }
     const result = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', step], { cwd, env })
+
+    if (invalidSource) {
+      expect(result.exitCode).not.toBe(0)
+      expect(existsSync(join(cwd, 'requests'))).toBe(false)
+      continue
+    }
+
     const requests = readFileSync(join(cwd, 'requests'), 'utf8').trim().split('\n')
 
     expect(requests).toEqual(scenario === 'new' ? ['view', 'create', 'download'] : ['view', 'download'])
     expect(result.exitCode === 0).toBe(scenario === 'new' || scenario === 'same')
 
     for (const [name, file] of assets) {
-      expect(readFileSync(join(cwd, 'dist/release', name), 'utf8')).toBe(file)
+      expect(readFileSync(join(cwd, 'dist/release', name), 'utf8')).toBe(contents(file))
     }
   }
 }, 20_000)
