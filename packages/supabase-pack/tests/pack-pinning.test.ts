@@ -3,12 +3,16 @@
  * fails here. Most read only the files. The secondary-index and trigger counts
  * read the rebuilt database as well, and skip loudly when none is reachable.
  */
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { SQL as Sql } from 'bun'
 import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CURSOR_TOKEN } from '../../protocol/spec/cursor-token'
+import { DB_URL } from './support/pg'
+import { listTrackedFiles, readRepoFile } from './support/repo'
+import { readFunctionBodies, stripSqlComments } from './support/sql-text'
+import { closeAfterAll } from './support/transaction'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..')
 const PACK = join(ROOT, 'packages/supabase-pack')
@@ -17,8 +21,7 @@ const MANIFEST = JSON.parse(readFileSync(join(PACK, 'pack.manifest.json'), 'utf8
   pack: string[]
   demo: string[]
 }
-const PACKAGE_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string }
-const DB_URL = process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+const PACKAGE_VERSION = JSON.parse(readFileSync(join(PACK, 'package.json'), 'utf8')) as { version: string }
 
 let db: Sql | null = null
 let reachable = false
@@ -36,27 +39,14 @@ try {
   )
 }
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 describe('pack pinning', () => {
-  test('every pack_version literal equals the workspace version', () => {
-    const versions = [...SQL.matchAll(/'([^']+)'\s*,\s*'p_|'([^']+)'\s*,\s*'0\.|'([^']+)',\s*'/g)]
-    const literals = [...SQL.matchAll(/'0\.[^']+'/g)].map((match) => match[0].slice(1, -1))
-    const packVersions = [...SQL.matchAll(/'([^']+)',\s*'[^']*',\s*$/gm)]
-
-    void versions
-    void packVersions
-    const seeded = [...SQL.matchAll(/'([0-9][^']*)'/g)]
-      .map((match) => match[1])
-      .filter((value) => value === PACKAGE_VERSION.version || /^\d+\.\d+\.\d+/.test(value ?? ''))
-    const distinct = [...new Set(literals.filter((value) => /^\d+\.\d+/.test(value)))]
+  test('every quoted pack version equals the package manifest version', () => {
+    const quoted = [...SQL.matchAll(/'(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)'/g)].map((match) => match[1])
+    const distinct = [...new Set(quoted)]
 
     expect(distinct).toEqual([PACKAGE_VERSION.version])
-    expect(seeded.some((value) => value === PACKAGE_VERSION.version)).toBe(true)
   })
 
   test('no add column if not exists conflict_journal in the pack', () => {
@@ -105,15 +95,15 @@ describe('pack pinning', () => {
   test('function inventory matches sql-pack spelled counts', () => {
     const functions = [...SQL.matchAll(/create or replace function kizunasync\./g)]
 
-    expect(functions).toHaveLength(76)
+    expect(functions).toHaveLength(78)
     const tables = [...SQL.matchAll(/create (?:unlogged )?table if not exists kizunasync\./g)]
 
     expect(tables).toHaveLength(14)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
-    expect(sqlPack).toMatch(/seventy-six functions/)
+    expect(sqlPack).toMatch(/seventy-eight functions/)
     expect(sqlPack).toMatch(/fourteen tables/)
-    expect(sqlPack).toMatch(/Sixty-six further functions/)
+    expect(sqlPack).toMatch(/Sixty-seven further functions/)
     const whats = readFileSync(join(ROOT, 'docs/cli/whats-installed.md'), 'utf8')
 
     expect(whats).toMatch(/five families/)
@@ -169,6 +159,26 @@ describe('pack pinning', () => {
     expect(inspector).toContain(`http://127.0.0.1:${api}`)
   })
 
+  test('the change sequence is drawn by the stamp and the seed alone, each under the stamp lock', () => {
+    const pack = stripSqlComments(SQL)
+    const bodies = readFunctionBodies(pack)
+    const draw = /\b(?:nextval|setval)\s*\([^)]*_change_seq/i
+    const drawers = bodies.filter(({ body }) => draw.test(body))
+    const unlocked = drawers.filter(({ body }) => {
+      const lock = body.indexOf('perform pg_advisory_xact_lock(1264210777, 1);')
+
+      return lock < 0 || lock > body.search(draw)
+    })
+    const outsideBodies = bodies.reduce((text, { body }) => text.replace(body, () => ''), pack)
+    const productSources = listTrackedFiles('crates/kizunasync-cli/src/*.rs', 'packages/*/src/*.ts')
+    const drawingSources = productSources.filter((file) => /\b(?:nextval|setval)\b[^;\n]*_change_seq|_change_seq[^;\n]*\b(?:nextval|setval)\b/i.test(readRepoFile(file)))
+
+    expect(drawers.map(({ name }) => name).sort()).toEqual(['kizunasync._seed_changelog', 'kizunasync._stamp_transaction'])
+    expect(unlocked.map(({ name }) => name)).toEqual([])
+    expect(outsideBodies.match(/.*\b(?:nextval|setval)\s*\(.*/gi) ?? []).toEqual([])
+    expect(drawingSources).toEqual([])
+  })
+
   test('pack ∪ demo equals the sql files under migrations and demo', () => {
     const migrations = readdirSync(join(PACK, 'supabase/migrations')).filter((name) => name.endsWith('.sql'))
     const demo = readdirSync(join(PACK, 'supabase/demo')).filter((name) => name.endsWith('.sql'))
@@ -186,8 +196,8 @@ describe('provisions ledger seed pinning', () => {
     const rows = [...seed.matchAll(/^\s*\('([a-z]+)',/gm)].map((match) => match[1])
     const functions = rows.filter((kind) => kind === 'function')
 
-    expect(rows).toHaveLength(81)
-    expect(functions).toHaveLength(76)
+    expect(rows).toHaveLength(83)
+    expect(functions).toHaveLength(78)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
 
     expect(sqlPack).toContain(`The migration seeds ${rows.length} rows: ${functions.length} functions,`)
@@ -195,6 +205,18 @@ describe('provisions ledger seed pinning', () => {
 })
 
 describe.skipIf(!reachable)('pack inventory counts in the database', () => {
+  test('every pack function pins an empty search_path', async () => {
+    const functions = await db!`
+      select p.proname::text as name, coalesce(p.proconfig @> array['search_path=""'], false) as pinned
+      from pg_proc p
+      join pg_namespace s on s.oid = p.pronamespace
+      where s.nspname = 'kizunasync'
+      order by p.proname`
+
+    expect(functions.length).toBeGreaterThanOrEqual(78)
+    expect(functions.filter((row: { pinned: boolean }) => !row.pinned).map((row: { name: string }) => row.name)).toEqual([])
+  })
+
   test('secondary indexes match the docs spelled counts', async () => {
     const [row] = await db!`
       select count(*)::int as n
@@ -204,12 +226,12 @@ describe.skipIf(!reachable)('pack inventory counts in the database', () => {
       where s.nspname = 'kizunasync'
         and not exists (select 1 from pg_constraint c where c.conindid = i.indexrelid)`
 
-    expect(row.n).toBe(12)
+    expect(row.n).toBe(13)
     const sqlPack = readFileSync(join(ROOT, 'docs/reference/sql-pack.md'), 'utf8')
     const whats = readFileSync(join(ROOT, 'docs/cli/whats-installed.md'), 'utf8')
 
-    expect(sqlPack).toMatch(/twelve secondary indexes/)
-    expect(whats).toMatch(/The pack creates twelve indexes/)
+    expect(sqlPack).toMatch(/thirteen secondary indexes/)
+    expect(whats).toMatch(/The pack creates thirteen indexes/)
   })
 
   test('triggers match the docs spelled count', async () => {
@@ -243,7 +265,7 @@ describe.skipIf(!reachable)('pack inventory counts in the database', () => {
       from pg_proc p
       join pg_namespace s on s.oid = p.pronamespace
       where s.nspname = 'kizunasync'
-        and p.proname in ('pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_vacuum')
+        and p.proname in ('pull', 'push', 'attachment_confirm', 'attachment_metadata', 'attachment_removable', 'attachment_vacuum')
       order by p.proname`
 
     expect(documented).toEqual([...installed])

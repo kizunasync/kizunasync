@@ -142,6 +142,36 @@ final class KizunaSyncOperatorTests: XCTestCase {
     await client.dispose()
   }
 
+  func testEveryReturnedJsonPathRefusesTheWriteBeforeChangingAnyRow() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.remove() }
+    let (client, table) = try await seeded(sandbox)
+    let depth = try await client.outboxDepth()
+    let original = try await table.select().eq("id", "p1").single() as? NSDictionary
+    let terminals: [(KizunaSyncWriteSelectBuilder) async throws -> Any] = [
+      { try await $0.execute() }, { try await $0.single() }, { try await $0.maybeSingle() },
+    ]
+
+    XCTAssertNotNil(original)
+    for path in ["tags->0", "tags->>0"] {
+      for columns in ["\(path), id", "id, \(path), title", "title, \(path)"] {
+        for run in terminals {
+          for write in [table.update(["title": "changed"]), table.delete()] {
+            let returning = write.eq("id", "p1").select(columns)
+            await assertRefused({ try await run(returning) }, code: "LOCAL_UNSUPPORTED", naming: path)
+            let row = try await table.select().eq("id", "p1").single() as? NSDictionary
+            let queued = try await client.outboxDepth()
+            XCTAssertEqual(row, original, columns)
+            XCTAssertEqual(queued, depth, columns)
+          }
+        }
+      }
+    }
+    let row = try await table.update(["display-name": "ok"]).eq("id", "p1").select("display-name").single()
+    XCTAssertEqual((row as? [String: Any])?["display-name"] as? String, "ok")
+    await client.dispose()
+  }
+
   func testAOneRowOrCappedWriteThatBreaksItsBoundWritesNothing() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }

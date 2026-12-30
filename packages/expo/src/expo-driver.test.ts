@@ -1,20 +1,18 @@
 /// <reference types="bun" />
 import { describe, expect, mock, test } from 'bun:test'
-import { createKizunaSync, defineConfig, EEngineErrorCode, TEngineError } from '@kizunasync/core'
+import { createKizunaSync, defineConfig, EEngineErrorCode, TEngineError, type IKizunaSync } from '@kizunasync/core'
 import type { IKizunaExpoModule } from './native-module.types'
 
 let paths = 0
 let nativeLoads = 0
-let path: string | Error = '/tmp/expo/todos.db'
-let available = true
+const path = '/tmp/expo/todos.db'
+let lookUpModule = (): IKizunaExpoModule | null => native
 let netInfoSubscriptions = 0
 let appStateSubscriptions = 0
 const native: IKizunaExpoModule = {
   newEngineId: () => crypto.randomUUID(),
   databasePath: () => {
     paths += 1
-
-    if (path instanceof Error) throw path
 
     return path
   },
@@ -27,7 +25,7 @@ const native: IKizunaExpoModule = {
 
 mock.module('./native-module', () => ({ getNativeModule: () => { nativeLoads += 1;
 
- return available ? native : null } }))
+ return lookUpModule() } }))
 mock.module('react-native', () => ({
   Platform: { OS: 'ios' },
   AppState: {
@@ -56,7 +54,6 @@ describe('Expo Modules API 2.0 store locator', () => {
   test('builds synchronously, resolves the legacy path lazily, and caches it', () => {
     paths = 0
     nativeLoads = 0
-    path = '/tmp/expo/todos.db'
     const driver = openExpoDriver('todos.db')
 
     expect(driver).not.toBeInstanceOf(Promise)
@@ -84,27 +81,64 @@ describe('Expo Modules API 2.0 store locator', () => {
 
   test('loads the Expo module and reports a missing native rebuild clearly', () => {
     expect(openExpoDriver('todos.db').loadNativeEngine?.()?.ok).toBe(true)
-    available = false
+    lookUpModule = () => null
 
     try {
       expect(openExpoDriver('todos.db').loadNativeEngine?.()).toMatchObject({ ok: false, message: expect.stringContaining('Rebuild the native app with Expo SDK 58') })
-    } finally { available = true }
+    } finally { lookUpModule = () => native }
   })
 
-  test.each(['', new Error('documents directory unavailable')])('refuses an invalid native path and preserves the failure on later calls: %s', async (failure) => {
-    path = failure
-    const client = createKizunaSync(openExpoDriver('todos.db'), remote, config, { inspector: false })
+  test('every call answers ENGINE_UNAVAILABLE for every way the native module can be missing or broken', async () => {
+    const broken = (part: string) => (): never => {
+      throw new Error(`${part} failed`)
+    }
+    const faults: Record<string, () => IKizunaExpoModule | null> = {
+      'module null': () => null,
+      'module lookup throws': broken('the module lookup'),
+      'databasePath throws': () => ({ ...native, databasePath: broken('databasePath') }),
+      'databasePath is empty': () => ({ ...native, databasePath: () => '' }),
+      'newEngineId throws': () => ({ ...native, newEngineId: broken('newEngineId') }),
+      'addListener throws': () => ({ ...native, addListener: broken('addListener') }),
+    }
+    const calls: Record<string, (client: IKizunaSync) => PromiseLike<unknown>> = {
+      sync: (client) => client.sync(),
+      getOutboxDepth: (client) => client.getOutboxDepth(),
+      select: (client) => client.from('todos').select(),
+      insert: (client) => client.from('todos').insert({ id: 'todo-a' }),
+      rejections: (client) => client.rejections(),
+      pullOnce: (client) => client.pullOnce(),
+      pushOnce: (client) => client.pushOnce(),
+      reset: (client) => client.reset(),
+    }
+    // The failure a call rejects with, or the one its result carries.
+    const failureOfCall = (pending: PromiseLike<unknown>): PromiseLike<unknown> =>
+      pending.then(
+        (answered) => (answered as { error?: unknown } | null | undefined)?.error,
+        (rejected: unknown) => rejected,
+      )
 
-    try {
-      for (const operation of [() => client.sync(), () => client.getOutboxDepth()]) {
-        const error = await operation().then(() => null, (error: unknown) => error)
+    for (const [fault, lookUp] of Object.entries(faults)) {
+      for (const [name, call] of Object.entries(calls)) {
+        lookUpModule = lookUp
+        const client = createKizunaSync(openExpoDriver('todos.db'), remote, config, { inspector: false, nativeHttpRemote: { url: 'https://abc.supabase.co', publishableKey: 'pub-key' } })
 
-        expect(error).toBeInstanceOf(TEngineError)
-        expect((error as TEngineError).code).toBe(EEngineErrorCode.ENGINE_UNAVAILABLE)
+        try {
+          // The second call shows the failure outlives the open that hit it.
+          for (const operation of [call, calls.getOutboxDepth!]) {
+            const failure = await failureOfCall(operation(client))
+            const code = failure instanceof TEngineError ? failure.code : String(failure)
+
+            expect({ fault, name, code }).toEqual({ fault, name, code: EEngineErrorCode.ENGINE_UNAVAILABLE })
+
+            if (fault === 'module null') {
+              expect((failure as TEngineError).message).toContain('Rebuild the native app with Expo SDK 58')
+            }
+          }
+        } finally {
+          client.dispose()
+          lookUpModule = () => native
+        }
       }
-    } finally {
-      client.dispose()
-      path = '/tmp/expo/todos.db'
     }
   })
 })

@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 
-@testable import KizunaSync
+import KizunaSync
 
 /**
  * Long enough that a leftover timer misses every assertion window, short
@@ -11,6 +11,17 @@ private let pollSeconds: TimeInterval = 1.0
 
 private struct SyncFailure: Error, Equatable {
   let reason: String
+}
+
+private final class ManualPathMonitor: KizunaSyncPathMonitor {
+  private var report: (@Sendable (Bool) -> Void)?
+
+  func start(onSatisfied: @escaping @Sendable (Bool) -> Void) {
+    report = onSatisfied
+  }
+
+  func cancel() { report = nil }
+  func send(_ connected: Bool) { report?(connected) }
 }
 
 final class KizunaSyncSchedulerTests: XCTestCase {
@@ -97,63 +108,47 @@ final class KizunaSyncSchedulerTests: XCTestCase {
   }
 
   func testAnUnsatisfiedPathHoldsTheLoopAndASatisfiedOneResumesIt() {
+    let monitor = ManualPathMonitor()
     let runs = LockBox<Int>(0)
     let scheduler = KizunaSyncScheduler(
       client: KizunaSyncClient(),
       pollInterval: 0,
-      monitorPath: true,
+      pathMonitor: monitor,
       refreshSession: { true },
-      sync: { runs.increment() },
-      jitterSource: { 1.0 }
+      sync: { runs.increment() }
     )
-    /**
-     * `start()` is left out on purpose: a live NWPathMonitor would report this
-     * machine's real path and race every assertion below.
-     */
-    scheduler.reportPath(false)
+    scheduler.start()
+    defer { scheduler.stop() }
+    monitor.send(false)
     scheduler.wake()
     scheduler.notifyForeground()
     spin(0.3)
     XCTAssertEqual(runs.snapshot(), 0, "an unsatisfied path holds every run")
-    scheduler.reportPath(true)
+    monitor.send(true)
     spin(0.4)
     XCTAssertEqual(runs.snapshot(), 1, "the first satisfied report resumes the loop and wakes a run")
-    scheduler.stop()
   }
 
-  func testTurningMonitorPathOffWithoutAnArmedMonitorReopensTheGate() {
+  func testDisablingPathMonitoringReopensTheGateOnce() {
+    let monitor = ManualPathMonitor()
     let runs = LockBox<Int>(0)
     let scheduler = KizunaSyncScheduler(
       client: KizunaSyncClient(),
       pollInterval: 0,
-      monitorPath: true,
+      pathMonitor: monitor,
       refreshSession: { true },
-      sync: { runs.increment() },
-      jitterSource: { 1.0 }
+      sync: { runs.increment() }
     )
-    /**
-     * Setup, not the assertion: cleared before start() so no live NWPathMonitor
-     * is armed to report this machine's real path and race what follows.
-     * `applyMonitorPath` only acts on a running scheduler, so this does nothing else.
-     */
-    scheduler.monitorPath = false
     scheduler.start()
-    spin(0.3)
-    XCTAssertEqual(runs.snapshot(), 1, "the start attempt runs before the path is shut")
-    scheduler.reportPath(false)
+    defer { scheduler.stop() }
+    monitor.send(false)
     scheduler.wake()
     spin(0.3)
-    XCTAssertEqual(runs.snapshot(), 1, "an unsatisfied path holds the wake")
-    /**
-     * The behaviour under test. It is a same-value write, and the `didSet` Swift
-     * fires for it is the trigger. Only the reopen half of `applyMonitorPath`
-     * runs here: its `stopPathMonitor()` half needs a live `NWPathMonitor`, which
-     * is the same no-injection-point limit the gate case above records.
-     */
+    XCTAssertEqual(runs.snapshot(), 0, "an unsatisfied path holds the wake")
+    scheduler.monitorPath = false
     scheduler.monitorPath = false
     spin(0.4)
-    XCTAssertEqual(runs.snapshot(), 2, "an app that asks for no gate must not stay held offline")
-    scheduler.stop()
+    XCTAssertEqual(runs.snapshot(), 1, "only the transition from offline to ungated wakes sync")
   }
 
   /// Runs the main run loop so the scheduler's `Timer` fires inside the test.

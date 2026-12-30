@@ -25,3 +25,6 @@ pub const TRACKER_CHANGE: &str = "track_change";
 
 /// Change-capture routine base name for delete.
 pub const TRACKER_DELETE: &str = "track_delete";
+
+/// Change-capture routine base name for truncate.
+pub const TRACKER_TRUNCATE: &str = "track_truncate";

@@ -14,7 +14,7 @@ import org.json.JSONObject
  * the header order JavaScript gives.
  */
 internal object KizunaSyncRowShaping {
-    /** The column list a write's `select(columns)` names, or the refusal an embed or a rename carries. */
+    /** The projected columns or the reason the write must stop before it reaches the kernel. */
     class Returned(val columns: List<String>?, val refusal: String?)
 
     fun returnedColumns(columns: String): Returned {
@@ -31,6 +31,9 @@ internal object KizunaSyncRowShaping {
         }
         entries.firstOrNull { it.contains(':') }?.let {
             return Returned(null, "select(\"$it\"): renames are not supported locally")
+        }
+        entries.firstOrNull { it.contains("->") }?.let {
+            return Returned(null, "\"$it\": JSON paths are not supported in a local projection")
         }
         return Returned(entries, null)
     }

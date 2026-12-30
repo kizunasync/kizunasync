@@ -10,7 +10,7 @@ React bindings for the Kizuna app client. A context `Provider` and hooks over an
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/react`.
 
 ```bash
-npm install kizunasync @supabase/supabase-js
+npm install kizunasync@1.0.0-rc.1 --save-exact @supabase/supabase-js
 ```
 
 `react >= 19` is an optional peer dependency. You also need a [driver](../../docs/resources/glossary.md#driver) (`kizunasync/web` in the browser, `kizunasync/expo` on React Native) and a remote (`createRpcRemote` or `createSupabaseKizunaSync` from `kizunasync/supabase`). Build the client with `createKizunaSync` / `createSupabaseKizunaSync`, then pass it to the Provider.
@@ -102,7 +102,7 @@ Full wiring: [React guide](../../docs/getting-started/react.md). Working app: [`
 |---|---|---|
 | `KizunaSyncProvider` | — | Holds one `IKizunaSync` in context |
 | `useKizunaSync(opts?)` | `IKizunaSync` | `opts.client` if passed, else context. Throws when neither is present |
-| `useQuery(build, opts?)` | `{ data, error, isLoading }` | Runs `build(kizunasync)` on mount and on every event that can change a row (a committed write or pull, or a reset/rehydration signal), coalesced per microtask. `opts.deps` re-runs when external inputs change |
+| `useQuery(build, opts?)` | `{ data, error, isLoading }` | Runs `build(kizunasync)` on mount and on every event that can change its table (a committed write or pull, or a reset/rehydration signal), coalesced per microtask. `opts.deps` re-runs when external inputs change |
 | `useMutation(opts?)` | `{ mutate, isPending, error }` | `mutate(fn)` runs `fn(client)` and tracks the write lifecycle |
 | `useSyncStatus(opts?)` | `{ outboxDepth, isSyncing, lastError, checkpoint, isOnline, syncNow, health, isStalled, nextRetryAt, needsReset, softBlockReason }` | Outbox and checkpoint, refreshed on engine events. `isOnline` follows the app client's `connectivity`, or `opts.connectivity` when you pass one. `needsReset` is `checkpoint.softBlocked` and `softBlockReason` is `health.softBlockReason` |
 | `useAttachment(ref, opts?)` | `{ state, progress, localUri, error, permanent, attempts, retry, cancel, remove, prefetch }` | One attachment ref. On an app client built without attachment ports, `error` carries `ATTACHMENT_PORTS_MISSING` once a ref is set |

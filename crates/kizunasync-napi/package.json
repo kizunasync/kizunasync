@@ -3,6 +3,6 @@
   "private": true,
   "version": "0.0.0",
   "scripts": {
-    "build": "cargo build --manifest-path ../../Cargo.toml --package kizunasync-napi --locked"
+    "build": "[ \"$KSYNC_SKIP_RUST\" = 1 ] || cargo build --manifest-path ../../Cargo.toml --package kizunasync-napi --locked"
   }
 }

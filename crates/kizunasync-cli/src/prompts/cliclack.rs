@@ -163,15 +163,15 @@ impl Prompter for CliclackPrompter {
 
     fn select_mode(&mut self, current: WizardMode) -> Result<WizardMode> {
         let rows = vec![
-            (
+            option(
                 WizardMode::Recommended,
-                "Recommended".to_owned(),
-                "the inferred contract and the server defaults: Enter to accept".to_owned(),
+                "Recommended",
+                "the inferred contract and the server defaults: Enter to accept",
             ),
-            (
+            option(
                 WizardMode::Customize,
-                "Customize".to_owned(),
-                "every table, then the server maintenance, push and pg_cron policy".to_owned(),
+                "Customize",
+                "every table, then the server maintenance, push and pg_cron policy",
             ),
         ];
         answered(keys::choose(
@@ -204,15 +204,11 @@ impl Prompter for CliclackPrompter {
             }
         };
         let rows = vec![
-            (
-                SectionChoice::Keep,
-                "Keep these values".to_owned(),
-                "Enter to accept".to_owned(),
-            ),
-            (
+            option(SectionChoice::Keep, "Keep these values", "Enter to accept"),
+            option(
                 SectionChoice::Custom,
-                "Set custom values".to_owned(),
-                "ask for each one".to_owned(),
+                "Set custom values",
+                "ask for each one",
             ),
         ];
         answered(keys::choose(
@@ -251,7 +247,7 @@ impl Prompter for CliclackPrompter {
             MAX_BATCH_MESSAGE,
             "empty = unlimited",
             &batch_size_text(current),
-            |value| validate_batch_size_or_back(value).map_err(str::to_owned),
+            |value| or_back(value, validate_batch_size).map_err(str::to_owned),
         )?)?;
         explain(
             "require_atomic is not supported: the current client sends non-atomic pushes for ordinary writes, and enabling it would dead-letter them.",
@@ -264,15 +260,15 @@ impl Prompter for CliclackPrompter {
         explain("pg_cron runs the three retention jobs. Without it nothing is scheduled.")?;
 
         let rows = vec![
-            (
+            option(
                 false,
-                "Stop the install".to_owned(),
-                "say how to enable it, then rerun (recommended)".to_owned(),
+                "Stop the install",
+                "say how to enable it, then rerun (recommended)",
             ),
-            (
+            option(
                 true,
-                "Install anyway".to_owned(),
-                "retention runs only when you run `kizunasync jobs run`".to_owned(),
+                "Install anyway",
+                "retention runs only when you run `kizunasync jobs run`",
             ),
         ];
         answered(keys::choose(
@@ -395,13 +391,7 @@ impl Prompter for CliclackPrompter {
         self.phase(crate::docs::SOLUTION_PHASE)?;
         let rows: Vec<_> = crate::solution::Solution::ALL
             .iter()
-            .map(|solution| {
-                (
-                    *solution,
-                    solution.label().to_owned(),
-                    solution.hint().to_owned(),
-                )
-            })
+            .map(|solution| option(*solution, solution.label(), solution.hint()))
             .collect();
         let initial = rows[0].0;
         loop {
@@ -565,12 +555,6 @@ impl Questions for TableLadder<'_> {
 
 const BACK_LABEL: &str = "back";
 const BACK_HINT: &str = "previous step";
-
-#[derive(Clone, PartialEq, Eq)]
-enum Pick<T> {
-    Back,
-    Value(T),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -785,25 +769,29 @@ fn pick_one<T>(
     choices: Vec<(T, String, String)>,
     initial: T,
     filter: bool,
-) -> Result<Pick<T>>
+) -> Result<Stroke<T>>
 where
     T: Clone + Eq,
 {
     let mut rows = Vec::with_capacity(choices.len() + 1);
     for (value, label, hint) in choices {
-        rows.push((Pick::Value(value), label, hint));
+        rows.push((Stroke::Value(value), label, hint));
     }
-    rows.push((Pick::Back, BACK_LABEL.to_owned(), BACK_HINT.to_owned()));
+    rows.push(option(Stroke::Back, BACK_LABEL, BACK_HINT));
     match keys::choose(
         message,
         &rows,
-        &Pick::Value(initial),
+        &Stroke::Value(initial),
         filter,
         BackKey::Honoured,
     )? {
-        Stroke::Back => Ok(Pick::Back),
+        Stroke::Back => Ok(Stroke::Back),
         Stroke::Value(picked) => Ok(picked),
     }
+}
+
+fn option<T>(value: T, label: &str, hint: &str) -> (T, String, String) {
+    (value, label.to_owned(), hint.to_owned())
 }
 
 fn ask_sync(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -814,33 +802,29 @@ fn ask_sync(table: &str, draft: &mut Draft) -> Result<Outcome> {
     let picked = pick_one(
         &format!("{table}: sync mode"),
         vec![
-            (
+            option(
                 SyncMode::ReadWrite,
-                "read-write".to_owned(),
-                "edits stay on the device, then push".to_owned(),
+                "read-write",
+                "edits stay on the device, then push",
             ),
-            (
+            option(
                 SyncMode::PullOnly,
-                "pull-only".to_owned(),
-                "copy down only; a local write is rejected".to_owned(),
+                "pull-only",
+                "copy down only; a local write is rejected",
             ),
         ],
         draft.sync,
         false,
     )?;
 
-    match picked {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(sync) => {
-            draft.sync = sync;
-            if sync == SyncMode::PullOnly {
-                draft.soft_delete = None;
-                draft.conflict = ConflictMode::Arrival;
-                draft.conflict_journal = false;
-            }
-            Ok(Outcome::Forward)
+    Ok(apply_pick(picked, |sync| {
+        draft.sync = sync;
+        if sync == SyncMode::PullOnly {
+            draft.soft_delete = None;
+            draft.conflict = ConflictMode::Arrival;
+            draft.conflict_journal = false;
         }
-    }
+    }))
 }
 
 fn ask_bucket_kind(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -856,29 +840,19 @@ fn ask_bucket_kind(table: &str, draft: &mut Draft) -> Result<Outcome> {
     let picked = pick_one(
         &format!("{table}: who can see a row?"),
         vec![
-            (BucketKind::Owner, "by owner".to_owned(), owner_hint),
-            (
+            option(BucketKind::Owner, "by owner", &owner_hint),
+            option(
                 BucketKind::Column,
-                "by column".to_owned(),
-                "tenant or workspace, set in the app with setBucket".to_owned(),
+                "by column",
+                "tenant or workspace, set in the app with setBucket",
             ),
-            (
-                BucketKind::None,
-                "everyone".to_owned(),
-                "every row the policy allows".to_owned(),
-            ),
+            option(BucketKind::None, "everyone", "every row the policy allows"),
         ],
         draft.kind,
         false,
     )?;
 
-    match picked {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(kind) => {
-            draft.kind = kind;
-            Ok(Outcome::Forward)
-        }
-    }
+    Ok(apply_pick(picked, |kind| draft.kind = kind))
 }
 
 fn ask_owner_column(table: &str, columns: &[String], draft: &mut Draft) -> Result<Outcome> {
@@ -903,23 +877,23 @@ fn ask_tenant_column(table: &str, columns: &[String], draft: &mut Draft) -> Resu
     }))
 }
 
-fn apply_pick<T>(picked: Pick<T>, store: impl FnOnce(T)) -> Outcome {
+fn apply_pick<T>(picked: Stroke<T>, store: impl FnOnce(T)) -> Outcome {
     match picked {
-        Pick::Back => Outcome::Back,
-        Pick::Value(value) => {
+        Stroke::Back => Outcome::Back,
+        Stroke::Value(value) => {
             store(value);
             Outcome::Forward
         }
     }
 }
 
-fn ask_column_name(message: &str, columns: &[String], current: &str) -> Result<Pick<String>> {
+fn ask_column_name(message: &str, columns: &[String], current: &str) -> Result<Stroke<String>> {
     if columns.is_empty() {
         let (placeholder, kept) = column_opening(current);
         return match keys::read_line(message, &placeholder, kept.as_deref(), false, |_| Ok(()))? {
-            Stroke::Back => Ok(Pick::Back),
-            Stroke::Value(answer) if is_back_word(&answer) => Ok(Pick::Back),
-            Stroke::Value(answer) => Ok(Pick::Value(answer.trim().to_owned())),
+            Stroke::Back => Ok(Stroke::Back),
+            Stroke::Value(answer) if is_back_word(&answer) => Ok(Stroke::Back),
+            Stroke::Value(answer) => Ok(Stroke::Value(answer.trim().to_owned())),
         };
     }
 
@@ -937,10 +911,10 @@ fn ask_column_name(message: &str, columns: &[String], current: &str) -> Result<P
 }
 
 fn ask_soft(table: &str, columns: &[ColumnInfo], draft: &mut Draft) -> Result<Outcome> {
-    let mut choices = vec![(
+    let mut choices = vec![option(
         String::new(),
-        "none".to_owned(),
-        "delete() removes the row and leaves a tombstone".to_owned(),
+        "none",
+        "delete() removes the row and leaves a tombstone",
     )];
     for column in columns
         .iter()
@@ -959,22 +933,21 @@ fn ask_soft(table: &str, columns: &[ColumnInfo], draft: &mut Draft) -> Result<Ou
     )?;
     let initial = draft.soft_delete.clone().unwrap_or_default();
 
-    match pick_one(
-        &format!("{table}: soft-delete column"),
-        choices,
-        initial,
-        false,
-    )? {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(picked) => {
+    Ok(apply_pick(
+        pick_one(
+            &format!("{table}: soft-delete column"),
+            choices,
+            initial,
+            false,
+        )?,
+        |picked| {
             draft.soft_delete = if picked.is_empty() {
                 None
             } else {
                 Some(picked)
             };
-            Ok(Outcome::Forward)
-        }
-    }
+        },
+    ))
 }
 
 fn ask_conflict(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -985,28 +958,22 @@ fn ask_conflict(table: &str, draft: &mut Draft) -> Result<Outcome> {
     let picked = pick_one(
         &format!("{table}: conflict resolution"),
         vec![
-            (
+            option(
                 ConflictMode::Arrival,
-                "arrival".to_owned(),
-                "the later push keeps the column".to_owned(),
+                "arrival",
+                "the later push keeps the column",
             ),
-            (
+            option(
                 ConflictMode::Hlc,
-                "hlc".to_owned(),
-                "an earlier edit can still win; a clock more than 5s fast is clamped".to_owned(),
+                "hlc",
+                "an earlier edit can still win; a clock more than 5s fast is clamped",
             ),
         ],
         draft.conflict,
         false,
     )?;
 
-    match picked {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(conflict) => {
-            draft.conflict = conflict;
-            Ok(Outcome::Forward)
-        }
-    }
+    Ok(apply_pick(picked, |conflict| draft.conflict = conflict))
 }
 
 fn ask_journal(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -1014,18 +981,15 @@ fn ask_journal(table: &str, draft: &mut Draft) -> Result<Outcome> {
         crate::docs::JOURNAL_RULE,
         "The replaced value is stored in kizunasync._conflict_journal.\nA later pull can return it with the row, and the app receives COLUMN_OVERWRITTEN.\nIncrements are not stored. Off unless you turn it on.",
     )?;
-    match ask_yes_no(
-        &format!("{table}: record overwritten values server-side?"),
-        draft.conflict_journal,
-        "keep the value that was replaced",
-        "drop it",
-    )? {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(value) => {
-            draft.conflict_journal = value;
-            Ok(Outcome::Forward)
-        }
-    }
+    Ok(apply_pick(
+        ask_yes_no(
+            &format!("{table}: record overwritten values server-side?"),
+            draft.conflict_journal,
+            "keep the value that was replaced",
+            "drop it",
+        )?,
+        |value| draft.conflict_journal = value,
+    ))
 }
 
 fn ask_register(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -1033,27 +997,21 @@ fn ask_register(table: &str, draft: &mut Draft) -> Result<Outcome> {
         crate::docs::CLIENTS_RULE,
         "On pull, the device can be written into kizunasync._clients.\nRetention, and the list of devices that have gone quiet, are counted from that row.",
     )?;
-    match ask_yes_no(
-        &format!("{table}: register the clients that sync it?"),
-        draft.register_clients,
-        "write the device into _clients on pull",
-        "do not register devices for this table",
-    )? {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(value) => {
-            draft.register_clients = value;
-            Ok(Outcome::Forward)
-        }
-    }
+    Ok(apply_pick(
+        ask_yes_no(
+            &format!("{table}: register the clients that sync it?"),
+            draft.register_clients,
+            "write the device into _clients on pull",
+            "do not register devices for this table",
+        )?,
+        |value| draft.register_clients = value,
+    ))
 }
 
-fn ask_yes_no(message: &str, current: bool, yes_hint: &str, no_hint: &str) -> Result<Pick<bool>> {
+fn ask_yes_no(message: &str, current: bool, yes_hint: &str, no_hint: &str) -> Result<Stroke<bool>> {
     pick_one(
         message,
-        vec![
-            (true, "yes".to_owned(), yes_hint.to_owned()),
-            (false, "no".to_owned(), no_hint.to_owned()),
-        ],
+        vec![option(true, "yes", yes_hint), option(false, "no", no_hint)],
         current,
         false,
     )
@@ -1064,17 +1022,14 @@ fn ask_min_schema(table: &str, draft: &mut Draft) -> Result<Outcome> {
         crate::docs::SCHEMA_VERSION_RULE,
         "A client built for an older schema is stopped with RESET_REQUIRED and has to download the table again.\nStart at 1 unless you have already shipped a later contract.",
     )?;
-    match ask_count_or_back(
-        &format!("{table}: lowest client schema version"),
-        draft.min_schema_version,
-        DEFAULT_MIN_SCHEMA_VERSION,
-    )? {
-        Pick::Back => Ok(Outcome::Back),
-        Pick::Value(version) => {
-            draft.min_schema_version = version;
-            Ok(Outcome::Forward)
-        }
-    }
+    Ok(apply_pick(
+        ask_count_or_back(
+            &format!("{table}: lowest client schema version"),
+            draft.min_schema_version,
+            DEFAULT_MIN_SCHEMA_VERSION,
+        )?,
+        |version| draft.min_schema_version = version,
+    ))
 }
 
 fn ask_tombstone(table: &str, draft: &mut Draft) -> Result<Outcome> {
@@ -1088,7 +1043,7 @@ fn ask_tombstone(table: &str, draft: &mut Draft) -> Result<Outcome> {
         &placeholder,
         kept.as_deref(),
         false,
-        |value| validate_ttl_or_back(value).map_err(str::to_owned),
+        |value| or_back(value, validate_ttl).map_err(str::to_owned),
     )?;
     let Stroke::Value(answer) = answer else {
         return Ok(Outcome::Back);
@@ -1148,50 +1103,31 @@ fn column_opening(current: &str) -> Opening {
     )
 }
 
-fn ask_count_or_back(message: &str, current: i64, minimum: i64) -> Result<Pick<i64>> {
+fn ask_count_or_back(message: &str, current: i64, minimum: i64) -> Result<Stroke<i64>> {
     let starting = current.to_string();
     let answer = keys::read_line(message, &starting, Some(&starting), false, |value| {
-        validate_count_or_back(value, minimum)
+        or_back(value, |value| validate_at_least(value, minimum))
     })?;
     let Stroke::Value(answer) = answer else {
-        return Ok(Pick::Back);
+        return Ok(Stroke::Back);
     };
 
     // `validate` already rejects anything other than `back` or an i64 at least
     // `minimum`. The fallback only covers a cliclack contract change.
-    Ok(Pick::Value(answer.trim().parse::<i64>().unwrap_or(current)))
+    Ok(Stroke::Value(
+        answer.trim().parse::<i64>().unwrap_or(current),
+    ))
 }
 
-fn validate_count_or_back(value: &str, minimum: i64) -> std::result::Result<(), String> {
+fn or_back<E>(
+    value: &str,
+    validate: impl FnOnce(&str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     if is_back_word(value) {
         return Ok(());
     }
 
-    validate_at_least(value, minimum)
-}
-
-fn validate_ttl_or_back(value: &str) -> std::result::Result<(), &'static str> {
-    if is_back_word(value) {
-        return Ok(());
-    }
-
-    validate_ttl(value)
-}
-
-fn validate_schedule_or_back(value: &str) -> std::result::Result<(), &'static str> {
-    if is_back_word(value) {
-        return Ok(());
-    }
-
-    validate_schedule(value)
-}
-
-fn validate_batch_size_or_back(value: &str) -> std::result::Result<(), &'static str> {
-    if is_back_word(value) {
-        return Ok(());
-    }
-
-    validate_batch_size(value)
+    validate(value)
 }
 
 /// The rule's name, linked, then its one sentence. Counted with the question
@@ -1251,15 +1187,15 @@ fn describe_retention_jobs(jobs: RetentionJobs) -> String {
 /// runs retention by hand.
 fn retention_rows() -> Vec<(bool, String, String)> {
     vec![
-        (
+        option(
             false,
-            "Keep the retention jobs scheduled".to_owned(),
-            "pg_cron runs reap, compact and prune on their schedules".to_owned(),
+            "Keep the retention jobs scheduled",
+            "pg_cron runs reap, compact and prune on their schedules",
         ),
-        (
+        option(
             true,
-            "Run retention myself (the allow-no-cron path)".to_owned(),
-            "retention runs only when you run `kizunasync jobs run`".to_owned(),
+            "Run retention myself (the allow-no-cron path)",
+            "retention runs only when you run `kizunasync jobs run`",
         ),
     ]
 }
@@ -1398,7 +1334,7 @@ impl Questions for MaintenanceInputs {
 /// One schedule: explained, linked to where it can be read back in words, and
 /// refused by the same grammar the pack's check constraint applies. The
 /// field opens empty on `current`, which Enter keeps.
-fn ask_schedule(label: &str, explanation: &str, current: &str) -> Result<Pick<String>> {
+fn ask_schedule(label: &str, explanation: &str, current: &str) -> Result<Stroke<String>> {
     explain(&format!(
         "{explanation} {}",
         link_or_url("crontab.guru", &cron::guru_link(current))
@@ -1408,17 +1344,17 @@ fn ask_schedule(label: &str, explanation: &str, current: &str) -> Result<Pick<St
         current,
         Some(current),
         false,
-        |value| validate_schedule_or_back(value).map_err(str::to_owned),
+        |value| or_back(value, validate_schedule).map_err(str::to_owned),
     )?;
 
     Ok(match answer {
-        Stroke::Back => Pick::Back,
-        Stroke::Value(schedule) => Pick::Value(schedule.trim().to_owned()),
+        Stroke::Back => Stroke::Back,
+        Stroke::Value(schedule) => Stroke::Value(schedule.trim().to_owned()),
     })
 }
 
 /// One whole-number knob, explained, refused below `minimum`.
-fn ask_count(label: &str, explanation: &str, current: i64, minimum: i64) -> Result<Pick<i64>> {
+fn ask_count(label: &str, explanation: &str, current: i64, minimum: i64) -> Result<Stroke<i64>> {
     explain(explanation)?;
 
     ask_count_or_back(label, current, minimum)
@@ -1635,11 +1571,11 @@ mod tests {
     /// back the way Backspace on the empty field does.
     #[test]
     fn the_word_back_passes_every_custom_value_validator() {
-        assert_eq!(validate_schedule_or_back("back"), Ok(()));
-        assert_eq!(validate_batch_size_or_back(" Back "), Ok(()));
-        assert_eq!(validate_count_or_back("back", 1), Ok(()));
-        assert!(validate_schedule_or_back("never").is_err());
-        assert!(validate_batch_size_or_back("0").is_err());
+        assert_eq!(or_back("back", validate_schedule), Ok(()));
+        assert_eq!(or_back(" Back ", validate_batch_size), Ok(()));
+        assert_eq!(or_back("back", |value| validate_at_least(value, 1)), Ok(()));
+        assert!(or_back("never", validate_schedule).is_err());
+        assert!(or_back("0", validate_batch_size).is_err());
     }
 
     /// A typed value reopened on an earlier answer shows that answer, and an

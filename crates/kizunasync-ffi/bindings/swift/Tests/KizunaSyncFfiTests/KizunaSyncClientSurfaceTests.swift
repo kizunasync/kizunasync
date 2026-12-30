@@ -24,46 +24,119 @@ final class KizunaSyncClientSurfaceTests: XCTestCase {
     }
   }
 
-  func testACompositeKeyRowIsWrittenAndReadBackByItsKeyColumns() async throws {
-    let sandbox = try Sandbox()
-    defer { sandbox.remove() }
-    let client = try await sandbox.client(declaring: ["seats": KizunaSyncTableConfig(key: ["hall", "seat"])])
-    let seats = try client.from("seats")
-    try await seats.insert(["hall": 1, "seat": 12, "holder": "ada"])
-
-    let rows = try await seats.select().eq("hall", 1).eq("seat", 12).execute() as? [[String: Any]]
-    XCTAssertEqual(rows?.count, 1)
-    XCTAssertEqual(rows?.first?["holder"] as? String, "ada")
-    XCTAssertNil(rows?.first?["id"], "a composite key adds no id column")
-    let snapshot = try await client.inspect()
-    let queued = snapshot["queued"] as? [[String: Any]]
-    XCTAssertEqual(queued?.first?["pk"] as? String, #"["1", "12"]"#)
-  }
-
-  func testAnIntegerIdReadsBackAsTheIntegerItWasWrittenAs() async throws {
-    let sandbox = try Sandbox()
-    defer { sandbox.remove() }
-    let client = try await sandbox.client(declaring: ["notices": KizunaSyncTableConfig()])
-    let notices = try client.from("notices")
-    try await notices.insert(["id": 42, "body": "doors at ten"])
-
-    let rows = try await notices.select().eq("id", 42).execute() as? [[String: Any]]
-    XCTAssertEqual(rows?.count, 1)
-    XCTAssertEqual(rows?.first?["id"] as? Int, 42)
-  }
-
-  func testAnUppercaseUuidIdIsStoredAndQueuedLowercase() async throws {
+  func testAWriteThroughTheClientDeliversTheChangeEventWithItsTable() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let client = try await sandbox.client()
-    let id = UUID().uuidString
-    try await client.from("items").insert(["id": id, "title": "alpha", "user_id": "u1"])
+    let delivered = expectation(description: "the change event of the write")
+    let unsubscribe = try await client.on { event in
+      if case let .localChanged(tables) = event {
+        XCTAssertEqual(tables, ["items"])
+        delivered.fulfill()
+      }
+    }
+    try await client.from("items").insert(["title": "one", "user_id": "u1", "id": "p1"])
+    await fulfillment(of: [delivered], timeout: 5)
+    unsubscribe()
+    await client.dispose()
+  }
 
-    let rows = try await client.from("items").select().eq("id", id).execute() as? [[String: Any]]
-    XCTAssertEqual(rows?.first?["id"] as? String, id.lowercased(), "the filter on the key matches in any case")
-    let queued = try await client.inspect()["queued"] as? [[String: Any]]
-    XCTAssertEqual(queued?.first?["pk"] as? String, id.lowercased())
-    XCTAssertEqual((queued?.first?["columns"] as? [String: Any])?["id"] as? String, id.lowercased())
+  private func memoryClient(key: [String]) async throws -> KizunaSyncClient {
+    let client = KizunaSyncClient()
+    try await client.create(
+      KizunaSyncClientConfig(
+        clientId: kizunasyncTestClientId,
+        tables: ["items": KizunaSyncTableConfig(key: key)],
+        remote: kizunasyncTestRemote
+      )
+    )
+    return client
+  }
+
+  private func queuedMutations(_ client: KizunaSyncClient) async throws -> [[String: Any]] {
+    let snapshot = try await client.inspect()
+    return try XCTUnwrap(snapshot["queued"] as? [[String: Any]])
+  }
+
+  /// Inserts `row` on a table keyed by `key`, then reads it back through a filter on every key column.
+  private func assertStoredUnder(_ name: String, key: [String], row: [String: Any], pk: String) async throws {
+    let client = try await memoryClient(key: key)
+    let table = try client.from("items")
+    try await table.insert(row)
+    let queued = try await queuedMutations(client)
+    XCTAssertEqual(queued.map { $0["pk"] as? String }, [pk], name)
+
+    let read = table.select()
+    for column in key {
+      read.eq(column, try XCTUnwrap(row[column]))
+    }
+    let answer = try await read.execute()
+    let rows = try XCTUnwrap(answer as? [[String: Any]])
+    XCTAssertEqual(rows.count, 1, name)
+    let stored = try XCTUnwrap(rows.first)
+    XCTAssertEqual(stored.keys.sorted(), row.keys.sorted(), name)
+    for (column, value) in row {
+      XCTAssertEqual(typedValue(stored[column]), typedValue(value), "\(name): \(column)")
+    }
+    await client.dispose()
+  }
+
+  func testEveryInsertIsKeyedByItsOwnColumns() async throws {
+    let vectors = try rowKeyVectors()
+    XCTAssertGreaterThanOrEqual(vectors.count, 12, "the vector file lost cases")
+    for vector in vectors {
+      try await assertStoredUnder(
+        try XCTUnwrap(vector["name"] as? String),
+        key: try XCTUnwrap(vector["key_columns"] as? [String]),
+        row: try XCTUnwrap(vector["row"] as? [String: Any]),
+        pk: try XCTUnwrap(vector["pk"] as? String)
+      )
+    }
+    let edges: [(id: Int, pk: String)] = [
+      (0, "0"), (-1, "-1"), (Int.min, "-9223372036854775808"), (Int.max, "9223372036854775807"),
+    ]
+    for edge in edges {
+      try await assertStoredUnder("the id \(edge.pk)", key: ["id"], row: ["id": edge.id], pk: edge.pk)
+    }
+
+    let refusals: [Any] = [NSNull(), "", 1.5, true, ["a"], ["a": 1]]
+    for refused in refusals {
+      let client = try await memoryClient(key: ["id"])
+      do {
+        try await client.from("items").insert(["id": refused, "title": "alpha"])
+        XCTFail("id = \(refused) must be refused")
+      } catch {
+        XCTAssertEqual((error as? KizunaSyncError)?.code, "LOCAL_CONSTRAINT", "id = \(refused)")
+      }
+      let depth = try await client.outboxDepth()
+      XCTAssertEqual(depth, 0, "id = \(refused) reached the outbox")
+      await client.dispose()
+    }
+
+    let minting = try await memoryClient(key: ["id"])
+    try await minting.from("items").insert(["title": "alpha"])
+    try await minting.from("items").insert([:])
+    let minted = try await queuedMutations(minting).compactMap { $0["pk"] as? String }
+    XCTAssertEqual(Set(minted).count, 2, "each insert mints its own id")
+    for pk in minted {
+      XCTAssertNotNil(UUID(uuidString: pk), pk)
+      XCTAssertEqual(pk, pk.lowercased(), "a minted key is a lowercase uuid")
+    }
+    let answer = try await minting.from("items").select().execute()
+    let readBack = try XCTUnwrap(answer as? [[String: Any]])
+    XCTAssertEqual(Set(readBack.compactMap { $0["id"] as? String }), Set(minted))
+    await minting.dispose()
+
+    let uppercase = "5F0C1C2E-8F3A-4B6D-9C1E-2A7B3C4D5E6F"
+    let lowercase = "5f0c1c2e-8f3a-4b6d-9c1e-2a7b3c4d5e6f"
+    let client = try await memoryClient(key: ["id"])
+    try await client.from("items").insert(["id": uppercase])
+    let queued = try await queuedMutations(client)
+    XCTAssertEqual(queued.map { $0["pk"] as? String }, [lowercase])
+    XCTAssertEqual((queued.first?["columns"] as? [String: Any])?["id"] as? String, lowercase)
+    let rows = try await client.from("items").select().eq("id", uppercase).execute() as? [[String: Any]]
+    XCTAssertEqual(rows?.first?["id"] as? String, lowercase, "the filter on the key matches in any case")
+    await client.dispose()
   }
 
   func testAnInsertMissingAKeyColumnIsRefusedNamingIt() async throws {
@@ -260,20 +333,6 @@ final class KizunaSyncClientSurfaceTests: XCTestCase {
     XCTAssertEqual(rows?.first?.keys.sorted(), ["title", "user_id"])
   }
 
-  func testAnIdThatIsNeitherAStringNorAnIntegerIsLocalConstraint() async throws {
-    let sandbox = try Sandbox()
-    defer { sandbox.remove() }
-    let client = try await sandbox.client()
-    do {
-      try await client.from("items").insert(["id": 1.5, "title": "alpha", "user_id": "u1"])
-      XCTFail("a fractional id must be refused, never replaced")
-    } catch {
-      XCTAssertEqual((error as? KizunaSyncError)?.code, "LOCAL_CONSTRAINT")
-    }
-    let depth = try await client.outboxDepth()
-    XCTAssertEqual(depth, 0)
-  }
-
   func testAPullOnlyTableRefusesALocalWrite() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
@@ -311,18 +370,31 @@ final class KizunaSyncClientSurfaceTests: XCTestCase {
     }
     await client.dispose()
   }
+}
 
-  func testAMintedIdIsNotWrittenIntoTheColumnMap() async throws {
-    let sandbox = try Sandbox()
-    defer { sandbox.remove() }
-    let client = try await sandbox.client()
-    let table = try client.from("items")
-    try await table.insert(["title": "alpha", "user_id": "u1"])
-    let rows = try await table.select().execute() as? [[String: Any]]
-    let pk = try XCTUnwrap(rows?.first?["id"] as? String)
-    XCTAssertEqual(pk, pk.lowercased(), "a minted key is a lowercase uuid")
-    XCTAssertEqual(rows?.count, 1)
+/// A value and the JSON type it holds, so an integer that comes back as text or as a fraction differs.
+private func typedValue(_ value: Any?) -> String {
+  switch value {
+  case let text as String:
+    return "string \(text)"
+  case let number as NSNumber:
+    return "\(CFNumberIsFloatType(number) ? "fraction" : "integer") \(number)"
+  default:
+    return "other \(String(describing: value))"
   }
+}
+
+private func rowKeyVectors(file: String = #filePath) throws -> [[String: Any]] {
+  var directory = URL(fileURLWithPath: file)
+  while directory.path != "/" {
+    directory.deleteLastPathComponent()
+    let found = directory.appendingPathComponent("packages/protocol/vectors/row-key-vectors.json")
+    if let data = try? Data(contentsOf: found) {
+      let document = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+      return try XCTUnwrap(document?["vectors"] as? [[String: Any]])
+    }
+  }
+  return try XCTUnwrap(nil, "row-key-vectors.json is not above \(file)")
 }
 
 /// The fixed device identity every suite creates under. `create` refuses

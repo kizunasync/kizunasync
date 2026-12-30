@@ -1,7 +1,7 @@
 ---
 title: Wait with a deadline
 description: Bound how long this client waits for a call that carries no timeout of its own.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

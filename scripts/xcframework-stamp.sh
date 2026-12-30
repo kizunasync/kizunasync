@@ -37,7 +37,6 @@ xcframework_stamp_paths() {
     done
   done
   echo "Cargo.lock"
-  echo "vendor/turso-core"
 }
 
 # Prints the sha256 of the tracked file list plus the working-tree diff over

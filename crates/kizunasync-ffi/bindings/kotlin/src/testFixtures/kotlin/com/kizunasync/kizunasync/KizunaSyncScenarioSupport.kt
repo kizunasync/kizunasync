@@ -61,8 +61,18 @@ object KizunaSyncScenarios {
         error("$REPO_RELATIVE_PATH not found from ${cwd.absolutePath}")
     }
 
-    /** Read the oracle from the repository this suite runs inside. */
-    fun loadFromRepo(): JSONObject = load(locate())
+    /**
+     * Read the oracle packaged on the class path, or else the one in the repository
+     * this suite runs inside: a device has no repository to walk up from. A missing
+     * file fails loudly.
+     */
+    fun loadFromRepo(): JSONObject {
+        val packaged = KizunaSyncScenarios::class.java.classLoader?.getResourceAsStream("scenarios.json")
+        if (packaged != null) {
+            return JSONObject(packaged.bufferedReader().use { it.readText() })
+        }
+        return load(locate())
+    }
 
     /**
      * Assert the oracle's shape: a known version, at least one scenario, and a

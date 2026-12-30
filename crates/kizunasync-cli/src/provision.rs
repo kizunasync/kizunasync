@@ -26,7 +26,7 @@ use crate::constants::{INTERNAL_PROVISIONS, SCHEMA};
 use crate::db::escape_literal;
 use crate::error::{Error, Result};
 use crate::pack::PackFile;
-use crate::row::{Row, require_bool, require_number, require_string};
+use crate::row::{Row, require_bool, require_number, require_string, single_row};
 use crate::version::Version;
 
 /// The ledger's `object_kind` for a per-file accounting row.
@@ -319,6 +319,32 @@ pub fn ledger_newer(rows: &[LedgerRow], binary_version: &str) -> Vec<LedgerAhead
         .collect()
 }
 
+/// The older version that installed every pack file `plan` finds changed, so
+/// re-applying the pack is the upgrade to `binary_version`. `None` when no hash
+/// changed, or when a changed file's row carries `binary_version` itself, a
+/// newer version, or one that cannot be ordered.
+#[must_use]
+pub fn older_install<'r>(
+    plan: &Plan,
+    rows: &'r [LedgerRow],
+    binary_version: &str,
+) -> Option<&'r str> {
+    let binary = Version::parse(binary_version)?;
+    let mut installed = None;
+
+    for changed in plan.hash_mismatches() {
+        let row = rows
+            .iter()
+            .find(|row| row.object_kind == PACK_FILE_KIND && row.object_name == changed.name)?;
+        if Version::parse(&row.pack_version)? >= binary {
+            return None;
+        }
+        installed = Some(row.pack_version.as_str());
+    }
+
+    installed
+}
+
 /// The refusal `upgrade` and the wizard's re-apply print over
 /// [`ledger_ahead`]'s rows: which rows, why, and that nothing ran.
 #[must_use]
@@ -391,32 +417,50 @@ pub fn render_pack_file_ledger_upsert_sql(name: &str, content_hash: &str) -> Str
     )
 }
 
-/// Every pack file re-applied, each followed by the upsert that records its
-/// hash, inside one `begin` … `commit` that opens with
-/// [`render_ledger_guard`].
-///
-/// The transport opens a connection per call, so the batch has to be one
-/// script: a `begin` and a `commit` sent as separate statements would run on
-/// two different connections, and so would a lock taken by its own call.
-#[must_use]
-pub fn render_reconcile(plan: &Plan) -> String {
-    let blocks: Vec<String> = plan
-        .files()
+/// `files` in one transaction under `header`: `guard` first, then each file
+/// followed by what `ledger` writes for it, then `tail`.
+pub(crate) fn render_pack_transaction(
+    header: &str,
+    guard: &str,
+    files: &[PlanFile],
+    ledger: impl Fn(&PlanFile) -> String,
+    tail: &str,
+) -> String {
+    let blocks: Vec<String> = files
         .iter()
         .map(|file| {
-            format!(
-                "\n-- {}\n{}\n{}\n",
-                file.name,
-                file.sql.trim_end(),
-                render_pack_file_ledger_upsert_sql(&file.name, &file.content_hash)
-            )
+            let mut block = format!("\n-- {}\n{}\n", file.name, file.sql.trim_end());
+            let written = ledger(file);
+            if !written.is_empty() {
+                block.push_str(&written);
+                block.push('\n');
+            }
+
+            block
         })
         .collect();
 
     format!(
-        "{RECONCILE_HEADER}begin;\n{}{}\ncommit;\n",
-        render_ledger_guard(plan),
+        "{header}begin;\n{guard}{}{tail}\ncommit;\n",
         blocks.concat()
+    )
+}
+
+/// Every pack file re-applied, each followed by the upsert that records its
+/// hash, inside one `begin` … `commit` that opens with
+/// [`render_ledger_guard`].
+///
+/// A script gets a connection of its own, so the batch has to be one
+/// script: a `begin` and a `commit` sent as separate scripts would run on
+/// two different connections, and so would a lock taken by its own call.
+#[must_use]
+pub fn render_reconcile(plan: &Plan) -> String {
+    render_pack_transaction(
+        RECONCILE_HEADER,
+        &render_ledger_guard(plan),
+        plan.files(),
+        |file| render_pack_file_ledger_upsert_sql(&file.name, &file.content_hash),
+        "",
     )
 }
 
@@ -507,24 +551,12 @@ pub fn reconcile_pack(plan: &Plan, applier: &dyn Applier) -> Result<()> {
 /// row. Sent as one script for the reason [`render_reconcile`] gives.
 #[must_use]
 pub fn render_install(plan: &Plan, config_sql: &str) -> String {
-    let blocks: Vec<String> = plan
-        .files()
-        .iter()
-        .map(|file| {
-            format!(
-                "\n-- {}\n{}\n{}\n",
-                file.name,
-                file.sql.trim_end(),
-                render_pack_file_ledger_sql(&file.name, &file.content_hash)
-            )
-        })
-        .collect();
-
-    format!(
-        "{INSTALL_HEADER}begin;\n{}{}\n{}\ncommit;\n",
-        render_empty_ledger_guard(),
-        blocks.concat(),
-        config_sql.trim_end()
+    render_pack_transaction(
+        INSTALL_HEADER,
+        &render_empty_ledger_guard(),
+        plan.files(),
+        |file| render_pack_file_ledger_sql(&file.name, &file.content_hash),
+        &format!("\n{}", config_sql.trim_end()),
     )
 }
 
@@ -707,19 +739,16 @@ pub fn read_missing_core_rpcs(applier: &dyn Applier) -> Result<Vec<String>> {
 
 /// Whether `pg_cron` is installed, which is what decides whether the pack's
 /// `_schedule_jobs()` has anything to write the three retention jobs into.
+/// A read of `cron.job` asks this first: without the extension the relation is
+/// missing, which is not an empty job list.
 ///
 /// # Errors
 /// Returns the transport's own failure. An unreadable catalog is never read as
 /// "absent": "no pg_cron" and "we could not ask" must not look alike.
 pub fn read_pg_cron_present(applier: &dyn Applier) -> Result<bool> {
     let rows = applier.run_query(PG_CRON_QUERY)?;
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the pg_cron probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
 
-    require_bool(row, "present")
+    require_bool(single_row(&rows, "the pg_cron probe")?, "present")
 }
 
 /// The one read behind [`read_pg_cron_present`].
@@ -736,18 +765,8 @@ pub const PG_CRON_QUERY: &str =
 /// does not answer exactly one boolean row.
 pub fn is_ledger_present(applier: &dyn Applier) -> Result<bool> {
     let rows = applier.run_query(&ledger_present_query())?;
-    if rows.len() != 1 {
-        return Err(Error::Provision(format!(
-            "the ledger-presence probe returned {} rows, expected exactly 1",
-            rows.len()
-        )));
-    }
-
-    let Some(row) = rows.first() else {
-        return Err(Error::Provision(
-            "the ledger-presence probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
+    let row = single_row(&rows, "the ledger-presence probe")
+        .map_err(|cause| Error::Provision(cause.to_string()))?;
 
     parse_present(row)
 }
@@ -793,11 +812,13 @@ pub(crate) mod fake {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use proptest::prelude::*;
     use serde_json::Value;
 
     use super::fake::changed_and_unrecorded;
     use super::*;
     use crate::applier::fake::{FakeApplier, row, text_row};
+    use crate::ui::says::Says;
 
     fn pack(files: &[(&str, &str)]) -> Vec<PackFile> {
         files
@@ -900,6 +921,54 @@ mod tests {
             }]
         );
         assert_eq!(ledger_newer(&rows, "100.0.0"), Vec::<LedgerAhead>::new());
+    }
+
+    /// A changed file an older release recorded is that release's pack. A
+    /// changed file this version recorded, or one whose version cannot be
+    /// ordered, was changed some other way, and one such file is enough.
+    #[test]
+    fn only_a_pack_an_older_release_installed_is_an_older_install() {
+        let files = pack(&[("0001_a.sql", "a"), ("0002_b.sql", "b")]);
+        let same = hash_pack_file("a");
+        let row = |name: &str, hash: &str, version: &str| LedgerRow {
+            content_hash: hash.to_owned(),
+            ..versioned("pack-file", name, version)
+        };
+        let installed = |rows: &[LedgerRow]| {
+            older_install(&plan_provision(&files, rows), rows, "1.0.0").map(ToOwned::to_owned)
+        };
+
+        assert_eq!(
+            installed(&[
+                row("0001_a.sql", "x", "0.3.0"),
+                row("0002_b.sql", "y", "0.3.0")
+            ]),
+            Some("0.3.0".to_owned())
+        );
+        assert_eq!(
+            installed(&[row("0001_a.sql", "x", "1.0.0-rc.1")]),
+            Some("1.0.0-rc.1".to_owned()),
+            "a file the ledger does not record yet changes nothing"
+        );
+        assert_eq!(
+            installed(&[
+                row("0001_a.sql", &same, "1.0.0"),
+                row("0002_b.sql", "y", "0.3.0")
+            ]),
+            Some("0.3.0".to_owned()),
+            "an unchanged file's version is not read"
+        );
+        for version in ["1.0.0", "1.0.1", "latest"] {
+            assert_eq!(
+                installed(&[
+                    row("0001_a.sql", "x", "0.3.0"),
+                    row("0002_b.sql", "y", version)
+                ]),
+                None,
+                "{version}"
+            );
+        }
+        assert_eq!(installed(&[row("0001_a.sql", &same, "0.3.0")]), None);
     }
 
     #[test]
@@ -1013,8 +1082,8 @@ mod tests {
     fn the_pack_file_ledger_insert_escapes_its_literals() {
         let sql = render_pack_file_ledger_sql("o'clock.sql", "abc");
 
-        assert!(sql.contains("'o''clock.sql'"));
-        assert!(sql.contains("on conflict (object_kind, object_name) do nothing;"));
+        sql.says("'o''clock.sql'");
+        sql.says("on conflict (object_kind, object_name) do nothing;");
     }
 
     #[test]
@@ -1022,7 +1091,7 @@ mod tests {
         let sql = render_pack_file_ledger_upsert_sql("o'clock.sql", "abc");
 
         assert!(sql.starts_with("insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version) "));
-        assert!(sql.contains("values ('pack-file', 'o''clock.sql', 'abc', "));
+        sql.says("values ('pack-file', 'o''clock.sql', 'abc', ");
         assert!(sql.ends_with(
             "on conflict (object_kind, object_name) do update set content_hash = excluded.content_hash, pack_version = excluded.pack_version;"
         ));
@@ -1130,11 +1199,8 @@ mod tests {
         };
         let guard = render_ledger_guard(&plan);
 
-        assert!(
-            guard.contains(
-                "is distinct from ('x' || chr(36) || '' || chr(36) || '; drop schema public; --''')\n"
-            ),
-            "{guard}"
+        guard.says(
+            "is distinct from ('x' || chr(36) || '' || chr(36) || '; drop schema public; --''')\n",
         );
         assert_eq!(
             guard.matches('$').count(),
@@ -1306,7 +1372,7 @@ mod tests {
             message.starts_with("installing the pack failed: "),
             "{message}"
         );
-        assert!(message.contains("boom"), "{message}");
+        message.says("boom");
         assert!(
             message.ends_with(
                 "the install ran inside one transaction, so nothing was applied and the ledger is unchanged"
@@ -1315,12 +1381,116 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_absent_ledger_reads_as_empty_not_as_a_failure() {
-        let applier = FakeApplier::new().answer("to_regclass", vec![text_row(&[("present", "f")])]);
+    /// What a probe answer says, decided from the generated rows alone: a
+    /// JSON boolean from the Management API, or `t`/`f` and `true`/`false`
+    /// text from Postgres, in exactly one row.
+    fn documented_presence(answer: &[Row]) -> Option<bool> {
+        let [row] = answer else {
+            return None;
+        };
+        match row.get("present")? {
+            Value::Bool(present) => Some(*present),
+            Value::String(text) => match text.as_str() {
+                "t" | "true" | "TRUE" => Some(true),
+                "f" | "false" | "FALSE" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 
-        assert_eq!(read_ledger_rows(&applier).unwrap(), Vec::<LedgerRow>::new());
-        assert_eq!(read_ledger_state(&applier).unwrap(), LedgerState::Absent);
+    fn probe_value() -> impl Strategy<Value = Value> {
+        let listed: Vec<Value> = vec![
+            true.into(),
+            false.into(),
+            "t".into(),
+            "f".into(),
+            "true".into(),
+            "false".into(),
+            "TRUE".into(),
+            "FALSE".into(),
+            Value::Null,
+            "".into(),
+            "no".into(),
+            0.into(),
+            1.into(),
+            serde_json::json!({ "present": true }),
+        ];
+
+        prop_oneof![
+            8 => proptest::sample::select(listed),
+            1 => "[ -~]{0,8}".prop_map(Value::from),
+        ]
+    }
+
+    fn probe_row() -> impl Strategy<Value = Row> {
+        let column = proptest::sample::select(vec!["present", "Present", "exists", "count"]);
+
+        proptest::collection::vec((column, probe_value()), 0..=3).prop_map(|columns| {
+            columns
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        })
+    }
+
+    fn probe_answer() -> impl Strategy<Value = Vec<Row>> {
+        let answered = |value: Value| vec![row(&[("present", value)])];
+        let two_valid_rows = vec![
+            row(&[("present", false.into())]),
+            row(&[("present", false.into())]),
+        ];
+
+        // The fixed arms are the shapes random rows seldom take.
+        prop_oneof![
+            1 => Just(Vec::new()),
+            1 => Just(two_valid_rows),
+            1 => Just(vec![row(&[("exists", false.into())])]),
+            1 => Just(answered(Value::Null)),
+            1 => Just(answered("maybe".into())),
+            4 => probe_value().prop_map(answered),
+            4 => proptest::collection::vec(probe_row(), 0..=3),
+        ]
+    }
+
+    fn assert_refused(answer: &[Row]) -> std::result::Result<(), TestCaseError> {
+        let named = if answer.len() == 1 {
+            "is not a boolean".to_owned()
+        } else {
+            format!("returned {} rows, expected exactly 1", answer.len())
+        };
+        let scripted = || FakeApplier::new().answer("to_regclass", answer.to_vec());
+        for refused in [
+            is_ledger_present(&scripted()).map(drop),
+            read_ledger_rows(&scripted()).map(drop),
+            read_ledger_state(&scripted()).map(drop),
+        ] {
+            prop_assert!(
+                matches!(&refused, Err(Error::Provision(message)) if message.contains(&named)),
+                "{refused:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn only_one_well_formed_false_reads_as_an_absent_ledger(answer in probe_answer()) {
+            let scripted = || FakeApplier::new().answer("to_regclass", answer.clone());
+            let Some(present) = documented_presence(&answer) else {
+                return assert_refused(&answer);
+            };
+            prop_assert!(matches!(is_ledger_present(&scripted()), Ok(read) if read == present));
+            if !present {
+                let rows = scripted();
+                prop_assert!(matches!(read_ledger_rows(&rows), Ok(ledger) if ledger.is_empty()));
+                prop_assert_eq!(rows.executed.borrow().len(), 1);
+                prop_assert!(matches!(read_ledger_state(&scripted()), Ok(LedgerState::Absent)));
+            }
+        }
     }
 
     #[test]
@@ -1345,40 +1515,13 @@ mod tests {
     }
 
     #[test]
-    fn the_presence_probe_refuses_a_shape_it_did_not_ask_for() {
-        let applier = FakeApplier::new().answer("to_regclass", Vec::new());
-        let Error::Provision(message) = read_ledger_rows(&applier).unwrap_err() else {
-            panic!("an unexpected probe shape is a provisioning failure");
-        };
-
-        assert!(
-            message.contains("returned 0 rows, expected exactly 1"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn parse_present_rejects_a_non_boolean_present_value() {
-        let applier =
-            FakeApplier::new().answer("to_regclass", vec![text_row(&[("present", "maybe")])]);
-        let Error::Provision(message) = read_ledger_rows(&applier).unwrap_err() else {
-            panic!("a non-boolean present column is a provisioning failure");
-        };
-
-        assert!(message.contains("is not a boolean"), "{message}");
-    }
-
-    #[test]
     fn an_empty_pg_cron_probe_is_a_boundary_not_absent() {
         let applier = FakeApplier::new().answer("pg_extension", Vec::new());
         let Error::Boundary(message) = read_pg_cron_present(&applier).unwrap_err() else {
             panic!("no row is not \"pg_cron absent\"");
         };
 
-        assert!(
-            message.contains("returned no row, expected exactly 1"),
-            "{message}"
-        );
+        message.says("returned 0 rows, expected exactly 1");
     }
 
     #[test]

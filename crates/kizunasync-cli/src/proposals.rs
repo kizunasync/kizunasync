@@ -25,13 +25,14 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::applier::Applier;
-use crate::config::default_key_columns;
+use crate::config::{KizunaSyncConfig, default_key_columns};
+use crate::constants::SCHEMA;
 use crate::db::{
-    auth_user_fk_query, columns_query, is_valid_schema_name, policies_query, primary_keys_query,
-    rls_disabled_query, tables_query,
+    assert_schema_literal, auth_user_fk_query, columns_query, is_valid_schema_name, policies_query,
+    primary_keys_query, rls_disabled_query, strip_control_chars, tables_query,
 };
 use crate::error::{Error, Result};
-use crate::row::{Row, optional_string, require_string};
+use crate::row::{Row, optional_string, require_bool, require_string};
 
 // MARK: - the proposal vocabulary
 
@@ -53,6 +54,17 @@ impl SyncMode {
             Self::ReadWrite => "read-write",
         }
     }
+
+    /// The mode `kizunasync._config.sync_mode` recorded, `None` for a literal
+    /// this version does not know.
+    #[must_use]
+    pub fn from_recorded(value: &str) -> Option<Self> {
+        match value {
+            "pull-only" => Some(Self::PullOnly),
+            "read-write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
 }
 
 /// One table's conflict resolution mode.
@@ -71,6 +83,17 @@ impl ConflictMode {
         match self {
             Self::Arrival => "arrival",
             Self::Hlc => "hlc",
+        }
+    }
+
+    /// The mode `kizunasync._config.conflict_mode` recorded, `None` for a
+    /// literal this version does not know.
+    #[must_use]
+    pub fn from_recorded(value: &str) -> Option<Self> {
+        match value {
+            "arrival" => Some(Self::Arrival),
+            "hlc" => Some(Self::Hlc),
+            _ => None,
         }
     }
 }
@@ -171,6 +194,37 @@ impl TableProposal {
         }
     }
 
+    /// The same proposal answered with the contract `recorded` holds for its
+    /// table, so a run over an installed project changes only what a flag or an
+    /// answer of that run names. A table `recorded` does not hold stays as the
+    /// policies propose it.
+    #[must_use]
+    pub fn recorded_in(self, recorded: &KizunaSyncConfig) -> Self {
+        let Some(live) = recorded.tables.get(&self.table) else {
+            return self;
+        };
+        let bucket = match live.bucket_column() {
+            None => BucketAnswer::Omitted,
+            Some(column) if self.owner_column.as_deref() == Some(column) => {
+                BucketAnswer::Answered(Bucket::ByOwner(column.to_owned()))
+            }
+            Some(column) => BucketAnswer::Answered(Bucket::ByColumn(column.to_owned())),
+        };
+
+        Self {
+            provenance: "[recorded] contract kept from kizunasync._config".to_owned(),
+            sync: SyncMode::from_recorded(&live.sync).or(self.sync),
+            bucket,
+            conflict: ConflictMode::from_recorded(live.conflict()).or(self.conflict),
+            conflict_journal: live.conflict_journal(),
+            register_clients: live.register_clients(),
+            min_schema_version: Some(live.min_schema_version),
+            tombstone_ttl_days: live.tombstone_ttl_days,
+            soft_delete: live.soft_delete.clone(),
+            ..self
+        }
+    }
+
     /// The columns `kizunasync._config.key_columns` records for the table: its
     /// primary key's, in key order, or the pack's own default for a table no
     /// catalog read, which the push then refuses as it refuses a missing
@@ -251,6 +305,32 @@ pub struct PolicyRow {
     pub table: String,
     /// The policy's USING expression, empty when it has none.
     pub qual: String,
+}
+
+/// What a [`GuardRow`] is, and for a policy whether it filters reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardKind {
+    /// A trigger on the table.
+    Trigger,
+    /// A policy `select` runs under: one for `select` or for every command.
+    ReadPolicy,
+    /// A policy for `insert`, `update`, or `delete` alone.
+    WritePolicy,
+}
+
+/// One trigger or policy of a table, with the texts that can refuse a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardRow {
+    /// The table it is attached to.
+    pub table: String,
+    /// A trigger, or a policy and what it filters.
+    pub kind: GuardKind,
+    /// The trigger's or the policy's name.
+    pub name: String,
+    /// A trigger function's source, or a policy's `using` expression.
+    pub source: Option<String>,
+    /// A trigger's `WHEN` clause, or a policy's `with check` expression.
+    pub condition: Option<String>,
 }
 
 /// One column of a catalogued table.
@@ -335,6 +415,8 @@ impl KeyColumn {
 pub struct PrimaryKey {
     /// The constraint's name.
     pub constraint: String,
+    /// Whether Postgres may postpone its check, which `on conflict` does not accept.
+    pub deferrable: bool,
     /// The key's columns in key order.
     pub columns: Vec<KeyColumn>,
 }
@@ -425,6 +507,9 @@ pub struct SchemaCatalog {
     pub rls_disabled: BTreeSet<String>,
     /// Each table's primary key; a table with none has no entry.
     pub primary_keys: BTreeMap<String, PrimaryKey>,
+    /// Every policy, and every trigger that is neither internal nor the
+    /// pack's.
+    pub guards: Vec<GuardRow>,
 }
 
 #[cfg(test)]
@@ -460,6 +545,7 @@ impl PrimaryKey {
     pub(crate) fn over(constraint: &str, columns: Vec<KeyColumn>) -> Self {
         Self {
             constraint: constraint.to_owned(),
+            deferrable: false,
             columns,
         }
     }
@@ -566,7 +652,68 @@ pub fn introspect_catalog(applier: &dyn Applier, schema: &str) -> Result<SchemaC
         auth_user_fks: read_auth_user_fks(applier, schema)?,
         rls_disabled: read_rls_disabled(applier, schema)?,
         primary_keys: read_primary_keys(applier, schema)?,
+        guards: read_guards(applier, schema)?,
     })
+}
+
+/// Every trigger of `schema` that is neither internal nor the pack's, with its
+/// function's source and its `WHEN` clause, and every policy, with its `using`
+/// and `with check` expressions.
+///
+/// # Errors
+/// Returns [`Error::Db`] when `schema` is not a valid Postgres identifier.
+pub(crate) fn guards_query(schema: &str) -> Result<String> {
+    let literal = assert_schema_literal(schema)?;
+
+    Ok(format!(
+        "select c.relname::text as table_name, 'trigger' as kind, user_trigger.tgname::text as name, p.prosrc as source, substring(pg_get_triggerdef(user_trigger.oid) from ' WHEN \\((.*)\\) EXECUTE ') as condition\n\
+         from pg_trigger user_trigger\n\
+         join pg_class c on c.oid = user_trigger.tgrelid\n\
+         join pg_namespace n on n.oid = c.relnamespace\n\
+         join pg_proc p on p.oid = user_trigger.tgfoid\n\
+         join pg_namespace pn on pn.oid = p.pronamespace\n\
+         where n.nspname = '{literal}' and not user_trigger.tgisinternal and pn.nspname <> '{SCHEMA}'\n\
+         union all\n\
+         select c.relname::text, case when pol.polcmd in ('r', '*') then 'read-policy' else 'write-policy' end, pol.polname::text, pg_get_expr(pol.polqual, pol.polrelid), pg_get_expr(pol.polwithcheck, pol.polrelid)\n\
+         from pg_policy pol\n\
+         join pg_class c on c.oid = pol.polrelid\n\
+         join pg_namespace n on n.oid = c.relnamespace\n\
+         where n.nspname = '{literal}'\n\
+         order by 1, 2, 3;"
+    ))
+}
+
+/// The triggers and policies of `schema`, as [`guards_query`] selects them.
+///
+/// # Errors
+/// Returns [`Error::Db`] when the schema name is not a valid identifier, the
+/// query cannot run, or a table name carries a control character, and
+/// [`Error::Boundary`] when a row does not carry the columns the read expects.
+pub(crate) fn read_guards(applier: &dyn Applier, schema: &str) -> Result<Vec<GuardRow>> {
+    let rows = applier.run_query(&guards_query(schema)?)?;
+    let mut guards = Vec::with_capacity(rows.len());
+    for row in &rows {
+        guards.push(GuardRow {
+            table: refuse_control_chars(require_string(row, "table_name")?)?,
+            kind: read_guard_kind(row)?,
+            name: strip_control_chars(&require_string(row, "name")?),
+            source: optional_string(row, "source")?,
+            condition: optional_string(row, "condition")?,
+        });
+    }
+
+    Ok(guards)
+}
+
+fn read_guard_kind(row: &Row) -> Result<GuardKind> {
+    match require_string(row, "kind")?.as_str() {
+        "trigger" => Ok(GuardKind::Trigger),
+        "read-policy" => Ok(GuardKind::ReadPolicy),
+        "write-policy" => Ok(GuardKind::WritePolicy),
+        other => Err(Error::Boundary(format!(
+            "row carries an unknown \"kind\": {other}"
+        ))),
+    }
 }
 
 /// The primary key of every table in `schema` that has one.
@@ -584,6 +731,7 @@ pub fn read_primary_keys(
     for row in &rows {
         let table = refuse_control_chars(require_string(row, "table_name")?)?;
         let constraint = require_string(row, "constraint_name")?;
+        let deferrable = require_bool(row, "deferrable")?;
         let column = KeyColumn {
             name: require_string(row, "column_name")?,
             data_type: require_string(row, "data_type")?,
@@ -594,6 +742,7 @@ pub fn read_primary_keys(
         keys.entry(table)
             .or_insert_with(|| PrimaryKey {
                 constraint,
+                deferrable,
                 columns: Vec::new(),
             })
             .columns
@@ -1030,6 +1179,7 @@ mod tests {
             text_row(&[
                 ("table_name", table),
                 ("constraint_name", &format!("{table}_pkey")),
+                ("deferrable", "f"),
                 ("column_name", column),
                 ("data_type", data_type),
                 ("base_type", base_type),
@@ -1118,6 +1268,7 @@ mod tests {
             vec![text_row(&[
                 ("table_name", "todos"),
                 ("constraint_name", "todos_pkey"),
+                ("deferrable", "f"),
                 ("column_name", "id"),
                 ("data_type", "bigint"),
                 ("base_type", "bigint"),

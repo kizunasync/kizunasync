@@ -17,8 +17,9 @@ export interface IUseTodosResult {
 
 /**
  * Every data op goes through the pane's kizunasync client, never supabase.from().
- * useQuery drives the list and re-reads on every engine event, so a row arriving
- * from the other pane appears without any code here asking for it.
+ * useQuery drives the list and re-reads on every engine event that can change its
+ * table, so a row arriving from the other pane appears without any code here
+ * asking for it.
  */
 export function useTodos(client: IPaneClient): IUseTodosResult {
   const { data, error: queryError, isLoading } = useQuery((kizunasync) =>

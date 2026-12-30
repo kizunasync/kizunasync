@@ -1,7 +1,7 @@
 ---
 title: Build integration
 description: What a browser bundle has to preserve for the worker driver to open.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: guide
@@ -42,7 +42,7 @@ Metro compiles `import.meta` to a registry the worker bundle does not carry, so 
 
 ### Expo web development server
 
-The Expo integration targets SDK 58. Keep lazy bundling enabled in development: Metro loads the Kizuna engine worker as a split bundle, and with lazy bundling disabled the web driver cannot start it (`Bundle splitting is required for Web Worker imports`). Remove any old `EXPO_NO_METRO_LAZY` workaround when upgrading.
+The Expo integration targets SDK 58 and 59. Keep lazy bundling enabled in development: Metro loads the Kizuna engine worker as a split bundle, and with lazy bundling disabled the web driver cannot start it (`Bundle splitting is required for Web Worker imports`). Remove any old `EXPO_NO_METRO_LAZY` workaround when upgrading.
 
 On iOS and Android, Expo Go cannot load the engine, so those targets need a development build, as [Expo: Rust engine](../expo/rust-engine.md#when-neither-condition-holds) explains.
 

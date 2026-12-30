@@ -14,7 +14,10 @@ bun run cargo:wasm
 cargo build -p kizunasync-wasm --target wasm32-unknown-unknown --profile release-size
 ```
 
-`bun run cargo:wasm-check` is the CI form of that build.
+CI runs two commands:
+
+- `bun run cargo:wasm-lint` lints the engine, store, transfer and wasm crates with Clippy for `wasm32-unknown-unknown`.
+- `bun run cargo:wasm` builds the module and its glue into `packages/web/src/wasm`, shrinks it with `wasm-opt`, and fails when it is over its size budget.
 
 ## Related
 

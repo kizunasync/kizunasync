@@ -1,7 +1,7 @@
 ---
 title: Dismiss a rejection
 description: Acknowledge one journalled rejection so it stops being listed.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method

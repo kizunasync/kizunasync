@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run TLC on one TLA+ module under properties/tla/.
-# Usage: tools/run-tlc.sh <module-basename>   (e.g. prop-001-cursor-monotonic)
+# Usage: tools/run-tlc.sh <module-basename>   (e.g. prop_001_cursor_monotonic)
 set -euo pipefail
 
 base="${1:?usage: run-tlc.sh <module-basename>}"
@@ -10,41 +10,27 @@ tla="$here/properties/tla/$base.tla"
 cfg="$here/properties/tla/$base.cfg"
 
 # ── download-on-demand ────────────────────────────────────────────────────────
-EXPECTED_SHA="8836549e83db7f0b3f9fdde679ab56270d18e06198366d217d960738c02b9dbe"
+EXPECTED_SHA="660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8"
 TLA_JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
 
 # shasum is available on macOS and most Linux distros.
 sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 
-# Atomic download: fetch to a temp file and mv into place only on success, so an
-# interrupted/failed curl never leaves a corrupt jar behind to wedge future runs.
-download_jar() {
-  local tmp="$jar.tmp.$$" rc=0
+# Verify a fresh download before publishing it to concurrent runs.
+if [[ ! -f "$jar" || "$(sha_of "$jar")" != "$EXPECTED_SHA" ]]; then
+  tmp="$(mktemp "$jar.tmp.XXXXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
   echo "run-tlc: downloading tla2tools.jar v1.8.0 ..." >&2
-  curl -fsSL -o "$tmp" "$TLA_JAR_URL" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    rm -f "$tmp"
-    echo "run-tlc: download failed (curl exit $rc)" >&2
-    exit 4
-  fi
-  mv "$tmp" "$jar"
-}
-
-[ -f "$jar" ] || download_jar
-
-# Verify checksum; on mismatch drop the cached jar and re-download once, so a
-# stale/corrupt cached jar cannot permanently wedge every future run.
-if [ "$(sha_of "$jar")" != "$EXPECTED_SHA" ]; then
-  echo "run-tlc: cached tla2tools.jar checksum mismatch; re-downloading ..." >&2
-  rm -f "$jar"
-  download_jar
-  actual_sha="$(sha_of "$jar")"
-  if [ "$actual_sha" != "$EXPECTED_SHA" ]; then
-    echo "run-tlc: checksum mismatch after re-download for tla2tools.jar" >&2
+  curl -fsSL -o "$tmp" "$TLA_JAR_URL" || { echo "run-tlc: download failed" >&2; exit 4; }
+  actual_sha="$(sha_of "$tmp")"
+  if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+    echo "run-tlc: checksum mismatch for tla2tools.jar" >&2
     echo "  expected: $EXPECTED_SHA" >&2
     echo "  actual:   $actual_sha" >&2
     exit 5
   fi
+  mv "$tmp" "$jar"
+  trap - EXIT
 fi
 # ── end download-on-demand ───────────────────────────────────────────────────
 

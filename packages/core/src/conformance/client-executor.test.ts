@@ -31,6 +31,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { asArray, asObject } from '@kizunasync/protocol/harness/json-guards'
 import { readCorpusFile } from '@kizunasync/protocol/harness/load'
 import { EFencing } from '@kizunasync/protocol/executor/server-contract'
 import type { TFencing } from '@kizunasync/protocol/executor/server-contract'
@@ -47,13 +48,6 @@ const hasAddon = addon !== null
 // MARK: - Manifest iteration
 
 const ROOT = resolveCorpusRoot()
-
-type TJsonObject = Record<string, unknown>
-
-const asObject = (value: unknown): TJsonObject | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as TJsonObject) : null
-
-const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
 
 const strings = (value: unknown): string[] =>
   asArray(value).filter((item): item is string => typeof item === 'string')

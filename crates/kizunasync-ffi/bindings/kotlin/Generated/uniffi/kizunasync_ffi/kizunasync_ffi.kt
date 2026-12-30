@@ -1044,7 +1044,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_unwatch() != 40869) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() != 20890) {
+    if (lib.uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_vacuum() != 40693) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_kizunasync_ffi_checksum_method_kizunasyncengine_watch() != 24601) {
@@ -2504,12 +2504,14 @@ public interface KizunaSyncEngineInterface {
     fun `unwatch`(`watchId`: kotlin.ULong)
     
     /**
-     * Delete the Storage object, the sandbox file and the row of every
-     * orphaned attachment, and the cached bytes of every evicted one without
-     * asking Storage. A removal Storage refuses with 401 or 403, or one still
-     * failing once the attachment budget is spent, leaves its row evicted.
-     * Does nothing without a session or on a soft-blocked store, and waits
-     * for a `sync` in flight.
+     * Ask the project about the Storage object of every orphaned attachment,
+     * and delete each object it allows with its sandbox file and its row. An
+     * object the project keeps leaves its row evicted, and one it cannot
+     * answer for stays orphaned until a later call. A question or a removal
+     * refused with 401 or 403, or one still failing once the attachment budget
+     * is spent, leaves its row evicted too. The cached bytes of every evicted
+     * attachment are deleted without asking. Does nothing without a session or
+     * on a soft-blocked store, and waits for a `sync` in flight.
      *
      * # Errors
      *
@@ -3264,12 +3266,14 @@ open class KizunaSyncEngine: Disposable, AutoCloseable, KizunaSyncEngineInterfac
 
     
     /**
-     * Delete the Storage object, the sandbox file and the row of every
-     * orphaned attachment, and the cached bytes of every evicted one without
-     * asking Storage. A removal Storage refuses with 401 or 403, or one still
-     * failing once the attachment budget is spent, leaves its row evicted.
-     * Does nothing without a session or on a soft-blocked store, and waits
-     * for a `sync` in flight.
+     * Ask the project about the Storage object of every orphaned attachment,
+     * and delete each object it allows with its sandbox file and its row. An
+     * object the project keeps leaves its row evicted, and one it cannot
+     * answer for stays orphaned until a later call. A question or a removal
+     * refused with 401 or 403, or one still failing once the attachment budget
+     * is spent, leaves its row evicted too. The cached bytes of every evicted
+     * attachment are deleted without asking. Does nothing without a session or
+     * on a soft-blocked store, and waits for a `sync` in flight.
      *
      * # Errors
      *
@@ -3692,8 +3696,17 @@ sealed class FfiEngineEvent {
     /**
      * The local store changed; re-read what is on screen.
      */
-    object LocalChanged : FfiEngineEvent()
-    
+    data class LocalChanged(
+        /**
+         * The tables whose rows may have changed, in name order. `None` when every table may have, as after a reset.
+         */
+        val `tables`: List<kotlin.String>?) : FfiEngineEvent()
+        
+    {
+        
+
+        companion object
+    }
     
     /**
      * The server refused one mutation, which is now in the journal.
@@ -3825,6 +3838,29 @@ sealed class FfiEngineEvent {
         companion object
     }
     
+    /**
+     * A reply carried a value this client cannot read; the rest of it applied.
+     */
+    data class RowUnreadable(
+        /**
+         * The row's table.
+         */
+        val `table`: kotlin.String, 
+        /**
+         * The row's primary key.
+         */
+        val `pk`: kotlin.String, 
+        /**
+         * What the parser answered.
+         */
+        val `reason`: kotlin.String) : FfiEngineEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -3841,7 +3877,9 @@ sealed class FfiEngineEvent {
 public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineEvent>{
     override fun read(buf: ByteBuffer): FfiEngineEvent {
         return when(buf.getInt()) {
-            1 -> FfiEngineEvent.LocalChanged
+            1 -> FfiEngineEvent.LocalChanged(
+                FfiConverterOptionalSequenceString.read(buf),
+                )
             2 -> FfiEngineEvent.MutationRejected(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -3869,6 +3907,11 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
+            9 -> FfiEngineEvent.RowUnreadable(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -3878,6 +3921,7 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
+                + FfiConverterOptionalSequenceString.allocationSize(value.`tables`)
             )
         }
         is FfiEngineEvent.MutationRejected -> {
@@ -3936,12 +3980,22 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
                 + FfiConverterString.allocationSize(value.`conflictMode`)
             )
         }
+        is FfiEngineEvent.RowUnreadable -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`table`)
+                + FfiConverterString.allocationSize(value.`pk`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+        }
     }
 
     override fun write(value: FfiEngineEvent, buf: ByteBuffer) {
         when(value) {
             is FfiEngineEvent.LocalChanged -> {
                 buf.putInt(1)
+                FfiConverterOptionalSequenceString.write(value.`tables`, buf)
                 Unit
             }
             is FfiEngineEvent.MutationRejected -> {
@@ -3984,6 +4038,13 @@ public object FfiConverterTypeFfiEngineEvent : FfiConverterRustBuffer<FfiEngineE
                 FfiConverterString.write(value.`loserValueJson`, buf)
                 FfiConverterString.write(value.`winnerMutationId`, buf)
                 FfiConverterString.write(value.`conflictMode`, buf)
+                Unit
+            }
+            is FfiEngineEvent.RowUnreadable -> {
+                buf.putInt(9)
+                FfiConverterString.write(value.`table`, buf)
+                FfiConverterString.write(value.`pk`, buf)
+                FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -4133,6 +4194,38 @@ public object FfiConverterOptionalTypeFfiAttachmentStatus: FfiConverterRustBuffe
         } else {
             buf.put(1)
             FfiConverterTypeFfiAttachmentStatus.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceString: FfiConverterRustBuffer<List<kotlin.String>?> {
+    override fun read(buf: ByteBuffer): List<kotlin.String>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceString.read(buf)
+    }
+
+    override fun allocationSize(value: List<kotlin.String>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<kotlin.String>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceString.write(value, buf)
         }
     }
 }

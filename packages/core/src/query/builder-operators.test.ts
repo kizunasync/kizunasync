@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
 import { createFromBuilder, type ILocalSelectBuilder, type ISelectMaybeSingleQuery, type ISelectSingleQuery } from './builder'
 import { EEngineErrorCode, TEngineError, type ISyncEngine, type TApplyWhereRequest, type TColumnValues, type TLocalMutation, type TQueryPlan, type TQueryResult } from '../wire/types'
 import { createKizunaSync } from './kizunasync'
@@ -61,10 +62,10 @@ const makeFake = (rows: TColumnValues[] = [ROW, OTHER]): IFake => {
       }
       return Promise.resolve(request.returning === true ? rows : rows.map((row) => row.id))
     },
-    apply: (mutation: TLocalMutation) => {
+    apply: async (mutation: TLocalMutation, check?: () => void) => {
+      await Promise.resolve()
+      check?.()
       applied.push(mutation)
-
-      return Promise.resolve()
     },
   } as unknown as ISyncEngine
 
@@ -326,10 +327,35 @@ describe('writes: count, select(), and maxAffected()', () => {
     expect((await from.insert({ title: 'again' }).select().single()).data).toEqual(ROW)
   })
 
-  test('an embed in insert().select() is refused by name; the insert was already issued', () => {
-    const { from, applied } = makeFake()
+  test('an unsupported projection anywhere in a write chain leaves the table and queue untouched', async () => {
+    const names = fc.subarray(['id', 'title', 'done', '', 'a-b', 'v>0'])
+    const invalid = fc.constantFrom('author(name)', 'label:title', 'meta->color', 'meta->>color')
 
-    expect(refusal(() => from.insert({ title: 'x' }).select('author(name)')).message).toContain('without foreign-key joins')
+    await fc.assert(
+      fc.asyncProperty(names, invalid, names, async (prefix, entry, suffix) => {
+        const { from, applied, writes, plans } = makeFake()
+        const columns = [...prefix, entry, ...suffix].join(', ')
+        const pending = from.insert({ title: 'x' }).retry(false).throwOnError()
+        const error = refusal(() => pending.select(columns))
+
+        await expect(pending).rejects.toBe(error)
+        refusal(() => from.update({ done: true }).eq('id', ROW_ID).select(columns))
+        refusal(() => from.delete().eq('id', ROW_ID).select(columns))
+        expect([applied, writes, plans]).toEqual([[], [], []])
+      }),
+      { seed: 52931, numRuns: 80 },
+    )
+  })
+
+  test('an insert can have independent readbacks without changing a previously selected shape', async () => {
+    const { from, applied } = makeFake([ROW])
+    const pending = from.insert(ROW)
+    const first = pending.select('id,note')
+    const second = pending.select('title,note').stripNulls()
+
+    refusal(() => pending.select('author(name)'))
+    expect((await first).data).toEqual([{ id: ROW_ID, note: null }])
+    expect((await second).data).toEqual([{ title: 'works on a plane' }])
     expect(applied).toHaveLength(1)
   })
 
@@ -548,3 +574,131 @@ async function checkTypes(from: ReturnType<typeof createFromBuilder>): Promise<v
 }
 
 void checkTypes
+
+// MARK: - One read, one engine query
+
+type TChainColumn = 'c1' | 'c2' | 'c3'
+
+type TChainCall =
+  | { kind: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte'; column: TChainColumn; value: string | number | boolean | null }
+  | { kind: 'is'; column: TChainColumn; value: boolean | null }
+  | { kind: 'in'; column: TChainColumn; values: (string | number | boolean | null)[] }
+  | { kind: 'order'; column: TChainColumn; ascending: boolean }
+  | { kind: 'limit'; count: number }
+  | { kind: 'range'; from: number; span: number }
+
+const columnArb = fc.constantFrom<TChainColumn>('c1', 'c2', 'c3')
+
+const valueArb = fc.constantFrom<string | number | boolean | null>(null, '', 0, false, 'a', 1, true)
+
+const chainCallArb: fc.Arbitrary<TChainCall> = fc.oneof(
+  { weight: 4, arbitrary: fc.record({ kind: fc.constantFrom('eq' as const, 'neq' as const, 'gt' as const, 'gte' as const, 'lt' as const, 'lte' as const), column: columnArb, value: valueArb }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('is' as const), column: columnArb, value: fc.constantFrom(null, true, false) }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('in' as const), column: columnArb, values: fc.array(valueArb, { maxLength: 3 }) }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('order' as const), column: columnArb, ascending: fc.boolean() }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('limit' as const), count: fc.nat({ max: 3 }) }) },
+  // A range bound is a row index, so the empty window at row 0 has no bounds to name it.
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('range' as const), from: fc.nat({ max: 4 }), span: fc.nat({ max: 4 }) }).filter((call) => call.from + call.span > 0) },
+)
+
+interface IChainTarget<TSelf> {
+  eq(column: string, value: unknown): TSelf
+  neq(column: string, value: unknown): TSelf
+  gt(column: string, value: unknown): TSelf
+  gte(column: string, value: unknown): TSelf
+  lt(column: string, value: unknown): TSelf
+  lte(column: string, value: unknown): TSelf
+  is(column: string, value: boolean | null): TSelf
+  in(column: string, values: (string | number | boolean | null)[]): TSelf
+}
+
+const applyFilter = (target: IChainTarget<unknown>, call: TChainCall): void => {
+  if (call.kind === 'in') {
+    target.in(call.column, call.values)
+  } else if (call.kind === 'is') {
+    target.is(call.column, call.value)
+  } else if (call.kind !== 'order' && call.kind !== 'limit' && call.kind !== 'range') {
+    target[call.kind](call.column, call.value)
+  }
+}
+
+/** The filter node each filter call names, in call order. */
+const filterNodesOf = (calls: TChainCall[]): unknown[] =>
+  calls.flatMap((call): unknown[] => {
+    if (call.kind === 'order' || call.kind === 'limit' || call.kind === 'range') {
+      return []
+    }
+    return [call.kind === 'in' ? { kind: call.kind, column: call.column, values: call.values } : { kind: call.kind, column: call.column, value: call.value }]
+  })
+
+const planOf = (calls: TChainCall[], projection: TChainColumn[] | undefined): Record<string, unknown> => {
+  const orders: unknown[] = []
+  const window: { limit?: number; offset?: number } = {}
+
+  for (const call of calls) {
+    if (call.kind === 'order') {
+      orders.push({ column: call.column, ascending: call.ascending, nullsFirst: !call.ascending })
+    } else if (call.kind === 'limit') {
+      window.limit = call.count
+    } else if (call.kind === 'range') {
+      window.offset = call.from
+      window.limit = call.span
+    }
+  }
+  return { filters: filterNodesOf(calls), orders, cardinality: 'many', ...window, ...(projection === undefined ? {} : { projection }) }
+}
+
+const answeredRowArb = fc.record({ c1: valueArb, c2: valueArb, c3: valueArb })
+
+describe('what a chain hands the engine', () => {
+  test('a read is one engine query carrying every clause, and its rows come back as answered', async () => {
+    let emptyCaps = 0
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom('read', 'read', 'update', 'delete'),
+        fc.array(chainCallArb, { maxLength: 8 }),
+        fc.option(fc.subarray<TChainColumn>(['c1', 'c2', 'c3'], { minLength: 1 }), { nil: undefined }),
+        fc.array(answeredRowArb, { maxLength: 6 }),
+        async (verb, calls, projection, rows) => {
+          const { from, plans, writes, applied } = makeFake(rows as TColumnValues[])
+
+          if (verb !== 'read') {
+            const write = verb === 'update' ? from.update({ c1: 'x' }) : from.delete()
+
+            for (const call of calls) {
+              applyFilter(write, call)
+            }
+            await write
+            expect({ filters: writes.map((request) => request.filters), queries: plans.length, inserts: applied.length }).toEqual({ filters: [filterNodesOf(calls)], queries: 0, inserts: 0 } as never)
+
+            return
+          }
+          const read = from.select(projection?.join(','))
+
+          for (const call of calls) {
+            if (call.kind === 'order') {
+              read.order(call.column, { ascending: call.ascending })
+            } else if (call.kind === 'limit') {
+              read.limit(call.count)
+            } else if (call.kind === 'range') {
+              read.range(call.from, call.from + call.span - 1)
+            } else {
+              applyFilter(read, call)
+            }
+          }
+          const answered = structuredClone(rows)
+
+          emptyCaps += calls.some((call) => call.kind === 'limit' && call.count === 0) && rows.length > 0 ? 1 : 0
+          const { data } = await read
+
+          expect(data).toEqual(answered as TColumnValues[])
+          expect(plans).toStrictEqual([planOf(calls, projection)] as never)
+          expect({ writes: writes.length, inserts: applied.length }).toEqual({ writes: 0, inserts: 0 })
+        },
+      ),
+      { seed: 61003, numRuns: 500 },
+    )
+    expect(emptyCaps).toBeGreaterThanOrEqual(10)
+  })
+})

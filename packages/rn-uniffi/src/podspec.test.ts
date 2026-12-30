@@ -62,7 +62,7 @@ puts JSON.generate({ attributes: spec.attributes, spm: $spm_calls })
 `
 
 interface IPodspecRun {
-  exitCode: number
+  exitCode: number | null
   stdout: string
   stderr: string
 }

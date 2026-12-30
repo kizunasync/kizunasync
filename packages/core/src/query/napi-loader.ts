@@ -45,8 +45,8 @@ export interface INapiEngine extends Omit<IEngineTransport, 'call'> {
 type TNapiEngineConstructor = new (
   configJson: string,
   databasePath: string | null,
-  pull: (requestJson: string) => Promise<string>,
-  push: (requestJson: string) => Promise<string>,
+  pull: (requestJson: string, owner?: string | null) => Promise<string>,
+  push: (requestJson: string, owner?: string | null) => Promise<string>,
   onEvent: (eventJson: string) => void,
 ) => INapiEngine
 

@@ -21,6 +21,7 @@ import { EEngineErrorCode, TEngineError } from '@kizunasync/core'
 import type { IEngineTransport } from '@kizunasync/core'
 import { createTag, databaseScope, isLeaderMessage, type TDatabaseScope } from './leader-protocol'
 import type { TLeaderRequest, TLeaderResponse } from './leader-protocol'
+import type { ITakenCalls } from './taken-calls'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
@@ -51,6 +52,7 @@ export interface IFollowerOptions {
 
 /** A call this transport was carrying, handed to whoever runs the engine now. */
 interface ITakenCall {
+  id: string
   method: string
   paramsJson: string
   resolve: (envelope: string) => void
@@ -71,13 +73,22 @@ export interface IFollowerTransport extends IEngineTransport {
   /**
    * Returns the calls no leader ever accepted, so they can be re-issued on this
    * tab's own worker and still execute exactly once; the accepted ones stay here,
-   * waiting for an answer that is already on its way.
+   * waiting for an answer that is already on its way. A call that is accepted or
+   * that `running` has stays in the transport, whose answer is on its way through
+   * the channel.
    *
    * Only safe once this transport is idle or its leader has said goodbye. Before
    * that, `accepted` may not have been delivered yet, and handing over a call some
    * leader is already running would run it twice.
    */
-  handOver(): ITakenCall[]
+  handOver(running: Pick<ITakenCalls, 'has'>): ITakenCall[]
+
+  /**
+   * Whether a result this tab's worker already posted is still on its way here.
+   * The answer is owed until this transport receives it, even after the worker
+   * has finished the call.
+   */
+  awaits(running: Pick<ITakenCalls, 'has'>): boolean
 
   /** Resolves once nothing is left in flight. */
   whenIdle(): Promise<void>
@@ -186,7 +197,8 @@ export function createFollowerTransport(
     stopFollowing: () => {
       state.following = false
     },
-    handOver: () => handOverUntaken(state),
+    handOver: (running) => handOverUntaken(state, running),
+    awaits: (running) => [...state.pending.keys()].some((id) => running.has(id)),
     whenIdle: () =>
       state.pending.size === 0
         ? Promise.resolve()
@@ -244,16 +256,17 @@ function describeTimeout(state: IFollowerState): string {
     : `${unanswered}; this tab's own promotion failed: ${promotion}`
 }
 
-function handOverUntaken(state: IFollowerState): ITakenCall[] {
+function handOverUntaken(state: IFollowerState, running: Pick<ITakenCalls, 'has'>): ITakenCall[] {
   const taken: ITakenCall[] = []
 
   for (const [id, entry] of state.pending) {
-    if (entry.acceptedBy !== null) {
+    if (entry.acceptedBy !== null || running.has(id)) {
       continue
     }
     state.pending.delete(id)
     clearTimeout(entry.expiry)
     taken.push({
+      id,
       method: entry.request.method,
       paramsJson: entry.request.paramsJson,
       resolve: entry.resolve,

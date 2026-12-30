@@ -1,5 +1,4 @@
 [workspace]
-exclude = ["vendor/turso-core"]
 resolver = "2"
 members = [
   "crates/kizunasync-db",
@@ -30,26 +29,28 @@ default-members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-version = "0.3.0-alpha.1"
+version = "1.0.0-rc.1"
 rust-version = "1.90"
 
 [workspace.dependencies]
 # Test-only generators shrink failures to reproducible inputs.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: the default parser can return the neighbour of the written number.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 kizunasync-db = { path = "crates/kizunasync-db" }
-turso = { version = "=0.8.4", default-features = false }
+# The store engine, called directly: the store runs on one thread and needs no asynchronous wrapper.
+turso_core = { version = "=0.8.4", default-features = false, features = ["fs", "pure-rust-crypto", "json", "uuid"] }
 tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }
 async-trait = "0.1"
 regex = "1"
 sha2 = "0.11.3"
 hex = "0.4"
 tempfile = "3"
-# Live HTTP for the Supabase RPC + Storage/TUS adapters: ecosystem-standard client, rustls only (no OpenSSL toolchain).
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Live HTTP for the Supabase RPC + Storage/TUS adapters: ecosystem-standard client, rustls only (no OpenSSL toolchain). It carries no crypto provider and no roots: each client is given both as a preconfigured rustls configuration.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
@@ -94,20 +95,37 @@ overflow-checks = true
 [profile.release.build-override]
 strip = "none"
 
-# Mobile/embedder artifacts: smallest cdylib/staticlib without a debug-build penalty.
+# The browser engine: the smallest download that keeps the engine's own code fast.
 [profile.release-size]
 inherits = "release"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# The engine's own crates keep level 3. The store engine takes "s", and what a sync or a read rarely reaches takes "z".
+[profile.release-size.package]
+turso_core = { opt-level = "s" }
+turso_parser = { opt-level = "z" }
+regex = { opt-level = "z" }
+regex-automata = { opt-level = "z" }
+regex-syntax = { opt-level = "z" }
+aho-corasick = { opt-level = "z" }
+icu_collator = { opt-level = "z" }
+icu_normalizer = { opt-level = "z" }
+icu_locale = { opt-level = "z" }
+icu_locale_core = { opt-level = "z" }
+icu_provider = { opt-level = "z" }
+aegis = { opt-level = "z" }
+aes = { opt-level = "z" }
+aes-gcm = { opt-level = "z" }
+ghash = { opt-level = "z" }
+chrono = { opt-level = "z" }
+num-bigint = { opt-level = "z" }
+bigdecimal = { opt-level = "z" }
+roaring = { opt-level = "z" }
 
 # Release optimizations plus debug assertions, for catching invariant violations that only reproduce under release-level codegen.
 [profile.release-assertions]
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
-
-# Turso 0.8.4 temporary databases use a native-only clock even with custom IO.
-# Keep the upstream source pinned; vendor/README.md records the browser fix.
-[patch.crates-io]
-turso_core = { path = "vendor/turso-core" }

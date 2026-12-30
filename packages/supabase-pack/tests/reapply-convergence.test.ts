@@ -4,7 +4,8 @@
  * exactly like a fresh install (`pg_dump --schema-only -n kizunasync`), and
  * every row the install held, in the pack's tables and in the synced tables,
  * stays as it was, along with the change sequence's position and every
- * table's key columns.
+ * table's key columns. An install that lacks the verdict lookup index and
+ * attachment_removable, and its ledger row, ends identical to a fresh one too.
  *
  * Both installs run in the throwaway database kizunasync_scratch_converge on the
  * server SUPABASE_DB_URL names, created and dropped by this file, over the vendor
@@ -24,9 +25,8 @@ import { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDbContainer } from './db-container'
-
-const DB_URL =
-  process.env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:55322/postgres'
+import { DB_URL } from './support/pg'
+import { captureTriggersSql } from './support/triggers'
 
 const THROWAWAY = 'kizunasync_scratch_converge'
 const CONTAINER = resolveDbContainer()
@@ -132,6 +132,9 @@ const BUCKETS: TBucket[] = [
 const state = {
   freshDump: '',
   reappliedDump: '',
+  upgradedDump: '',
+  upgradedFunctions: [] as unknown[],
+  freshFunctions: [] as unknown[],
   before: {} as TSnapshot,
   after: {} as TSnapshot,
   reapplyError: null as string | null,
@@ -168,6 +171,8 @@ async function freshDatabase(): Promise<SQL> {
 
   return conn
 }
+
+const LEDGERED_FUNCTIONS = `select object_name, object_args, pack_version from kizunasync._provisions where object_kind = 'function'`
 
 /** The rows `query` returns, as JSON objects in a fixed order. */
 async function readJson(conn: SQL, query: string): Promise<unknown[]> {
@@ -215,18 +220,14 @@ function provisionSql(table: ISyncedTable): string {
   return `
     insert into kizunasync._config (table_name, sync_mode, bucket_column, register_clients, min_schema_version)
     values ('${table.name}', 'read-write', ${bucket}, ${table.registerClients}, 1);
-    drop trigger if exists kizunasync_track_change on public.${table.name};
-    create trigger kizunasync_track_change after insert or update on public.${table.name}
-      for each row execute function kizunasync.track_change();
-    drop trigger if exists kizunasync_track_delete on public.${table.name};
-    create trigger kizunasync_track_delete after delete on public.${table.name}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(table.name)}
     select kizunasync._seed_changelog('${table.name}');
     insert into kizunasync._provisions (object_kind, object_name, content_hash, pack_version)
     values
       ('config', 'public.${table.name}', md5('${table.name}:read-write:${table.bucketColumn ?? ''}'), '${PACK_VERSION}'),
       ('trigger', 'public.${table.name}.kizunasync_track_change', md5('track_change'), '${PACK_VERSION}'),
-      ('trigger', 'public.${table.name}.kizunasync_track_delete', md5('track_delete'), '${PACK_VERSION}')
+      ('trigger', 'public.${table.name}.kizunasync_track_delete', md5('track_delete'), '${PACK_VERSION}'),
+      ('trigger', 'public.${table.name}.kizunasync_track_truncate', md5('track_truncate'), '${PACK_VERSION}')
     on conflict (object_kind, object_name) do nothing;
   `
 }
@@ -305,6 +306,7 @@ beforeAll(async () => {
 
   await fresh.unsafe(PACK_SQL)
   state.freshDump = dumpSchema()
+  state.freshFunctions = await readJson(fresh, LEDGERED_FUNCTIONS)
 
   const installed = await freshDatabase()
 
@@ -319,6 +321,20 @@ beforeAll(async () => {
   }
   state.reappliedDump = dumpSchema()
   state.after = await readRows(installed)
+
+  await installed.unsafe(`
+    drop index if exists kizunasync._verdicts_user_table_idx;
+    drop function if exists kizunasync.attachment_removable(text, text);
+    delete from kizunasync._provisions where object_name = 'kizunasync.attachment_removable';
+  `)
+
+  try {
+    await installed.unsafe(PACK_SQL)
+  } catch (error) {
+    state.reapplyError ??= error instanceof Error ? error.message : String(error)
+  }
+  state.upgradedDump = dumpSchema()
+  state.upgradedFunctions = await readJson(installed, LEDGERED_FUNCTIONS)
 }, 120_000)
 
 afterAll(async () => {
@@ -345,6 +361,13 @@ describe.skipIf(!ready)('re-applying 0001 twice over an install of itself', () =
   test('the kizunasync schema dumps exactly like a fresh install', () => {
     expect(state.reappliedDump.length).toBeGreaterThan(0)
     expect(state.reappliedDump).toBe(state.freshDump)
+  })
+
+  test('an install without the newest index and function ends like a fresh one, ledger included', () => {
+    expect(state.upgradedDump).toBe(state.freshDump)
+    expect(state.upgradedFunctions).toEqual(state.freshFunctions)
+    expect(state.freshDump).toContain('_verdicts_user_table_idx')
+    expect(state.freshDump).toContain('attachment_removable')
   })
 
   test('the install holds every kind of row the fixture writes', () => {

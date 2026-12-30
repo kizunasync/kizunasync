@@ -279,6 +279,18 @@ function armNextPoll(state: ISchedulerState): void {
   armIn(state, delayMs / 2 + random() * (delayMs / 2))
 }
 
+/** Drops a wake still waiting for its debounce: the run about to start answers it. */
+function cancelWake(state: ISchedulerState): void {
+  const { clearTimer } = state
+
+  if (!state.wakePending) {
+    return
+  }
+  state.wakePending = false
+  clearTimer(state.timer)
+  state.timer = undefined
+}
+
 // MARK: - Attempts
 
 /**
@@ -308,13 +320,14 @@ function finishAttempt(state: ISchedulerState, error: unknown): void {
   if (state.runRequested) {
     // Clear the flag BEFORE running so this stays bounded: the catch-up run can re-enter here (a sync that throws synchronously) but finds nothing owed. A stale settle releases exactly one run, never a cascade.
     state.runRequested = false
+    cancelWake(state)
     armNextPoll(state)
     beginAttempt(state)
 
     return
   }
-  if (!unchanged) {
-    // The streak moved, so the pending tick is armed with a stale backoff.
+  // The streak moved, so the pending tick is armed with a stale backoff. A pending wake keeps its timer: it fires sooner, and its tick arms the next poll with the new streak.
+  if (!unchanged && !state.wakePending) {
     armNextPoll(state)
   }
 }

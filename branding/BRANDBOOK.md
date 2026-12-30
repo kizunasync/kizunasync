@@ -38,8 +38,6 @@ Canonical tokens live in `packages/ui/src/theme.css` (OKLCH, for Tailwind/DOM) a
 
 Sans is Inter, used for UI, wordmark, and headings. Mono is JetBrains Mono, used for code, CLI, and inline `code`. The kanji mark uses Shippori Mincho SemiBold 3.110, with SVG contours outlined and no font fallback. The horizontal wordmark is outlined from Inter 24pt Bold 4.001. Both source fonts use the SIL OFL 1.1 license.
 
-Constants: `packages/ui/src/fonts.ts` (`kizunasyncFonts`).
-
 ## Assets in this folder
 
 | File | What |

@@ -14,6 +14,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { byOwner, createKizunaSync, defineConfig, EEngineEventType, ERejectionKind, type IKizunaSync, type TEngineEvent } from '@kizunasync/core'
+import { EMPTY_PULL } from '@kizunasync/core/fakes'
 import { createTempDatabase } from '@kizunasync/core/testing'
 import { createRpcRemote } from './rpc-remote'
 
@@ -22,8 +23,6 @@ import { createRpcRemote } from './rpc-remote'
  * drops it (DEAD_LETTER_BUDGET in the engine's orchestration).
  */
 const DEAD_LETTER_BUDGET = 5
-
-const EMPTY_PULL = { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }
 
 /**
  * The adapter arms a per-request deadline, so the fake answers the same

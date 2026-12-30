@@ -21,25 +21,16 @@
  * Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, sqlstateOf } from './support/transaction'
 
 const BUCKET_COLUMN = 'user_id'
 
 const { db, reachable } = await connectOrSkip('rpc-pull-policies')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-/**
- * Rollback sentinel: thrown to abort db.begin() so the txn never commits and the
- * per-test _config edit is reverted, restoring the shipped unbucketed todos row.
- */
-class Rollback extends Error {}
+closeAfterAll(db)
 
 type TPullResp = {
   cursor: string
@@ -51,16 +42,6 @@ type TPullResp = {
 
 type TRefusal = { rejected: boolean; message: string; sqlstate: string | null }
 
-/** Bun's SQL client carries the Postgres SQLSTATE on `errno`; `code` is its own transport tag. */
-function sqlstateOf(error: unknown): string | null {
-  if (!(error instanceof Error) || !('errno' in error)) {
-    return null
-  }
-  const { errno } = error
-
-  return typeof errno === 'string' ? errno : null
-}
-
 /**
  * Run `fn` inside a rolled-back txn. `tx` starts as the superuser owner so the
  * body can edit _config; flip to a fresh authenticated user with `becomeCaller`
@@ -70,31 +51,15 @@ async function inTxn<T>(
   conn: SQL,
   fn: (tx: SQL, callerId: string, becomeCaller: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
-  let out: T | undefined
-
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const becomeCaller = async () => {
-        const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-        await tx`select set_config('request.jwt.claims', ${claims}, true)`
-        await tx`set local role authenticated`
-      }
-      out = await fn(tx as unknown as SQL, actor.id, becomeCaller)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const becomeCaller = async () => {
+      await actAs(tx, actor.id as string)
     }
-  }
-  if (out === undefined) {
-    throw new Error('inTxn: no result captured')
-  }
-  return out
+
+    return fn(tx, actor.id as string, becomeCaller)
+  })
 }
 
 async function pullOrRefusal(tx: SQL, params: Record<string, string>): Promise<TRefusal | TPullResp> {

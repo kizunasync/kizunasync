@@ -4,7 +4,7 @@
 /**
  * The third runner of `packages/core/src/query/parity-vectors.json`, the
  * regression fixture of the one evaluator: `parity-vectors.test.ts` drives the
- * shipped app client, `crates/kizunasync-query/tests/parity_vectors.rs` drives
+ * shipped app client, `crates/kizunasync-query/tests/suite/parity_vectors.rs` drives
  * `apply_query` directly, and this one drives `call('query')` on an
  * `IEngineTransport`, the whole path the browser worker speaks, store included.
  * Every runner asserts the same rows and the same refusal codes.

@@ -6,8 +6,8 @@
  * carries, which evaluates nothing: `data` starts as `[]` for a list and as
  * `null` for one row, and each read then takes the shape of the query it
  * built. Reactivity rides kizunasync.on: every engine event that can change
- * what a row read would return (`reReadsRows`) re-runs the build + read, so
- * committed local writes, pulled rows, and a rehydration flow into the refs.
+ * its table (`reReadsBuild`) re-runs the build + read, so committed local
+ * writes, pulled rows, and a rehydration flow into the refs.
  * A same-tick burst of such events is coalesced into one queued read. A
  * monotonic sequence counter discards stale resolutions: a slow read must
  * never overwrite a newer event-driven one. opts.deps adds the other trigger:
@@ -20,7 +20,7 @@
 // MARK: - useQuery
 
 import { type Ref, type WatchSource, onScopeDispose, ref, watch } from 'vue'
-import { createEmptyQueryData, isSingleRow, isSingleRowBuild, reReadsRows, resolveDataAfterFailure, type IKizunaSync, type ILocalSelectBuilder, type TColumnValues, type TQuery, type TQueryBuild, type TQueryData, type TSingleRowQuery } from '@kizunasync/core'
+import { createEmptyQueryData, isSingleRow, isSingleRowBuild, reReadsBuild, resolveDataAfterFailure, type IKizunaSync, type ILocalSelectBuilder, type TColumnValues, type TQuery, type TQueryBuild, type TQueryData, type TSingleRowQuery } from '@kizunasync/core'
 import { type IUseKizunaSyncOptions, useKizunaSync } from './provide'
 
 export interface IUseQueryResult<T> {
@@ -115,7 +115,7 @@ export function useQuery<T>(build: TQueryBuild<T> | TQueryBuild, opts?: IUseQuer
 
   run()
   const unsubscribe = client.on((event) => {
-    if (reReadsRows(event)) {
+    if (reReadsBuild(event, build, client)) {
       scheduleRun()
     }
   })

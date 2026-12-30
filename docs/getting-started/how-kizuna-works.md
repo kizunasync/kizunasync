@@ -1,7 +1,7 @@
 ---
 title: How Kizuna works
 description: The local database, outbox, fenced pull, server verdicts, wakeups, and attachment transfer in one mental model.
-status: alpha
+status: stable
 docType: concept
 audience: app-developer
 ---
@@ -17,6 +17,10 @@ Turso uses the SQLite file format. Kizuna stores application rows as JSON in `_k
 On the web, including Expo web, the [browser driver](../reference/javascript/create-web-worker-driver.md) runs the Rust engine as WebAssembly in a dedicated worker. The worker keeps the Turso database in OPFS or IndexedDB. Without Web Locks the default driver uses temporary memory. Check `driver.durability` before making offline edits. Keep the same database name and origin when you upgrade. See [Existing browser databases](../operations/turso-migration.md#existing-browser-databases) for the checks that protect offline edits.
 
 The app-facing query builder deliberately resembles the offline-safe part of supabase-js: [`select`](https://supabase.com/docs/reference/javascript/select) with the [filters](https://supabase.com/docs/reference/javascript/using-filters) and [modifiers](https://supabase.com/docs/reference/javascript/using-modifiers) Kizuna can answer from SQLite. Supported reads and writes never need a network round trip, so the answer comes from the local database rather than from [PostgREST](https://postgrest.org/). An unsupported operator throws `LOCAL_UNSUPPORTED`; it does not silently query Supabase, and [Supported query operators](../reference/query-operators.md) lists what the subset covers.
+
+For repeated queries, the engine keeps decoded rows in memory and can index columns used in equality filters. Each store can cache tables whose row JSON totals up to 8 MiB on iOS, Android and the web, or 32 MiB on desktop. Decoded rows and indexes can use more memory than the JSON itself.
+
+If a table exceeds that limit, queries read it from the local database. When a full scan finds that the table fits again, the next query can cache it without reopening the client.
 
 ## 2. Local writes enter a durable outbox
 

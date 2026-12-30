@@ -12,6 +12,8 @@ crate-type = ["cdylib", "staticlib", "lib"]
 name = "kizunasync_ffi"
 
 [dependencies]
+# QueryRequest derives Deserialize for the typed native query.
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -34,6 +36,8 @@ default = []
 http = ["dep:kizunasync-remote-http"]
 
 [dev-dependencies]
+# The ops, mutation shapes and JSON arguments the bridge takes are checked as properties.
+proptest.workspace = true
 tempfile = { workspace = true }
 
 [lints]

@@ -49,6 +49,7 @@ pub mod emit;
 pub mod env;
 pub mod env_file;
 pub mod error;
+mod https;
 pub mod interrupt;
 pub mod ledger;
 pub mod lint;
@@ -69,6 +70,7 @@ pub mod solution;
 pub mod supabase_cli;
 pub mod supabase_config;
 pub mod sync_delta;
+mod target_url;
 mod tls_url;
 pub mod token;
 pub mod ui;
@@ -79,7 +81,7 @@ mod wizard_theme;
 pub mod workdir;
 
 pub use crate::ui::Ui;
-pub use dispatch::{Session, help_text, run};
+pub use dispatch::{Session, run};
 
 /// The version reported by `--version`: the crate version from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,5 +1,4 @@
-use crate::{Error, Result};
-use turso::Value;
+use crate::{Error, Result, Value};
 
 /// A value that can be bound to a SQL parameter.
 pub trait ToSql {

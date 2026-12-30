@@ -11,6 +11,7 @@
  */
 
 import { EEngineErrorCode, TEngineError, type ISyncEngine, type TApplyWhereRequest, type TColumnValues, type TQueryFilter } from '../wire/types'
+import type { IAppClientEngine } from './select-engine'
 import { createFilterMethods, type IFilterMethods } from './filter-methods'
 import { WRITE_REFUSALS, WRITE_SELECT_REFUSALS, createRefusals, isCountRequested, rejectOption, unsupported, type TCountOption, type TRefusals } from './refusals'
 import { asRetyped, type TListMismatch, type TOverride, type TOverrideOptions } from './result-types'
@@ -90,8 +91,8 @@ export interface ILocalWriteBuilder extends PromiseLike<IWriteResult>, TRefusals
 
   /**
    * Return the rows the write reached, cut to `columns`: an update's as they
-   * read after it, a delete's as they read before it. An embed or a rename in
-   * `columns` throws LOCAL_UNSUPPORTED before anything is written.
+   * read after it, a delete's as they read before it. Embeds, renames and JSON
+   * paths throw LOCAL_UNSUPPORTED before anything is written.
    */
   select<TRow = TColumnValues>(columns?: string): ILocalWriteSelectBuilder<NoInfer<TRow>>
 
@@ -335,9 +336,8 @@ export const createWriteBuilder = (request: ICreateWriteBuilderOptions): ILocalW
 export interface ILocalInsertQuery extends Promise<IWriteResult> {
   /**
    * Return the inserted row, cut to `columns`, read back by its key columns.
-   * The row is written when `insert()` is called, before `select()` runs, so
-   * an embed or a rename in `columns` throws LOCAL_UNSUPPORTED about the
-   * read-back only.
+   * An invalid first `select()` chained synchronously rejects the insert.
+   * A later read-back cannot cancel a write.
    */
   select<TRow = TColumnValues>(columns?: string): IInsertSelectQuery<NoInfer<TRow>>
 
@@ -360,7 +360,7 @@ export interface IInsertSelectQuery<TRow = TColumnValues> extends PromiseLike<IW
 }
 
 export interface ICreateInsertOptions {
-  engine: ISyncEngine
+  engine: Pick<IAppClientEngine, 'apply' | 'query'>
   table: string
   key: readonly string[]
   values: TColumnValues
@@ -369,6 +369,7 @@ export interface ICreateInsertOptions {
 }
 
 interface IInsertState extends ICreateInsertOptions {
+  refusal?: unknown
   returned?: string[] | null
   stripNulls: boolean
 }
@@ -398,7 +399,11 @@ async function applyInsert(state: IInsertState): Promise<TQueryFilter[]> {
   // An empty pk leaves it to the kernel, which derives it from the key columns and refuses a row whose key columns spell none.
   const minted = mintsKey(key, values) ? toStoredKey(state.uuid()) : null
 
-  await engine.apply({ table, pk: minted ?? '', op: 'insert', columns: values })
+  await engine.apply({ table, pk: minted ?? '', op: 'insert', columns: values }, () => {
+    if (state.refusal !== undefined) {
+      throw state.refusal
+    }
+  })
 
   return keyFilters({ key, values, minted })
 }
@@ -437,17 +442,32 @@ const createInsertSelectQuery = (state: IInsertState, applied: Promise<TQueryFil
 
 export const createInsertQuery = (options: ICreateInsertOptions): ILocalInsertQuery => {
   const state: IInsertState = { ...options, stripNulls: false }
-  // Started here, as every local write is, so the kernel sees it before any call issued after it (a push included).
+  // Reserve the write before a following push. Only the first synchronous projection can veto it, even on a busy lane.
+  let canRefuse = true
+
+  void Promise.resolve().then(() => {
+    canRefuse = false
+  })
   const applied = applyInsert(state)
   const written = applied.then((): IWriteResult => ({ data: null, error: null, count: state.options?.count === undefined ? null : 1 }))
 
   const query: ILocalInsertQuery = Object.assign(written, {
     select(columns?: string) {
-      // The caller awaits the select() chain, which reports any failure; the bare write promise is marked handled so it cannot also surface as unhandled.
+      // The caller handles the refusal or awaits the selected rows, not the bare write promise.
       void written.catch(() => undefined)
-      state.returned = parseReturnedColumns(columns)
 
-      return asRetyped(createInsertSelectQuery(state, applied))
+      try {
+        const returned = parseReturnedColumns(columns)
+
+        return asRetyped(createInsertSelectQuery({ ...state, returned }, applied))
+      } catch (error) {
+        if (canRefuse) {
+          state.refusal = error
+        }
+        throw error
+      } finally {
+        canRefuse = false
+      }
     },
     throwOnError: () => query,
     retry: () => query,

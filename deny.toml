@@ -1,5 +1,5 @@
 # cargo-deny: supply-chain gate for the Cargo workspace.
-# Run with `bun run cargo:deny` for the version-scoped checks.
+# Run with `bun run cargo:deny`.
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -13,6 +13,7 @@ feature-depth = 1
 version = 2
 unmaintained = "all"
 yanked = "deny"
+# The release candidate checks exact callers and checksums before applying two temporary exceptions.
 ignore = []
 
 [licenses]
@@ -42,6 +43,11 @@ unused-allowed-license = "allow"
 # so no other CDLA-licensed dependency slips in.
 [[licenses.exceptions]]
 name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+# The same Mozilla data in certificate form. It reaches the graph only through rustls-platform-verifier's wasm target.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
 # UniFFI is MPL-2.0 (file-level copyleft): it is the Swift/Kotlin binding

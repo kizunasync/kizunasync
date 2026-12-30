@@ -15,7 +15,7 @@ import { arch, platform, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { createKizunaSync } from './kizunasync'
 import { loadNapiAddon, napiCandidatePaths, napiPlatformArtifact, resetNapiAddonCache, type INapiHost } from './napi-loader'
 import type { IProtocolRemote } from '../ports/protocol-remote'
@@ -130,9 +130,16 @@ describe('napi candidate order', () => {
 
 describe('napi prebuild layout', () => {
   const previousPath = process.env.KSYNC_NAPI_PATH
+  const stagedDir = resolve(here, `../native/${platform()}-${arch()}`)
+  const stagedBefore = existsSync(stagedDir)
 
   afterEach(() => {
     resetNapiAddonCache()
+
+    // The loader prefers a staged copy to target/debug, so one left here would shadow every later build.
+    if (!stagedBefore) {
+      rmSync(stagedDir, { recursive: true, force: true })
+    }
 
     if (previousPath === undefined) {
       delete process.env.KSYNC_NAPI_PATH
@@ -151,14 +158,14 @@ describe('napi prebuild layout', () => {
         : platform() === 'win32'
           ? 'kizunasync_napi.dll'
           : 'libkizunasync_napi.so'
-    const dest = resolve(here, `../native/${platform()}-${arch()}/${name}`)
+    const dest = join(stagedDir, name)
 
     expect(existsSync(dest)).toBe(true)
     resetNapiAddonCache()
     process.env.KSYNC_NAPI_PATH = dest
     expect(loadNapiAddon()).not.toBeNull()
     const kizunasync = createKizunaSync(
-      createTempDatabase().driver,
+      MEMORY_STORE,
       remote,
       defineConfig({ tables: { items: { sync: 'read-write' } } }),
     )

@@ -85,6 +85,11 @@
     "retryable": true
   },
   {
+    "code": "ROW_UNREADABLE",
+    "description": "a row, verdict or conflict value nests past the JSON parser's depth limit or holds a number outside its range, so it is left out and the rest of the reply applies",
+    "retryable": false
+  },
+  {
     "code": "SOFT_DELETE_VIOLATION",
     "description": "delete refused on a soft-delete table",
     "retryable": false
@@ -96,7 +101,7 @@
   },
   {
     "code": "STORE_BUSY",
-    "description": "the local store is held by another browser context; retry",
+    "description": "the local store is held by another browser context or process; retry",
     "retryable": true
   },
   {

@@ -18,19 +18,24 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
+import * as fc from 'fast-check'
 import { byColumn, byOwner, defineConfig, type TKizunaSyncConfig } from '../config/config'
 import type { ISyncHealth } from '../host/sync-health'
 import { WAKE_DEBOUNCE_MS } from '../host/sync-scheduler'
+import { createRecordingLogger } from '../fakes/logger'
+import { createManualTimers } from '../fakes/manual-timers'
+import { createIdleRemote } from '../fakes/remotes'
 import { alwaysOnline, type IConnectivity } from '../ports/connectivity'
 import type { IEngineLeadership, TEngineTransportFactory } from '../ports/engine-transport'
 import type { IFileStore } from '../ports/file-store'
 import type { IForeground } from '../ports/foreground'
-import type { IProtocolRemote } from '../ports/protocol-remote'
 import type { IStoreLocator } from '../ports/store-locator'
 import type { ITransfer } from '../ports/transfer'
-import type { ILogger } from '../util/logger'
+import { createTempDatabase } from '../testing/temp-database'
 import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { createKizunaSync, type IKizunaSync, type IKizunaSyncOptions } from './kizunasync'
+import { loadNapiAddon } from './napi-loader'
 
 const NOW = '2024-01-01T00:00:00.000Z'
 
@@ -40,10 +45,7 @@ const MUTATION_ID = '00000000-0000-4000-8000-000000000009'
 const FAKE_FILE_STORE = {} as unknown as IFileStore
 const FAKE_TRANSFER = {} as unknown as ITransfer
 
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake transport never calls the remote')),
-  push: () => Promise.reject(new Error('the fake transport never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake transport never calls the remote')
 
 const CONFIG = defineConfig({
   tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } },
@@ -145,6 +147,9 @@ type TOpenHarness = {
   /** Delays of every timer armed so far, in order. */
   armedDelays: number[]
 
+  /** Delays of the timers still pending. */
+  armed: () => number[]
+
   /** Run every timer due now, letting the callbacks re-arm as they go. */
   fire: () => Promise<void>
 }
@@ -163,9 +168,7 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
   const configs: string[] = []
   const calls: string[] = []
   const tokens: Array<string | null> = []
-  const armedDelays: number[] = []
-  const pending = new Map<number, () => void>()
-  let nextHandle = 0
+  const timers = createManualTimers()
   const engineTransport: TEngineTransportFactory = (configJson) => {
     configs.push(configJson)
 
@@ -190,16 +193,8 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
     inspector: false,
     now: () => NOW,
     pollIntervalMs: 0,
-    setTimer: (callback, delayMs) => {
-      armedDelays.push(delayMs)
-      nextHandle += 1
-      pending.set(nextHandle, callback)
-
-      return nextHandle
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
     ...input.options,
   })
 
@@ -211,15 +206,10 @@ const openHarness = (input: THarnessInput = {}): TOpenHarness => {
     openedConfig: () => JSON.parse(configs.at(-1)!) as { tables: Record<string, Record<string, unknown>> },
     calls,
     tokens: () => tokens,
-    armedDelays,
+    armedDelays: timers.armedDelays,
+    armed: timers.armed,
     fire: async () => {
-      const due = [...pending.values()]
-
-      pending.clear()
-
-      for (const callback of due) {
-        callback()
-      }
+      timers.fireAll()
       await flush()
     },
   }
@@ -623,6 +613,64 @@ describe('createKizunaSync open failure', () => {
   })
 })
 
+// MARK: - A database another process holds
+
+/** A client that opens the database named by `HELD_DATABASE`, says `READY`, and waits to be ended. */
+const HOLDER_SCRIPT = `
+import { byOwner, defineConfig } from ${JSON.stringify(join(import.meta.dir, '../config/config.ts'))}
+import { createIdleRemote } from ${JSON.stringify(join(import.meta.dir, '../fakes/remotes.ts'))}
+import { createKizunaSync } from ${JSON.stringify(join(import.meta.dir, 'kizunasync.ts'))}
+
+const config = defineConfig({ tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } } })
+const client = createKizunaSync({ databasePath: process.env.HELD_DATABASE }, createIdleRemote('the holder never syncs'), config, { pollIntervalMs: 0, shouldSyncAutomatically: () => false, inspector: false })
+
+await client.getOutboxDepth()
+console.log('READY')
+setInterval(() => {}, 1000)
+`
+
+const readUntilReady = async (output: ReadableStream<Uint8Array>): Promise<void> => {
+  const decoder = new TextDecoder()
+  let printed = ''
+
+  for await (const chunk of output) {
+    printed += decoder.decode(chunk, { stream: true })
+
+    if (printed.includes('READY')) {
+      return
+    }
+  }
+  throw new Error('the holder ended before it opened the database')
+}
+
+describe.skipIf(loadNapiAddon() === null)('createKizunaSync on a database another process holds', () => {
+  test('fails with a retryable STORE_BUSY, and a new client opens once the holder ends', async () => {
+    const database = createTempDatabase()
+    const holder = Bun.spawn([process.execPath, '-e', HOLDER_SCRIPT], { env: { ...process.env, HELD_DATABASE: database.path }, stdout: 'pipe', stderr: 'inherit' })
+    const openClient = (): IKizunaSync => {
+      const client = createKizunaSync(database.driver, idleRemote, CONFIG, { pollIntervalMs: 0, shouldSyncAutomatically: () => false, inspector: false })
+
+      built.push(client)
+
+      return client
+    }
+
+    try {
+      await readUntilReady(holder.stdout)
+      await expect(openClient().getOutboxDepth()).rejects.toMatchObject({ code: EEngineErrorCode.STORE_BUSY, retryable: true })
+
+      holder.kill()
+      await holder.exited
+
+      await expect(openClient().getOutboxDepth()).resolves.toBe(0)
+    } finally {
+      holder.kill()
+      await holder.exited
+      database.remove()
+    }
+  }, 30_000)
+})
+
 // MARK: - The first attempt
 
 describe('createKizunaSync start attempt', () => {
@@ -636,18 +684,38 @@ describe('createKizunaSync start attempt', () => {
     expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
   })
 
-  test('the poll resumes its own interval after the start attempt', async () => {
-    const run = openHarness({ options: { pollIntervalMs: 1_000 } })
+  test('with no signal at all the next sync comes within the configured interval or 15 seconds', async () => {
+    const values: Array<number | undefined> = [undefined, 0, 1, 1_000, 60_000]
 
-    await run.client.getOutboxDepth()
-    expect(run.armedDelays.at(-1)).toBe(WAKE_DEBOUNCE_MS)
+    for (const configInterval of values) {
+      for (const optionInterval of values) {
+        const config = configInterval === undefined ? CONFIG : defineConfig({ tables: CONFIG.tables, pollIntervalMs: configInterval })
+        const options = optionInterval === undefined ? { pollIntervalMs: undefined } : { pollIntervalMs: optionInterval }
+        const run = openHarness({ config, options })
+        const effective = configInterval ?? optionInterval ?? 15_000
 
-    await run.fire()
-    const pollDelay = run.armedDelays.at(-1)!
+        await run.client.getOutboxDepth()
+        expect(run.armedDelays.at(-1)).toBe(WAKE_DEBOUNCE_MS)
 
-    expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
-    expect(pollDelay).toBeGreaterThanOrEqual(500)
-    expect(pollDelay).toBeLessThanOrEqual(1_000)
+        await run.fire()
+        expect(run.calls.filter((method) => method === 'sync')).toHaveLength(1)
+
+        if (effective === 0) {
+          expect(run.armedDelays.filter((delay) => delay !== WAKE_DEBOUNCE_MS)).toEqual([])
+          expect(run.armed()).toEqual([])
+          continue
+        }
+        for (let round = 0; round < 3; round += 1) {
+          const pollDelay = run.armedDelays.at(-1)!
+
+          expect(run.armed()).toHaveLength(1)
+          expect(pollDelay).toBeGreaterThanOrEqual(effective / 2)
+          expect(pollDelay).toBeLessThanOrEqual(effective)
+          await run.fire()
+          expect(run.calls.filter((method) => method === 'sync')).toHaveLength(round + 2)
+        }
+      }
+    }
   })
 
   test('no start attempt while shouldSyncAutomatically answers false', async () => {
@@ -720,25 +788,6 @@ describe('createKizunaSync platform ports', () => {
 
 // MARK: - A port that throws at subscribe
 
-type TLogLine = { level: 'debug' | 'info' | 'warn' | 'error'; message: string; meta: unknown }
-
-const recordingLogger = (lines: TLogLine[]): ILogger => {
-  const at =
-    (level: TLogLine['level']) =>
-    (message: string, meta?: unknown): void => {
-      lines.push({ level, message, meta })
-    }
-  const logger: ILogger = {
-    debug: at('debug'),
-    info: at('info'),
-    warn: at('warn'),
-    error: at('error'),
-    child: () => logger,
-  }
-
-  return logger
-}
-
 /** Appears only in the thrown message, so a warning that quoted the message would leak a session. */
 const TOKEN_IN_MESSAGE = 'eyJhbGciOiJIUzI1NiJ9.session-jwt'
 
@@ -758,8 +807,8 @@ const THROWING_PORTS: Array<{ port: string; refusing: THarnessInput; otherTrigge
 
 describe('createKizunaSync platform port that throws at subscribe', () => {
   test.each(THROWING_PORTS)('a $port port is skipped with one warning naming it, the code and the error name, and the client reads, writes and syncs', async ({ port, refusing }) => {
-    const lines: TLogLine[] = []
-    const run = openHarness({ ...refusing, options: { ...refusing.options, logging: { logger: recordingLogger(lines) } } })
+    const { logger, lines } = createRecordingLogger()
+    const run = openHarness({ ...refusing, options: { ...refusing.options, logging: { logger } } })
     const read = await run.client.from('items').select()
     const write = await run.client.from('items').insert({ title: 'works on a plane' })
 
@@ -802,7 +851,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 
   test('a port that throws an error with no code is logged with a null code and the error name', async () => {
-    const lines: TLogLine[] = []
+    const { logger, lines } = createRecordingLogger()
     const run = openHarness({
       options: {
         foreground: {
@@ -810,7 +859,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
             throw new TypeError(`client.channel is not a function (${TOKEN_IN_MESSAGE})`)
           },
         },
-        logging: { logger: recordingLogger(lines) },
+        logging: { logger },
       },
     })
 
@@ -823,7 +872,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 
   test('a port that throws a value that is not an error is logged with a null code and a null name', async () => {
-    const lines: TLogLine[] = []
+    const { logger, lines } = createRecordingLogger()
     const run = openHarness({
       options: {
         foreground: {
@@ -831,7 +880,7 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
             throw `refused for ${TOKEN_IN_MESSAGE}`
           },
         },
-        logging: { logger: recordingLogger(lines) },
+        logging: { logger },
       },
     })
 
@@ -844,24 +893,143 @@ describe('createKizunaSync platform port that throws at subscribe', () => {
   })
 })
 
-// MARK: - Bucket owner
+// MARK: - Every declared option reaches the engine
 
-describe('createKizunaSync bucket owner flag', () => {
-  test('a byOwner table reaches the engine with bucket_owner true, a byColumn or unbucketed one without the key', async () => {
-    const config = defineConfig({
-      tables: {
-        items: { sync: 'read-write', bucket: byOwner('user_id') },
-        teams: { sync: 'read-write', bucket: byColumn('team_id') },
-        notes: { sync: 'read-write' },
+type TDeclaredTable = {
+  sync: 'read-write' | 'pull-only'
+  conflict?: 'arrival' | 'hlc'
+  bucket?: { kind: 'byOwner' | 'byColumn'; column: string }
+  softDelete?: string
+  key?: string | string[]
+  attachments?: Record<string, { storageBucket: string; ownerColumn?: string }>
+}
+
+type TDeclaredConfig = {
+  tables: Record<string, TDeclaredTable>
+  pullLimit?: number
+  schemaVersion?: number
+  attachmentAttempts?: number
+}
+
+/** Each snake_case name of the engine config beside the name an app writes. */
+const AUTHORING_NAMES: Record<string, string> = {
+  schema_version: 'schemaVersion',
+  default_limit: 'pullLimit',
+  attachment_attempts: 'attachmentAttempts',
+  sync_mode: 'sync',
+  conflict_mode: 'conflict',
+  soft_delete_column: 'softDelete',
+  storage_bucket: 'storageBucket',
+  owner_column: 'ownerColumn',
+}
+
+const renameKeys = (record: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(record).map(([name, value]) => [AUTHORING_NAMES[name] ?? name, value]))
+
+const readBackTable = (written: Record<string, unknown>): Record<string, unknown> => {
+  const { bucket_column: column, bucket_params: params, bucket_owner: isOwner, attachments, ...rest } = written
+  const table: Record<string, unknown> = { conflict: 'arrival', key: ['id'], ...renameKeys(rest) }
+
+  if (column !== '' || isOwner !== undefined) {
+    table.bucket = { kind: isOwner === true ? 'byOwner' : 'byColumn', column }
+  }
+  if (JSON.stringify(params) !== JSON.stringify(column === '' ? {} : { [column as string]: '' }) || (isOwner !== undefined && isOwner !== true)) {
+    table.unexpectedBucket = { params, isOwner }
+  }
+  if (attachments !== undefined) {
+    table.attachments = Object.fromEntries(Object.entries(attachments as Record<string, Record<string, unknown>>).map(([name, spec]) => [name, renameKeys(spec)]))
+  }
+  return table
+}
+
+/** The input under the documented defaults, with each attachment's owner column named. */
+const withDefaults = (input: TDeclaredConfig): Record<string, unknown> => ({
+  ...input,
+  pullLimit: input.pullLimit ?? 500,
+  schemaVersion: input.schemaVersion ?? 1,
+  tables: Object.fromEntries(
+    Object.entries(input.tables).map(([name, table]) => [
+      name,
+      {
+        ...table,
+        conflict: table.conflict ?? 'arrival',
+        key: table.key === undefined ? ['id'] : [table.key].flat(),
+        ...(table.attachments === undefined
+          ? {}
+          : { attachments: Object.fromEntries(Object.entries(table.attachments).map(([column, spec]) => [column, { ...spec, ownerColumn: spec.ownerColumn ?? table.bucket?.column }])) }),
       },
-    })
-    const run = openHarness({ config })
+    ]),
+  ),
+})
 
-    await run.client.getOutboxDepth()
-    const { tables } = run.openedConfig()
+const snakeNameArb = fc.stringMatching(/^[a-z][a-z0-9]{0,4}(_[a-z0-9]{1,4}){0,2}$/)
 
-    expect(tables.items!.bucket_owner).toBe(true)
-    expect('bucket_owner' in tables.teams!).toBe(false)
-    expect('bucket_owner' in tables.notes!).toBe(false)
+const tableOptions = {
+  sync: fc.constantFrom('read-write' as const, 'pull-only' as const),
+  conflict: fc.constantFrom('arrival' as const, 'hlc' as const),
+  bucket: fc.record({ kind: fc.constantFrom('byOwner' as const, 'byColumn' as const), column: snakeNameArb }),
+  softDelete: snakeNameArb,
+  key: fc.oneof(snakeNameArb, fc.uniqueArray(snakeNameArb, { minLength: 1, maxLength: 3 })),
+  attachments: fc.uniqueArray(fc.tuple(snakeNameArb, fc.record({ storageBucket: snakeNameArb, ownerColumn: snakeNameArb }, { requiredKeys: ['storageBucket'] })), { minLength: 1, maxLength: 2, selector: ([column]) => column }).map((entries) => Object.fromEntries(entries)),
+}
+
+/** An attachment without an owner column is legal only under a byOwner bucket. */
+const ownedAttachments = (table: TDeclaredTable): TDeclaredTable =>
+  table.attachments === undefined || table.bucket?.kind === 'byOwner'
+    ? table
+    : { ...table, attachments: Object.fromEntries(Object.entries(table.attachments).map(([column, spec]) => [column, { ...spec, ownerColumn: spec.ownerColumn ?? 'user_id' }])) }
+
+const declaredTableArb: fc.Arbitrary<TDeclaredTable> = fc
+  .oneof(
+    { weight: 6, arbitrary: fc.record(tableOptions, { requiredKeys: ['sync'] }) },
+    { weight: 1, arbitrary: fc.record({ sync: tableOptions.sync }) },
+    { weight: 1, arbitrary: fc.record({ sync: tableOptions.sync, softDelete: tableOptions.softDelete }) },
+    { weight: 1, arbitrary: fc.record(tableOptions) },
+  )
+  .map(ownedAttachments)
+
+const declaredConfigArb: fc.Arbitrary<TDeclaredConfig> = fc.record(
+  {
+    tables: fc.uniqueArray(fc.tuple(snakeNameArb, declaredTableArb), { minLength: 1, maxLength: 6, selector: ([name]) => name }).map((entries) => Object.fromEntries(entries)),
+    pullLimit: fc.integer({ min: 1, max: 10_000 }),
+    schemaVersion: fc.integer({ min: 1, max: 100 }),
+    attachmentAttempts: fc.integer({ min: 1, max: 20 }),
+  },
+  { requiredKeys: ['tables'] },
+)
+
+const toConfigInput = (input: TDeclaredConfig): Parameters<typeof defineConfig>[0] => ({
+  ...input,
+  tables: Object.fromEntries(
+    Object.entries(input.tables).map(([name, { bucket, ...table }]) => [name, { ...table, ...(bucket === undefined ? {} : { bucket: (bucket.kind === 'byOwner' ? byOwner : byColumn)(bucket.column) }) }]),
+  ),
+})
+
+describe('createKizunaSync engine config', () => {
+  test('every declared table option reaches the engine config', async () => {
+    const tables = { onlySoftDelete: 0, everyOption: 0, none: 0 }
+
+    await fc.assert(
+      fc.property(declaredConfigArb, (input) => {
+        for (const table of Object.values(input.tables)) {
+          const options = Object.keys(table).filter((name) => name !== 'sync')
+
+          tables.onlySoftDelete += options.join() === 'softDelete' ? 1 : 0
+          tables.everyOption += options.length === 5 ? 1 : 0
+          tables.none += options.length === 0 ? 1 : 0
+        }
+        const harness = openHarness({ config: defineConfig(toConfigInput(input)), options: { fileStore: FAKE_FILE_STORE, transfer: FAKE_TRANSFER } })
+
+        void harness.client.engine
+        const { client_id: clientId, tables: written, ...top } = harness.openedConfig() as unknown as { client_id: unknown; tables: Record<string, Record<string, unknown>> }
+
+        harness.client.dispose()
+        expect(typeof clientId).toBe('string')
+        const readBack: Record<string, unknown> = { ...renameKeys(top), tables: Object.fromEntries(Object.entries(written).map(([name, table]) => [name, readBackTable(table)])) }
+
+        expect(readBack).toStrictEqual(withDefaults(input))
+      }),
+      { seed: 61004, numRuns: 200 },
+    )
+    expect(Math.min(...Object.values(tables))).toBeGreaterThanOrEqual(10)
   })
 })

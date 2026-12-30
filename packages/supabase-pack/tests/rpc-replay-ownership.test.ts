@@ -3,9 +3,11 @@
  * who pushed its mutation, and the verdict ledger keeps no row copy. Another user
  * who replays the id, including one who read it from a pulled conflict entry, gets
  * `RLS_DENIED` with no row, and the replay neither applies nor records anything.
- * The owner gets the recorded kind and reason, with `server_row` rendered again
- * for the recorded row under the current RLS; with no row to render, a rejection
- * carries a null row and an applied verdict leaves `server_row` out.
+ * The owner gets the recorded kind and reason. A replayed applied answer always
+ * carries the row as the owner can read it now; it leaves `server_row` out only
+ * when the owner cannot read the row or the row is gone. A replayed rejection
+ * renders its `server_row` again from the row as it stands, or `null` when the
+ * user cannot read it, because the ledger keeps no row copy.
  * `prune_clients()` also deletes verdicts older than `_settings.client_ttl_days`,
  * and its count stays the clients it pruned.
  *
@@ -17,32 +19,22 @@
  * reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
-import { DB_URL, connectOrSkip } from './support/pg'
+import { describe, expect, test } from 'bun:test'
+import * as fc from 'fast-check'
+import { connectOrSkip } from './support/pg'
+import { beginAs, purgeBookkeeping, withSession } from './support/session'
+import { closeAfterAll, inRolledBackTxn, type IVerdict, type TConn } from './support/transaction'
+import { captureTriggersSql } from './support/triggers'
 
 const FIXTURE_TABLE = '_replay_ownership'
 
 const { db, reachable } = await connectOrSkip('rpc-replay-ownership')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
 // MARK: - Types
 
-type TConn = Awaited<ReturnType<SQL['reserve']>>
-
 type TColumns = Record<string, unknown>
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: TColumns | null
-}
 
 interface IMutation {
   mutation_id: string
@@ -78,14 +70,12 @@ interface IActors {
   reader: string
 }
 
-class Rollback extends Error {}
-
 // MARK: - Fixture
 
 /** Mutation ids a case pushed, so its cleanup can remove the verdicts they recorded. */
 const pushedMutationIds = new Set<string>()
 
-/** Every signed-in user reads every row and only a row's owner writes it; the journal is on, so an overwrite hands its winner id to every reader of the row. */
+/** Every signed-in user reads every row and only a row's owner writes it; the journal is on, so an overwrite hands its winner id to a reader who had written the row. */
 const provisionFixture = async (session: TConn): Promise<void> => {
   await session.unsafe(`
     create table public.${FIXTURE_TABLE} (
@@ -103,10 +93,7 @@ const provisionFixture = async (session: TConn): Promise<void> => {
       using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
     create policy ro_delete on public.${FIXTURE_TABLE} for delete to authenticated
       using (user_id = (select auth.uid()));
-    create trigger kizunasync_track_change after insert or update on public.${FIXTURE_TABLE}
-      for each row execute function kizunasync.track_change();
-    create trigger kizunasync_track_delete after delete on public.${FIXTURE_TABLE}
-      for each row execute function kizunasync.track_delete();
+    ${captureTriggersSql(FIXTURE_TABLE)}
   `)
   await session`
     insert into kizunasync._config (table_name, sync_mode, bucket_column, conflict_mode, conflict_journal, min_schema_version, register_clients)
@@ -117,12 +104,8 @@ const provisionFixture = async (session: TConn): Promise<void> => {
 const dropFixture = async (session: TConn, actorIds: string[]): Promise<void> => {
   await session`rollback`.catch(() => undefined)
   await session.unsafe(`drop table if exists public.${FIXTURE_TABLE} cascade`)
-  await session`delete from kizunasync._changelog where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._tombstones where table_name = ${FIXTURE_TABLE}`
   await session`delete from kizunasync._conflict_journal where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._row_hlc where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._bucket_grants where table_name = ${FIXTURE_TABLE}`
-  await session`delete from kizunasync._config where table_name = ${FIXTURE_TABLE}`
+  await purgeBookkeeping(session, [FIXTURE_TABLE])
   await session`delete from kizunasync._verdicts where mutation_id = any(${`{${[...pushedMutationIds].join(',')}}`}::uuid[])`
   pushedMutationIds.clear()
   await session`delete from auth.users where id = any(${`{${actorIds.join(',')}}`}::uuid[])`
@@ -130,25 +113,23 @@ const dropFixture = async (session: TConn, actorIds: string[]): Promise<void> =>
 
 /** One session: the committed fixture table, two fresh users, then `body`, then the cleanup. */
 async function inCommittedFixture<T>(body: (session: TConn, actors: IActors) => Promise<T>): Promise<T> {
-  const pool = new SQL(DB_URL, { max: 1 })
-  const session = await pool.reserve()
-  const actorIds: string[] = []
+  return withSession(async (session) => {
+    const actorIds: string[] = []
 
-  try {
-    await provisionFixture(session)
-    const [owner] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
+    try {
+      await provisionFixture(session)
+      const [owner] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
 
-    actorIds.push(owner.id as string)
-    const [reader] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
+      actorIds.push(owner.id as string)
+      const [reader] = await session`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
 
-    actorIds.push(reader.id as string)
+      actorIds.push(reader.id as string)
 
-    return await body(session, { owner: owner.id as string, reader: reader.id as string })
-  } finally {
-    await dropFixture(session, actorIds)
-    session.release()
-    await pool.end()
-  }
+      return await body(session, { owner: owner.id as string, reader: reader.id as string })
+    } finally {
+      await dropFixture(session, actorIds)
+    }
+  })
 }
 
 /** Inserts a row owned by `ownerId` as the table owner, so the write bypasses RLS like a peer's committed change. */
@@ -168,17 +149,10 @@ const mutation = (fields: Omit<IMutation, 'mutation_id' | 'table'>): IMutation =
   ...fields,
 })
 
-/** Opens a transaction under the user's JWT and the authenticated role; the caller commits it. */
-const actAs = async (session: TConn, userId: string): Promise<void> => {
-  await session`begin`
-  await session`select set_config('request.jwt.claims', ${JSON.stringify({ sub: userId, role: 'authenticated' })}, true)`
-  await session`set local role authenticated`
-}
-
 /** Pushes one mutation as the user in its own committed transaction and returns its verdict. */
 const pushAs = async (session: TConn, userId: string, pushed: IMutation): Promise<IVerdict> => {
   pushedMutationIds.add(pushed.mutation_id)
-  await actAs(session, userId)
+  await beginAs(session, userId)
   const batch = { atomic: false, mutations: [pushed] }
   const [row] = await session`select kizunasync.push(${batch}::jsonb, null::uuid, 1) as resp`
 
@@ -195,7 +169,7 @@ const pushAs = async (session: TConn, userId: string, pushed: IMutation): Promis
 const pullAs = async (session: TConn, userId: string): Promise<IPullPage> => {
   const buckets = [{ table: FIXTURE_TABLE, params: {} }]
 
-  await actAs(session, userId)
+  await beginAs(session, userId)
   const [row] = await session`select kizunasync.pull(${buckets}::jsonb, '0', 1, 500) as page`
 
   await session`commit`
@@ -220,27 +194,6 @@ const foreignReplay = (mutationId: string): IVerdict => ({ mutation_id: mutation
 
 /** The recorded form of a verdict: its `server_row`, when it carries the key, is null. */
 const recordedForm = (verdict: IVerdict): IVerdict => ('server_row' in verdict ? { ...verdict, server_row: null } : verdict)
-
-/** Runs `body` in a transaction that always rolls back, returning what it captured. */
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
 
 // MARK: - A replay by another user
 
@@ -278,6 +231,10 @@ describe.skipIf(!reachable)('kizunasync.push answers a replayed mutation id for 
   test('a conflict-journal winner id replayed by a second user who can read the row reveals nothing', async () => {
     const result = await inCommittedFixture(async (session, { owner, reader }) => {
       const pk = await seedRow(session, owner, 'original')
+
+      // The second user writes the row once, so the journal hands it the winner id of the write that replaces its title.
+      await session.unsafe(`create policy ro_share on public.${FIXTURE_TABLE} for update to authenticated using (true) with check (true)`)
+      await pushAs(session, reader, mutation({ pk, op: 'update', columns: { title: 'shared' } }))
       const winner = mutation({ pk, op: 'update', columns: { title: 'overwritten' } })
       const winnerVerdict = await pushAs(session, owner, winner)
       const page = await pullAs(session, reader)
@@ -373,16 +330,22 @@ describe.skipIf(!reachable)('kizunasync.push renders the row again when the owne
     expect('server_row' in result.replay).toBe(false)
   })
 
-  test('an applied verdict without a server row comes back without one', async () => {
+  test('an applied insert replay carries the row as it stands now', async () => {
     const result = await inCommittedFixture(async (session, { owner }) => {
       const insert = mutation({ pk: crypto.randomUUID(), op: 'insert', columns: { title: 'mine', user_id: owner } })
       const first = await pushAs(session, owner, insert)
 
-      return { first, replay: await pushAs(session, owner, insert), ledger: await ledgerEntries(session, insert.mutation_id) }
+      await session.unsafe(`update public.${FIXTURE_TABLE} set title = 'changed since' where id = $1`, [insert.pk])
+
+      return { first, replay: await pushAs(session, owner, insert), ledger: await ledgerEntries(session, insert.mutation_id), owner, pk: insert.pk }
     })
 
     expect(result.first).toEqual({ mutation_id: result.first.mutation_id, verdict: 'applied' })
-    expect(result.replay).toEqual(result.first)
+    expect(result.replay).toEqual({
+      mutation_id: result.first.mutation_id,
+      server_row: { id: result.pk, user_id: result.owner, title: 'changed since', likes: 0 },
+      verdict: 'applied',
+    })
     expect(result.ledger.map((entry) => entry.verdict)).toEqual([result.first])
   })
 
@@ -419,13 +382,83 @@ describe.skipIf(!reachable)('kizunasync.push renders the row again when the owne
   })
 })
 
+// MARK: - Random replays
+
+const POOL = [0, 1, 2, 3] as const
+
+describe.skipIf(!reachable)('random replays by two users answer the first verdict to its owner and nothing to the other', () => {
+  test('random replays by two users answer the first verdict to its owner and nothing to the other', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.record({
+          id: fc.constantFrom(...POOL),
+          ownerTurn: fc.boolean(),
+          rewrite: fc.boolean(),
+          title: fc.constantFrom('one', 'two', 'three'),
+        }), { minLength: 1, maxLength: 12 }),
+        async (steps) => {
+          await inCommittedFixture(async (session, { owner, reader }) => {
+            const pk = await seedRow(session, owner, 'start')
+            const ids = POOL.map(() => crypto.randomUUID())
+            const first = new Map<string, { owner: string; reason?: string; verdict: string }>()
+
+            for (const step of steps) {
+              const mutationId = ids[step.id] as string
+              const actor = step.ownerTurn ? owner : reader
+              const pushed: IMutation = {
+                mutation_id: mutationId,
+                table: FIXTURE_TABLE,
+                pk,
+                op: 'update',
+                columns: { title: step.rewrite ? `${step.title}-again` : step.title },
+              }
+              const before = await readRow(session, pk)
+              const ledgerBefore = await ledgerEntries(session, mutationId)
+              const verdict = await pushAs(session, actor, pushed)
+              const recorded = first.get(mutationId)
+
+              if (recorded === undefined) {
+                first.set(mutationId, { owner: actor, reason: verdict.reason, verdict: verdict.verdict })
+
+                if (verdict.verdict === 'applied') {
+                  const replay = await pushAs(session, actor, pushed)
+
+                  expect(replay.verdict).toBe('applied')
+                  expect(replay.server_row).toMatchObject({ title: (await readRow(session, pk))?.title })
+                }
+              } else if (recorded.owner === actor) {
+                expect(verdict.verdict).toBe(recorded.verdict)
+                expect(verdict.reason).toBe(recorded.reason)
+
+                if (recorded.verdict === 'applied') {
+                  expect(verdict.server_row).toMatchObject({ title: (await readRow(session, pk))?.title })
+                }
+                expect(await readRow(session, pk)).toEqual(before)
+                expect(await ledgerEntries(session, mutationId)).toEqual(ledgerBefore)
+              } else {
+                expect(verdict).toEqual(foreignReplay(mutationId))
+                expect(await readRow(session, pk)).toEqual(before)
+                expect(await ledgerEntries(session, mutationId)).toEqual(ledgerBefore)
+              }
+              if (step.rewrite) {
+                await session.unsafe(`update public.${FIXTURE_TABLE} set title = $1 where id = $2`, [`direct-${step.title}`, pk])
+              }
+            }
+          })
+        },
+      ),
+      { numRuns: 60, seed: 453 },
+    )
+  })
+})
+
 // MARK: - Verdict retention
 
 describe.skipIf(!reachable)('kizunasync.prune_clients and the verdict ledger', () => {
   test('deletes verdicts older than client_ttl_days and still counts only the clients it pruned', async () => {
     const aged = [crypto.randomUUID(), crypto.randomUUID()]
     const fresh = crypto.randomUUID()
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await tx`delete from kizunasync._clients`
       await tx`update kizunasync._settings set client_ttl_days = 30 where id`
       const [user] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`

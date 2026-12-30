@@ -1,7 +1,7 @@
 ---
 title: Initializing
 description: Build the client once at module scope, then put it in React context with KizunaSyncProvider.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: initializing

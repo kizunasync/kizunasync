@@ -84,3 +84,61 @@ impl QueryPlan {
         kept.map(|kept| skipped.saturating_add(kept))
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::QueryPlan;
+    use crate::ast::{CARDINALITY_MANY, CARDINALITY_MAYBE_SINGLE, CARDINALITY_SINGLE};
+
+    fn window_len(matches: usize, offset: usize, limit: usize) -> usize {
+        matches.saturating_sub(offset).min(limit)
+    }
+
+    fn class(count: usize) -> u8 {
+        match count {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        }
+    }
+
+    /// The decisive prefix of an unordered plan yields the same window as the
+    /// full match list, and the same one-row cardinality class.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn decisive_window_equals_the_full_window() {
+        let offset: Option<i64> = kani::any();
+        let limit: Option<i64> = kani::any();
+        let n: usize = kani::any();
+        let cardinality_pick: u8 = kani::any();
+        kani::assume(offset.is_none_or(|value| value >= 0));
+        kani::assume(limit.is_none_or(|value| value >= 0));
+        kani::assume(cardinality_pick < 3);
+
+        let cardinality = match cardinality_pick {
+            0 => CARDINALITY_MANY,
+            1 => CARDINALITY_SINGLE,
+            _ => CARDINALITY_MAYBE_SINGLE,
+        };
+        let plan = QueryPlan {
+            offset,
+            limit,
+            cardinality: cardinality.to_string(),
+            ..QueryPlan::default()
+        };
+        let decided = plan.decisive_matches().unwrap_or(usize::MAX);
+        let kept = n.min(decided);
+        let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
+        let cap = limit.map_or(usize::MAX, |value| {
+            usize::try_from(value).unwrap_or(usize::MAX)
+        });
+        if cardinality == CARDINALITY_MANY {
+            assert_eq!(window_len(kept, skip, cap), window_len(n, skip, cap));
+        } else {
+            assert_eq!(
+                class(window_len(kept, skip, cap)),
+                class(window_len(n, skip, cap))
+            );
+        }
+    }
+}

@@ -1,7 +1,7 @@
 ---
 title: Drivers and the TCK
 description: The platform-port boundary a driver implements, the evidence the protocol corpus supplies, and the evidence it does not.
-status: alpha
+status: experimental
 docType: concept
 audience: driver-author
 ---
@@ -20,14 +20,14 @@ Eight interfaces sit on the boundary. Five move data or bytes or open the engine
 |---|---|---|
 | `IStoreLocator` | `databasePath` (a file path, or `null` for a private in-memory store), an optional `engineTransport`, an optional `loadNativeEngine` that answers `{ ok: true, handle }` or `{ ok: false, message }`, and optional `platformPorts`, `{ connectivity?, foreground? }`, which carry the platform's own signals | Work |
 | `IEngineTransport` | `call(method, paramsJson)` and `close()`, an engine a locator's `engineTransport` factory already opened, plus an optional `leadership` on a transport shared with other hosts | Work |
-| `IProtocolRemote` | `pull(request)` and `push(request)` | Work |
+| `IProtocolRemote` | `pull(request, context?)` and `push(request, context?)` | Work |
 | `IFileStore` | `writeAtomic`, `read`, `readRange`, `exists`, `stat`, `delete`, `list`, `sha256`, `importFromUri`, `toUri`, and a required capability descriptor | Work |
-| `ITransfer` | `createUpload`, `download`, `confirm`, `metadata`, and `remove` | Work |
+| `ITransfer` | `createUpload`, `download`, `confirm`, `metadata`, `remove`, and an optional `removable`, asked before `remove` | Work |
 | `IWakeup` | `subscribe(onSignal)`, returning an unsubscribe function | Hint |
 | `IConnectivity` | `isOnline()` and `subscribe(onChange)` | Hint |
 | `IForeground` | `subscribe(onForeground)`, returning an unsubscribe function | Hint |
 
-`IProtocolRemote` is the thinnest of the five. The first-party adapter is one call to [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) per direction, because Kizuna adds no envelope of its own over the [Postgres](https://grokipedia.com/page/PostgreSQL) function call; a driver for another backend has to produce the same request and response bytes some other way.
+`IProtocolRemote` is the thinnest of the five. The first-party adapter is one call to [`rpc`](https://supabase.com/docs/reference/javascript/rpc#parameters) per direction, because Kizuna adds no envelope of its own over the [Postgres](https://grokipedia.com/page/PostgreSQL) function call; a driver for another backend has to produce the same request and response bytes some other way. The optional second argument, `IRemoteContext`, is never part of the request body: `owner` is the user the local store belongs to, or `null`, and `accessToken` is the token to send the request with when the composition has checked it against that owner. A remote that ignores the argument keeps working.
 
 The three signal ports are separate on purpose, because they answer different questions. Connectivity is the device's network state. The engine uses it to keep mutations queued while offline, and to flush the outbox on the transition back. Wake-up is the server saying something changed, delivered on this stack as a private [broadcast from the database](https://supabase.com/docs/guides/realtime/broadcast#broadcast-from-the-database). Kizuna discards the message and pulls, so a wake-up adapter owes correctness nothing. Foreground is the app becoming visible again. It matters because a backgrounded timer may not run while an access token expires anyway, and the adapter that owns the session refreshes it before forwarding that signal.
 
@@ -72,9 +72,9 @@ There is one engine, and shared conflict vectors and corpus cases pin its semant
 
 ## What the corpus proves
 
-`packages/protocol` holds the JSON Schemas, the canonical transcripts, the case manifest, the structural invariants, and a TypeScript reference server. The Rust conformance replay lives in `crates/kizunasync-conformance`, and it reads that same manifest. The manifest registers 50 entries, and 49 of them execute. The one blocked case has no bytes while its wake-up payload decision stays open. Inside those 49, the Rust replay passes over one pull step whose recorded request is not this client's identity pull. It reports that total as `skipped_steps`. [Conformance inventory](./protocol.md#conformance-inventory) lists them by group.
+`packages/protocol` holds the JSON Schemas, the canonical transcripts, the case manifest, the structural invariants, and a TypeScript reference server. The Rust conformance replay lives in `crates/kizunasync-conformance`, and it reads that same manifest. The manifest registers 51 entries, and 50 of them execute. The one blocked case has no bytes while its wake-up payload decision stays open. Inside those 50, the Rust replay passes over one pull step whose recorded request is not this client's identity pull. It reports that total as `skipped_steps`. [Conformance inventory](./protocol.md#conformance-inventory) lists them by group.
 
-Those 47 executable cases cover pagination, [fencing](../resources/glossary.md#fencing), outbox rebase, lifecycle signals, conflict ordering, transforms, atomic batches, rejection handling, [tombstones](../resources/glossary.md#tombstone), and replay. Each case compares canonical request and response bytes, then asserts the local obligations the transcript carries. A case fails when the bytes differ, and it fails when the resulting local state differs. No case in the corpus induces a user `CHECK`, a foreign key, a not-null, or a validation-trigger failure. The corpus therefore exercises the SQL pack's `CONSTRAINT` translation only through the pack's own raise on a transform against a column of the wrong type.
+Those 50 executable cases cover pagination, [fencing](../resources/glossary.md#fencing), outbox rebase, lifecycle signals, conflict ordering, transforms, atomic batches, rejection handling, [tombstones](../resources/glossary.md#tombstone), and replay. Each case compares canonical request and response bytes, then asserts the local obligations the transcript carries. A case fails when the bytes differ, and it fails when the resulting local state differs. No case in the corpus induces a user `CHECK`, a foreign key, a not-null, or a validation-trigger failure. The corpus therefore exercises the SQL pack's `CONSTRAINT` translation only through the pack's own raise on a transform against a column of the wrong type.
 
 Run the client half against an engine under test with the harness in the `conformance` subpath of the `core` workspace, which reads the corpus in place rather than copying bytes. [Replay the protocol corpus](../operations/test-offline-behavior.md#4-replay-the-protocol-corpus) walks through a run.
 
@@ -110,7 +110,7 @@ The Supabase adapter uses a [standard upload](https://supabase.com/docs/guides/s
 
 ## Current maturity boundary
 
-The public ports and the first-party adapters exist here, and the protocol corpus and cross-engine runners are executable. The standalone third-party TCK, a frozen transport error taxonomy, and a full physical qualification matrix do not exist; the [Packaged driver TCK](../resources/roadmap.md#packaged-driver-tck) entry tracks the first of those. Every driver claim belongs to one evidence lane, and "TCK", "corpus", and "device tested" are not three names for the same thing.
+`IStoreLocator` is [`experimental`](./status-taxonomy.md#maturity-labels): a minor release can change it, and the changelog names the change. The public ports and the first-party adapters exist here, and the protocol corpus and cross-engine runners are executable. The standalone third-party TCK, a frozen transport error taxonomy, and a full physical qualification matrix do not exist; the [Packaged driver TCK](../resources/roadmap.md#packaged-driver-tck) entry tracks the first of those. Every driver claim belongs to one evidence lane, and "TCK", "corpus", and "device tested" are not three names for the same thing.
 
 ## Related reference
 

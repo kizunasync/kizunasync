@@ -3,7 +3,8 @@
 /**
  * Where a Rust engine's outbound RPC becomes a call on the injected
  * `IProtocolRemote`. Every backend (NAPI, UniFFI, wasm) opens an engine with
- * the `(requestJson) => Promise<string>` callbacks this builds.
+ * the `(requestJson, owner) => Promise<string>` callbacks this builds. `owner`
+ * reaches the remote in its context, outside the request.
  *
  * The request is proven to be the wire request, then passed through untouched.
  * The Rust request structs are the wire shape: `last_mutation_id` is always
@@ -16,6 +17,7 @@
 
 import { isJsonObject, isOptional, readEngineJson } from './engine-envelope'
 import { EOp, type TPullRequest, type TPushRequest } from '../wire/types'
+import type { IRemoteContext } from '../ports/protocol-remote'
 
 /**
  * The bridge NEVER rejects. A rejected promise would cross the FFI as an
@@ -30,12 +32,12 @@ import { EOp, type TPullRequest, type TPushRequest } from '../wire/types'
  * never reaches the remote: it is answered with the engine's `JSON` failure.
  */
 export function bridgeRemote<TRequest>(
-  call: (request: TRequest) => Promise<unknown>,
+  call: (request: TRequest, context: IRemoteContext) => Promise<unknown>,
   isRequest: (value: unknown) => value is TRequest,
-): (requestJson: string) => Promise<string> {
-  return async (requestJson: string): Promise<string> => {
+): (requestJson: string, owner?: string | null) => Promise<string> {
+  return async (requestJson: string, owner?: string | null): Promise<string> => {
     try {
-      const data = await call(readEngineJson(requestJson, isRequest))
+      const data = await call(readEngineJson(requestJson, isRequest), { owner: owner ?? null })
 
       return JSON.stringify({ ok: true, data })
     } catch (error) {

@@ -3,6 +3,9 @@ use super::*;
 use actor::{DEADLINE, within};
 #[cfg(not(feature = "http"))]
 use delivery::Heard;
+use kizunasync_engine::EngineError;
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 mod actor;
 mod create_token;
@@ -135,6 +138,7 @@ fn a_reopened_journal_keeps_the_draft_separate_from_the_server_row_until_dismiss
         }]),
         signal: None,
         batch: None,
+        unreadable: vec![],
     });
     let first = KizunaSyncEngine::new();
     first.create_over(&config, remote).unwrap();
@@ -167,17 +171,6 @@ fn code_of(error: KizunaSyncFfiError) -> String {
     code
 }
 
-/// A database the store cannot open keeps the STORE code, not the config
-/// one: the host spelled the path it meant, and the disk refused it.
-#[test]
-fn missing_database_parent_is_typed_error() {
-    let eng = KizunaSyncEngine::new();
-    let err = eng
-        .create(with_path("/no/such/kizunasync-parent/db.sqlite"))
-        .expect_err("missing parent must fail");
-    assert_eq!(code_of(err), kizunasync_engine::error_catalog::STORE);
-}
-
 #[test]
 fn remote_without_url_is_typed_error() {
     let mut v: Value = serde_json::from_str(ITEMS).unwrap();
@@ -188,55 +181,6 @@ fn remote_without_url_is_typed_error() {
     let err = eng
         .create(v.to_string())
         .expect_err("remote without url must fail");
-    assert_eq!(
-        code_of(err),
-        kizunasync_engine::error_catalog::CONFIG_INVALID
-    );
-}
-
-#[test]
-fn remote_null_is_typed_error() {
-    let mut v: Value = serde_json::from_str(ITEMS).unwrap();
-    v.as_object_mut()
-        .unwrap()
-        .insert("remote".into(), Value::Null);
-    let eng = KizunaSyncEngine::new();
-    let err = eng
-        .create(v.to_string())
-        .expect_err("null remote must fail");
-    assert_eq!(
-        code_of(err),
-        kizunasync_engine::error_catalog::CONFIG_INVALID
-    );
-}
-
-#[test]
-fn empty_database_path_is_typed_error() {
-    let eng = KizunaSyncEngine::new();
-    let err = eng
-        .create(with_path(""))
-        .expect_err("empty database_path must fail");
-    assert_eq!(
-        code_of(err),
-        kizunasync_engine::error_catalog::CONFIG_INVALID
-    );
-}
-
-#[test]
-#[cfg(not(feature = "http"))]
-fn remote_without_http_feature_is_typed_error() {
-    let mut v: Value = serde_json::from_str(ITEMS).unwrap();
-    v.as_object_mut().unwrap().insert(
-        "remote".into(),
-        json!({
-            "url": "https://127.0.0.1:1",
-            "publishable_key": "pub-xxx",
-        }),
-    );
-    let eng = KizunaSyncEngine::new();
-    let err = eng
-        .create(v.to_string())
-        .expect_err("http feature must be required");
     assert_eq!(
         code_of(err),
         kizunasync_engine::error_catalog::CONFIG_INVALID
@@ -392,64 +336,6 @@ fn a_library_build_refuses_a_missing_remote() {
         matches!(error, kizunasync_engine::EngineError::Config(_)),
         "{error}"
     );
-}
-
-#[test]
-fn missing_apply_op_is_typed_error() {
-    let eng = KizunaSyncEngine::new();
-    eng.create(base_config().to_string()).expect("create");
-    let err = eng
-        .apply(r#"{"table":"items","pk":"p1","mutation_id":"m1","columns":{"title":"A","user_id":"u1"}}"#.into())
-        .expect_err("an omitted op must fail loud");
-    match err {
-        KizunaSyncFfiError::Engine { code, msg } => {
-            assert_eq!(code, "UNKNOWN_OP");
-            assert!(msg.contains("<missing>"), "{msg}");
-        }
-    }
-    assert_eq!(eng.outbox_depth().expect("depth"), 0);
-}
-
-#[test]
-fn unknown_apply_op_is_typed_error() {
-    let eng = KizunaSyncEngine::new();
-    eng.create(base_config().to_string()).expect("create");
-    let err = eng
-        .apply(
-            r#"{"table":"items","pk":"p1","op":"upsert","mutation_id":"m1","columns":{"title":"A","user_id":"u1"}}"#
-                .into(),
-        )
-        .expect_err("an unknown op must fail loud");
-    match err {
-        KizunaSyncFfiError::Engine { code, msg } => {
-            assert_eq!(code, "UNKNOWN_OP");
-            assert!(msg.contains("upsert"), "{msg}");
-        }
-    }
-    assert_eq!(eng.outbox_depth().expect("depth"), 0);
-}
-
-#[test]
-fn unknown_apply_where_op_is_typed_error() {
-    let eng = KizunaSyncEngine::new();
-    eng.create(base_config().to_string()).expect("create");
-    let err = eng
-        .apply_where(
-            "items".into(),
-            "Update".into(),
-            r#"[{"kind":"eq","column":"done","value":false}]"#.into(),
-            r#"{"title":"B"}"#.into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        )
-        .expect_err("op matching is case-sensitive");
-    match err {
-        KizunaSyncFfiError::Engine { code, msg } => {
-            assert_eq!(code, "UNKNOWN_OP");
-            assert!(msg.contains("Update"), "{msg}");
-        }
-    }
 }
 
 #[test]
@@ -856,4 +742,706 @@ fn apply_where_options_cap_return_rows_and_name_the_terminal() {
     assert_eq!(rows[1]["title"], "B");
     let keys = write(json!({})).expect("keys");
     assert_eq!(keys, vec!["p1", "p2"]);
+}
+
+// MARK: - Remote faults
+
+#[test]
+fn a_remote_fault_has_one_code_per_surface() {
+    let adapter_codes = [
+        None,
+        Some("23505"),
+        Some("42501"),
+        Some("PGRST301"),
+        Some("REMOTE"),
+    ];
+    for retryable in [true, false] {
+        for adapter_code in adapter_codes {
+            for message in ["", "duplicate key value"] {
+                let cell = format!("retryable {retryable}, {adapter_code:?}, {message:?}");
+                let fault = if retryable {
+                    EngineError::remote(message)
+                } else {
+                    EngineError::permanent_remote(message)
+                }
+                .with_code(adapter_code.map(str::to_string));
+                let raw = kizunasync_engine::rpc::error_envelope(&fault);
+                let envelope: Value = serde_json::from_str(&raw).expect("json");
+                let KizunaSyncFfiError::Engine { code, msg } = fault.into();
+
+                let typed = if retryable {
+                    "REMOTE"
+                } else {
+                    "PERMANENT_TRANSPORT"
+                };
+                assert_eq!(code, typed, "{cell}");
+                assert!(msg.contains(message), "{cell}: {msg}");
+                let error = &envelope["error"];
+                assert_eq!(error["kind"], "remote", "{cell}");
+                assert_eq!(
+                    error.get("code"),
+                    adapter_code.map(Value::from).as_ref(),
+                    "{cell}"
+                );
+                assert_eq!(error["retryable"], retryable, "{cell}");
+                let carried = error["message"].as_str().expect("message");
+                assert!(carried.contains(message), "{cell}: {carried}");
+            }
+        }
+    }
+}
+
+// MARK: - Mutation shape
+
+/// Each member of a mutation beside `op`, with the JSON type `LocalMutation` declares for it.
+const MUTATION_MEMBERS: [(&str, &str); 8] = [
+    ("table", "string"),
+    ("pk", "string"),
+    ("columns", "object"),
+    ("transforms", "object"),
+    ("precondition", "object"),
+    ("batch_id", "string"),
+    ("hlc", "string"),
+    ("mutation_id", "string"),
+];
+
+/// The members `call("apply")` does not let a mutation leave out.
+const CALL_REQUIRES: [&str; 3] = ["table", "pk", "columns"];
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn replacements() -> [Value; 6] {
+    [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!("x"),
+        json!([]),
+        json!({}),
+    ]
+}
+
+/// The mutation the type table reads out of `sent`, or the code that refuses it.
+fn expected_reading(sent: &Value) -> Result<Value, String> {
+    let op = sent.get("op").and_then(Value::as_str).unwrap_or_default();
+    if !["insert", "update", "delete"].contains(&op) {
+        return Err("UNKNOWN_OP".into());
+    }
+
+    let mut read = json!({"table": "", "pk": "", "op": op, "columns": {}, "transforms": null,
+        "precondition": null, "batch_id": null, "hlc": null, "mutation_id": null});
+    for (member, takes) in MUTATION_MEMBERS {
+        match sent.get(member) {
+            None | Some(Value::Null) => {}
+            Some(value) if json_type(value) == takes => read[member] = value.clone(),
+            Some(_) => return Err("JSON".into()),
+        }
+    }
+    Ok(read)
+}
+
+/// The code a door refused a mutation with, `None` when it took it, and how many writes it queued.
+type DoorAnswer = (Option<String>, u32);
+
+fn created() -> KizunaSyncEngine {
+    let engine = KizunaSyncEngine::new();
+    engine.create(base_config().to_string()).expect("create");
+    engine
+}
+
+fn apply_typed(engine: &KizunaSyncEngine, mutation: &Value) -> DoorAnswer {
+    let before = engine.outbox_depth().expect("depth");
+    let refusal = engine
+        .apply(mutation.to_string())
+        .err()
+        .map(|KizunaSyncFfiError::Engine { code, .. }| code);
+    (refusal, engine.outbox_depth().expect("depth") - before)
+}
+
+fn apply_through_call(engine: &KizunaSyncEngine, mutation: &Value) -> DoorAnswer {
+    let before = engine.outbox_depth().expect("depth");
+    let raw = engine
+        .call("apply".into(), mutation.to_string())
+        .expect("an envelope");
+    let envelope: Value = serde_json::from_str(&raw).expect("json");
+    let refusal = envelope["error"]["code"].as_str().map(str::to_string);
+    (refusal, engine.outbox_depth().expect("depth") - before)
+}
+
+/// Sends one mutation through both doors. `typed_door` and `call_door` take the same writes, so their histories stay equal.
+fn check_mutation(
+    typed_door: &KizunaSyncEngine,
+    call_door: &KizunaSyncEngine,
+    sent: &Value,
+) -> Result<(), TestCaseError> {
+    let expected = expected_reading(sent);
+    let read = crate::create::mutation_from_value(sent)
+        .map(|mutation| serde_json::to_value(mutation).expect("a mutation encodes"))
+        .map_err(|error| error.code().clone());
+    prop_assert_eq!(&read, &expected, "{}", sent);
+
+    let nulled = CALL_REQUIRES
+        .iter()
+        .find(|member| sent.get(**member) == Some(&Value::Null));
+    let typed = if let Some(member) = nulled {
+        // The typed door reads a null member as absent and `call` refuses it, so the doors part ways: these go to engines of their own.
+        let mut absent = sent.clone();
+        absent.as_object_mut().expect("object").remove(*member);
+        let typed = apply_typed(&created(), sent);
+        prop_assert_eq!(&typed, &apply_typed(&created(), &absent), "{}", sent);
+        let raw = apply_through_call(&created(), sent);
+        prop_assert_eq!(raw, (Some("JSON".to_string()), 0), "{}", sent);
+        typed
+    } else {
+        let typed = apply_typed(typed_door, sent);
+        let raw = apply_through_call(call_door, sent);
+        if expected.as_ref().is_err_and(|code| code == "UNKNOWN_OP") {
+            prop_assert!(raw.0.is_some() && raw.1 == 0, "{}: {:?}", sent, raw);
+        } else {
+            prop_assert_eq!(&typed, &raw, "{}", sent);
+        }
+        typed
+    };
+
+    if let Err(code) = expected {
+        prop_assert_eq!(typed, (Some(code), 0), "{}", sent);
+    } else if typed.0.is_some() {
+        prop_assert_eq!(typed.1, 0, "{} queued a refused write", sent);
+    }
+    Ok(())
+}
+
+/// A well-formed mutation with at most one member replaced by another JSON value.
+fn mutation_with_one_replacement() -> impl Strategy<Value = Value> {
+    let optional = (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    let members: Vec<&str> = MUTATION_MEMBERS
+        .iter()
+        .map(|(member, _)| *member)
+        .chain(["op"])
+        .collect();
+    let replaced = prop::option::of((
+        prop::sample::select(members),
+        prop::sample::select(replacements().to_vec()),
+    ));
+    (
+        prop::sample::select(vec!["insert", "update", "delete"]),
+        optional,
+        replaced,
+    )
+        .prop_map(|(op, optional, replaced)| {
+            let mut mutation = json!({"table": "items", "pk": "p1", "op": op,
+                "columns": {"title": "B", "user_id": "u1"}});
+            let (transforms, precondition, batch, hlc, id) = optional;
+            let extras = [
+                (
+                    transforms,
+                    "transforms",
+                    json!({"rank": {"op": "increment", "by": 1}}),
+                ),
+                (precondition, "precondition", json!({"title": "A"})),
+                (batch, "batch_id", json!("b1")),
+                (hlc, "hlc", json!("2026-01-01T00:00:00.000Z|1|u")),
+                (id, "mutation_id", json!("m1")),
+            ];
+            for (_, member, value) in extras.into_iter().filter(|(present, ..)| *present) {
+                mutation[member] = value;
+            }
+            if let Some((member, value)) = replaced {
+                mutation[member] = value;
+            }
+            mutation
+        })
+}
+
+#[test]
+fn typed_apply_reads_a_mutation_as_the_json_method_does() {
+    let typed_door = created();
+    let call_door = created();
+    let base = json!({"table": "items", "pk": "p1", "op": "update", "columns": {"title": "B"}});
+    for member in MUTATION_MEMBERS
+        .iter()
+        .map(|(member, _)| *member)
+        .chain(["op"])
+    {
+        for value in replacements() {
+            let mut mutation = base.clone();
+            mutation[member] = value;
+            check_mutation(&typed_door, &call_door, &mutation).expect("pinned cell");
+        }
+    }
+
+    let cases = std::cell::Cell::new(0_u32);
+    TestRunner::new(ProptestConfig::with_cases(256))
+        .run(&mutation_with_one_replacement(), |mut mutation| {
+            cases.set(cases.get() + 1);
+            // Ids of its own, so a row an earlier case wrote cannot refuse this one.
+            for member in ["pk", "mutation_id"] {
+                if mutation[member].as_str().is_some_and(|text| text != "x") {
+                    mutation[member] = json!(format!("{member}-{}", cases.get()));
+                }
+            }
+            check_mutation(&typed_door, &call_door, &mutation)
+        })
+        .unwrap();
+}
+
+// MARK: - Config shapes
+
+#[test]
+fn create_opens_or_refuses_every_shape_of_path_and_remote() {
+    use kizunasync_engine::error_catalog::{CONFIG_INVALID, STORE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("store.sqlite");
+    let orphan = dir.path().join("missing").join("store.sqlite");
+    // Each `database_path`, and the code its own shape is refused with.
+    let paths: [(Option<Value>, Option<&str>); 10] = [
+        (None, None),
+        (Some(json!(null)), None),
+        (Some(json!(":memory:")), None),
+        (Some(json!("")), Some(CONFIG_INVALID)),
+        (Some(json!(file.to_str().expect("utf8"))), None),
+        (Some(json!(orphan.to_str().expect("utf8"))), Some(STORE)),
+        (Some(json!(7)), Some(CONFIG_INVALID)),
+        (Some(json!(true)), Some(CONFIG_INVALID)),
+        (Some(json!([])), Some(CONFIG_INVALID)),
+        (Some(json!({})), Some(CONFIG_INVALID)),
+    ];
+    // Each `remote`, and whether this build can use it.
+    let http = cfg!(feature = "http");
+    let complete = json!({"url": "https://127.0.0.1:1", "publishable_key": "pub-xxx"});
+    let remotes: [(Option<Value>, bool); 9] = [
+        (None, !http),
+        (Some(json!(null)), false),
+        (Some(json!("https://x")), false),
+        (Some(json!(7)), false),
+        (Some(json!([])), false),
+        (Some(json!({})), false),
+        (Some(json!({"url": "https://127.0.0.1:1"})), false),
+        (Some(json!({"publishable_key": "pub-xxx"})), false),
+        (Some(complete), http),
+    ];
+
+    for (path, path_refusal) in &paths {
+        for (remote, usable) in &remotes {
+            let mut config: Value = serde_json::from_str(ITEMS).unwrap();
+            if let Some(path) = path {
+                config["database_path"] = path.clone();
+            }
+            if let Some(remote) = remote {
+                config["remote"] = remote.clone();
+            }
+            // The store opens before the remote is read, so the path's refusal wins.
+            let refusal = path_refusal.or((!usable).then_some(CONFIG_INVALID));
+
+            let engine = KizunaSyncEngine::new();
+            let created = engine.create(config.to_string()).err().map(code_of);
+
+            assert_eq!(created.as_deref(), refusal, "{config}");
+            let depth = engine.outbox_depth().map_err(code_of);
+            let answer = if refusal.is_none() {
+                Ok(0)
+            } else {
+                Err(ENGINE_UNAVAILABLE.to_string())
+            };
+            assert_eq!(depth, answer, "{config}");
+        }
+    }
+}
+
+// MARK: - Ops
+
+#[derive(Debug, Clone, Copy)]
+enum Door {
+    Apply,
+    ApplyWhere,
+    Call,
+}
+
+const KNOWN_OPS: [&str; 3] = ["insert", "update", "delete"];
+
+fn near_miss(op: &str, change: u8, cut: usize) -> String {
+    match change {
+        0 => op.to_uppercase(),
+        1 => format!("{}{}", op[..1].to_uppercase(), &op[1..]),
+        2 => format!(" {op}"),
+        3 => format!("{op} "),
+        4 => format!("{op}\0"),
+        5 => format!("{op}s"),
+        _ => {
+            let mut letters: Vec<char> = op.chars().collect();
+            letters.remove(cut % letters.len());
+            letters.into_iter().collect()
+        }
+    }
+}
+
+/// An entry point and the `op` it is handed, `None` for a mutation without the key.
+fn door_and_op() -> impl Strategy<Value = (Door, Option<Value>)> {
+    let known = prop::sample::select(KNOWN_OPS.to_vec());
+    let text = prop_oneof![
+        3 => known.clone().prop_map(str::to_string),
+        4 => (known, 0..7_u8, any::<usize>()).prop_map(|(op, change, cut)| near_miss(op, change, cut)),
+        1 => prop::sample::select(vec!["", "upsert", "INSERT", "select"]).prop_map(str::to_string),
+        1 => prop::collection::vec(any::<char>(), 0..12).prop_map(String::from_iter),
+    ];
+    let door = prop::sample::select(vec![Door::Apply, Door::ApplyWhere, Door::Call]);
+    let not_text = prop::sample::select(vec![
+        None,
+        Some(json!(null)),
+        Some(json!(7)),
+        Some(json!([])),
+    ]);
+    prop_oneof![
+        9 => (door, text).prop_map(|(door, op)| (door, Some(Value::String(op)))),
+        1 => not_text.prop_map(|op| (Door::Apply, op)),
+    ]
+}
+
+/// The one memory engine every op case runs on, with a row titled `seed` for `apply_where` to match.
+struct OpEngine {
+    engine: KizunaSyncEngine,
+    next_pk: std::cell::Cell<u32>,
+}
+
+impl OpEngine {
+    fn fresh_pk(&self) -> String {
+        self.next_pk.set(self.next_pk.get() + 1);
+        format!("p{}", self.next_pk.get())
+    }
+
+    fn rows(&self) -> String {
+        self.engine
+            .query(r#"{"table":"items","plan":{"cardinality":"many"}}"#.into())
+            .expect("query")
+    }
+
+    fn keep_a_seeded_row(&self) {
+        if self.rows().contains(r#""title":"seed""#) {
+            return;
+        }
+        let row = json!({"table": "items", "pk": self.fresh_pk(), "op": "insert",
+            "columns": {"title": "seed", "user_id": "u1"}});
+        self.engine.apply(row.to_string()).expect("seed");
+    }
+
+    /// The code and message the door refused `op` with, `None` when it took it.
+    fn send(&self, door: Door, op: Option<&Value>) -> Option<(String, String)> {
+        let mut mutation = json!({"table": "items", "pk": self.fresh_pk(),
+            "columns": {"title": "new", "user_id": "u1"}});
+        if let Some(op) = op {
+            mutation["op"] = op.clone();
+        }
+        let typed = |KizunaSyncFfiError::Engine { code, msg }| (code, msg);
+        match door {
+            Door::Apply => self.engine.apply(mutation.to_string()).err().map(typed),
+            Door::ApplyWhere => self
+                .engine
+                .apply_where(
+                    "items".into(),
+                    op.and_then(Value::as_str).expect("a text op").into(),
+                    r#"[{"kind":"eq","column":"title","value":"seed"}]"#.into(),
+                    r#"{"done":true}"#.into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+                .err()
+                .map(typed),
+            Door::Call => {
+                let raw = self
+                    .engine
+                    .call("apply".into(), mutation.to_string())
+                    .expect("an envelope");
+                let envelope: Value = serde_json::from_str(&raw).expect("json");
+                (envelope["ok"] == false).then(|| {
+                    let text = |key: &str| envelope["error"][key].as_str().unwrap_or_default();
+                    (text("code").to_string(), text("message").to_string())
+                })
+            }
+        }
+    }
+
+    fn check(&self, door: Door, op: Option<&Value>) -> Result<(), TestCaseError> {
+        self.keep_a_seeded_row();
+        let depth = self.engine.outbox_depth().expect("depth");
+        let rows = self.rows();
+        let refusal = self.send(door, op);
+        let text = op.and_then(Value::as_str);
+
+        if let Some(known) = text.filter(|op| KNOWN_OPS.contains(op)) {
+            prop_assert!(
+                refusal.as_ref().is_none_or(|(code, _)| code != UNKNOWN_OP),
+                "{:?} {}: {:?}",
+                door,
+                known,
+                refusal
+            );
+            if matches!(door, Door::Apply) && known == "insert" {
+                prop_assert_eq!(refusal, None);
+                prop_assert_eq!(self.engine.outbox_depth().expect("depth"), depth + 1);
+            }
+            return Ok(());
+        }
+
+        let Some((code, msg)) = refusal else {
+            return Err(TestCaseError::fail(format!("{door:?} took the op {op:?}")));
+        };
+        if !matches!(door, Door::Call) {
+            prop_assert_eq!(code, UNKNOWN_OP, "{:?} {:?}", door, op);
+            prop_assert!(msg.contains(text.unwrap_or_default()), "{:?}: {}", op, msg);
+        }
+        if op.is_none() {
+            prop_assert!(msg.contains("<missing>"), "{}", msg);
+        }
+        prop_assert_eq!(self.engine.outbox_depth().expect("depth"), depth);
+        prop_assert_eq!(self.rows(), rows);
+        Ok(())
+    }
+}
+
+#[test]
+fn only_the_three_ops_are_accepted_and_a_refused_one_writes_nothing() {
+    let ops = OpEngine {
+        engine: created(),
+        next_pk: std::cell::Cell::new(0),
+    };
+    let fixed = [
+        "insert", "update", "delete", "", "upsert", "INSERT", "select", "Insert", "Update",
+        "Delete", " insert", "update ", "delete\0", "inserts", "updat", "elete",
+    ];
+    for door in [Door::Apply, Door::ApplyWhere, Door::Call] {
+        for op in fixed {
+            ops.check(door, Some(&json!(op))).expect("pinned op");
+        }
+    }
+    for op in [None, Some(json!(null)), Some(json!(7)), Some(json!([]))] {
+        ops.check(Door::Apply, op.as_ref()).expect("pinned op");
+    }
+
+    TestRunner::new(ProptestConfig::with_cases(256))
+        .run(&door_and_op(), |(door, op)| ops.check(door, op.as_ref()))
+        .unwrap();
+}
+
+// MARK: - JSON arguments
+
+fn any_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(any::<char>(), 0..6).prop_map(String::from_iter)
+}
+
+fn any_scalar() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any_text().prop_map(Value::from),
+    ]
+}
+
+fn any_json() -> impl Strategy<Value = Value> {
+    any_scalar().prop_recursive(3, 24, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+            prop::collection::btree_map(any_text(), inner, 0..4)
+                .prop_map(|fields| Value::Object(fields.into_iter().collect())),
+        ]
+    })
+}
+
+const SPECIAL_ARGUMENTS: [&str; 10] = [
+    "",
+    " ",
+    "\n\t ",
+    "null",
+    "{}",
+    "{ }",
+    "[]",
+    "[ ]",
+    r#"[{"kind":"eq","column":"done","value":false}]"#,
+    r#"[{"kind":"eq","column":"done"}]"#,
+];
+
+/// One argument text: arbitrary JSON compact or pretty in whitespace, a special text, or JSON cut short.
+fn argument_text() -> impl Strategy<Value = String> {
+    let pad = prop::sample::select(vec!["", " ", "\n", "\t  "]);
+    let printed = || {
+        (any_json(), any::<bool>()).prop_map(|(value, pretty)| {
+            if pretty {
+                serde_json::to_string_pretty(&value).expect("json")
+            } else {
+                value.to_string()
+            }
+        })
+    };
+    prop_oneof![
+        3 => (pad.clone(), printed(), pad).prop_map(|(before, text, after)| format!("{before}{text}{after}")),
+        2 => prop::sample::select(SPECIAL_ARGUMENTS.to_vec()).prop_map(str::to_string),
+        1 => (printed(), any::<prop::sample::Index>()).prop_map(|(text, cut)| {
+            let letters: Vec<char> = text.chars().collect();
+            letters[..cut.index(letters.len())].iter().collect()
+        }),
+    ]
+}
+
+/// An `apply_where` options object, each member present or absent.
+fn options_object() -> impl Strategy<Value = Map<String, Value>> {
+    let cap = prop::sample::select(vec![
+        json!(null),
+        json!(-1),
+        json!(0),
+        json!(4_294_967_295_u64),
+        json!(4_294_967_296_u64),
+        json!(1.5),
+    ]);
+    let returning = prop_oneof![any_json(), any::<bool>().prop_map(Value::from)];
+    let cardinality = prop_oneof![
+        any_text().prop_map(Value::from),
+        prop::sample::select(vec![json!(null), json!("single"), json!("maybeSingle")]),
+    ];
+    let unknown = any_scalar();
+    (
+        prop::option::of(cap),
+        prop::option::of(returning),
+        prop::option::of(cardinality),
+        prop::option::weighted(0.2, unknown),
+    )
+        .prop_map(|(cap, returning, cardinality, unknown)| {
+            [
+                ("max_affected", cap),
+                ("returning", returning),
+                ("cardinality", cardinality),
+                ("maxAffected", unknown),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+            .collect()
+        })
+}
+
+fn check_argument(text: &str) -> Result<(), TestCaseError> {
+    let trimmed = text.trim();
+    let value = if trimmed.is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_str::<Value>(trimmed)
+    };
+    let object = match &value {
+        Ok(Value::Null) => Some(Map::new()),
+        Ok(Value::Object(map)) => Some(map.clone()),
+        _ => None,
+    };
+    let optional = match &value {
+        Ok(Value::Null) => Some(None),
+        Ok(Value::Object(map)) => Some((!map.is_empty()).then(|| map.clone())),
+        _ => None,
+    };
+    let filters = match &value {
+        Ok(Value::Null) => Some(Vec::new()),
+        _ => serde_json::from_str::<Vec<Filter>>(trimmed).ok(),
+    };
+    let refused = |KizunaSyncFfiError::Engine { code, .. }| code;
+
+    prop_assert_eq!(
+        parse_object(text).map_err(refused),
+        object.ok_or("JSON".to_string()),
+        "object {:?}",
+        text
+    );
+    prop_assert_eq!(
+        parse_optional_object(text).map_err(refused),
+        optional.ok_or("JSON".to_string()),
+        "optional object {:?}",
+        text
+    );
+    prop_assert_eq!(
+        parse_filters(text).map_err(refused),
+        filters.ok_or("JSON".to_string()),
+        "filters {:?}",
+        text
+    );
+    Ok(())
+}
+
+fn check_options(object: &Map<String, Value>) -> Result<(), TestCaseError> {
+    let present = |key: &str| object.get(key).filter(|value| !value.is_null());
+    let wrong: Vec<&String> = object
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .filter(|(key, value)| match key.as_str() {
+            "max_affected" => value.as_u64().is_none_or(|cap| cap > 4_294_967_295),
+            "returning" => !value.is_boolean(),
+            "cardinality" => !["single", "maybeSingle"].map(Value::from).contains(value),
+            _ => true,
+        })
+        .map(|(key, _)| key)
+        .collect();
+
+    match parse_apply_where_options(&Value::Object(object.clone()).to_string()) {
+        Ok(options) => {
+            prop_assert!(wrong.is_empty(), "{:?} kept", object);
+            prop_assert_eq!(
+                options.max_affected.map(u64::from),
+                present("max_affected").and_then(Value::as_u64)
+            );
+            prop_assert_eq!(
+                options.returning,
+                present("returning") == Some(&Value::Bool(true))
+            );
+            let terminal = options.cardinality.map(|cardinality| match cardinality {
+                WriteCardinality::Single => "single",
+                WriteCardinality::MaybeSingle => "maybeSingle",
+                _ => "other",
+            });
+            prop_assert_eq!(terminal, present("cardinality").and_then(Value::as_str));
+        }
+        Err(KizunaSyncFfiError::Engine { code, msg }) => {
+            prop_assert_eq!(code, "JSON");
+            prop_assert!(
+                wrong.iter().any(|key| msg.contains(key.as_str())),
+                "{:?}: {}",
+                object,
+                msg
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn json_arguments_are_absent_exact_or_refused() {
+    for text in SPECIAL_ARGUMENTS {
+        check_argument(text).expect("pinned argument");
+    }
+    for cap in [
+        json!(-1),
+        json!(0),
+        json!(4_294_967_295_u64),
+        json!(4_294_967_296_u64),
+        json!(1.5),
+    ] {
+        check_options(&Map::from_iter([("max_affected".to_string(), cap)])).expect("pinned cap");
+    }
+
+    TestRunner::new(ProptestConfig::with_cases(512))
+        .run(&(argument_text(), options_object()), |(text, object)| {
+            check_argument(&text)?;
+            check_options(&object)
+        })
+        .unwrap();
 }

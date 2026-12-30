@@ -82,45 +82,20 @@ impl LocalStore {
         };
         let sql = format!("{OVERWRITE_SELECT}{filter} ORDER BY at DESC, id DESC");
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |r| {
-            <(
-                i64,
-                String,
-                String,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                i64,
-                i64,
-            )>::try_from(r)
-        })?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        for item in rows {
-            let (
-                id,
-                table,
-                pk,
-                column,
-                loser_value,
-                winner_mutation_id,
-                conflict_mode,
-                winner_seq,
-                at,
-                dismissed,
-            ) = item?;
+        while let Some(row) = rows.next()? {
             out.push(OverwriteRecord {
-                id,
-                table,
-                pk,
-                column,
-                loser_value: serde_json::from_str(&loser_value)?,
-                winner_mutation_id,
-                conflict_mode,
-                winner_seq,
-                at,
-                dismissed: dismissed != 0,
+                id: row.get(0)?,
+                table: row.get(1)?,
+                pk: row.get(2)?,
+                column: row.get(3)?,
+                loser_value: serde_json::from_str(row.text(4)?)?,
+                winner_mutation_id: row.get(5)?,
+                conflict_mode: row.get(6)?,
+                winner_seq: row.get(7)?,
+                at: row.get(8)?,
+                dismissed: row.get::<_, i64>(9)? != 0,
             });
         }
         Ok(out)

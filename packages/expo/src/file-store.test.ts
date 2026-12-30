@@ -12,17 +12,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { EEngineErrorCode, sha256Hex, TEngineError } from '@kizunasync/core'
+import * as fc from 'fast-check'
+import { contentKey, EEngineErrorCode, sha256Hex, TEngineError } from '@kizunasync/core'
 
 type TFsCalls = { writes: string[]; moves: Array<{ from: string; to: string }>; directories: string[] }
 let files: Map<string, string>
 let calls: TFsCalls
-/**
- * Optional barrier: when set, every moveAsync blocks on it, so a test can hold
- * two concurrent imports at the move step (both tmps written) and release them
- * together to force the shared-`.tmp` race deterministically.
- */
-let moveGate: Promise<void> | null = null
 
 const makeFs = () => ({
   documentDirectory: 'file:///doc/' as string | null,
@@ -51,17 +46,16 @@ const makeFs = () => ({
    * throws.
    */
   moveAsync: async ({ from, to }: { from: string; to: string }) => {
-    if (moveGate !== null) {
-      await moveGate
-    }
     await Promise.resolve()
     calls.moves.push({ from, to })
+    files.delete(to)
 
-    if (!files.has(from)) {
+    const content = files.get(from)
+
+    if (content === undefined) {
       throw new Error(`moveAsync: source gone ${from}`)
     }
-    files.delete(to)
-    files.set(to, files.get(from)!)
+    files.set(to, content)
     files.delete(from)
   },
   getInfoAsync: async (uri: string) => {
@@ -98,9 +92,58 @@ afterEach(() => {
   mock.module('expo-file-system/legacy', makeFs)
 })
 
+/**
+ * The model file system with a step in front of every call: `before` runs
+ * first and may hold the call or throw, and a write it refuses leaves the
+ * content `torn` gives.
+ */
+const stepped = (before: (operation: string, uri: string) => Promise<void>, torn: (content: string) => string = (content) => content) => {
+  const fs = makeFs()
+
+  return {
+    ...fs,
+    makeDirectoryAsync: async (uri: string) => {
+      await before('makeDirectory', uri)
+      await fs.makeDirectoryAsync(uri)
+    },
+    writeAsStringAsync: async (uri: string, content: string) => {
+      try {
+        await before('write', uri)
+      } catch (crash) {
+        files.set(uri, torn(content))
+
+        throw crash
+      }
+      await fs.writeAsStringAsync(uri, content)
+    },
+    readAsStringAsync: async (uri: string) => {
+      await before('read', uri)
+
+      return fs.readAsStringAsync(uri)
+    },
+    moveAsync: async (move: { from: string; to: string }) => {
+      await before('move', move.to)
+      await fs.moveAsync(move)
+    },
+    getInfoAsync: async (uri: string) => {
+      await before('getInfo', uri)
+
+      return fs.getInfoAsync(uri)
+    },
+    deleteAsync: async (uri: string) => {
+      await before('delete', uri)
+      await fs.deleteAsync(uri)
+    },
+  }
+}
+
 const bytes = (arr: number[]): ArrayBuffer => new Uint8Array(arr).buffer
 const readBack = async (store: ReturnType<typeof openExpoFileStore>, path: string): Promise<number[]> =>
   [...new Uint8Array(await store.read(path))]
+
+const ROOT_URI = 'file:///doc/kizunasync-attachments/'
+
+const toBase64 = (content: Uint8Array): string => Buffer.from(content).toString('base64')
 
 // A tiny base64 blob for the "external picked file" that importFromUri reads.
 const EXTERNAL_URI = 'file:///picked/photo.jpg'
@@ -146,13 +189,6 @@ describe('opening the expo file-store', () => {
 })
 
 describe('expo file-store (real module)', () => {
-  test('writeAtomic round-trips bytes to the content-addressed path', async () => {
-    const store = openExpoFileStore()
-
-    await store.writeAtomic('content/abc', bytes([1, 2, 3]))
-    expect(await readBack(store, 'content/abc')).toEqual([1, 2, 3])
-  })
-
   test('writeAtomic to an already-present dest is skipped (content-addressed)', async () => {
     const store = openExpoFileStore()
 
@@ -262,42 +298,111 @@ describe('expo file-store (real module)', () => {
     expect(result.contentType).toBe('image/jpeg')
     expect(await readBack(store, result.path)).toEqual([9, 8, 7, 6])
   })
+})
 
-  test('two concurrent imports of the SAME file never lose the bytes (race fix)', async () => {
-    files.set(EXTERNAL_URI, EXTERNAL_B64)
-    const store = openExpoFileStore()
+// MARK: - Crashes and races
 
-    // Hold both imports at the move step (both tmps written), then release together, which is the deterministic form of the shared-`.tmp` hazard.
-    let releaseMoves!: () => void
+interface ICrashRun {
+  content: Uint8Array
+  isImport: boolean
+  before: 'absent' | 'matching' | 'truncated'
 
-    moveGate = new Promise<void>((r) => {
-      releaseMoves = r
-    })
+  /** The file system call, counted from zero, at which the process dies. */
+  crashAt: number
+}
 
-    const settled = Promise.allSettled([
-      store.importFromUri(EXTERNAL_URI),
-      store.importFromUri(EXTERNAL_URI),
-    ])
+const crashRun = fc.record<ICrashRun>({
+  content: fc.uint8Array({ maxLength: 4096, size: 'max' }),
+  isImport: fc.boolean(),
+  before: fc.constantFrom('absent', 'matching', 'truncated'),
+  crashAt: fc.integer({ min: 0, max: 12 }),
+})
 
-    // Wait until both imports have written a temp and are parked on the move gate.
-    const isTmp = (w: string): boolean => /\.tmp$/.test(w)
+/** A death inside the content write of a write and of an import, whose source is read first. */
+const PINNED_CRASHES: Array<[ICrashRun]> = [
+  [{ content: new Uint8Array([1, 2, 3, 4, 5, 6]), isImport: false, before: 'absent', crashAt: 3 }],
+  [{ content: new Uint8Array([1, 2, 3, 4, 5, 6]), isImport: true, before: 'absent', crashAt: 4 }],
+]
 
-    for (let i = 0; i < 200 && calls.writes.filter(isTmp).length < 2; i += 1) {
-      await new Promise((r) => setTimeout(r, 1))
-    }
-    releaseMoves()
-    moveGate = null
-    const results = await settled
+const expectCrashLeavesAbsentOrComplete = async ({ content, isImport, before, crashAt }: ICrashRun): Promise<void> => {
+  const sha = sha256Hex(content)
+  const path = contentKey(sha)
+  const destination = `${ROOT_URI}${path}`
+  const complete = toBase64(content)
+  let step = 0
 
-    // Both imports succeed. A shared `.tmp` name would throw "source gone" on the second move, whose tmp the first one consumed.
-    expect(results.every((r) => r.status === 'fulfilled')).toBe(true)
-    const path = (results[0] as PromiseFulfilledResult<{ path: string }>).value.path
+  files = new Map()
 
-    // The committed content survives (was not deleted by a racing move).
-    expect(await readBack(store, path)).toEqual([9, 8, 7, 6])
-    // Each import wrote a DISTINCT temp path, never a shared `.tmp`.
-    const tmpWrites = calls.writes.filter(isTmp)
+  if (isImport) {
+    files.set(EXTERNAL_URI, complete)
+  }
+  if (before !== 'absent') {
+    files.set(destination, before === 'matching' ? complete : toBase64(content.slice(0, content.length >> 1)))
+  }
+  const wasWhole = before !== 'truncated' || files.get(destination) === complete
+  const write = (store: ReturnType<typeof openExpoFileStore>): Promise<unknown> =>
+    isImport ? store.importFromUri(EXTERNAL_URI) : store.writeAtomic(path, content.slice().buffer)
 
-    expect(new Set(tmpWrites).size).toBe(tmpWrites.length)
+  mock.module('expo-file-system/legacy', () =>
+    stepped(
+      async () => {
+        if (step++ >= crashAt) {
+          throw new Error('the process died')
+        }
+      },
+      (written) => written.slice(0, written.length >> 1),
+    ),
+  )
+  await write(openExpoFileStore()).catch(() => undefined)
+
+  if (wasWhole) {
+    expect([undefined, complete]).toContain(files.get(destination))
+  }
+  mock.module('expo-file-system/legacy', makeFs)
+  const restarted = openExpoFileStore()
+
+  await write(restarted)
+  expect(await readBack(restarted, path)).toEqual([...content])
+}
+
+/** Each import names the source it reads, so two of the same one race for one content path. */
+const expectRacingImportsAllLand = async (scheduler: fc.Scheduler, sources: Uint8Array[], picks: number[]): Promise<void> => {
+  const uriOf = (source: number): string => `file:///picked/${source}.bin`
+
+  files = new Map(sources.map((content, source) => [uriOf(source), toBase64(content)]))
+  calls = { writes: [], moves: [], directories: [] }
+  mock.module('expo-file-system/legacy', () => stepped(async (operation, uri) => {
+    await scheduler.schedule(Promise.resolve(), `${operation} ${uri.slice(-12)}`)
+  }))
+
+  const store = openExpoFileStore()
+  const imports = picks.map((pick) => pick % sources.length)
+  const settled = await scheduler.waitFor(Promise.allSettled(imports.map((source) => store.importFromUri(uriOf(source)))))
+
+  mock.module('expo-file-system/legacy', makeFs)
+
+  for (const [index, outcome] of settled.entries()) {
+    expect(outcome.status).toBe('fulfilled')
+    const { path } = (outcome as PromiseFulfilledResult<{ path: string }>).value
+
+    expect(await readBack(store, path)).toEqual([...sources[imports[index]!]!])
+  }
+  expect([...files.keys()].filter((key) => key.endsWith('.tmp'))).toEqual([])
+  // No two imports share a temporary file.
+  expect(new Set(calls.writes).size).toBe(calls.writes.length)
+}
+
+describe('expo file-store under crashes and races', () => {
+  test('a crash or a race during an import leaves each content path absent or complete', async () => {
+    await fc.assert(fc.asyncProperty(crashRun, expectCrashLeavesAbsentOrComplete), { seed: 7_301, numRuns: 200, examples: PINNED_CRASHES })
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.uniqueArray(fc.uint8Array({ minLength: 1, maxLength: 64 }), { minLength: 1, maxLength: 3, selector: (content) => content.join() }),
+        fc.array(fc.nat({ max: 2 }), { minLength: 2, maxLength: 6, size: 'max' }),
+        expectRacingImportsAllLand,
+      ),
+      { seed: 7_302, numRuns: 200 },
+    )
   })
 })

@@ -12,31 +12,20 @@
  *     per-mutation verdicts.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-atomic-batch')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-// Rollback sentinel: thrown to abort db.begin() so the txn never commits.
-class Rollback extends Error {}
+closeAfterAll(db)
 
 interface IBatchAbort {
   offender_mutation_id: string
   outcome: 'aborted'
   reason: string
   server_row: unknown
-}
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
 }
 type TPushResp = { verdicts: IVerdict[] } | { batch: IBatchAbort }
 
@@ -46,29 +35,14 @@ type TPushResp = { verdicts: IVerdict[] } | { batch: IBatchAbort }
  * atomic-revert behavior from the RLS gate.
  */
 async function asOwner<T>(conn: SQL, fn: (tx: SQL, ownerId: string) => Promise<T>): Promise<T> {
-  let out: T | undefined
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
 
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
+    await actAs(tx, actor.id as string)
 
-      await tx`select set_config('request.jwt.claims', ${claims}, true)`
-      await tx`set local role authenticated`
-      out = await fn(tx as unknown as SQL, actor.id)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (out === undefined) {
-    throw new Error('asOwner: no result captured')
-  }
-  return out
+    return fn(tx, actor.id as string)
+  })
 }
 
 describe.skipIf(!reachable)('kizunasync.push atomic batch (D-atomic-batch-abort all-or-nothing)', () => {

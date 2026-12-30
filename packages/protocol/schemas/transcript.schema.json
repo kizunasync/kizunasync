@@ -104,7 +104,8 @@
                 "DEAD_LETTER",
                 "QUEUE_DEPTH",
                 "BATCH_ABORTED",
-                "COLUMN_OVERWRITTEN"
+                "COLUMN_OVERWRITTEN",
+                "ROW_UNREADABLE"
               ],
               "type": "string"
             }

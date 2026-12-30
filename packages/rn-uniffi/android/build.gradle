@@ -147,8 +147,7 @@ if (!localEngine) {
   }
 
   def engineVersion = kizunasyncVersion()
-  def engineArtifact = engineVersion.contains("-turso.") ? "kizunasync-engine-turso" : "kizunasync-engine"
-  def engineCoordinate = "com.kizunasync:${engineArtifact}:${engineVersion}"
+  def engineCoordinate = "com.kizunasync:kizunasync-engine:${engineVersion}"
   dependencies {
     implementation engineCoordinate
     kizunasyncEngineAar "${engineCoordinate}@aar"

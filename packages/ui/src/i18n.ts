@@ -24,8 +24,6 @@ const EN = {
 
   'account.switch': 'Switch account',
   'account.anonymous': 'anonymous',
-  'account.switching': 'switching to {name}…',
-  'account.synced': '{name} · synced',
   'captcha.title': 'Start the demo',
   'captcha.body': 'Cloudflare Turnstile checks once per visitor that you are human.',
 
@@ -90,8 +88,6 @@ const IT: TDictionary = {
 
   'account.switch': 'Cambia account',
   'account.anonymous': 'anonimo',
-  'account.switching': 'passaggio a {name}…',
-  'account.synced': '{name} · sincronizzato',
   'captcha.title': 'Avvia la demo',
   'captcha.body': 'Cloudflare Turnstile verifica una volta per visitatore che sei una persona.',
 

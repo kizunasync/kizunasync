@@ -14,7 +14,7 @@ use std::path::Path;
 
 use crate::applier::Applier;
 use crate::error::{Error, Result};
-use crate::row::{optional_string, require_bool, require_string};
+use crate::row::{optional_string, require_bool, require_string, single_row};
 
 /// Whether the history table exists at all, and whether it has the `name`
 /// column the Supabase CLI records each migration's name in: a database the
@@ -59,17 +59,7 @@ pub struct AppliedMigration {
 /// metacharacter into either.
 pub fn read_applied_migrations(applier: &dyn Applier) -> Result<Vec<AppliedMigration>> {
     let rows = applier.run_query(&history_present_query())?;
-    if rows.len() != 1 {
-        return Err(Error::Boundary(format!(
-            "the migration-history presence probe returned {} rows, expected exactly 1",
-            rows.len()
-        )));
-    }
-    let Some(row) = rows.first() else {
-        return Err(Error::Boundary(
-            "the migration-history presence probe returned no row, expected exactly 1".to_owned(),
-        ));
-    };
+    let row = single_row(&rows, "the migration-history presence probe")?;
     if !require_bool(row, "present")? {
         return Ok(Vec::new());
     }

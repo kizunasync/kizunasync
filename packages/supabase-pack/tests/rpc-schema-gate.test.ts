@@ -11,9 +11,10 @@
  * DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, insertUser } from './support/transaction'
 
 const NEWER_TABLE = '_schema_gate_newer'
 const NEWER_MINIMUM = 3
@@ -22,13 +23,7 @@ const RESET_REQUIRED = { type: 'RESET_REQUIRED' }
 
 const { db, reachable } = await connectOrSkip('rpc-schema-gate')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
+closeAfterAll(db)
 
 // MARK: - Types
 
@@ -54,27 +49,6 @@ interface IPullRequest {
 
 // MARK: - Helpers
 
-/** Runs `body` in a transaction that always rolls back, returning what it captured. */
-async function inRolledBackTxn<T>(body: (tx: SQL) => Promise<T>): Promise<T> {
-  let captured: T | undefined
-
-  try {
-    await db!.begin(async (tx) => {
-      captured = await body(tx as unknown as SQL)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
-    }
-  }
-  if (captured === undefined) {
-    throw new Error('the transaction captured no result')
-  }
-  return captured
-}
-
 /** The demo `todos` row at minimum 1, registering clients, whatever an earlier case left in the shared database. */
 async function pinTodos(tx: SQL): Promise<void> {
   await tx`update kizunasync._config set min_schema_version = 1, register_clients = true where table_name = 'todos'`
@@ -98,11 +72,9 @@ async function provisionNewerTable(tx: SQL): Promise<void> {
 /** A fresh user, then the transaction's role and JWT switched to it. */
 async function becomeNewUser(tx: SQL): Promise<string> {
   await tx`reset role`
-  const [user] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id::text as id`
-  const userId = user.id as string
+  const userId = await insertUser(tx)
 
-  await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: userId, role: 'authenticated' })}, true)`
-  await tx`set local role authenticated`
+  await actAs(tx, userId)
 
   return userId
 }
@@ -134,7 +106,7 @@ async function registrationsOf(tx: SQL, userId: string): Promise<number> {
 
 describe.skipIf(!reachable)('the schema gate compares with the highest minimum among the requested tables', () => {
   test('a pull naming two tables is gated by the higher minimum, and the lower table alone is not', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await provisionNewerTable(tx)
       await becomeNewUser(tx)
 
@@ -151,7 +123,7 @@ describe.skipIf(!reachable)('the schema gate compares with the highest minimum a
   })
 
   test('a push naming two tables is gated by the higher minimum, and the lower table alone is not', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await provisionNewerTable(tx)
       await becomeNewUser(tx)
 
@@ -168,7 +140,7 @@ describe.skipIf(!reachable)('the schema gate compares with the highest minimum a
   })
 
   test('a request naming no configured table is gated by the highest minimum across the config', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await provisionNewerTable(tx)
       await becomeNewUser(tx)
 
@@ -189,7 +161,7 @@ describe.skipIf(!reachable)('the schema gate compares with the highest minimum a
 
 describe.skipIf(!reachable)('a null schema_version answers RESET_REQUIRED', () => {
   test('on pull and on push, before any mutation runs', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await provisionNewerTable(tx)
       await becomeNewUser(tx)
 
@@ -208,7 +180,7 @@ describe.skipIf(!reachable)('a null schema_version answers RESET_REQUIRED', () =
 
 describe.skipIf(!reachable)('a response that carries a signal registers no client', () => {
   test('a stale pull and a stale push leave the registry untouched', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await pinTodos(tx)
       const userId = await becomeNewUser(tx)
       const clientId = crypto.randomUUID()
@@ -224,7 +196,7 @@ describe.skipIf(!reachable)('a response that carries a signal registers no clien
   })
 
   test('an expired checkpoint leaves the registry untouched, and a page without a signal registers', async () => {
-    const result = await inRolledBackTxn(async (tx) => {
+    const result = await inRolledBackTxn(db!, async (tx) => {
       await pinTodos(tx)
       await tx`update kizunasync._reap_state set reaped_seq = reaped_seq + 1000000 where id`
       const expiredUser = await becomeNewUser(tx)

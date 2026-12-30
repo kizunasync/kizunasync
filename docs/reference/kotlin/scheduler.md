@@ -1,7 +1,7 @@
 ---
 title: Host scheduler
 description: Refresh the session, then run sync on a timer, on the network path, and on foreground.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: guide
@@ -231,6 +231,8 @@ A failing `sync` or `refreshSession` lambda does not stop the scheduler: the thr
 Refreshing before the run is the point of the `refreshSession` step: a backgrounded app whose access token expired would otherwise push with a dead bearer and stall on `42501`. The token it hands over is also how an owner bucket learns its user, as [Set access token](./set-access-token.md#notes) describes. The Usage lambda waits for `awaitInitialization()`, because supabase-kt loads the stored session in the background at launch, and calls no refresh itself: supabase-kt refreshes the stored session on its own while `alwaysAutoRefresh` keeps its default of `true`, and `currentSessionOrNull()` returns the latest one. Supabase documents the refresh itself under [`refreshSession`](https://supabase.com/docs/reference/kotlin/auth-refreshsession#examples) and the lifetimes under [Auth sessions](https://supabase.com/docs/guides/auth/sessions#what-is-a-session). [Start the host scheduler](../../getting-started/native-clients.md#6-start-the-host-scheduler) shows the wiring inside an app, and [Sync goes quiet after sleep, background, or a token expiry](../../operations/troubleshooting.md#sync-goes-quiet-after-sleep-background-or-a-token-expiry) covers what to check when runs stop.
 
 Every arm draws a full jitter fraction from `jitterSource` in `[0, 1)` over the range `[delay / 2, delay]`. Many devices then de-sync rather than stampede a recovering server. A failure streak grows `delay` exponentially, capped at 30 seconds and never below `pollIntervalMs`. A successful run, and any non-poll wake, clears the streak and re-arms the timer at the base interval.
+
+If `sync()` throws `CancellationException`, the scheduler frees the slot. The cancellation leaves `lastSuccessAt`, `lastError` and the failure count unchanged. If the checkpoint read is cancelled after a successful sync, the sync still counts as a success.
 
 The scheduler refreshes `nextAttemptAt` on every arm and clears it when `stop()` cancels the loop. `stop()` publishes that disarmed health, so `health()` reflects it at once.
 

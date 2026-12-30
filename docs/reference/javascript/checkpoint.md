@@ -1,7 +1,7 @@
 ---
 title: Checkpoint
 description: Read the durable cursor, the schema version, and the soft-block flag.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -62,7 +62,7 @@ The cursor counts committed boundaries, not rows or time, and [Fencing and horiz
 
 Ship a client whose schema version meets the server minimum as well. A reset on its own soft-blocks again on the next pull.
 
-[React: useSyncStatus](../react/use-sync-status.md#returns) returns this same value as `checkpoint` and refreshes it on every engine event, so a React component reads the cursor without calling the method itself.
+[React: useSyncStatus](../react/use-sync-status.md#returns) returns this same value as `checkpoint` and refreshes it on every engine event and after every successful sync, so a React component reads the cursor without calling the method itself.
 
 `seedCheckpoint(cursor)` writes the durable cursor directly. It exists for a client resuming from a cursor the app persisted elsewhere, and for the checkpoint-expiry lab in [Test offline behavior](../../operations/test-offline-behavior.md#5-add-failure-cases). It applies no rows of its own, so a seeded cursor tells the server to send only what has happened since.
 

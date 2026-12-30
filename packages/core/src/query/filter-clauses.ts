@@ -75,9 +75,9 @@ function unquote(value: string): string | undefined {
   return undefined
 }
 
-/** A bare numeric token that prints back as itself, so `007`, `1.50` and an integer past double precision stay text. */
+/** A bare numeric token that prints back as itself, including an exponent JavaScript prints (`1e-7`, `1e+21`), so `007`, `1.50` and an integer past double precision stay text. */
 function isRoundTripNumber(token: string): boolean {
-  return /^-?\d+(\.\d+)?$/.test(token) && String(Number(token)) === token
+  return /^-?\d+(\.\d+)?(e[+-]\d+)?$/.test(token) && String(Number(token)) === token
 }
 
 function parseScalar(raw: string): TColumnValue {
@@ -149,7 +149,7 @@ function splitClause(clause: string): TClauseParts {
   // Scanned for its quote and parenthesis checks: a broken clause throws here, named.
   scanTopLevel(trimmed)
 
-  if (/^(and|or|not)\(/i.test(trimmed)) {
+  if (/^(and|or|not)\s*\(/i.test(trimmed)) {
     throw new Error(
       `nested and()/or()/not() is not supported in a filter clause ("${clause}"). Chain the builders, or use not().`,
     )
@@ -161,6 +161,10 @@ function splitClause(clause: string): TClauseParts {
     throw new Error(`invalid filter clause "${clause}" (expected column.op.value)`)
   }
   const column = trimmed.slice(0, firstDot)
+
+  if (/["(),]/.test(column)) {
+    throw new Error(`a column name in a filter clause cannot hold a quote, a parenthesis or a comma ("${clause}")`)
+  }
   const isNegated = trimmed.startsWith(NEGATION_PREFIX, firstDot + 1)
   const rest = trimmed.slice(firstDot + 1 + (isNegated ? NEGATION_PREFIX.length : 0))
   const secondDot = rest.indexOf('.')

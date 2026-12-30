@@ -12,7 +12,7 @@ Native-side adapters for Kizuna on Expo and bare React Native. The package point
 This workspace is private. Apps install the `kizunasync` package and import it as `kizunasync/expo`, `kizunasync/expo/file-store`, `kizunasync/expo/transfer`, and `kizunasync/expo/op-sqlite`.
 
 ```bash
-npm install kizunasync@0.3.0-alpha.1 --save-exact
+npm install kizunasync@1.0.0-rc.1 --save-exact
 npx expo install expo-modules-core expo-file-system @react-native-community/netinfo @supabase/supabase-js
 ```
 
@@ -40,9 +40,9 @@ const kizunasync = createSupabaseKizunaSync({ supabase, driver, config })
 
 On native, `createSupabaseKizunaSync` attaches the [UniFFI](https://mozilla.github.io/uniffi-rs/) HTTP remote, the transport the Rust engine uses to reach Supabase. `createKizunaSync` with `createRpcRemote` leaves the React Native path with no remote at all. The engine then ACKs every push without talking to your project.
 
-`openExpoDriver` returns an `IStoreLocator` synchronously. On native it resolves the existing `Documents/SQLite/<name>` (iOS) or `files/SQLite/<name>` (Android) path through `KizunaSyncExpo`, the Expo Modules API 2.0 host. The shared Rust Turso engine owns the connection. It also supplies NetInfo connectivity and AppState foreground ports. On web it uses the Rust worker with OPFS or IndexedDB, without COOP/COEP headers. Expo Go cannot load this native module; rebuild a development client with SDK 58.
+`openExpoDriver` returns an `IStoreLocator` synchronously. On native it resolves the existing `Documents/SQLite/<name>` (iOS) or `files/SQLite/<name>` (Android) path through `KizunaSyncExpo`, the Expo Modules API 2.0 host. The shared Rust Turso engine owns the connection. It also supplies NetInfo connectivity and AppState foreground ports. On web it uses the Rust worker with OPFS or IndexedDB, without COOP/COEP headers. Expo Go cannot load this native module; rebuild a development client with SDK 58 or later.
 
-Existing SQLite databases are opened in place after a checksummed backup. See [Turso migration and recovery](../../docs/operations/turso-migration.md) before upgrading an installed application. The old `openOpSqliteDriver` name remains a compatibility path locator; the sync database is still opened by Turso.
+Existing SQLite databases are opened in place after a checksummed backup. See [Upgrade and recover local data](../../docs/operations/turso-migration.md) before upgrading an installed application. The old `openOpSqliteDriver` name remains a compatibility path locator; the sync database is still opened by Turso.
 
 ## op-sqlite (opt-in)
 
@@ -116,12 +116,13 @@ const kizunasync = createKizunaSync(driver, remote, config, { fileStore, transfe
 
 | Package | Required | Constraint |
 |---|---|---|
-| `expo-modules-core` | Yes | `>=58.0.21 <59` |
-| `react-native` | Yes | `>=0.86.0 <0.89.0` |
+| `expo-modules-core` | Yes | `>=58.0.21 <60` |
+| `react-native` | Yes | `>=0.86.0 <0.90.0` |
 | `@react-native-community/netinfo` | Yes | `>=11` |
-| `expo` | Yes | `>=58.0.13 <59` |
-| `expo-file-system` | Only with `openExpoFileStore` | `~58.0.9` |
-| `@supabase/supabase-js` | Only with `createExpoSupabaseDownload` | `^2.0.0` |
+| `expo` | Yes | `>=58.0.13 <60` |
+| `expo-file-system` | Only with `openExpoFileStore` | `~58.0.9 \|\| ~59.0.0` |
+| `expo-asset` | Yes | `~58.0.16 \|\| ~59.0.0` |
+| `@supabase/supabase-js` | Only with `createExpoSupabaseDownload` | `^2.45.4` |
 | `@op-engineering/op-sqlite` | Only with `openOpSqliteDriver` | any (optional) |
 
 ## Related

@@ -8,7 +8,7 @@
 
 use crate::commands::UNUSABLE;
 use crate::commands::table_checks::{
-    generated_always_refusal, indented, offline_insert_note, rekey_line, unbumped_rekey_refusal,
+    indented, offline_insert_note, read_write_refusal, rekey_line, unbumped_rekey_refusal,
     unkeyed_refusal,
 };
 use crate::config::{KizunaSyncConfig, TableConfig};
@@ -47,8 +47,8 @@ pub(crate) fn rekey(
 /// `Some(2)` once the refusal is on `ui`, when an update in `updated` records
 /// a new key for a table without raising its `min_schema_version`, or leaves
 /// a table read-write over a key `catalog` shows generated always as
-/// identity. Every other update that records a key or makes its table
-/// read-write gets the offline-insert note its key calls for.
+/// identity or deferrable. Every other update that records a key or makes
+/// its table read-write gets the offline-insert note its key calls for.
 pub(crate) fn review_updates(
     updated: &[DeltaUpdate],
     config: &KizunaSyncConfig,
@@ -87,7 +87,7 @@ pub(crate) fn review_updates(
         if after.sync != SyncMode::ReadWrite.as_str() || !(rekeyed || turns_read_write) {
             continue;
         }
-        if let Some(refusal) = generated_always_refusal(&update.table, key) {
+        if let Some(refusal) = read_write_refusal(&update.table, key) {
             ui.error(&indented(&refusal));
 
             return Some(UNUSABLE);

@@ -415,156 +415,10 @@ fn parse_attachments(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{DEFAULT_ATTACHMENT_ATTEMPTS, database_path, open_store_at, parse_config};
-    use crate::config::SyncMode;
+    use super::{database_path, open_store_at, parse_config};
     use crate::error::EngineError;
     use crate::error_catalog::CONFIG_INVALID;
     use serde_json::{Value, json};
-
-    /// A caller-config fault reaches every bridge as one code, so a host that
-    /// switches on `CONFIG_INVALID` never has to read the sentence.
-    #[test]
-    fn a_refused_config_is_typed_config_invalid() {
-        let Err(empty_path) = open_store_at(Some("")) else {
-            panic!("an empty database_path is a configuration error");
-        };
-        for refused in [
-            parse_config(&json!({})).unwrap_err(),
-            parse_config(&json!({"client_id": "u", "default_limit": 0})).unwrap_err(),
-            parse_config(&json!({"client_id": "u", "tables": {"items": {"bucket_column": 5}}}))
-                .unwrap_err(),
-            parse_config(&json!({"client_id": "u", "attachment_attempts": 0})).unwrap_err(),
-            parse_config(
-                &json!({"client_id": "u", "tables": {"items": {"syncMode": "bidirectional"}}}),
-            )
-            .unwrap_err(),
-            database_path(&json!({"database_path": 5})).unwrap_err(),
-            empty_path,
-        ] {
-            assert!(
-                matches!(refused, EngineError::Config(_)),
-                "{refused} is not a config fault"
-            );
-            assert_eq!(refused.code(), CONFIG_INVALID);
-            assert!(!refused.is_budget_exempt());
-        }
-    }
-
-    /// A key of the wrong JSON type is refused rather than read as absent: a
-    /// `schema_version` string would otherwise gate as version 1, and an
-    /// `attachments` list would drop every attachment column.
-    #[test]
-    fn a_wrongly_typed_key_is_config_invalid() {
-        for config in [
-            json!({"client_id": "u", "tables": 5}),
-            json!({"client_id": "u", "tables": ["items"]}),
-            json!({"client_id": "u", "tables": {"items": 5}}),
-            json!({"client_id": "u", "tables": {"items": {"attachments": []}}}),
-            json!({"client_id": "u", "tables": {"items": {"bucket_params": "u1"}}}),
-            json!({"client_id": "u", "tables": {"items": {"soft_delete_column": true}}}),
-            json!({"client_id": "u", "schema_version": "2"}),
-            json!({"client_id": "u", "schema_version": 1.5}),
-        ] {
-            let refused = parse_config(&config).unwrap_err();
-            assert!(
-                matches!(refused, EngineError::Config(_)),
-                "{config} was not refused as a config fault: {refused}"
-            );
-            assert_eq!(refused.code(), CONFIG_INVALID);
-        }
-    }
-
-    /// A null is an absent key, as for every other optional key of the config.
-    #[test]
-    fn a_null_key_reads_as_absent() {
-        let config = parse_config(&json!({
-            "client_id": "u",
-            "schema_version": null,
-            "tables": {
-                "items": {
-                    "attachments": null,
-                    "bucket_params": null,
-                    "soft_delete_column": null,
-                },
-            },
-        }))
-        .expect("config");
-        assert_eq!(config.schema_version, 1);
-        let items = &config.tables["items"];
-        assert!(items.attachments.is_empty());
-        assert!(items.bucket_params.is_empty());
-        assert_eq!(items.soft_delete_column, None);
-        assert!(
-            parse_config(&json!({"client_id": "u", "tables": null}))
-                .expect("config")
-                .tables
-                .is_empty()
-        );
-    }
-
-    /// A bucketed table starts with its bucket column unset, so a pull before
-    /// `set_bucket` fills it is refused on the device instead of reaching the
-    /// server without the column. A value the config already carries stays.
-    #[test]
-    fn a_bucketed_table_starts_with_its_bucket_column_unset() {
-        let config = parse_config(&json!({
-            "client_id": "u",
-            "tables": {
-                "todos": { "bucket_column": "owner_id" },
-                "boards": { "bucket_column": "team_id", "bucket_params": { "team_id": "t1" } },
-                "cards": { "bucket_column": "team_id", "bucket_params": { "lane": "l1" } },
-                "shared": {},
-                "notes": { "bucket_column": "" },
-            },
-        }))
-        .expect("config");
-        assert_eq!(
-            Value::Object(config.tables["todos"].bucket_params.clone()),
-            json!({ "owner_id": "" })
-        );
-        assert_eq!(
-            Value::Object(config.tables["boards"].bucket_params.clone()),
-            json!({ "team_id": "t1" })
-        );
-        assert_eq!(
-            Value::Object(config.tables["cards"].bucket_params.clone()),
-            json!({ "lane": "l1", "team_id": "" })
-        );
-        assert!(config.tables["shared"].bucket_params.is_empty());
-        assert!(config.tables["notes"].bucket_params.is_empty());
-    }
-
-    /// `bucket_owner` is a boolean. Absent or null leaves the bucket to the
-    /// app, and any other JSON type is refused rather than read as `false`,
-    /// which would leave an owner bucket unset for good.
-    #[test]
-    fn bucket_owner_is_a_boolean_that_defaults_to_false() {
-        let parse = |flag: Option<Value>| {
-            let mut todos = json!({ "bucket_column": "owner_id" });
-            if let Some(flag) = flag {
-                todos["bucket_owner"] = flag;
-            }
-            parse_config(&json!({ "client_id": "u", "tables": { "todos": todos } }))
-        };
-
-        for (flag, expected) in [
-            (Some(json!(true)), true),
-            (Some(json!(false)), false),
-            (None, false),
-            (Some(Value::Null), false),
-        ] {
-            let config = parse(flag.clone()).expect("config");
-            assert_eq!(config.tables["todos"].bucket_owner, expected, "{flag:?}");
-        }
-        for flag in [json!("true"), json!(1), json!({}), json!([true])] {
-            let refused = parse(Some(flag.clone())).unwrap_err();
-            assert!(
-                matches!(refused, EngineError::Config(_)),
-                "{flag} was not refused as a config fault: {refused}"
-            );
-            assert_eq!(refused.code(), CONFIG_INVALID);
-        }
-    }
 
     /// An owner bucket is the engine's to fill, so the flag is refused on a
     /// table with no bucket column, on one bucketed on the primary key, and
@@ -645,47 +499,6 @@ mod tests {
         );
         assert!(!config.tables["boards"].bucket_owner);
         assert!(!config.tables["cards"].bucket_owner);
-    }
-
-    /// Both spellings every embedder uses reach the same table config, and a
-    /// table that names no mode syncs both ways.
-    #[test]
-    fn sync_mode_is_read_in_either_spelling() {
-        let config = parse_config(&json!({
-            "client_id": "u",
-            "tables": {
-                "audit": { "sync_mode": "pull-only" },
-                "shared": { "syncMode": "pull-only" },
-                "todos": { "bucket_column": "user_id" },
-            },
-        }))
-        .expect("config");
-        assert_eq!(config.tables["audit"].sync_mode, SyncMode::PullOnly);
-        assert_eq!(config.tables["shared"].sync_mode, SyncMode::PullOnly);
-        assert_eq!(config.tables["todos"].sync_mode, SyncMode::ReadWrite);
-    }
-
-    /// A table that names no key is keyed by `id`, and a named key keeps its
-    /// columns in the order the config lists them, which is the order the pk
-    /// spells them in.
-    #[test]
-    fn a_table_key_defaults_to_id_and_keeps_its_order() {
-        let config = parse_config(&json!({
-            "client_id": "u",
-            "tables": {
-                "todos": {},
-                "notes": { "key": null },
-                "seats": { "key": ["seat", "hall"] },
-                "slugs": { "key": ["slug"] },
-                "items": { "key": ["id"] },
-            },
-        }))
-        .expect("config");
-        assert_eq!(config.tables["todos"].key, ["id"]);
-        assert_eq!(config.tables["notes"].key, ["id"]);
-        assert_eq!(config.tables["seats"].key, ["seat", "hall"]);
-        assert_eq!(config.tables["slugs"].key, ["slug"]);
-        assert_eq!(config.tables["items"].key, ["id"]);
     }
 
     /// A key names at least one column, each a non-empty string, none twice.
@@ -778,17 +591,462 @@ mod tests {
         assert!(config.tables["seats"].bucket_owner);
     }
 
-    /// The budget is the app's, so an absent one is the shipped default and a
-    /// present one is taken in either spelling.
+    // MARK: - Properties
+
+    use crate::config::{EngineConfig, TableConfig};
+    use crate::engine::tests::check_cases;
+    use proptest::prelude::*;
+    use proptest::sample::select;
+    use proptest::test_runner::TestCaseResult;
+
+    /// One config key as the doc comments and the reference pages state it.
+    struct Key {
+        name: &'static str,
+        /// The `camelCase` spelling, where the parser reads one.
+        alias: Option<&'static str>,
+        /// Whether the key belongs to one table rather than to the config.
+        per_table: bool,
+        /// The JSON type and range the key accepts.
+        accepts: fn(&Value) -> bool,
+        /// The parsed field when the key is absent or null; `None` for a required key.
+        absent: Option<&'static str>,
+    }
+
+    fn row(
+        name: &'static str,
+        alias: Option<&'static str>,
+        per_table: bool,
+        accepts: fn(&Value) -> bool,
+        absent: Option<&'static str>,
+    ) -> Key {
+        Key {
+            name,
+            alias,
+            per_table,
+            accepts,
+            absent,
+        }
+    }
+
+    fn is_name(value: &Value) -> bool {
+        value.as_str().is_some_and(|text| !text.is_empty())
+    }
+
+    fn is_column_list(value: &Value) -> bool {
+        value.as_array().is_some_and(|columns| {
+            let distinct: std::collections::BTreeSet<&str> =
+                columns.iter().filter_map(Value::as_str).collect();
+            !columns.is_empty() && columns.iter().all(is_name) && distinct.len() == columns.len()
+        })
+    }
+
+    fn is_attachment_map(value: &Value) -> bool {
+        value.as_object().is_some_and(|columns| {
+            columns.values().all(|spec| {
+                let named = |snake: &str, camel: &str| {
+                    spec.get(snake)
+                        .or_else(|| spec.get(camel))
+                        .is_some_and(is_name)
+                };
+                spec.is_object()
+                    && named("storage_bucket", "storageBucket")
+                    && named("owner_column", "ownerColumn")
+            })
+        })
+    }
+
+    fn keys() -> Vec<Key> {
+        let text: fn(&Value) -> bool = Value::is_string;
+        vec![
+            row("client_id", None, false, is_name, None),
+            row(
+                "tables",
+                None,
+                false,
+                |v| {
+                    v.as_object()
+                        .is_some_and(|t| t.values().all(Value::is_object))
+                },
+                Some("{}"),
+            ),
+            row("schema_version", None, false, Value::is_i64, Some("1")),
+            row(
+                "default_limit",
+                Some("defaultLimit"),
+                false,
+                |v| v.as_i64().is_some_and(|limit| limit > 0),
+                Some("null"),
+            ),
+            row(
+                "attachment_attempts",
+                Some("attachmentAttempts"),
+                false,
+                |v| v.as_i64().is_some_and(|attempts| attempts >= 1),
+                Some("5"),
+            ),
+            row(
+                "database_path",
+                Some("databasePath"),
+                false,
+                text,
+                Some("null"),
+            ),
+            row("bucket_column", None, true, text, Some(r#""""#)),
+            row("bucket_params", None, true, Value::is_object, Some("{}")),
+            row("bucket_owner", None, true, Value::is_boolean, Some("false")),
+            row("soft_delete_column", None, true, text, Some("null")),
+            row("key", None, true, is_column_list, Some(r#"["id"]"#)),
+            row("attachments", None, true, is_attachment_map, Some("{}")),
+            row(
+                "sync_mode",
+                Some("syncMode"),
+                true,
+                |v| matches!(v.as_str(), Some("read-write" | "pull-only")),
+                Some(r#""read-write""#),
+            ),
+            row(
+                "conflict_mode",
+                Some("conflictMode"),
+                true,
+                |v| matches!(v.as_str(), Some("arrival" | "hlc")),
+                Some(r#""arrival""#),
+            ),
+        ]
+    }
+
+    /// Every field of a parsed config. The patterns name each field, so a new
+    /// one has to be listed here, and then needs its row in [`keys`].
+    fn snapshot(config: &EngineConfig) -> Value {
+        let EngineConfig {
+            tables,
+            schema_version,
+            default_limit,
+            attachment_attempts,
+            client_id,
+        } = config;
+        let tables: serde_json::Map<String, Value> = tables
+            .iter()
+            .map(|(name, table)| (name.clone(), table_snapshot(table)))
+            .collect();
+        json!({
+            "tables": tables,
+            "schema_version": schema_version,
+            "default_limit": default_limit,
+            "attachment_attempts": attachment_attempts,
+            "client_id": client_id,
+        })
+    }
+
+    fn table_snapshot(table: &TableConfig) -> Value {
+        let TableConfig {
+            bucket_column,
+            bucket_params,
+            bucket_owner,
+            attachments,
+            soft_delete_column,
+            sync_mode,
+            conflict_mode,
+            key,
+        } = table;
+        json!({
+            "bucket_column": bucket_column,
+            "bucket_params": bucket_params,
+            "bucket_owner": bucket_owner,
+            "attachments": attachments,
+            "soft_delete_column": soft_delete_column,
+            "sync_mode": sync_mode,
+            "conflict_mode": conflict_mode,
+            "key": key,
+        })
+    }
+
+    /// The parsed field an accepted `value` of `key` reads as. An empty `soft_delete_column` names no column, so it reads as absent.
+    fn field_of(key: &str, value: &Value) -> Value {
+        match key {
+            "soft_delete_column" if value == "" => Value::Null,
+            "tables" => value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| (name.clone(), default_table("")))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            "attachments" => value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(column, spec)| {
+                    let named = |snake: &str, camel: &str| {
+                        spec.get(snake).or_else(|| spec.get(camel)).cloned()
+                    };
+                    let spec = json!({
+                        "storage_bucket": named("storage_bucket", "storageBucket"),
+                        "owner_column": named("owner_column", "ownerColumn"),
+                    });
+                    (column.clone(), spec)
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            _ => value.clone(),
+        }
+    }
+
+    /// A table that names nothing but its bucket column, `""` for none.
+    fn default_table(bucket_column: &str) -> Value {
+        let mut bucket_params = serde_json::Map::new();
+        if !bucket_column.is_empty() {
+            bucket_params.insert(bucket_column.into(), json!(""));
+        }
+        json!({
+            "bucket_column": bucket_column,
+            "bucket_params": bucket_params,
+            "bucket_owner": false,
+            "attachments": {},
+            "soft_delete_column": null,
+            "sync_mode": "read-write",
+            "conflict_mode": "arrival",
+            "key": ["id"],
+        })
+    }
+
+    /// The config the base input parses to, with `field` in the place of `key`.
+    fn expected_config(key: &Key, field: Value) -> Value {
+        let mut expected = json!({
+            "tables": { "items": default_table("owner_id") },
+            "schema_version": 1,
+            "default_limit": null,
+            "attachment_attempts": 5,
+            "client_id": "u",
+        });
+        if !key.per_table {
+            expected[key.name] = field;
+            return expected;
+        }
+
+        let table = &mut expected["tables"]["items"];
+        table[key.name] = field;
+        if key.name == "bucket_column" {
+            let column = table["bucket_column"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            table["bucket_params"] = default_table(&column)["bucket_params"].clone();
+        }
+        if key.name == "bucket_params"
+            && let Some(params) = table["bucket_params"].as_object_mut()
+        {
+            params.entry("owner_id").or_insert_with(|| json!(""));
+        }
+        expected
+    }
+
+    /// One key of a valid config replaced by `value`, or removed for `None`.
+    fn check_config_key((name, value, camel): (&str, Option<Value>, bool)) -> TestCaseResult {
+        let keys = keys();
+        let Some(key) = keys.iter().find(|key| key.name == name) else {
+            return Err(TestCaseError::fail(format!("{name} has no row")));
+        };
+        let mut input = json!({
+            "client_id": "u",
+            "tables": { "items": { "bucket_column": "owner_id" } },
+        });
+        let holder = if key.per_table {
+            &mut input["tables"]["items"]
+        } else {
+            &mut input
+        };
+        let object = holder.as_object_mut().unwrap();
+        object.remove(key.name);
+        if let Some(value) = &value {
+            let spelled = key.alias.filter(|_| camel).unwrap_or(key.name);
+            object.insert(spelled.into(), value.clone());
+        }
+
+        let given = value.filter(|value| !value.is_null());
+        let accepted = given
+            .as_ref()
+            .map_or(key.absent.is_some(), |value| (key.accepts)(value));
+        let field = match &given {
+            None => serde_json::from_str(key.absent.unwrap_or("null")).unwrap(),
+            Some(value) => field_of(key.name, value),
+        };
+        let (read, expected) = if key.name == "database_path" {
+            (database_path(&input).map(|path| json!(path)), field)
+        } else {
+            let read = parse_config(&input).map(|config| snapshot(&config));
+            (read, expected_config(key, field))
+        };
+
+        match read {
+            Ok(read) => {
+                prop_assert!(accepted, "{input} was accepted as {read}");
+                prop_assert_eq!(read, expected, "{}", input);
+            }
+            Err(refused) => {
+                prop_assert!(!accepted, "{input} was refused: {refused}");
+                prop_assert_config_invalid(&refused)?;
+            }
+        }
+        if key.name == "database_path" && given.is_some_and(|path| path == "") {
+            match open_store_at(Some("")) {
+                Ok(_) => return Err(TestCaseError::fail("an empty path opened a store")),
+                Err(refused) => prop_assert_config_invalid(&refused)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn prop_assert_config_invalid(refused: &EngineError) -> TestCaseResult {
+        prop_assert!(matches!(refused, EngineError::Config(_)), "{refused}");
+        prop_assert_eq!(refused.code(), CONFIG_INVALID);
+        prop_assert!(!refused.is_budget_exempt());
+        Ok(())
+    }
+
+    fn config_value() -> impl Strategy<Value = Value> {
+        let integers = prop_oneof![select(vec![-1, 0, 1, i64::MIN, i64::MAX]), any::<i64>(),];
+        let words = select(vec![
+            "",
+            ":memory:",
+            "owner_id",
+            "id",
+            "read-write",
+            "pull-only",
+            "arrival",
+            "hlc",
+        ]);
+        let structured = select(vec![
+            json!([]),
+            json!(["id"]),
+            json!(["hall", "seat"]),
+            json!(["id", "id"]),
+            json!([""]),
+            json!([1]),
+            json!({}),
+            json!({ "owner_id": "t1" }),
+            json!({ "lane": "l1" }),
+            json!({ "items": {} }),
+            json!({ "items": {}, "notes": {} }),
+            json!({ "items": 5 }),
+            json!({ "items": null }),
+            json!({ "photo": { "storage_bucket": "b", "owner_column": "o" } }),
+            json!({ "photo": { "storageBucket": "b", "ownerColumn": "o" } }),
+            json!({ "photo": { "storage_bucket": "", "owner_column": "o" } }),
+            json!({ "photo": { "storage_bucket": "b" } }),
+            json!({ "photo": 5 }),
+        ]);
+        prop_oneof![
+            1 => Just(Value::Null),
+            1 => any::<bool>().prop_map(Value::from),
+            2 => integers.prop_map(Value::from),
+            1 => any::<i32>().prop_map(|n| json!(f64::from(n) + 0.5)),
+            2 => words.prop_map(Value::from),
+            1 => any::<String>().prop_map(Value::from),
+            3 => structured,
+        ]
+    }
+
+    fn pinned_config_keys() -> Vec<(&'static str, Option<Value>, bool)> {
+        let absent = [
+            "client_id",
+            "database_path",
+            "default_limit",
+            "attachment_attempts",
+            "bucket_column",
+            "bucket_params",
+            "bucket_owner",
+            "schema_version",
+            "sync_mode",
+            "attachments",
+            "key",
+        ];
+        let written = [
+            ("client_id", json!("")),
+            ("database_path", json!(5)),
+            ("database_path", json!(false)),
+            ("database_path", json!("")),
+            ("database_path", json!(null)),
+            ("default_limit", json!(0)),
+            ("default_limit", json!(-5)),
+            ("default_limit", json!("50")),
+            ("default_limit", json!(50)),
+            ("default_limit", json!(null)),
+            ("attachment_attempts", json!(0)),
+            ("attachment_attempts", json!(2)),
+            ("bucket_column", json!(5)),
+            ("bucket_column", json!(123)),
+            ("bucket_column", json!("")),
+            ("bucket_column", json!("team_id")),
+            ("bucket_column", json!("id")),
+            ("bucket_column", json!(null)),
+            ("tables", json!(5)),
+            ("tables", json!(["items"])),
+            ("tables", json!({ "items": 5 })),
+            ("tables", json!(null)),
+            ("attachments", json!([])),
+            ("attachments", json!(null)),
+            ("bucket_params", json!("u1")),
+            ("bucket_params", json!(null)),
+            ("bucket_params", json!({ "owner_id": "t1" })),
+            ("bucket_params", json!({ "lane": "l1" })),
+            ("soft_delete_column", json!(true)),
+            ("soft_delete_column", json!(null)),
+            ("soft_delete_column", json!("")),
+            ("soft_delete_column", json!("deleted_at")),
+            ("schema_version", json!("2")),
+            ("schema_version", json!(1.5)),
+            ("schema_version", json!(null)),
+            ("bucket_owner", json!(true)),
+            ("bucket_owner", json!(false)),
+            ("bucket_owner", json!(null)),
+            ("bucket_owner", json!("true")),
+            ("bucket_owner", json!(1)),
+            ("bucket_owner", json!({})),
+            ("bucket_owner", json!([true])),
+            ("key", json!(null)),
+            ("key", json!(["seat", "hall"])),
+            ("key", json!(["slug"])),
+            ("key", json!(["id"])),
+            ("sync_mode", json!("pull-only")),
+        ];
+        let camel = [
+            ("database_path", json!("kizunasync.db")),
+            ("default_limit", json!(25)),
+            ("attachment_attempts", json!(9)),
+            ("sync_mode", json!("bidirectional")),
+            ("sync_mode", json!("pull-only")),
+            ("conflict_mode", json!("hlc")),
+        ];
+
+        absent
+            .into_iter()
+            .map(|name| (name, None, false))
+            .chain(written.into_iter().map(|(name, v)| (name, Some(v), false)))
+            .chain(camel.into_iter().map(|(name, v)| (name, Some(v), true)))
+            .collect()
+    }
+
     #[test]
-    fn the_attachment_budget_defaults_and_takes_either_spelling() {
-        let absent = parse_config(&json!({"client_id": "u"})).expect("config");
-        assert_eq!(absent.attachment_attempts, DEFAULT_ATTACHMENT_ATTEMPTS);
-        let snake =
-            parse_config(&json!({"client_id": "u", "attachment_attempts": 2})).expect("config");
-        assert_eq!(snake.attachment_attempts, 2);
-        let camel =
-            parse_config(&json!({"client_id": "u", "attachmentAttempts": 9})).expect("config");
-        assert_eq!(camel.attachment_attempts, 9);
+    fn a_config_value_is_kept_or_refused_as_config_invalid() {
+        let keys = keys();
+        let base = json!({ "client_id": "u", "tables": { "items": {} } });
+        let fields = snapshot(&parse_config(&base).expect("config"));
+        for (per_table, fields) in [(false, &fields), (true, &fields["tables"]["items"])] {
+            for field in fields.as_object().unwrap().keys() {
+                assert!(
+                    keys.iter()
+                        .any(|key| key.name == field && key.per_table == per_table),
+                    "{field} has no row"
+                );
+            }
+        }
+
+        let names: Vec<&str> = keys.iter().map(|key| key.name).collect();
+        let replaced = (
+            select(names),
+            proptest::option::weighted(0.9, config_value()),
+            any::<bool>(),
+        );
+        check_cases(512, pinned_config_keys(), &replaced, check_config_key);
     }
 }

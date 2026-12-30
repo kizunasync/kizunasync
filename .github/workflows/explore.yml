@@ -1,0 +1,20 @@
+# `ci` pins the property seed in .cargo/config.toml, which makes it repeatable; this run draws new cases.
+name: explore
+on:
+  schedule: [{ cron: '17 3 * * 1' }]
+  workflow_dispatch:
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: always, KSYNC_REQUIRE_RUST: '1' }
+jobs:
+  rust-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7
+      - uses: ./.github/actions/setup
+        with: { bun: 'false', rust: kizunasync-workspace, tools: cargo-nextest }
+      - name: cargo nextest run --workspace, on ten new seeds
+        run: |
+          for round in 0 1 2 3 4 5 6 7 8 9; do
+            PROPTEST_RNG_SEED="$GITHUB_RUN_ID$round" cargo nextest run --workspace --features kizunasync-ffi/http --profile ci
+          done

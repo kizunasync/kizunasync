@@ -9,7 +9,8 @@
 
 import { describe, expect, test } from 'bun:test'
 import { effectScope } from 'vue'
-import { createKizunaSync, defineConfig, type IKizunaSync, type IProtocolRemote } from '@kizunasync/core'
+import { createKizunaSync, defineConfig, type IKizunaSync } from '@kizunasync/core'
+import { createRecordingRemote } from '@kizunasync/core/fakes'
 import { useQuery } from './use-query'
 
 interface IUser {
@@ -22,10 +23,7 @@ const WAIT_STEP_MS = 10
 const WAIT_STEPS = 200
 
 /** These tests never sync; the remote exists only because the app client takes one. */
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.resolve({ cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] }),
-  push: () => Promise.resolve({ verdicts: [] }),
-}
+const idleRemote = createRecordingRemote(async () => ({ verdicts: [] }))
 
 /** The engine answers off the main thread, so a read settles after an unknown number of ticks. */
 const until = async (isDone: () => boolean): Promise<void> => {

@@ -1,7 +1,7 @@
 ---
 title: Vite
 description: Wire kizunasync/web into a Vite React or Vue app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---

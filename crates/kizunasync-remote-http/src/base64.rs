@@ -30,20 +30,77 @@ pub(crate) fn encode(input: &[u8]) -> String {
 mod tests {
     use super::encode;
 
-    #[test]
-    fn matches_the_rfc4648_vectors() {
-        assert_eq!(encode(b""), "");
-        assert_eq!(encode(b"f"), "Zg==");
-        assert_eq!(encode(b"fo"), "Zm8=");
-        assert_eq!(encode(b"foo"), "Zm9v");
-        assert_eq!(encode(b"foob"), "Zm9vYg==");
-        assert_eq!(encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(encode(b"foobar"), "Zm9vYmFy");
+    /// The RFC 4648 section 4 value of one character, by range.
+    fn sextet(character: u8) -> Option<u32> {
+        let value = match character {
+            b'A'..=b'Z' => character - b'A',
+            b'a'..=b'z' => character - b'a' + 26,
+            b'0'..=b'9' => character - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        Some(u32::from(value))
+    }
+
+    fn check(input: &[u8]) {
+        let encoded = encode(input);
+        assert_eq!(
+            encoded.len(),
+            4 * input.len().div_ceil(3),
+            "{input:?} {encoded}"
+        );
+        let padding = [0, 2, 1][input.len() % 3];
+        let (body, tail) = encoded.as_bytes().split_at(encoded.len() - padding);
+        assert!(tail.iter().all(|&c| c == b'='), "{input:?} {encoded}");
+
+        let (mut bits, mut held) = (0_u32, 0_u32);
+        let mut decoded = Vec::with_capacity(input.len());
+        for &character in body {
+            let value = sextet(character);
+            assert!(value.is_some(), "{input:?} {encoded}");
+            bits = (bits << 6 | value.unwrap_or_default()) & 0x3FFF;
+            held += 6;
+            if held >= 8 {
+                held -= 8;
+                decoded.push((bits >> held).to_le_bytes()[0]);
+            }
+        }
+        assert_eq!(decoded, input, "{encoded}");
+        assert_eq!(bits & ((1 << held) - 1), 0, "{input:?} {encoded}");
     }
 
     #[test]
-    fn the_upload_metadata_values_encode_with_and_without_padding() {
-        assert_eq!(encode(b"media"), "bWVkaWE=");
-        assert_eq!(encode(b"u1/p1.bin"), "dTEvcDEuYmlu");
+    fn every_short_input_decodes_back() {
+        // The RFC 4648 section 10 inputs and the values one upload names.
+        for input in ["foo", "foob", "fooba", "foobar", "media", "u1/p1.bin"] {
+            check(input.as_bytes());
+        }
+
+        check(&[]);
+        for first in 0..=u8::MAX {
+            check(&[first]);
+            for second in 0..=u8::MAX {
+                check(&[first, second]);
+                check(&[first, second, 0xA5]);
+                check(&[0xA5, first, second]);
+            }
+        }
+
+        let alphabet_edges = [0x00, 0xFF, 0x3E, 0x3F, 0xFB];
+        let mut inputs = vec![Vec::new()];
+        for length in 1..=6 {
+            inputs = inputs
+                .iter()
+                .flat_map(|prefix: &Vec<u8>| {
+                    alphabet_edges.map(|byte| [prefix.as_slice(), &[byte]].concat())
+                })
+                .collect();
+            if length >= 4 {
+                for input in &inputs {
+                    check(input);
+                }
+            }
+        }
     }
 }

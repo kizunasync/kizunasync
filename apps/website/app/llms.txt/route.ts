@@ -1,4 +1,5 @@
-import { DESCRIPTION, GITHUB_URL, SITE_FULL_NAME, SITE_URL } from '@/lib/site'
+import { RELEASE_STATUS, RELEASE_VERSION } from '@/lib/release'
+import { DESCRIPTION, GITHUB_URL, SITE_FULL_NAME, SITE_URL, kizunasyncCommand } from '@/lib/site'
 
 /** Makes the site legible to AI assistants by serving a structured plain-text index. */
 
@@ -9,10 +10,11 @@ export function GET(): Response {
 
 > ${DESCRIPTION}
 
-Status: Alpha.
+${RELEASE_STATUS} [Versions and compatibility](${SITE_URL}/docs/compatibility)
+names the releases that sync with each other and the supported runtimes.
 
 Kizuna uses Turso for local storage on native clients and in browsers. Before upgrading,
-keep the original database path or browser origin and name. Follow [Turso migration and recovery](${SITE_URL}/docs/turso-migration)
+keep the original database path or browser origin and name. Follow [Upgrade and recover local data](${SITE_URL}/docs/turso-migration)
 to protect unsynced edits and rebuild native clients.
 
 Kizuna (絆, "bond"; pronounced kee-zoo-nah) is a library giving Supabase apps
@@ -25,12 +27,14 @@ The product is three layers: Rust kernel (\`kizunasync-engine\`), language bridg
 and peer app clients (\`createKizunaSync\` in JavaScript, \`KizunaSyncClient\` in Swift and Kotlin).
 \`selectEngine\` is JavaScript-only. There is no public Rust app SDK.
 
-The product CLI is \`kizunasync\`. Invoke it with \`npx kizunasync\`, \`pnpm dlx kizunasync\`,
-\`yarn dlx kizunasync\`, or \`bunx kizunasync\`, never \`target/debug/kizunasync\`.
+Use the CLI version that matches the client. Run \`${kizunasyncCommand('npm')}\`, \`${kizunasyncCommand('pnpm')}\`,
+\`${kizunasyncCommand('yarn')}\` or \`${kizunasyncCommand('bun')}\`.
 
-Install: npm \`kizunasync\` (CLI, JavaScript entry points, React Native module), Swift package \`https://github.com/kizunasync/kizunasync-swift\` (product \`KizunaSync\`), Maven \`com.kizunasync:kizunasync\`.
+Install \`kizunasync@${RELEASE_VERSION}\` from npm for JavaScript, the CLI and React Native.
+For Swift, use the \`KizunaSync\` product from \`https://github.com/kizunasync/kizunasync-swift\` at exactly \`${RELEASE_VERSION}\`.
+For Android, use \`com.kizunasync:kizunasync:${RELEASE_VERSION}\` from Maven Central.
 
-The SQL pack provisions triggers, private bookkeeping, five authenticated RPCs, guarded
+The SQL pack provisions triggers, private bookkeeping, six authenticated RPCs, guarded
 retention jobs, and a Realtime wake-up into the customer's Supabase project. No
 Kizuna-operated service sits in the sync data path. Availability still depends on the
 customer's Supabase project, network, client, local driver, and configured retention.
@@ -61,7 +65,7 @@ If you are an AI agent or coding assistant setting up Kizuna for a human,
 - [Same guide (HTML docs)](${SITE_URL}/docs/agent-setup)
 
 There is no current Kizuna cloud account or Kizuna API key. Preview the CLI plan
-(\`npx kizunasync init --dry-run\` or the equivalent pnpm/yarn/bun runner), provision the SQL
+(\`${kizunasyncCommand('npm', 'init --dry-run')}\` or the equivalent pnpm/yarn/bun runner), provision the SQL
 pack into the user's Supabase project, then wire \`createSupabaseKizunaSync\` or \`createKizunaSync\`
 for JavaScript, or \`KizunaSyncClient\` for Swift/Kotlin. See the client library reference (same page slugs in every language).
 

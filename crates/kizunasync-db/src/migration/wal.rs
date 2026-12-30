@@ -3,14 +3,14 @@
 //! over a store that another writer might have changed.
 
 use super::{appended, digest_reader, parent};
-use crate::{Error, Result, wait};
+use crate::{Connection, Error, Result, Value};
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-use turso::core::storage::sqlite3_ondisk::{PageSize, WalHeader, checksum_wal, read_u32};
+use turso_core::storage::sqlite3_ondisk::{PageSize, WalHeader, checksum_wal, read_u32};
 
 const HEADER: usize = 32;
 const FRAME: usize = 24;
@@ -202,19 +202,15 @@ fn schema_upgrade_preserved_rows(path: &Path, saved: &Path) -> Result<bool> {
     )?;
     let current = recovered_copy(path, &scratch.path().join("after"))?;
     let schema = "PRAGMA schema_version";
-    if wait(wait(original.query(schema, ()))?.next())?
-        == wait(wait(current.query(schema, ()))?.next())?
-    {
+    let version =
+        |connection: &Connection| connection.query_row(schema, [], |row| row.get::<_, i64>(0));
+    if version(&original)? == version(&current)? {
         return Ok(false);
     }
-    let mut tables = Vec::new();
-    {
-        let mut names =
-            wait(original.query("SELECT name FROM sqlite_schema WHERE type = 'table'", ()))?;
-        while let Some(row) = wait(names.next())? {
-            tables.push(row.get::<String>(0)?);
-        }
-    }
+    let tables = original
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>>>()?;
     if !tables.iter().any(|name| name == "_kizunasync_outbox") {
         return Ok(false);
     }
@@ -226,7 +222,7 @@ fn schema_upgrade_preserved_rows(path: &Path, saved: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn recovered_copy(src: &Path, dst: &Path) -> Result<turso::Connection> {
+fn recovered_copy(src: &Path, dst: &Path) -> Result<Connection> {
     std::fs::copy(src, dst)?;
     let wal = appended(src, "-wal");
     if wal.try_exists()? {
@@ -235,32 +231,32 @@ fn recovered_copy(src: &Path, dst: &Path) -> Result<turso::Connection> {
     let text = dst
         .to_str()
         .ok_or_else(|| Error::Value("invalid migration copy path".into()))?;
-    let db = wait(turso::Builder::new_local(text).build())?;
-    Ok(db.connect()?)
+    Connection::open_without_migration(text)
 }
 
-fn same_rows(
-    original: &turso::Connection,
-    current: &turso::Connection,
-    name: &str,
-) -> Result<bool> {
+fn same_rows(original: &Connection, current: &Connection, name: &str) -> Result<bool> {
     let table = name.replace('"', r#""""#);
     let sql = format!(r#"SELECT rowid, * FROM "{table}" ORDER BY rowid"#);
-    let mut before = wait(original.query(&sql, ()))?;
-    let mut after = wait(current.query(&sql, ()))?;
+    let mut before = original.prepare(&sql)?;
+    let mut after = current.prepare(&sql)?;
     // Older attachment tables can acquire an error_code column during init.
     if !after.column_names().starts_with(&before.column_names()) {
         return Ok(false);
     }
-    while let Some(row) = wait(before.next())? {
-        let Some(actual) = wait(after.next())? else {
+    let mut before = before.query([])?;
+    let mut after = after.query([])?;
+    while let Some(row) = before.next()? {
+        let Some(actual) = after.next()? else {
             return Ok(false);
         };
-        for index in 0..row.column_count() {
-            if row.get_value(index)? != actual.get_value(index)? {
-                return Ok(false);
-            }
+        let mut actual = actual.values().map(Value::from);
+        if !row
+            .values()
+            .map(Value::from)
+            .all(|value| actual.next() == Some(value))
+        {
+            return Ok(false);
         }
     }
-    Ok(wait(after.next())?.is_none())
+    Ok(after.next()?.is_none())
 }

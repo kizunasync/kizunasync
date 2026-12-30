@@ -50,7 +50,7 @@ final class KizunaSyncInspectorTests: XCTestCase {
 
     inspector.record(.mutationRejected(mutationId: "m1", reason: "rls"))
     inspector.record(.batchAborted(offenderMutationId: "m2", reason: "conflict"))
-    inspector.record(.localChanged)
+    inspector.record(.localChanged(tables: ["items"]))
 
     let recorded = inspector.verdicts()
     XCTAssertEqual(recorded.count, 2, "only a refusal joins the ring")

@@ -16,9 +16,9 @@ export function FeaturesSection() {
           Implemented surfaces, with their limits named in place.
         </h2>
         <p className="text-site-muted mt-2 leading-relaxed sm:text-lg">
-          The current Alpha covers local writes, pull and push, schema gates, retained
-          deletes, attachments, framework bindings, provisioning, and inspection. It does
-          not turn unit coverage into crash, scale, device, or uptime promises.
+          Kizuna covers local writes, pull and push, schema gates, retained deletes,
+          attachments, framework bindings, provisioning, and inspection. The docs name
+          the tests behind each claim.
         </p>
       </RevealOnScroll>
       <RevealOnScroll className="mt-10">

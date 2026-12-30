@@ -5,7 +5,7 @@
  * rejection journal) over the port below. The Rust core is the only engine
  * that backs it.
  *
- * Selection walks four candidates, in this order, and never degrades:
+ * Selection walks three candidates, in this order, and never degrades:
  *
  * 1. the locator CARRIES an engine (`engineTransport`, which `@kizunasync/web`'s
  *    worker driver reports): its rows are reachable through the transport
@@ -13,7 +13,8 @@
  * 2. a UniFFI handle, the host's or the one the locator's `loadNativeEngine`
  *    loads, which is the React Native path;
  * 3. the NAPI addon loads, which is the Node and Bun path;
- * 4. nothing resolved: `ENGINE_UNAVAILABLE`, naming the artifact to install.
+ *
+ * When none resolves, it throws `ENGINE_UNAVAILABLE`, naming the artifact to install.
  *
  * The Rust core is the only protocol implementation here. A runtime that
  * ships no engine says so on the app client's first use; it does not run a
@@ -40,7 +41,7 @@ import { EEngineErrorCode, TEngineError } from '../wire/types'
 import { loadNapiAddon, napiLoadFailures, napiPlatformPackage } from '#kizunasync/napi-loader'
 import { createRustEngine } from './rust-engine'
 import { createRustUniffiEngine, type TUniffiHandle } from './rust-uniffi-engine'
-import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TOverwriteRecord, TRejectionRecord, TUuid } from '../wire/types'
+import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TLocalMutation, TOverwriteRecord, TRejectionRecord, TUuid } from '../wire/types'
 
 // MARK: - The port
 
@@ -49,6 +50,9 @@ import type { ISyncEngine, TBucketParams, TEngineConfig, TEngineDeps, TOverwrite
  * surfaces the app client exposes on top of it.
  */
 export interface IAppClientEngine extends ISyncEngine {
+  /** Reserve the write in issue order and check its completed chain before sending anything to the engine. */
+  apply(mutation: TLocalMutation, check?: () => void): Promise<void>
+
   /** Set the runtime bucket equality values (`byColumn` / `byOwner`) the pull request's buckets carry. */
   setBucket(params: TBucketParams): void
 

@@ -1,7 +1,7 @@
 ---
 title: Remove an attachment
 description: Forget one attachment row and get back the sandbox path to delete.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method

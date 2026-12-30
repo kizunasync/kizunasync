@@ -10,6 +10,7 @@ import { KeyNumbersSection } from '@/components/home/key-numbers-section'
 import { WhySection } from '@/components/home/why-section'
 import { HonestySection } from '@/components/home/honesty-section'
 import { FaqSection } from '@/components/home/faq-section'
+import { readLibraryVersion } from '@/lib/docs'
 import { jsonLdScript } from '@/lib/faq'
 import { pageMetadata } from '@/lib/page-metadata'
 import { DESCRIPTION, GITHUB_URL, SITE_FULL_NAME, SITE_MODIFIED, SITE_PUBLISHED, SITE_URL, TAGLINE } from '@/lib/site'
@@ -71,7 +72,7 @@ function JsonLd() {
  name: 'Kizuna Sync » offline-first sync for Supabase',
         applicationCategory: 'DeveloperApplication',
         operatingSystem: 'iOS, Android, Web',
-        softwareVersion: 'Alpha',
+        softwareVersion: readLibraryVersion({ kind: 'package-json', path: 'packages/kizunasync/package.json' }),
         url: SITE_URL,
         datePublished: SITE_PUBLISHED,
         dateModified: SITE_MODIFIED,

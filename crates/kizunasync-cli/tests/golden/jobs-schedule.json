@@ -1,0 +1,8 @@
+{
+  "jobs": {
+    "kizunasync-compact-changelog": "47 3 * * *",
+    "kizunasync-prune-clients": "31 3 * * *",
+    "kizunasync-reap-tombstones": "16 3 * * *"
+  },
+  "pgCron": true
+}

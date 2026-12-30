@@ -26,8 +26,9 @@ const BATCH_TOO_LARGE: &str = "KZP02";
 /// Safety bound on how many keyset pages one `sync()` drains: a misbehaving
 /// server that always answers `has_more` cannot spin the loop forever, and
 /// reaching the bound fails the call rather than report a pull that committed
-/// nothing as a success.
-const MAX_PULL_PAGES: u32 = 100_000;
+/// nothing as a success. A unit test drains every page up to it, so theirs is
+/// lower.
+const MAX_PULL_PAGES: u32 = if cfg!(test) { 256 } else { 100_000 };
 
 /// Safety bound on how many push slices one `sync()` drains. Each slice is at
 /// most 500 unbatched rows; a stuck remote that applies nothing is stopped by
@@ -283,7 +284,8 @@ impl SyncEngine {
         let mut pages = 0;
         loop {
             self.pull_page().await?;
-            if self.page_cursor()?.is_none() {
+            // A blocked store keeps its page cursor, and no request can advance it.
+            if self.page_cursor()?.is_none() || self.is_soft_blocked()? {
                 return Ok(());
             }
             pages += 1;
@@ -400,7 +402,7 @@ impl SyncEngine {
                 reason: reason.to_string(),
             });
         }
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(doomed.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 }
@@ -439,6 +441,8 @@ mod tests {
                 tombstones: vec![],
                 signal: None,
                 conflicts: None,
+                unreadable: vec![],
+                unreadable_conflicts: vec![],
             })
         }
 

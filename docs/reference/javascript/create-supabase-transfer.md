@@ -1,7 +1,7 @@
 ---
 title: Create the Storage transfer
 description: Move attachment bytes through Supabase Storage and record their integrity metadata.
-status: alpha
+status: stable
 docType: reference
 library: javascript
 pageKind: method
@@ -62,6 +62,8 @@ export const kizunasync = createSupabaseKizunaSync({
 
 ### Read a saved version
 
+`listVersions` and the `versionId` option are [`experimental`](../status-taxonomy.md#maturity-labels), because Supabase offers object versioning as a public alpha.
+
 Use `listVersions` with a confirmed object path and `@supabase/supabase-js` 2.116.0 or later. Keep the expected SHA-256 digest with your app's revision record. The hash for the current path may belong to a different upload.
 
 ```ts
@@ -89,7 +91,7 @@ Each entry in `page.versions` includes `versionId`, `createdAt`, `archivedAt`, `
 |---|---|---|---|
 | `options.client` | `SupabaseClient` | Yes | The supabase-js client. Its Storage slice moves the bytes, its `kizunasync` schema records the metadata, and its session authorizes both. A resumable upload started with no session falls back to the client's publishable key as the Bearer. |
 | `options.fileStore` | `IFileStore` | Yes | The local sandbox the bytes are read from and written to. [Browser file store](./create-web-file-store.md) provides one for the web. |
-| `options.controlTimeoutMs` | `number` | No | Deadline for the short requests: the session lookup, the resumable create and offset probe, the signed URL, the confirm call, the metadata lookup, and the two removals. A value at or below `0` disables it. Default: `DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS` (`30000`) from `kizunasync`, shared with [Expo: Native download](../expo/create-expo-supabase-download.md#parameters). |
+| `options.controlTimeoutMs` | `number` | No | Deadline for the short requests: the session lookup, the resumable create and offset probe, the signed URL, the confirm call, the metadata lookup, the removable question, and the two removals. A value at or below `0` disables it. Default: `DEFAULT_TRANSFER_CONTROL_TIMEOUT_MS` (`30000`) from `kizunasync`, shared with [Expo: Native download](../expo/create-expo-supabase-download.md#parameters). |
 | `options.bytesTimeoutMs` | `number` | No | Deadline for the requests that carry bytes: the single-shot upload, each resumable chunk, and the download. A value at or below `0` disables it. Kept separate because a 6 MiB body on a mobile link legitimately takes longer than a control request. Default: `DEFAULT_TRANSFER_BYTES_TIMEOUT_MS` (`120000`) from `kizunasync`, shared with [Expo: Native download](../expo/create-expo-supabase-download.md#parameters). |
 | `options.logger` | `ILogger` | No | Sink for the adapter's byte counts and outcomes. Default: silent. |
 | `options.singleShotMaxBytes` | `number` | No | The size at which the upload switches to the resumable protocol. Intended for tests; the value the protocol requires is the default. Default: `6291456`, which is 6 MiB. |
@@ -106,7 +108,8 @@ Each entry in `page.versions` includes `versionId`, `createdAt`, `archivedAt`, `
 | `listVersions` | `(target, options?) => Promise<IAttachmentVersionPage>` | — | Reads one page of Storage history for a confirmed attachment. Returns `versions` and `nextCursor`. The last page has a null cursor. |
 | `download` | `(target, toLocalPath, options?) => Promise<void>` | — | Signs the object for 60 seconds and checks the supplied hash before writing the bytes. Pass `{ versionId, sha256 }` to request a particular version. |
 | `confirm` | `(target, meta) => Promise<void>` | — | Records the object's hash, size, and content type through the `attachment_confirm` function, which is what lets a peer verify its download. |
-| `metadata` | `(target) => Promise<{ sha256: string } \| null>` | — | Reads the recorded hash for one object through the definer RPC `kizunasync.attachment_metadata`, or `null` when the server has none. The RPC checks that the caller can read the owning row's table through [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security) before it answers, which is what lets a peer verify a download it did not upload; the table itself grants no `SELECT` to a client role. |
+| `metadata` | `(target) => Promise<{ sha256: string; mediaType?: string } \| null>` | — | Reads the recorded hash and media type for one object through the definer RPC `kizunasync.attachment_metadata`, or `null` when the server has none. The RPC checks that the caller can read the owning row's table through [Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security) before it answers, which is what lets a peer verify a download it did not upload; the table itself grants no `SELECT` to a client role. |
+| `removable` | `(target) => Promise<'allowed' \| 'kept' \| 'unknown'>` | — | Asks `kizunasync.attachment_removable` whether the object may be deleted: `allowed` for `true`, `kept` for `false`, and `unknown` on a project without the function. Any other failure rejects. |
 | `remove` | `(target) => Promise<void>` | — | Deletes the Storage object and then clears its metadata through the `attachment_vacuum` function. |
 
 ## Errors
@@ -119,7 +122,7 @@ This adapter throws every failure to the queue, which records it on the attachme
 | `ATTACHMENT_TRANSFER_TIMEOUT` | A request outlived `controlTimeoutMs` or `bytesTimeoutMs`. |
 | `AUTH_SESSION_TIMEOUT` | The session lookup before a resumable upload outlived `controlTimeoutMs`. |
 | `ATTACHMENT_NOT_YET_AVAILABLE` | A download without a version ID returned [404](https://supabase.com/docs/guides/storage/debugging/error-codes#404-notfound). The writing device may still be uploading. The queue keeps the download and counts the attempt against the retry budget. |
-| `ATTACHMENT_UPLOAD_EXPIRED` | The resumable session answered `404` or `410`, so it cannot be resumed. The port documents the session as valid for up to 24 hours; the client detects the end of it from the status rather than from a clock. The stored session URL is dropped and the next attempt starts from zero. |
+| `ATTACHMENT_UPLOAD_EXPIRED` | The offset probe of the resumable session answered a `4xx` status, so it cannot be resumed. A `404` or `410` on a stored session URL opens a fresh session in the same attempt; any other `4xx` reaches the caller with this code. The port documents the session as valid for up to 24 hours; the client detects the end of it from the status rather than from a clock. The stored session URL is dropped and the next attempt starts from zero. |
 | `ATTACHMENT_HASH_MISMATCH` | The upload buffer differs from `options.sha256`, or the downloaded bytes differ from the expected hash. The adapter checks uploads before contacting Storage and checks downloads before writing the file. |
 | (untagged) | A refused upload, a signed URL that failed for any other status, a rejected confirm or vacuum call, or a resumable upload started with no session and no publishable key configured either. |
 

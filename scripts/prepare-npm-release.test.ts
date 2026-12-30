@@ -1,13 +1,15 @@
 /// <reference types="bun" />
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { build } from 'esbuild'
 import core from '../packages/core/package.json'
+import { platformTriple } from '../packages/kizunasync/src/resolve-binary'
 import { getRuntimeBuildOptions } from './build-package'
-import { assertNoResidualPrivateSpecifiers, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, placeWorkspace, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { assertNoResidualPrivateSpecifiers, collectBinaryIssues, composePublishedPackageJson, configureStagedExpoModule, exportTargets, findResidualPrivateSpecifiers, packedPathOfExport, packStagedPackages, placeWorkspace, PLATFORM_TARGETS, PRIVATE_LAYOUT, privateSpecifierTargets, PUBLISHED_LAYOUT, listPublishOrder, rewritePrivateSpecifiers, rewriteStagedSpecifiers, stagePlatformPackage, unionDependencies, validatePackedNotice, validatePublishedExports, validateStagedPack, validateStagedReactNativeModule, validateStagedWebAssets, type IPackageJson, type IWorkspaceLayout } from './prepare-npm-release'
+import { listMatrixLegs, listWorkflowJobs } from './lib/workflows'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -399,22 +401,25 @@ describe('published layout', () => {
   })
 })
 
+const packedPaths = (packageDir: string): string[] => {
+  const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+    cwd: packageDir,
+    encoding: 'utf8',
+  })
+  const [result] = JSON.parse(output) as Array<{ files?: Array<{ path: string }> }>
+
+  if (result?.files === undefined) {
+    throw new Error(`npm pack --dry-run produced no file list for ${packageDir}`)
+  }
+
+  return result.files.map((file) => file.path)
+}
+
 describe('packed third-party notice', () => {
   const NOTICE = 'THIRD_PARTY_NOTICES.md'
 
-  const packedPaths = (packageDir: string): string[] => {
-    const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-      cwd: packageDir,
-      encoding: 'utf8',
-    })
-    const [result] = JSON.parse(output) as Array<{ files?: Array<{ path: string }> }>
-
-    if (result?.files === undefined) {
-      throw new Error(`npm pack --dry-run produced no file list for ${packageDir}`)
-    }
-
-    return result.files.map((file) => file.path)
-  }
+  // Each test starts npm, which takes seconds on a busy machine.
+  const NPM_TIMEOUT_MS = 30_000
 
   const stagePlatform = (): string => {
     const root = tempRoot('kizunasync-release-notice-')
@@ -435,12 +440,28 @@ describe('packed third-party notice', () => {
     return join(root, '@kizunasync+darwin-arm64')
   }
 
-  test('a staged platform tarball includes the third-party notice', () => {
-    const listing = packedPaths(stagePlatform())
+  test('every staged platform package carries the licence and the notices', () => {
+    const root = tempRoot('kizunasync-release-legal-')
+    const legal = ['LICENSE', NOTICE]
+    const wrong = PLATFORM_TARGETS.flatMap((target) => {
+      writeFixture(root, `binaries/${target.triple}/${target.napiLibrary}`, 'napi')
+      writeFixture(root, `binaries/${target.triple}/${target.cliBinary}`, 'cli')
+      stagePlatformPackage({ target, version: '1.2.3', binariesDir: join(root, 'binaries'), outDir: root })
 
-    expect(listing).toContain(NOTICE)
+      const packageDir = join(root, `@kizunasync+${target.triple}`)
+      const { files } = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as { files: string[] }
+      const carries = (name: string): boolean => existsSync(join(packageDir, name)) && readFileSync(join(packageDir, name)).equals(readFileSync(join(REPO_ROOT, name)))
+
+      return legal.filter((name) => !carries(name) || !files.includes(name)).map((name) => `${target.triple}: ${name}`)
+    })
+
+    expect(wrong).toEqual([])
+
+    const listing = packedPaths(join(root, '@kizunasync+darwin-arm64'))
+
+    expect(listing).toEqual(expect.arrayContaining(legal))
     expect(() => validatePackedNotice(listing)).not.toThrow()
-  })
+  }, NPM_TIMEOUT_MS)
 
   test('a packed listing that omits the third-party notice stops the run', () => {
     const packageDir = stagePlatform()
@@ -455,5 +476,181 @@ describe('packed third-party notice', () => {
     expect(existsSync(join(packageDir, NOTICE))).toBe(true)
     expect(listing).not.toContain(NOTICE)
     expect(() => validatePackedNotice(listing)).toThrow(NOTICE)
+  }, NPM_TIMEOUT_MS)
+})
+
+describe('packed tarballs', () => {
+  // npm starts once for each of the six packages.
+  const NPM_PACK_TIMEOUT_MS = 120_000
+
+  const stageRelease = (): string => {
+    const outDir = tempRoot('kizunasync-release-tarballs-')
+
+    for (const target of PLATFORM_TARGETS) {
+      writeFixture(outDir, `binaries/${target.triple}/${target.napiLibrary}`, 'napi')
+      writeFixture(outDir, `binaries/${target.triple}/${target.cliBinary}`, 'cli')
+      stagePlatformPackage({ target, version: '1.2.3', binariesDir: join(outDir, 'binaries'), outDir })
+    }
+    writeFixture(outDir, 'kizunasync/package.json', JSON.stringify({ name: 'kizunasync', version: '1.2.3' }))
+    writeFixture(outDir, 'kizunasync/THIRD_PARTY_NOTICES.md', 'notices')
+
+    return outDir
+  }
+
+  test('the order file lists each tarball by name, platform packages first and kizunasync last', () => {
+    const outDir = stageRelease()
+
+    packStagedPackages(outDir, listPublishOrder(true))
+
+    const order = readFileSync(join(outDir, 'tarballs/publish-order.txt'), 'utf8')
+
+    expect(order).toBe([
+      '@kizunasync/darwin-arm64 kizunasync-darwin-arm64-1.2.3.tgz',
+      '@kizunasync/darwin-x64 kizunasync-darwin-x64-1.2.3.tgz',
+      '@kizunasync/linux-x64-gnu kizunasync-linux-x64-gnu-1.2.3.tgz',
+      '@kizunasync/linux-arm64-gnu kizunasync-linux-arm64-gnu-1.2.3.tgz',
+      '@kizunasync/win32-x64-msvc kizunasync-win32-x64-msvc-1.2.3.tgz',
+      'kizunasync kizunasync-1.2.3.tgz',
+      '',
+    ].join('\n'))
+
+    for (const line of order.trim().split('\n')) {
+      expect(existsSync(join(outDir, 'tarballs', line.split(' ')[1] ?? ''))).toBe(true)
+    }
+  }, NPM_PACK_TIMEOUT_MS)
+
+  test('a platform package asks Yarn to keep it unpacked', () => {
+    const outDir = stageRelease()
+    const manifest = JSON.parse(readFileSync(join(outDir, '@kizunasync+linux-x64-gnu/package.json'), 'utf8')) as IPackageJson
+
+    expect(manifest.preferUnplugged).toBe(true)
+  })
+
+  test('without binaries only kizunasync is published', () => {
+    expect(listPublishOrder(false)).toEqual(['kizunasync'])
+  })
+})
+
+describe('release binaries', () => {
+  const SIZES = [null, 0, 1, 99_999, 100_001]
+
+  test('an absent or truncated binary stops the release whichever file it is', () => {
+    const files = PLATFORM_TARGETS.flatMap((target) => [`${target.triple}/${target.napiLibrary}`, `${target.triple}/${target.cliBinary}`])
+    const cases = [...files.flatMap((file) => SIZES.map((size) => new Map([[file, size]]))), new Map(files.map((file) => [file, null])), new Map(files.map((file) => [file, 0]))]
+    const binariesDir = tempRoot('kizunasync-release-binaries-')
+
+    for (const target of PLATFORM_TARGETS) {
+      mkdirSync(join(binariesDir, target.triple))
+    }
+
+    const wrong = cases.flatMap((chosen) => {
+      const written = files.map((file) => ({ path: join(binariesDir, file), size: chosen.has(file) ? (chosen.get(file) ?? null) : 200_000 }))
+
+      for (const { path, size } of written) {
+        rmSync(path, { force: true })
+
+        if (size !== null) {
+          writeFileSync(path, '')
+          truncateSync(path, size)
+        }
+      }
+
+      const expected = {
+        missing: written.filter(({ size }) => size === null).map(({ path }) => path),
+        tooSmall: written.flatMap(({ path, size }) => (size !== null && size <= 99_999 ? [{ path, size }] : [])),
+      }
+      const actual = collectBinaryIssues(binariesDir)
+
+      return Bun.deepEquals(actual, expected) ? [] : [{ chosen: [...chosen], expected, actual }]
+    })
+
+    expect(cases).toHaveLength(52)
+    expect(wrong).toEqual([])
+  })
+})
+
+describe('packed native modules', () => {
+  const NATIVE_PACKAGES = ['packages/rn-uniffi', 'packages/expo']
+  const BUILD_DIRS = ['build', 'ios/build', 'android/.cxx', 'android/build', 'android/src/main/jniLibs']
+
+  // What `npm pack` takes from the tracked files plus one output file in each native build folder, minus the tracked files.
+  const listUntrackedPacked = async (dir: string): Promise<string[]> => {
+    const tracked = new Set(execFileSync('git', ['ls-files', '-z'], { cwd: join(REPO_ROOT, dir), encoding: 'utf8' }).split('\0').filter(Boolean))
+    const copy = tempRoot('kizunasync-release-native-')
+
+    for (const file of tracked) {
+      mkdirSync(dirname(join(copy, file)), { recursive: true })
+      copyFileSync(join(REPO_ROOT, dir, file), join(copy, file))
+    }
+
+    for (const buildDir of BUILD_DIRS) {
+      writeFixture(copy, `${buildDir}/arm64/probe.o`, 'probe')
+    }
+
+    const child = Bun.spawn(['npm', 'pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: copy, stdout: 'pipe', stderr: 'ignore' })
+    const [packed] = (await new Response(child.stdout).json()) as Array<{ files: Array<{ path: string }> }>
+
+    if (packed === undefined) {
+      throw new Error(`npm pack --dry-run produced no file list for ${dir}`)
+    }
+
+    return packed.files.filter(({ path }) => !tracked.has(path)).map(({ path }) => `${dir}: ${path}`)
+  }
+
+  test('a native build leaves nothing behind in the packed React Native and Expo packages', async () => {
+    const untracked = await Promise.all(NATIVE_PACKAGES.map(listUntrackedPacked))
+
+    expect(untracked.flat()).toEqual([])
+  }, 30_000)
+})
+
+describe('platform lists', () => {
+  const RELEASE_TRIPLES = PLATFORM_TARGETS.map((target) => target.triple).sort()
+  const PRIVATE_CLAIM = /^Private\b|\bworkspace is private\b|\bprivate workspace\b/im
+
+  const readRepoText = (path: string): string => readFileSync(join(REPO_ROOT, path), 'utf8')
+
+  // The triples the `binaries` matrix builds, which is what gets published.
+  const listBuiltTriples = (): string[] =>
+    listWorkflowJobs()
+      .flatMap(({ job }) => listMatrixLegs(job))
+      .flatMap((leg) => (typeof leg.triples === 'string' ? leg.triples.split(' ').map((pair) => pair.split('=')[0] ?? '') : []))
+      .sort()
+
+  const listNamedTriples = (text: string, prefix = ''): string[] => [...text.matchAll(new RegExp(`\`${prefix}((?:darwin|linux|win32|freebsd)-[a-z0-9-]+)\``, 'g'))].map((match) => match[1] ?? '').sort()
+
+  test('every list of platform packages names the same triples', () => {
+    const built = listBuiltTriples()
+    const lists = {
+      PLATFORM_TARGETS: RELEASE_TRIPLES,
+      optionalDependencies: Object.keys(PUBLIC_PACKAGE.publishConfig?.optionalDependencies ?? {}).map((name) => name.replace('@kizunasync/', '')).sort(),
+      'the CLI README': listNamedTriples(readRepoText('crates/kizunasync-cli/README.md')),
+      platformTriple: ['darwin', 'linux', 'win32', 'freebsd'].flatMap((platform) => ['arm64', 'x64', 'ia32'].flatMap((arch) => platformTriple(platform, arch) ?? [])).sort(),
+    }
+
+    expect(built.length).toBeGreaterThan(0)
+    expect(lists).toEqual({ PLATFORM_TARGETS: built, optionalDependencies: built, 'the CLI README': built, platformTriple: built })
+  })
+
+  test('the native library README lists the published and built platforms', () => {
+    const readme = readRepoText('packages/core/src/native/README.md')
+    const table = [...readme.matchAll(/^\| `((?:darwin|linux|win32)-[a-z0-9]+)` \| `([^`]+)` \|$/gm)].map((match) => `${match[1]} ${match[2]}`)
+    const sentence = /CI produces ([^.]*?) in this layout/.exec(readme)?.[1] ?? ''
+    const produced = [...sentence.matchAll(/\b(?:darwin|linux|win32)-(?:arm64|x64)\b/g)].map((match) => match[0])
+
+    expect(table.sort()).toEqual(PLATFORM_TARGETS.map((target) => `${target.platform}-${target.arch} ${target.napiLibrary}`).sort())
+    expect(listNamedTriples(readme, '@kizunasync/')).toEqual(RELEASE_TRIPLES)
+    expect(listBuiltTriples()).toEqual(RELEASE_TRIPLES)
+    expect(produced.sort()).toEqual(listBuiltTriples().map((triple) => triple.replace(/-(gnu|msvc)$/, '')).sort())
+
+    const { workspaces } = JSON.parse(readRepoText('package.json')) as { workspaces: string[] }
+    const claiming = workspaces
+      .flatMap((pattern) => [...new Bun.Glob(`${pattern}/README.md`).scanSync({ cwd: REPO_ROOT })])
+      .filter((path) => PRIVATE_CLAIM.test(readRepoText(path)))
+      .map((path) => dirname(path))
+    const published = claiming.filter((dir) => (JSON.parse(readRepoText(join(dir, 'package.json'))) as { private?: boolean }).private !== true)
+
+    expect(claiming.length).toBeGreaterThan(0)
+    expect(published).toEqual([])
   })
 })

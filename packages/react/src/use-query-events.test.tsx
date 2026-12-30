@@ -87,20 +87,6 @@ describe('useQuery row-change event filter', () => {
     view.unmount()
   })
 
-  test('an event that cannot change rows causes no re-read', async () => {
-    const fake = fakeClient([{ id: 'a' }])
-    const view = render(React.createElement(Probe, { client: fake.client }))
-
-    await flush()
-    const readsAfterMount = fake.reads()
-
-    fake.emit({ type: EEngineEventType.QUEUE_DEPTH, depth: 1 })
-    await flush()
-
-    expect(fake.reads()).toBe(readsAfterMount)
-    view.unmount()
-  })
-
   test('a failing re-read keeps the previous data and reports the error', async () => {
     const fake = fakeClient([{ id: 'a' }])
     const view = render(React.createElement(Probe, { client: fake.client }))

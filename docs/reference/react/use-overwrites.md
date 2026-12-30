@@ -1,7 +1,7 @@
 ---
 title: useOverwrites
 description: Read the durable overwrite journal and dismiss entries the reader has seen.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method

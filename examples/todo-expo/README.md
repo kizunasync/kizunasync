@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">example: todo-expo</span>
 </h1>
 
-Private workspace. Expo SDK 58, React Native 0.88.2, and React 19.3.0. Native storage runs through Expo Modules API 2.0 and the shared Rust Turso engine. Dependencies follow Expo 58's published bundled-module versions. Supabase supplies authentication and transport.
+Private workspace. Expo SDK 58, React Native 0.88.2, and React 19.3.0. Native storage runs through Expo Modules API 2.0 and the shared Rust Turso engine. Dependencies follow Expo 58's published bundled-module versions. The Android tabs use `expo-symbols` to draw their Material icons. This dependency belongs to the example app. Supabase supplies authentication and transport.
 
 Routes live under `app/`. [`src/kizunasync-shim.ts`](./src/kizunasync-shim.ts) owns the database driver, Kizuna/Supabase composition, attachment ports, session-aware owner state, live-sync gates, and lab controls.
 
@@ -26,7 +26,7 @@ The client declares no client-side bucket. It requests the complete set [Row Lev
 
 ## Prerequisites
 
-- Bun `1.4.5`
+- Bun `1.5.0`
 - Docker (or another daemon for the local Supabase setup)
 - Expo-compatible browser, iOS simulator, Android emulator, or native toolchain for a development build
 - This source checkout (`kizunasync` via `workspace:*`)
@@ -110,10 +110,10 @@ Deterministic client flows over in-memory SQLite and fake remotes. They do not l
 For a hosted application, set `SUPABASE_ACCESS_TOKEN` in the environment, then review a dry run and provision the pack plus your own table configuration and RLS:
 
 ```bash
-npx kizunasync init --project-ref your-project-ref --dry-run
+npx kizunasync@1.0.0-rc.1 init --project-ref your-project-ref --dry-run
 ```
 
-`pnpm dlx kizunasync`, `yarn dlx kizunasync`, and `bunx kizunasync` work the same way. Read [Install Kizuna](../../docs/cli/install.md) before you apply anything.
+`pnpm dlx kizunasync@1.0.0-rc.1`, `yarn dlx kizunasync@1.0.0-rc.1`, and `bunx kizunasync@1.0.0-rc.1` work the same way. Read [Install Kizuna](../../docs/cli/install.md) before you apply anything.
 
 Changing this example's URL and key alone does not create its todo table, policies, Storage bucket, or demo identities in a hosted project.
 

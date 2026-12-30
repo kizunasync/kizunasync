@@ -18,7 +18,7 @@ import { beforeEach, describe, expect, test } from 'bun:test'
 import * as fc from 'fast-check'
 import { createKizunaSync } from './kizunasync'
 import { byOwner, defineConfig, type TDatabase } from '../config/config'
-import { createTempDatabase } from '../testing/temp-database'
+import { MEMORY_STORE } from '../fakes/memory-store'
 import { loadNapiAddon } from './napi-loader'
 import { EEngineErrorCode, EVerdictKind } from '../wire/types'
 import type { IProtocolRemote } from '../ports/protocol-remote'
@@ -43,7 +43,7 @@ const makeUuid = (): (() => string) => {
 
 const makeKizunaSync = () =>
   createKizunaSync(
-    createTempDatabase().driver,
+    MEMORY_STORE,
     acceptAll,
     defineConfig<TDb>({ tables: { items: { sync: 'read-write', bucket: byOwner('user_id') } } }),
     {
@@ -85,11 +85,11 @@ describe.skipIf(!hasAddon)('local query builder id integrity', () => {
     expect((await kizunasync.from('items').select()).data).toHaveLength(1)
   })
 
-  test('unconfigured table names always fail with UNKNOWN_TABLE', () => {
+  test('unconfigured table names always fail with UNKNOWN_TABLE', async () => {
     const missing = fc.string({ maxLength: 32 }).filter((name) => name !== 'items')
 
     expect(() => kizunasync.from('items')).not.toThrow()
-    fc.assert(
+    await fc.assert(
       fc.property(missing, (name) => {
         expect(() => kizunasync.from(name)).toThrow(expect.objectContaining({ code: EEngineErrorCode.UNKNOWN_TABLE }))
       }),
@@ -101,7 +101,7 @@ describe.skipIf(!hasAddon)('local query builder id integrity', () => {
     await fc.assert(
       fc.asyncProperty(fc.constantFrom(...Object.getOwnPropertyNames(Object.prototype)), async (name) => {
         const config = defineConfig<TDatabase>({ tables: { [name]: { sync: 'read-write' } } })
-        const client = createKizunaSync(createTempDatabase().driver, acceptAll, config, {
+        const client = createKizunaSync(MEMORY_STORE, acceptAll, config, {
           uuid: makeUuid(),
           pollIntervalMs: 0,
           shouldSyncAutomatically: () => false,
@@ -207,7 +207,7 @@ describe.skipIf(!hasAddon)('local query builder refusals', () => {
 describe.skipIf(!hasAddon)('pull-only tables', () => {
   const makePullOnlyKizunaSync = () =>
     createKizunaSync(
-      createTempDatabase().driver,
+      MEMORY_STORE,
       acceptAll,
       defineConfig<TDb>({ tables: { items: { sync: 'pull-only', bucket: byOwner('user_id') } } }),
       {

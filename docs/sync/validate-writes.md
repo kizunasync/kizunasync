@@ -1,7 +1,7 @@
 ---
 title: Validate writes
 description: Build RLS, a constraint, and a trigger for one table, and read the rejections they produce from your app.
-status: alpha
+status: stable
 docType: how-to
 audience: app-developer
 ---
@@ -28,8 +28,8 @@ Supabase documents that policy shape in [UPDATE policies](https://supabase.com/d
 -- supabase/migrations/20260928120000_projects_policies.sql
 create policy "members edit their own projects"
   on public.projects for update
-  using (auth.uid() = owner_id)
-  with check (auth.uid() = owner_id);
+  using ((select auth.uid()) = owner_id)
+  with check ((select auth.uid()) = owner_id);
 ```
 
 A member who edits a project they do not own gets a clean rejection. Say device B holds a cached copy of a project it owned earlier, loses that ownership through a transfer to another member, and edits the row while offline:
@@ -143,6 +143,8 @@ create trigger projects_refuse_archived_edits
 Naming `check_violation` makes this trigger's refusal land exactly like step 2's constraint. The client gets a per-mutation `rejected(CONSTRAINT, server_row)` verdict inside the same push call, and the rest of a non-atomic batch is unaffected.
 
 Leave the `USING ERRCODE` off and Postgres's default `RAISE EXCEPTION` raises SQLSTATE `P0001` instead. The pack catches that inside the same mutation boundary, alongside a class-22 data exception such as a value your column type refuses, and turns it into the same per-mutation `rejected(CONSTRAINT, server_row)` verdict step 2 produced; the rest of a non-atomic batch still applies. [Constraints and triggers](./server-side-validation.md#constraints-and-triggers) lists the full classification.
+
+A trigger function or policy that names `current_user`, `current_role`, or `user` must also name `kizunasync_rls`, for example `current_user in ('authenticated', 'anon', 'kizunasync_rls')`, because push and pull run your triggers and policies as that role. [Server-side validation](./server-side-validation.md#security-boundary) states this precondition.
 
 An error outside classes 22, 23, and exact `P0001`, or one the pack raises before your row is reached, still fails the whole push call. An unknown configured table takes that path, and so does a malformed batch, such as a mutation missing the [HLC](../resources/glossary.md#hybrid-logical-clock-hlc) an `hlc` table requires. Both remote adapters classify such a failure as permanent, which means they never retry it. The two adapters are the [`createRpcRemote`](../reference/javascript/create-rpc-remote.md) adapter from `kizunasync/supabase` and the Rust HTTP remote in `kizunasync-remote-http`. When that failure repeats against the write it owns, it consumes the five-failure budget, records `PERMANENT_TRANSPORT`, and [dead-letters](../resources/glossary.md#dead-letter) that write; [Offline writes](./offline-writes.md#3-handle-a-rejection) covers how a wider batch narrows down to that one write first.
 

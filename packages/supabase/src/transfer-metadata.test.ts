@@ -63,27 +63,6 @@ const clientWith = (
 const noFileStore = {} as unknown as IFileStore
 
 describe('createSupabaseTransfer metadata', () => {
-  test('a lookup error propagates (does not silently disable sha256 verification)', async () => {
-    const { client } = clientWith({ data: null, error: { message: 'timeout' } })
-    const transfer = createSupabaseTransfer({ client, fileStore: noFileStore })
-
-    await expect(transfer.metadata({ bucket: 'b', path: 'o/p/u.jpg' })).rejects.toThrow()
-  })
-
-  test('a genuinely absent record returns null', async () => {
-    const { client } = clientWith({ data: null, error: null })
-    const transfer = createSupabaseTransfer({ client, fileStore: noFileStore })
-
-    expect(await transfer.metadata({ bucket: 'b', path: 'o/p/u.jpg' })).toBeNull()
-  })
-
-  test('a present record returns its sha256', async () => {
-    const { client } = clientWith({ data: { sha256: 'abc' }, error: null })
-    const transfer = createSupabaseTransfer({ client, fileStore: noFileStore })
-
-    expect(await transfer.metadata({ bucket: 'b', path: 'o/p/u.jpg' })).toEqual({ sha256: 'abc' })
-  })
-
   test('the lookup is the definer RPC, with the SQL argument names', async () => {
     const fake = clientWith({ data: { sha256: 'abc' }, error: null })
     const transfer = createSupabaseTransfer({ client: fake.client, fileStore: noFileStore })

@@ -1,3 +1,5 @@
+import { RELEASE_VERSION } from './release'
+
 // MARK: - Site constants
 
 export const SITE_FULL_NAME = 'Kizuna Sync'
@@ -38,7 +40,7 @@ const KSYNC_RUNNERS: Record<TPackageManager, string> = {
 }
 
 export function kizunasyncCommand(pm: TPackageManager, args = ''): string {
-  const runner = KSYNC_RUNNERS[pm]
+  const runner = `${KSYNC_RUNNERS[pm]}@${RELEASE_VERSION}`
 
   return args.length === 0 ? runner : `${runner} ${args}`
 }

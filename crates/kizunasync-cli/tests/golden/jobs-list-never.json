@@ -1,0 +1,22 @@
+{
+  "jobs": [
+    {
+      "drift": false,
+      "name": "kizunasync-reap-tombstones",
+      "settingsSchedule": "16 3 * * *"
+    },
+    {
+      "drift": false,
+      "name": "kizunasync-compact-changelog",
+      "settingsSchedule": "47 3 * * *"
+    },
+    {
+      "active": true,
+      "drift": false,
+      "name": "kizunasync-prune-clients",
+      "schedule": "31 3 * * *",
+      "settingsSchedule": "31 3 * * *"
+    }
+  ],
+  "pgCron": true
+}

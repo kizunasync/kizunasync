@@ -4,18 +4,21 @@
  *
  * getOutboxDepth / getCheckpoint are async (the driver may run off the main
  * thread), so a queue or sync event (`isQueueOrSyncEvent`) re-reads the pair
- * and a monotonic sequence token discards a stale resolution. Until the first
- * read resolves the state holds its defaults: outbox depth 0 and a
- * placeholder checkpoint. COLUMN_OVERWRITTEN is the one event excluded: it
+ * and a monotonic sequence token discards a stale resolution. A pull that
+ * changes no row raises no event and is followed through
+ * `health.lastSuccessAt`: a successful sync attempt re-reads the pair too.
+ * Until the first read resolves the state holds its defaults: outbox depth 0
+ * and a placeholder checkpoint. COLUMN_OVERWRITTEN is the one event excluded: it
  * rides the same commit as a LOCAL_CHANGED that already triggered a refresh,
  * and can fire once per conflicting column, so refreshing on it too would
  * re-query storm a multi-column conflict.
  *
  * `lastError` is the action-and-verdict channel: a verdict whose level is
  * `error` (MUTATION_REJECTED, BATCH_ABORTED, DEAD_LETTER, CHECKPOINT_EXPIRED,
- * RESET_REQUIRED, per verdictToMessage), a failed read, or a failed syncNow.
- * The automatic loop's own failures stay in `health.lastError`: they are
- * diagnostics, not something to raise at the user as an action error.
+ * RESET_REQUIRED, ROW_UNREADABLE, per verdictToMessage), a failed read, or a
+ * failed syncNow. The automatic loop's own failures stay in
+ * `health.lastError`: they are diagnostics, not something to raise at the user
+ * as an action error.
  *
  * `health` is the automatic sync loop's phase, failure streak, and next
  * attempt. `isSyncing` tracks syncNow only, so a button's spinner does not
@@ -35,9 +38,9 @@ import type { IKizunaSync } from '../query/kizunasync'
  * The events that can change outbox depth or the checkpoint: every event but
  * COLUMN_OVERWRITTEN. QUEUE_DEPTH follows a local write joining the outbox;
  * the rest (LOCAL_CHANGED, the verdict events, RESET_REQUIRED,
- * CHECKPOINT_EXPIRED) follow a push or pull settling, which is the only
- * signal for a push that applies cleanly (no verdict event of its own) or a
- * pull that commits with no conflict.
+ * CHECKPOINT_EXPIRED) follow a push or pull settling, such as a push that
+ * applies cleanly (no verdict event of its own). A pull that changes no row
+ * raises no event and is followed through `health.lastSuccessAt`.
  */
 function isQueueOrSyncEvent(event: TEngineEvent): boolean {
   return event.type !== EEngineEventType.COLUMN_OVERWRITTEN
@@ -133,7 +136,13 @@ export const createSyncStatusSession = (options: ISyncStatusSessionOptions): ISy
     }
   })
   const unsubscribeHealth = client.onSyncHealth((health) => {
+    const hasSynced = health.lastSuccessAt !== state.health.lastSuccessAt
+
     emit({ health })
+
+    if (hasSynced) {
+      void refresh()
+    }
   })
 
   const syncNow = async (): Promise<void> => {

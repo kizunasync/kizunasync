@@ -26,6 +26,7 @@ export const INTERNAL_TABLES = {
 export const TRACKERS = {
   change: 'track_change',
   delete: 'track_delete',
+  truncate: 'track_truncate',
 } as const
 
 /** TTL (seconds) for the signed download URLs minted by ITransfer adapters. */

@@ -95,6 +95,8 @@ impl ProtocolRemote for ScriptedRemote {
                 tombstones: vec![],
                 signal: None,
                 conflicts: None,
+                unreadable: vec![],
+                unreadable_conflicts: vec![],
             });
         }
         Ok(q.remove(0))
@@ -128,6 +130,7 @@ impl ProtocolRemote for ScriptedRemote {
                 verdicts: Some(verdicts),
                 signal: None,
                 batch: None,
+                unreadable: vec![],
             });
         }
         Ok(q.remove(0))

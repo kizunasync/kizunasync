@@ -23,9 +23,8 @@ export function parseProjection(columns?: string): string[] | null {
 
 /**
  * The column list a write's `select()` names, judged here because the kernel
- * never sees it: the host projects the rows the write returns. An embed and a
- * rename throw LOCAL_UNSUPPORTED as a read's projection does; an empty entry is
- * dropped.
+ * never sees it. Match the read projection rules for embeds, renames, JSON
+ * paths and empty entries.
  */
 export function parseReturnedColumns(columns?: string): string[] | null {
   const projection = parseProjection(columns)
@@ -36,6 +35,9 @@ export function parseReturnedColumns(columns?: string): string[] | null {
     }
     if (entry.includes(':')) {
       throw unsupported(`select("${entry}") (renames are not supported locally)`)
+    }
+    if (entry.includes('->')) {
+      throw unsupported(`select("${entry}") (JSON paths are not supported in a local projection)`)
     }
   }
   return projection?.filter((entry) => entry.length > 0) ?? null

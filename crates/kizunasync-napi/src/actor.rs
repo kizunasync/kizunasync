@@ -1,15 +1,15 @@
 //! The engine thread.
 //!
-//! [`SyncEngine`] is `Send` and not `Sync` (its store owns a
-//! `rusqlite::Connection`), so calls cannot share it across the threads Node
-//! hands us. It lives on one owned thread instead and every call is a message
-//! the thread runs as its own task on a `LocalSet`, over an `Rc<SyncEngine>`.
-//! A local read or write therefore answers while a `pull` or `push` awaits the
-//! promise the JS remote returns; the engine's own gate runs the calls that
-//! pull or push one at a time. The JS side never blocks on `SQLite`, and the
-//! engine never touches the JS thread.
+//! [`SyncEngine`] is `Send` and not `Sync` (its store owns the one database
+//! connection), so calls cannot share it across the threads Node hands us. It
+//! lives on one owned thread instead and every call is a message the thread
+//! runs as its own task on a `LocalSet`, over an `Rc<SyncEngine>`. A local read
+//! or write therefore answers while a `pull` or `push` awaits the promise the
+//! JS remote returns; the engine's own gate runs the calls that pull or push one
+//! at a time. The JS side never blocks on the database, and the engine never
+//! touches the JS thread.
 
-use crate::remote::{JsRemote, RemoteCallback};
+use crate::remote::{EventCallback, JsRemote, RemoteCallback};
 use crate::rpc;
 use kizunasync_engine::bridge::{open_store_at, parse_config};
 use kizunasync_engine::clock;
@@ -36,7 +36,7 @@ pub struct EngineSpec {
     pub database_path: Option<String>,
     pub pull: RemoteCallback,
     pub push: RemoteCallback,
-    pub on_event: RemoteCallback,
+    pub on_event: EventCallback,
 }
 
 pub enum Command {
@@ -148,7 +148,7 @@ async fn serve(engine: Rc<SyncEngine>, mut commands: Receiver<Command>) {
     }
 }
 
-fn build(spec: EngineSpec) -> Result<(SyncEngine, RemoteCallback), EngineError> {
+fn build(spec: EngineSpec) -> Result<(SyncEngine, EventCallback), EngineError> {
     let raw: Value = serde_json::from_str(&spec.config_json)
         .map_err(|error| EngineError::Config(format!("engine config: {error}")))?;
     let config = parse_config(&raw)?;
@@ -162,7 +162,7 @@ fn build(spec: EngineSpec) -> Result<(SyncEngine, RemoteCallback), EngineError> 
 
 /// Forward engine events to JS as the tagged event JSON the `kizunasync` npm package consumes.
 /// Non-blocking: an event is a notification, never backpressure on sync.
-fn event_forwarder(on_event: RemoteCallback) -> EventHandler {
+fn event_forwarder(on_event: EventCallback) -> EventHandler {
     Arc::new(move |event: EngineEvent| {
         // `EngineEvent` is a closed serde enum of owned scalars, so the encode
         // cannot fail; a notification is never worth failing an engine call for.

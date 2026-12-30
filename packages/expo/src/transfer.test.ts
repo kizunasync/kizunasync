@@ -10,7 +10,8 @@
 
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { ETransferError, sha256Hex, type IFileStore } from '@kizunasync/core'
+import { ETransferError, sha256Hex } from '@kizunasync/core'
+import { createRecordingFileStore, createVirtualClock } from '@kizunasync/core/fakes'
 
 let fetchCalls: string[] = []
 let fetchSignals: Array<AbortSignal | undefined> = []
@@ -44,17 +45,6 @@ const clientWith = (signed: TSignedUrlResult): SupabaseClient =>
     storage: { from: () => ({ createSignedUrl: async () => signed }) },
   }) as unknown as SupabaseClient
 
-const recordingFileStore = (): { fileStore: IFileStore; written: Array<{ path: string; bytes: ArrayBuffer }> } => {
-  const written: Array<{ path: string; bytes: ArrayBuffer }> = []
-  const fileStore = {
-    writeAtomic: async (path: string, bytes: ArrayBuffer) => {
-      written.push({ path, bytes })
-    },
-  } as unknown as IFileStore
-
-  return { fileStore, written }
-}
-
 describe('createExpoSupabaseDownload', () => {
   beforeEach(() => {
     fetchCalls = []
@@ -63,7 +53,7 @@ describe('createExpoSupabaseDownload', () => {
   })
 
   test('the native download asks for the exact version, then verifies the bytes', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes: written } = createRecordingFileStore()
     const requests: unknown[] = []
     const client = {
       storage: {
@@ -81,11 +71,11 @@ describe('createExpoSupabaseDownload', () => {
 
     await download({ bucket: 'media', path: 'drawing' }, 'local', { sha256: sha256Hex(BYTES), versionId: 'old' })
     expect(requests).toEqual([{ versionId: 'old' }])
-    expect(written).toEqual([{ path: 'local', bytes: BYTES }])
+    expect(written).toEqual([{ path: 'local', bytes: new Uint8Array(BYTES) }])
   })
 
   test('downloads bytes over a signed URL via expo/fetch and writes them atomically', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes: written } = createRecordingFileStore()
     const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
     const download = createExpoSupabaseDownload({ client, fileStore })
 
@@ -94,11 +84,11 @@ describe('createExpoSupabaseDownload', () => {
     expect(fetchCalls).toEqual(['https://storage.example/signed'])
     expect(written).toHaveLength(1)
     expect(written[0]!.path).toBe('/local/1.jpg')
-    expect(new Uint8Array(written[0]!.bytes)).toEqual(new Uint8Array(BYTES))
+    expect(written[0]!.bytes).toEqual(new Uint8Array(BYTES))
   })
 
   test('verifies the sha256 and rejects a mismatch before writing', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes: written } = createRecordingFileStore()
     const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
     const download = createExpoSupabaseDownload({ client, fileStore })
 
@@ -111,21 +101,29 @@ describe('createExpoSupabaseDownload', () => {
     expect(written).toHaveLength(1)
   })
 
-  test('a 404 signed-url error throws the notYetAvailable transfer code (re-queueable)', async () => {
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: null, error: { message: 'object not found', status: 404 } })
+  test.each([
+    ['a 404 signed-url error throws the notYetAvailable transfer code (re-queueable)', 'sign', 404, ETransferError.notYetAvailable, 'attachment not available'],
+    ['a 403 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'sign', 403, undefined, '403'],
+    ['a 500 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'sign', 500, undefined, '500'],
+    ['a 404 fetch response throws the notYetAvailable transfer code (re-queueable)', 'fetch', 404, ETransferError.notYetAvailable, '404'],
+    ['a 403 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'fetch', 403, undefined, '403'],
+    ['a 500 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', 'fetch', 500, undefined, '500'],
+  ])('%s', async (_name, refusedAt, status, code, mentioned) => {
+    fetchImpl = async () => ({ ok: false, status, arrayBuffer: async () => BYTES })
+    const { fileStore } = createRecordingFileStore()
+    const client = clientWith(refusedAt === 'sign' ? { data: null, error: { message: 'refused', status } } : { data: { signedUrl: 'https://storage.example/signed' }, error: null })
     const download = createExpoSupabaseDownload({ client, fileStore })
+    const failure: { code?: string; message?: string } = await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').then(
+      () => ({}),
+      (error: Error & { code?: string }) => error,
+    )
 
-    const caught: { code?: string } = {}
-
-    await download({ bucket: 'todos', path: 'missing.jpg' }, '/local/x.jpg').catch((error: { code?: string }) => {
-      caught.code = error.code
-    })
-    expect(caught.code).toBe(ETransferError.notYetAvailable)
+    expect(failure.code).toBe(code)
+    expect(failure.message).toContain(mentioned)
   })
 
   test('a Storage 404 carried inside a 400 at either phase keeps an ordinary download queued', async () => {
-    const { fileStore, written } = recordingFileStore()
+    const { fileStore, writes: written } = createRecordingFileStore()
     const error = { message: 'not found', status: 400, statusCode: '404' }
     const missing = clientWith({ data: null, error })
     const signed = clientWith({ data: { signedUrl: 'https://storage.example/attachment' }, error: null })
@@ -142,223 +140,95 @@ describe('createExpoSupabaseDownload', () => {
     expect(fetchCalls).toHaveLength(1)
     expect(written).toHaveLength(0)
   })
-
-  test('a 403 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: null, error: { message: 'permission denied', status: 403 } })
-    const download = createExpoSupabaseDownload({ client, fileStore })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').catch(
-      (error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      },
-    )
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('403')
-  })
-
-  test('a 500 signed-url error throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: null, error: { message: 'internal error', status: 500 } })
-    const download = createExpoSupabaseDownload({ client, fileStore })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').catch(
-      (error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      },
-    )
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('500')
-  })
-
-  test('a 404 fetch response throws the notYetAvailable transfer code (re-queueable)', async () => {
-    fetchImpl = async () => ({ ok: false, status: 404, arrayBuffer: async () => BYTES })
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
-    const download = createExpoSupabaseDownload({ client, fileStore })
-
-    const caught: { code?: string } = {}
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').catch((error: { code?: string }) => {
-      caught.code = error.code
-    })
-    expect(caught.code).toBe(ETransferError.notYetAvailable)
-  })
-
-  test('a 403 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    fetchImpl = async () => ({ ok: false, status: 403, arrayBuffer: async () => BYTES })
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
-    const download = createExpoSupabaseDownload({ client, fileStore })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').catch(
-      (error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      },
-    )
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('403')
-  })
-
-  test('a 500 fetch response throws WITHOUT the notYetAvailable code (a real failure, not a re-queue)', async () => {
-    fetchImpl = async () => ({ ok: false, status: 500, arrayBuffer: async () => BYTES })
-    const { fileStore } = recordingFileStore()
-    const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
-    const download = createExpoSupabaseDownload({ client, fileStore })
-
-    const caught: { code?: string; message?: string } = {}
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg').catch(
-      (error: { code?: string; message?: string }) => {
-        caught.code = error.code
-        caught.message = error.message
-      },
-    )
-    expect(caught.code).toBeUndefined()
-    expect(caught.message).toContain('500')
-  })
 })
-
-// MARK: - Deadlines
 
 /**
  * Both waits are bounded and the byte fetch carries a real AbortSignal, so a
  * hung socket is dropped rather than merely stopped being waited on. Timers are
- * injected so a blown deadline is fired on demand rather than waited out.
+ * virtual, so each deadline is reached on demand.
  */
+// MARK: - Deadlines
 
-/** Fires whatever the code under test armed, in order, without a wall clock. */
-const manualTimers = (): {
-  setTimer: (callback: () => void, delayMs: number) => unknown
-  clearTimer: (handle: unknown) => void
-  armed: () => number[]
-  fireAll: () => void
-} => {
-  const pending = new Map<number, { callback: () => void; delayMs: number }>()
-  let next = 0
+/** Where a download stops answering. */
+const STALLS = ['sign', 'headers', 'body', 'nowhere'] as const
 
-  return {
-    setTimer: (callback, delayMs) => {
-      next += 1
-      pending.set(next, { callback, delayMs })
+/** A wait that never answers, and rejects on abort only when the fetch obeys its signal. */
+const stalled = <T>(signal: AbortSignal | undefined, obeysAbort: boolean): Promise<T> =>
+  new Promise<T>((_resolve, reject) => {
+    if (obeysAbort) {
+      signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    }
+  })
 
-      return next
-    },
-    clearTimer: (handle) => {
-      pending.delete(handle as number)
-    },
-    armed: () => [...pending.values()].map((entry) => entry.delayMs),
-    fireAll: () => {
-      for (const [handle, entry] of [...pending]) {
-        pending.delete(handle)
-        entry.callback()
-      }
-    },
-  }
-}
-
-const neverSettles = <T>(): Promise<T> => new Promise<T>(() => undefined)
+/** Every microtask and pending callback queued so far, drained. */
+const drain = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('createExpoSupabaseDownload deadlines', () => {
   beforeEach(() => {
     fetchCalls = []
     fetchSignals = []
-    fetchImpl = async () => ({ ok: true, status: 200, arrayBuffer: async () => BYTES })
   })
 
-  test('a hung signed-URL request rejects with the retryable timeout code', async () => {
-    const timers = manualTimers()
-    const { fileStore } = recordingFileStore()
-    const client = {
-      storage: { from: () => ({ createSignedUrl: () => neverSettles<TSignedUrlResult>() }) },
-    } as unknown as SupabaseClient
-    const download = createExpoSupabaseDownload({
-      client,
-      fileStore,
-      controlTimeoutMs: 30_000,
-      setTimer: timers.setTimer,
-      clearTimer: timers.clearTimer,
-    })
+  test('a download stalled in any phase ends at its deadline, aborts the request and writes nothing', async () => {
+    const cases = STALLS.flatMap((stall) =>
+      [true, false].flatMap((obeysAbort) =>
+        [undefined, 7_000].flatMap((controlTimeoutMs) => [undefined, 90_000].map((bytesTimeoutMs) => ({ stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs }))),
+      ),
+    )
 
-    const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
+    for (const { stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs } of cases) {
+      const label = { stall, obeysAbort, controlTimeoutMs, bytesTimeoutMs }
+      const clock = createVirtualClock()
+      const { fileStore, writes: written } = createRecordingFileStore()
+      const signed = { data: { signedUrl: 'https://storage.example/signed' }, error: null }
+      const client = {
+        storage: { from: () => ({ createSignedUrl: () => (stall === 'sign' ? stalled(undefined, false) : Promise.resolve(signed)) }) },
+      } as unknown as SupabaseClient
 
-    await Promise.resolve()
-    expect(timers.armed()).toEqual([30_000])
-    timers.fireAll()
+      fetchSignals = []
+      fetchImpl = async (_url, init) => {
+        if (stall === 'headers') {
+          return stalled(init?.signal, obeysAbort)
+        }
+        return { ok: true, status: 200, arrayBuffer: async () => (stall === 'body' ? stalled<ArrayBuffer>(init?.signal, obeysAbort) : BYTES) }
+      }
 
-    const caught: { code?: string; message?: string } = {}
-
-    await pending.catch((error: { code?: string; message?: string }) => {
-      caught.code = error.code
-      caught.message = error.message
-    })
-    expect(caught.code).toBe(ETransferError.timedOut)
-    expect(caught.message).toContain('30000ms')
-    expect(fetchCalls).toEqual([])
-  })
-
-  test('a hung byte fetch is aborted and rejects with the retryable timeout code', async () => {
-    const timers = manualTimers()
-    const { fileStore, written } = recordingFileStore()
-    const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
-
-    fetchImpl = async (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      const download = createExpoSupabaseDownload({
+        client,
+        fileStore,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        ...(controlTimeoutMs === undefined ? {} : { controlTimeoutMs }),
+        ...(bytesTimeoutMs === undefined ? {} : { bytesTimeoutMs }),
       })
-    const download = createExpoSupabaseDownload({
-      client,
-      fileStore,
-      bytesTimeoutMs: 120_000,
-      setTimer: timers.setTimer,
-      clearTimer: timers.clearTimer,
-    })
+      const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
 
-    const pending = download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
+      // Handled here so a rejection that lands while the clock moves is not reported as unhandled.
+      pending.catch(() => undefined)
+      await drain()
 
-    // The fetch having been issued is the observable point at which the byte deadline is the one armed, so wait for that rather than for a number of turns the implementation happens to take.
-    while (fetchSignals.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (stall === 'nowhere') {
+        expect({ label, status: Bun.peek.status(pending), writes: written.length, timers: clock.armedCount() }).toEqual({ label, status: 'fulfilled', writes: 1, timers: 0 })
+        continue
+      }
+
+      // The documented deadlines: 30 s to sign, 120 s for the bytes, or the option given.
+      const deadlineMs = stall === 'sign' ? (controlTimeoutMs ?? 30_000) : (bytesTimeoutMs ?? 120_000)
+
+      await clock.advance(deadlineMs - 1)
+      await drain()
+      expect({ label, status: Bun.peek.status(pending), aborted: fetchSignals[0]?.aborted }).toEqual({ label, status: 'pending', aborted: stall === 'sign' ? undefined : false })
+
+      await clock.advance(1)
+      await drain()
+      expect({ label, status: Bun.peek.status(pending) }).toEqual({ label, status: 'rejected' })
+      await expect(pending).rejects.toMatchObject({ code: 'ATTACHMENT_TRANSFER_TIMEOUT', message: expect.stringContaining(`${deadlineMs}ms`) })
+      expect({ label, signals: fetchSignals.map((signal) => signal?.aborted), writes: written.length, timers: clock.armedCount() }).toEqual({
+        label,
+        signals: stall === 'sign' ? [] : [true],
+        writes: 0,
+        timers: 0,
+      })
     }
-    expect(timers.armed()).toEqual([120_000])
-    expect(fetchSignals[0]?.aborted).toBe(false)
-    timers.fireAll()
-
-    const caught: { code?: string; message?: string } = {}
-
-    await pending.catch((error: { code?: string; message?: string }) => {
-      caught.code = error.code
-      caught.message = error.message
-    })
-    expect(caught.code).toBe(ETransferError.timedOut)
-    expect(caught.message).toContain('120000ms')
-    expect(fetchSignals[0]?.aborted).toBe(true)
-    expect(written).toEqual([])
-  })
-
-  test('a download that settles disarms both deadlines', async () => {
-    const timers = manualTimers()
-    const { fileStore, written } = recordingFileStore()
-    const client = clientWith({ data: { signedUrl: 'https://storage.example/signed' }, error: null })
-    const download = createExpoSupabaseDownload({
-      client,
-      fileStore,
-      setTimer: timers.setTimer,
-      clearTimer: timers.clearTimer,
-    })
-
-    await download({ bucket: 'todos', path: 'u/1.jpg' }, '/local/1.jpg')
-
-    expect(written).toHaveLength(1)
-    expect(timers.armed()).toEqual([])
   })
 })

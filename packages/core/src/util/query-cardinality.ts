@@ -33,6 +33,15 @@ export function isSingleRowBuild(build: (kizunasync: IKizunaSync) => TShapedQuer
   }
 }
 
+/** The table a build reads. A build that throws names none, so its binding runs again on every change. */
+export function getQueriedTable(build: (kizunasync: IKizunaSync) => Pick<TQuery, 'table'>, client: IKizunaSync): string | undefined {
+  try {
+    return build(client).table
+  } catch {
+    return undefined
+  }
+}
+
 /** The `data` a binding holds before its first read resolves. */
 export function createEmptyQueryData<T>(isSingle: boolean): TQueryData<T> {
   return isSingle ? null : []

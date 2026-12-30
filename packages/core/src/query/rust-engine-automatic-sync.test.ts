@@ -18,17 +18,16 @@
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createRustEngine } from './rust-engine'
+import { createManualTimers } from '../fakes/manual-timers'
+import { createIdleRemote } from '../fakes/remotes'
+import { TODOS_ENGINE_CONFIG } from '../fakes/scripted-engine'
 import { WAKE_DEBOUNCE_MS } from '../host/sync-scheduler'
 import { noopLogger, type ILogger } from '../util/logger'
 import type { IAppClientEngine } from './select-engine'
 import type { IEngineLeadership, TEngineTransportFactory } from '../ports/engine-transport'
-import type { IProtocolRemote } from '../ports/protocol-remote'
-import { EEngineEventType, type TEngineConfig } from '../wire/types'
+import { EEngineEventType } from '../wire/types'
 
-const CONFIG: TEngineConfig = {
-  tables: { todos: { bucketColumn: 'owner_id', bucketParams: { owner_id: 'user-a' } } },
-  schemaVersion: 1,
-}
+const CONFIG = TODOS_ENGINE_CONFIG
 
 const NOW = '2024-01-01T00:00:00.000Z'
 
@@ -36,10 +35,7 @@ const POLL_MS = 1_000
 
 const UNBLOCKED_CHECKPOINT = { cursor: '0', soft_blocked: false, soft_block_reason: null }
 
-const idleRemote: IProtocolRemote = {
-  pull: () => Promise.reject(new Error('the fake transport never calls the remote')),
-  push: () => Promise.reject(new Error('the fake transport never calls the remote')),
-}
+const idleRemote = createIdleRemote('the fake transport never calls the remote')
 
 // MARK: - Harness
 
@@ -136,9 +132,7 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 
 const harness = (options: THarnessOptions = {}): TAutomaticHarness => {
   const calls: string[] = []
-  const armedDelays: number[] = []
-  const pending = new Map<number, () => void>()
-  let nextHandle = 0
+  const timers = createManualTimers()
   let emitEvent: (eventJson: string) => void = () => undefined
   const connectivityListeners = new Set<(online: boolean) => void>()
   const wakeup = fakeSignal()
@@ -184,40 +178,26 @@ const harness = (options: THarnessOptions = {}): TAutomaticHarness => {
       foreground,
       pollIntervalMs: options.pollIntervalMs ?? 0,
       shouldSyncAutomatically: options.shouldSyncAutomatically,
-      setTimer: (callback, delayMs) => {
-        armedDelays.push(delayMs)
-        nextHandle += 1
-        pending.set(nextHandle, callback)
-
-        return nextHandle
-      },
-      clearTimer: (handle) => {
-        pending.delete(handle as number)
-      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
     },
   })
 
   opened.push(engine)
   const fire = async (): Promise<void> => {
-    const due = [...pending.values()]
-
-    pending.clear()
-
-    for (const callback of due) {
-      callback()
-    }
+    timers.fireAll()
     await flush()
   }
 
   return {
     engine,
     syncCalls: () => calls.filter((method) => method === 'sync').length,
-    armedDelays,
+    armedDelays: timers.armedDelays,
     fire,
     settleStart: async () => {
       await fire()
       calls.length = 0
-      armedDelays.length = 0
+      timers.armedDelays.length = 0
     },
     emit: (event) => {
       emitEvent(JSON.stringify(event))

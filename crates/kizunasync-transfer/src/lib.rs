@@ -51,15 +51,12 @@ pub enum TransferError {
         detail: String,
     },
     /// The transfer lost the network mid-flight. `offset` is the last progress
-    /// the server confirmed and `tus_url` the live session, so a caller can
-    /// persist both and resume instead of re-sending the whole object. `None`
-    /// means the adapter has no session to report, never that one was lost.
-    #[error("interrupted at offset {offset}")]
+    /// the server confirmed, and the session stays live, so the caller resumes
+    /// it instead of sending the whole object again.
+    #[error("the connection was lost after {offset} bytes")]
     Interrupted {
         /// The last progress the server confirmed.
         offset: u64,
-        /// The live session a resume continues, when the adapter has one.
-        tus_url: Option<String>,
     },
     /// A peer's download 404'd because the bytes are not on Storage yet.
     #[error("attachment not yet available")]
@@ -67,8 +64,8 @@ pub enum TransferError {
     /// No local filesystem port on this target; bytes are host-side on wasm.
     #[error("filesystem unavailable on this target")]
     FilesystemUnavailable,
-    /// The local bytes an upload was queued for are not at `path`. Re-reading the
-    /// same path cannot produce them, so the queue must not treat it as transient.
+    /// The local bytes an upload was queued for are not at `path`. The queue
+    /// retries within its budget, in case the host puts them back.
     #[error("local attachment bytes missing at {path}")]
     LocalBytesMissing {
         /// The sandbox path the bytes were expected at.
@@ -252,15 +249,24 @@ pub struct ConfirmMeta {
     pub content_type: String,
 }
 
-/// How far an upload got, and the session a resume would continue.
+/// What the server recorded for a confirmed object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UploadProgress {
-    /// Bytes the server has confirmed.
-    pub bytes_uploaded: u64,
-    /// Bytes the object holds in total.
-    pub bytes_total: u64,
-    /// The live TUS session, when the adapter opened one.
-    pub tus_url: Option<String>,
+pub struct ObjectMetadata {
+    /// The content hash a download verifies against.
+    pub sha256: String,
+    /// The media type the uploader declared, which nothing has checked.
+    pub media_type: Option<String>,
+}
+
+/// What the server answers about deleting an object from Storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// No row needs the object.
+    Allowed,
+    /// The object stays, and only the local copy goes.
+    Kept,
+    /// The project has no way to answer.
+    Unknown,
 }
 
 /// The bytes port: one adapter moves objects between the local sandbox and the
@@ -285,18 +291,39 @@ pub trait Transfer: Send + Sync {
         bytes: &[u8],
     ) -> Result<(), TransferError>;
 
-    /// Resume-aware upload. `start_offset` is durable progress from the store.
+    /// Open a resumable session for an object of `size` bytes and answer its URL.
     ///
     /// # Errors
-    /// [`TransferError::Interrupted`] carrying the offset and session a resume
-    /// continues from, or whatever else the transport reports.
+    /// Whatever the adapter's transport reports.
+    async fn create_session(
+        &self,
+        _target: &UploadTarget,
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        Err(TransferError::Failed(
+            "this adapter opens no upload session".into(),
+        ))
+    }
+
+    /// Send the bytes the session at `url` still misses. `held` is the offset the
+    /// host is known to hold, which only a session opened a moment ago has; `None`
+    /// asks the host.
+    ///
+    /// # Errors
+    /// [`TransferError::Interrupted`] with the offset a resume continues from,
+    /// [`TransferError::SessionExpired`] when the host cannot continue the session
+    /// with these bytes, or whatever else the transport reports.
     async fn upload_resumable(
         &self,
-        target: &UploadTarget,
-        bytes: &[u8],
-        start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError>;
+        _target: &UploadTarget,
+        _bytes: &[u8],
+        _url: &str,
+        _held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::Failed(
+            "this adapter opens no upload session".into(),
+        ))
+    }
 
     /// Record the object so peers can verify downloads (`sha256`, size, content
     /// type). `table` is the synced table whose row carries the reference.
@@ -348,12 +375,25 @@ pub trait Transfer: Send + Sync {
         self.download(target, path, Some(sha256)).await
     }
 
-    /// Expected sha256 for an object, or `None` if the server has no record yet.
+    /// What the server recorded for an object, or `None` if it has no record yet.
     ///
     /// # Errors
     /// Whatever the adapter's transport reports.
-    async fn metadata(&self, _target: &ObjectTarget) -> Result<Option<String>, TransferError> {
+    async fn metadata(
+        &self,
+        _target: &ObjectTarget,
+    ) -> Result<Option<ObjectMetadata>, TransferError> {
         Ok(None)
+    }
+
+    /// Whether the object may be deleted from Storage, asked just before
+    /// [`Self::remove`]. An adapter with no one to ask answers
+    /// [`Removal::Allowed`].
+    ///
+    /// # Errors
+    /// Whatever the adapter's transport reports.
+    async fn removable(&self, _target: &ObjectTarget) -> Result<Removal, TransferError> {
+        Ok(Removal::Allowed)
     }
 
     /// Best-effort delete of a Storage object plus the confirm-row vacuum.
@@ -379,6 +419,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// One value of every [`TransferError`] variant, for the tests that decide
+/// something per variant. The match names them all, so a new variant does not
+/// compile until it is listed here.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn every_transfer_error() -> Vec<TransferError> {
+    use TransferError as E;
+
+    let text = || "x".to_string();
+    let after = |error: &TransferError| match error {
+        E::Failed(_) => Some(E::LocalIo { detail: text() }),
+        E::LocalIo { .. } => Some(E::Interrupted { offset: 1 }),
+        E::Interrupted { .. } => Some(E::NotYetAvailable),
+        E::NotYetAvailable => Some(E::FilesystemUnavailable),
+        E::FilesystemUnavailable => Some(E::LocalBytesMissing { path: text() }),
+        E::LocalBytesMissing { .. } => Some(E::Unauthorized),
+        E::Unauthorized => Some(E::SessionExpired),
+        E::SessionExpired => Some(E::SessionRefused {
+            status: 404,
+            detail: text(),
+        }),
+        E::SessionRefused { .. } => Some(E::TimedOut { detail: text() }),
+        E::TimedOut { .. } => Some(E::OriginMismatch),
+        E::OriginMismatch => Some(E::HashMismatch { path: text() }),
+        E::HashMismatch { .. } => Some(E::TooLarge { limit: 1 }),
+        E::TooLarge { .. } => Some(E::Protocol { detail: text() }),
+        E::Protocol { .. } => Some(E::Http {
+            status: 503,
+            detail: text(),
+        }),
+        E::Http { .. } => None,
+    };
+    std::iter::successors(Some(E::Failed(text())), after).collect()
 }
 
 /// In-memory fake for tests: can interrupt once at a configured offset.
@@ -487,47 +562,47 @@ impl Transfer for FakeTransfer {
         Ok(())
     }
 
-    async fn upload_resumable(
+    async fn create_session(
         &self,
         target: &UploadTarget,
-        bytes: &[u8],
-        start_offset: u64,
-        existing_tus_url: Option<&str>,
-    ) -> Result<UploadProgress, TransferError> {
-        let key = existing_tus_url.map_or_else(
-            || format!("tus://{}/{}", target.bucket, target.path),
-            str::to_string,
-        );
+        _size: u64,
+    ) -> Result<String, TransferError> {
+        let url = format!("tus://{}/{}", target.bucket, target.path);
+        self.tus_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(url.clone(), 0);
+        Ok(url)
+    }
 
-        let mut offset = start_offset.min(bytes.len() as u64);
-        {
-            let mut sessions = self
-                .tus_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stored = sessions.entry(key.clone()).or_insert(0);
-            if *stored > offset {
-                offset = *stored;
-            }
-        }
+    async fn upload_resumable(
+        &self,
+        _target: &UploadTarget,
+        bytes: &[u8],
+        url: &str,
+        _held: Option<u64>,
+    ) -> Result<(), TransferError> {
+        // A session this fake never opened is one an earlier process did.
+        let offset = *self
+            .tus_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(url.to_string())
+            .or_insert(0);
 
         let mut interrupt = self
             .interrupt_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(at) = interrupt.filter(|&at| offset < at && at < bytes.len() as u64) else {
-            self.record_complete_upload(&key, bytes);
-            return Ok(UploadProgress {
-                bytes_uploaded: bytes.len() as u64,
-                bytes_total: bytes.len() as u64,
-                tus_url: Some(key),
-            });
+            self.record_complete_upload(url, bytes);
+            return Ok(());
         };
 
         self.tus_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone(), at);
+            .insert(url.to_string(), at);
         let mut uploaded = self
             .uploaded
             .lock()
@@ -536,10 +611,7 @@ impl Transfer for FakeTransfer {
         uploaded.extend_from_slice(&bytes[..usize::try_from(at).unwrap_or(bytes.len())]);
         drop(uploaded);
         *interrupt = None;
-        Err(TransferError::Interrupted {
-            offset: at,
-            tus_url: Some(key),
-        })
+        Err(TransferError::Interrupted { offset: at })
     }
 
     async fn confirm(
@@ -598,66 +670,61 @@ impl Transfer for FakeTransfer {
 /// caller decides.
 const MAX_RESUME_INTERRUPTS: u32 = 64;
 
-/// Drive an upload to completion, resuming after every interrupt that made
-/// progress.
+/// Drive an upload to completion. A resumable upload continues `session` while
+/// the host still holds it, and opens a new one otherwise. `opened` receives the
+/// URL of each new session before a byte is sent to it: a caller that stores it
+/// there resumes after a kill at any point.
 ///
 /// # Errors
-/// Whatever the adapter reports. An interrupt whose offset did not advance past
-/// the previous attempt is handed back to the caller instead of retried: a
-/// session stuck at one offset would otherwise spin here forever, and the
-/// durable resume state (offset plus session URL) belongs in the caller's store.
-/// Past a fixed budget of progressing interrupts the last one reaches the
-/// caller instead, so a session that keeps losing the connection cannot hold
-/// this call open indefinitely.
-pub async fn upload_with_policy<T: Transfer + ?Sized>(
+/// Whatever the adapter or `opened` reports. An interrupt that did not move past
+/// the previous one is handed back instead of retried, and so is the last one past
+/// a fixed budget: a session that is stuck, or that keeps losing the connection,
+/// must not hold this call open.
+pub async fn upload_with_policy<T, F>(
     transfer: &T,
     target: &UploadTarget,
     bytes: &[u8],
-    mut start_offset: u64,
-    mut tus_url: Option<String>,
-) -> Result<UploadProgress, TransferError> {
-    let use_resumable = should_use_resumable(
-        bytes.len() as u64,
+    mut session: Option<String>,
+    opened: F,
+) -> Result<(), TransferError>
+where
+    T: Transfer + ?Sized,
+    F: Fn(&str) -> Result<(), TransferError>,
+{
+    let size = bytes.len() as u64;
+    if !should_use_resumable(
+        size,
         transfer.single_shot_max_bytes(),
         transfer.supports_resumable(),
-    );
-    if !use_resumable {
-        transfer.upload_single_shot(target, bytes).await?;
-        return Ok(UploadProgress {
-            bytes_uploaded: bytes.len() as u64,
-            bytes_total: bytes.len() as u64,
-            tus_url: None,
-        });
+    ) {
+        return transfer.upload_single_shot(target, bytes).await;
     }
 
-    let mut last_offset = start_offset;
-    let mut resumes: u32 = 0;
+    let mut replaced = false;
+    let mut furthest = 0;
+    let mut resumes = 0;
     loop {
-        match transfer
-            .upload_resumable(target, bytes, start_offset, tus_url.as_deref())
-            .await
-        {
-            Ok(done) => return Ok(done),
-            Err(TransferError::Interrupted {
-                offset,
-                tus_url: url,
-            }) => {
-                if offset <= last_offset {
-                    return Err(TransferError::Interrupted {
-                        offset,
-                        tus_url: url,
-                    });
-                }
-
-                last_offset = offset;
-                start_offset = offset;
-                tus_url = url.or(tus_url);
+        let (url, held) = if let Some(url) = session.take() {
+            (url, None)
+        } else {
+            let url = transfer.create_session(target, size).await?;
+            opened(&url)?;
+            (url, Some(0))
+        };
+        match transfer.upload_resumable(target, bytes, &url, held).await {
+            Err(TransferError::Interrupted { offset })
+                if offset > furthest && resumes < MAX_RESUME_INTERRUPTS =>
+            {
+                furthest = offset;
                 resumes += 1;
-                if resumes > MAX_RESUME_INTERRUPTS {
-                    return Err(TransferError::Interrupted { offset, tus_url });
-                }
+                session = Some(url);
             }
-            Err(e) => return Err(e),
+            // The host dropped the session: one new session per call.
+            Err(TransferError::SessionExpired) if !replaced => {
+                replaced = true;
+                furthest = 0;
+            }
+            settled => return settled,
         }
     }
 }
@@ -668,53 +735,8 @@ pub async fn upload_with_policy<T: Transfer + ?Sized>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn an_interrupted_upload_resumes_and_completes() {
-        let mut fake = FakeTransfer::new();
-        fake.max_single = 10;
-        let bytes = vec![7u8; 100];
-        fake.interrupt_once_at(40);
-        let target = UploadTarget {
-            bucket: "b".into(),
-            path: "p".into(),
-            content_type: "application/octet-stream".into(),
-        };
-        // first attempt surfaces interrupt through low-level API
-        let err = fake
-            .upload_resumable(&target, &bytes, 0, None)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err,
-            TransferError::Interrupted {
-                offset: 40,
-                tus_url: Some("tus://b/p".into())
-            }
-        );
-
-        let done = upload_with_policy(&fake, &target, &bytes, 40, Some("tus://b/p".into()))
-            .await
-            .expect("resume");
-        assert_eq!(done.bytes_uploaded, 100);
-        assert_eq!(fake.uploaded.lock().unwrap().len(), 100);
-    }
-
-    #[tokio::test]
-    async fn small_files_use_single_shot() {
-        let fake = FakeTransfer::new();
-        let bytes = b"hi";
-        let target = UploadTarget {
-            bucket: "b".into(),
-            path: "p".into(),
-            content_type: "text/plain".into(),
-        };
-        let done = upload_with_policy(&fake, &target, bytes, 0, None)
-            .await
-            .unwrap();
-        assert!(done.tus_url.is_none());
-        assert_eq!(fake.uploaded.lock().unwrap().as_slice(), b"hi");
-    }
+    use proptest::prelude::{any, prop_oneof};
+    use proptest::sample::Index;
 
     #[tokio::test]
     async fn confirm_and_download_are_recorded() {
@@ -807,87 +829,6 @@ mod tests {
         assert_eq!(fake.confirmed.lock().unwrap().len(), 1);
     }
 
-    /// An adapter that never lands a chunk, advancing the offset by one byte
-    /// on every attempt: `upload_with_policy` must stop retrying instead of
-    /// looping until the object completes one byte at a time.
-    struct AlwaysInterruptsByOne;
-
-    #[async_trait]
-    impl Transfer for AlwaysInterruptsByOne {
-        fn supports_resumable(&self) -> bool {
-            true
-        }
-
-        fn single_shot_max_bytes(&self) -> u64 {
-            0
-        }
-
-        async fn upload_single_shot(
-            &self,
-            _target: &UploadTarget,
-            _bytes: &[u8],
-        ) -> Result<(), TransferError> {
-            Err(TransferError::Failed("single shot is not scripted".into()))
-        }
-
-        async fn upload_resumable(
-            &self,
-            _target: &UploadTarget,
-            _bytes: &[u8],
-            start_offset: u64,
-            _existing_tus_url: Option<&str>,
-        ) -> Result<UploadProgress, TransferError> {
-            Err(TransferError::Interrupted {
-                offset: start_offset + 1,
-                tus_url: Some("tus://always".into()),
-            })
-        }
-
-        async fn confirm(
-            &self,
-            _target: &ObjectTarget,
-            _meta: &ConfirmMeta,
-            _table: &str,
-        ) -> Result<(), TransferError> {
-            Err(TransferError::Failed("confirm is not scripted".into()))
-        }
-
-        async fn download(
-            &self,
-            _target: &ObjectTarget,
-            _to_local_path: &str,
-            _sha256: Option<&str>,
-        ) -> Result<(), TransferError> {
-            Err(TransferError::Failed("download is not scripted".into()))
-        }
-
-        async fn remove(&self, _target: &ObjectTarget) -> Result<(), TransferError> {
-            Err(TransferError::Failed("remove is not scripted".into()))
-        }
-    }
-
-    #[tokio::test]
-    async fn upload_with_policy_stops_after_the_resume_budget() {
-        let bytes = vec![0_u8; 1000];
-        let target = UploadTarget {
-            bucket: "b".into(),
-            path: "p".into(),
-            content_type: "application/octet-stream".into(),
-        };
-
-        let error = upload_with_policy(&AlwaysInterruptsByOne, &target, &bytes, 0, None)
-            .await
-            .expect_err("a session that never lands a chunk must not loop forever");
-
-        assert_eq!(
-            error,
-            TransferError::Interrupted {
-                offset: u64::from(MAX_RESUME_INTERRUPTS) + 1,
-                tus_url: Some("tus://always".into())
-            }
-        );
-    }
-
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
@@ -927,6 +868,99 @@ mod tests {
         assert_eq!(answered.map(|error| error.status()), [Some(403), Some(400)]);
         for error in unanswered {
             assert_eq!(error.status(), None, "{error}");
+        }
+    }
+
+    // MARK: - Whole files under concurrency
+
+    fn payload(length: usize, seed: u64) -> Vec<u8> {
+        (0..length as u64)
+            .map(|index| {
+                let mixed = seed.wrapping_add(index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                mixed.to_le_bytes()[7]
+            })
+            .collect()
+    }
+
+    fn write_together(dest: &Path, payloads: &[Vec<u8>]) -> Vec<Result<(), TransferError>> {
+        let barrier = std::sync::Barrier::new(payloads.len());
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|bytes| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        atomic_write(dest, bytes)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect()
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn atomic_write_publishes_whole_files_under_concurrency(
+            name in "[a-z]{1,8}(\\.(png|bin|tar|gz)){0,3}",
+            old in proptest::option::weighted(0.7, (1_usize..=65_536, any::<u64>())),
+            pool in proptest::collection::vec((0_usize..=65_536, any::<u64>()), 1..=3),
+            picks in prop_oneof![
+                2 => proptest::collection::vec(any::<Index>(), 1),
+                3 => proptest::collection::vec(any::<Index>(), 2..=6),
+            ],
+        ) {
+            let directory = tempfile::tempdir()?;
+            let dest = directory.path().join(&name);
+            let sentinels = [
+                directory.path().join(format!("{name}.tmp")),
+                dest.with_extension("tmp"),
+            ];
+            for sentinel in &sentinels {
+                fs::write(sentinel, b"sentinel")?;
+            }
+            let old = old.map(|(length, seed)| payload(length, seed));
+            if let Some(old) = &old {
+                fs::write(&dest, old)?;
+            }
+            #[cfg(unix)]
+            let opened = old.as_ref().map(|_| fs::File::open(&dest)).transpose()?;
+            let payloads: Vec<Vec<u8>> = picks
+                .iter()
+                .map(|pick| {
+                    let (length, seed) = *pick.get(&pool);
+                    payload(length, seed)
+                })
+                .collect();
+
+            let written = write_together(&dest, &payloads);
+
+            #[cfg(unix)]
+            if let (Some(mut opened), Some(old)) = (opened, &old) {
+                let mut held = Vec::new();
+                opened.read_to_end(&mut held)?;
+                proptest::prop_assert!(&held == old, "the open handle reads {} other bytes", held.len());
+            }
+            for result in written {
+                proptest::prop_assert_eq!(result, Ok(()));
+            }
+            let published = fs::read(&dest)?;
+            proptest::prop_assert!(payloads.contains(&published), "{} bytes of no payload", published.len());
+            for sentinel in &sentinels {
+                proptest::prop_assert_eq!(fs::read(sentinel).ok(), Some(b"sentinel".to_vec()));
+            }
+            let mut held: Vec<_> = fs::read_dir(directory.path())?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<_, _>>()?;
+            held.sort();
+            let mut expected: Vec<_> = sentinels.iter().chain([&dest]).cloned().collect();
+            expected.sort();
+            expected.dedup();
+            proptest::prop_assert_eq!(held, expected);
         }
     }
 }

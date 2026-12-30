@@ -10,26 +10,15 @@
  * JWT + the authenticated role. Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
+import * as fc from 'fast-check'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 const { db, reachable } = await connectOrSkip('rpc-hlc-skew-clamp')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
-
-class Rollback extends Error {}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-  server_row?: unknown
-}
+closeAfterAll(db)
 
 const FAR_FUTURE_HLC = '9999-12-31T23:59:59.999Z|0|00000000-0000-4000-8000-deadbeef0001'
 
@@ -45,10 +34,7 @@ async function pushHlc(
   columns: Record<string, unknown>,
   hlc: string,
 ): Promise<IVerdict> {
-  const claims = JSON.stringify({ sub: actorId, role: 'authenticated' })
-
-  await tx`select set_config('request.jwt.claims', ${claims}, true)`
-  await tx`set local role authenticated`
+  await actAs(tx, actorId)
   const batch = {
     atomic: false,
     mutations: [
@@ -65,61 +51,46 @@ async function pushHlc(
 
 describe.skipIf(!reachable)('kizunasync.push hlc-mode clamps far-future HLCs', () => {
   test('a far-future HLC write does NOT lock the column out, an honest write OVERWRITES it', async () => {
-    let result:
-      | { farVerdict: IVerdict; honestVerdict: IVerdict; finalTitle: string | null }
-      | undefined
+    const result = await inRolledBackTxn(db!, async (tx) => {
+      // Opt todos into hlc mode inside this rolled-back txn only.
+      await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
 
-    try {
-      await db!.begin(async (tx) => {
-        // Opt todos into hlc mode inside this rolled-back txn only.
-        await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
+      const [actor] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+      const [todo] = await tx`
+        insert into public.todos (id, user_id, title, done)
+        values (gen_random_uuid(), ${actor.id}, 'original', false)
+        returning id`
 
-        const [actor] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const [todo] = await tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${actor.id}, 'original', false)
-          returning id`
+      // 1. Poison attempt: applied (beats empty high-water), but high-water is CLAMPED to ~now.
+      const farVerdict = await pushHlc(
+        tx,
+        actor.id,
+        todo.id,
+        { title: 'poisoned' },
+        FAR_FUTURE_HLC,
+      )
 
-        // 1. Poison attempt: applied (beats empty high-water), but high-water is CLAMPED to ~now.
-        const farVerdict = await pushHlc(
-          tx,
-          actor.id,
-          todo.id,
-          { title: 'poisoned' },
-          FAR_FUTURE_HLC,
-        )
+      // 2. Honest write (now + 10s): its physical part is clamped to serverNow+5s, which strictly exceeds the poison's clamped ceiling (clock advanced), so the honest write WINS. The higher logical (9 vs 0) guards the same-millisecond case.
+      const honestPhysical = new Date(Date.now() + 10_000).toISOString()
+      const honestHlc = `${honestPhysical}|9|00000000-0000-4000-8000-honest000001`
+      const honestVerdict = await pushHlc(
+        tx,
+        actor.id,
+        todo.id,
+        { title: 'honest-recovery' },
+        honestHlc,
+      )
 
-        // 2. Honest write (now + 10s): its physical part is clamped to serverNow+5s, which strictly exceeds the poison's clamped ceiling (clock advanced), so the honest write WINS. The higher logical (9 vs 0) guards the same-millisecond case.
-        const honestPhysical = new Date(Date.now() + 10_000).toISOString()
-        const honestHlc = `${honestPhysical}|9|00000000-0000-4000-8000-honest000001`
-        const honestVerdict = await pushHlc(
-          tx,
-          actor.id,
-          todo.id,
-          { title: 'honest-recovery' },
-          honestHlc,
-        )
+      const [finalRow] =
+        await tx`select title from public.todos where id = ${todo.id}::uuid`
 
-        const [finalRow] =
-          await tx`select title from public.todos where id = ${todo.id}::uuid`
-
-        result = {
-          farVerdict,
-          honestVerdict,
-          finalTitle: finalRow?.title ?? null,
-        }
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
+      return {
+        farVerdict,
+        honestVerdict,
+        finalTitle: finalRow?.title ?? null,
       }
-    }
-    if (result === undefined) {
-      throw new Error('no result captured')
-    }
+    })
 
     // The poison write applied (won the empty high-water)…
     expect(result.farVerdict.verdict).toBe('applied')
@@ -151,39 +122,29 @@ describe.skipIf(!reachable)('kizunasync.push hlc-mode clamps far-future HLCs', (
 
   // The ceiling a push clamps to is _settings.hlc_max_skew_ms, not a constant: the stored high-water lands at now + the configured tolerance.
   async function clampedHighWaterMs(skewMs: number): Promise<number> {
-    let stored: string | undefined
-    let at = 0
+    const captured = await inRolledBackTxn(db!, async (tx) => {
+      await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
+      await tx`update kizunasync._settings set hlc_max_skew_ms = ${skewMs} where id`
+      const [actor] = await tx`
+        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+      const [todo] = await tx`
+        insert into public.todos (id, user_id, title, done)
+        values (gen_random_uuid(), ${actor.id}, 'original', false)
+        returning id`
+      const at = Date.now()
 
-    try {
-      await db!.begin(async (tx) => {
-        await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
-        await tx`update kizunasync._settings set hlc_max_skew_ms = ${skewMs} where id`
-        const [actor] = await tx`
-          insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-        const [todo] = await tx`
-          insert into public.todos (id, user_id, title, done)
-          values (gen_random_uuid(), ${actor.id}, 'original', false)
-          returning id`
+      await pushHlc(tx, actor.id as string, todo.id as string, { title: 'far' }, FAR_FUTURE_HLC)
+      const [row] = await tx`
+        select column_hlc ->> 'title' as hlc
+        from kizunasync._row_hlc where table_name = 'todos' and pk = ${todo.id}`
 
-        at = Date.now()
-        await pushHlc(tx as unknown as SQL, actor.id as string, todo.id as string, { title: 'far' }, FAR_FUTURE_HLC)
-        const [row] = await tx`
-          select column_hlc ->> 'title' as hlc
-          from kizunasync._row_hlc where table_name = 'todos' and pk = ${todo.id}`
+      return { stored: row?.hlc as string | undefined, at }
+    })
 
-        stored = row?.hlc as string | undefined
-
-        throw new Rollback()
-      })
-    } catch (error) {
-      if (!(error instanceof Rollback)) {
-        throw error
-      }
-    }
-    if (stored === undefined) {
+    if (captured.stored === undefined) {
       throw new Error('no stored HLC captured')
     }
-    return Date.parse(stored.split('|')[0]) - at
+    return Date.parse(captured.stored.split('|')[0]) - captured.at
   }
 
   test('the clamp ceiling follows _settings.hlc_max_skew_ms', async () => {
@@ -194,5 +155,105 @@ describe.skipIf(!reachable)('kizunasync.push hlc-mode clamps far-future HLCs', (
     // Each ceiling sits at now + its own tolerance, within a generous slack for the round trip; the two are a day apart, which a constant could not produce.
     expect(Math.abs(wide - oneDayMs)).toBeLessThan(60_000)
     expect(Math.abs(tight)).toBeLessThan(60_000)
+  })
+})
+
+const HLC_NODE = '00000000-0000-4000-8000-c10000000001'
+const HLC_OFFSETS = [-60000, 0, 4999, 5000, 5001, 102894, 3600000] as const
+const SERVER_INSTANT = '2026-06-01T12:00:00.000Z'
+const SERVER_MS = Date.parse(SERVER_INSTANT)
+
+interface IStampRun {
+  offsetMs: number
+  stamps: string[]
+}
+
+const mintStampRun = (offsetMs: number, gaps: number[]): IStampRun => {
+  const stamps: string[] = []
+  let physical = SERVER_MS + offsetMs
+  let counter = 0
+
+  for (let index = 0; index < gaps.length + 1; index += 1) {
+    stamps.push(`${new Date(physical).toISOString()}|${counter}|${HLC_NODE}`)
+    const gap = gaps[index]
+
+    if (gap === undefined) {
+      break
+    }
+    if (gap === 0) {
+      counter += 1
+    } else {
+      physical += gap
+      counter = 0
+    }
+  }
+  return { offsetMs, stamps }
+}
+
+const stampRun = fc.integer({ min: 2, max: 6 }).chain((count) =>
+  fc.record({
+    gaps: fc.array(fc.oneof(fc.constant(0), fc.constant(1), fc.integer({ min: 2, max: 2000 })), { minLength: count - 1, maxLength: count - 1 }),
+    offsetMs: fc.oneof(fc.constantFrom(...HLC_OFFSETS), fc.integer({ min: -120000, max: 120000 })),
+  }).map(({ gaps, offsetMs }) => mintStampRun(offsetMs, gaps)),
+)
+
+const STAMP_RUN_EXAMPLES: [IStampRun][] = [
+  ...HLC_OFFSETS.map((offsetMs) => [mintStampRun(offsetMs, [1])] as [IStampRun]),
+  [mintStampRun(102894, [0])],
+]
+
+async function pinClampInstant(tx: SQL): Promise<void> {
+  const [row] = await tx`select pg_get_functiondef('kizunasync._clamp_hlc(text,timestamptz,integer)'::regprocedure) as def`
+  const pinned = String(row.def).replace('(p_now +', `(timestamptz '${SERVER_INSTANT}' +`)
+
+  await tx.unsafe(pinned)
+}
+
+describe.skipIf(!reachable)('the last write of a device wins its column under any clock offset', () => {
+  test('the last write of a device wins its column under any clock offset', async () => {
+    await fc.assert(
+      fc.asyncProperty(stampRun, async ({ stamps }) => {
+        const result = await inRolledBackTxn(db!, async (tx) => {
+          await tx`update kizunasync._config set conflict_mode = 'hlc' where table_name = 'todos'`
+          await pinClampInstant(tx)
+          const [actor] = await tx`insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+          const [todo] = await tx`
+            insert into public.todos (id, user_id, title, done)
+            values (gen_random_uuid(), ${actor.id}, 'original', false)
+            returning id`
+          const mutations = stamps.map((hlc, index) => ({
+            mutation_id: crypto.randomUUID(),
+            table: 'todos',
+            pk: todo.id,
+            op: 'update',
+            columns: { title: String(index) },
+            hlc,
+          }))
+
+          await actAs(tx, actor.id as string)
+          const [pushed] = await tx`select kizunasync.push(${{ atomic: false, mutations }}::jsonb, null::uuid, 1) as resp`
+
+          await tx`reset role`
+          const [row] = await tx`select title from public.todos where id = ${todo.id}::uuid`
+          const older = await pushHlc(tx, actor.id as string, todo.id as string, { title: 'older-node' }, '2019-01-01T00:00:00.000Z|0|other-node')
+
+          return {
+            older,
+            title: row?.title ?? null,
+            verdicts: (pushed.resp as { verdicts: IVerdict[] }).verdicts,
+          }
+        })
+
+        expect(result.verdicts.map((verdict) => verdict.verdict)).toEqual(stamps.map(() => 'applied'))
+        expect(result.title).toBe(String(stamps.length - 1))
+        expect(result.older.verdict).toBe('rejected')
+        expect(result.older.reason).toBe('SUPERSEDED')
+      }),
+      {
+        examples: STAMP_RUN_EXAMPLES,
+        numRuns: 40,
+        seed: 409,
+      },
+    )
   })
 })

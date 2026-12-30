@@ -1,7 +1,7 @@
 ---
 title: Push once
 description: Send one slice of the outbox and reconcile its verdicts.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method
@@ -59,6 +59,8 @@ let refused = try await kizunasync.rejections()
 | `ENGINE_UNAVAILABLE` | The client has no engine because [Initializing](./initializing.md) has not run. |
 
 ## Notes
+
+After a rejection, an accepted insert with the same key can stay hidden until the next pull. [Conflict resolution](../../sync/conflict-resolution.md#validation-rejections) explains when this happens. Use [`sync()`](./sync.md) to push and pull in one call.
 
 Each refused write raises `MUTATION_REJECTED` and lands in the journal, which [List rejections](./rejections.md) reads and [Dismiss a rejection](./dismiss-rejection.md) acknowledges. An atomic batch the server refused raises `BATCH_ABORTED` naming the offender, and every member of that batch is reverted, the offender to the authoritative row the server returned and the rest to their captured pre-images.
 

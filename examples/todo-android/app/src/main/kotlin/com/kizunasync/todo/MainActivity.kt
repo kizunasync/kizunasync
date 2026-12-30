@@ -44,6 +44,7 @@ import com.kizunasync.kizunasync.KizunaSyncPathMonitor
 import com.kizunasync.kizunasync.KizunaSyncProcessForegroundSource
 import com.kizunasync.kizunasync.KizunaSyncRejection
 import com.kizunasync.kizunasync.KizunaSyncScheduler
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -52,7 +53,8 @@ import org.json.JSONArray
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { TodoApp() }
+        val probe = if (BuildConfig.KSYNC_TODO_SMOKE) intent.getStringExtra("ksyncTodoProbe") else null
+        setContent { TodoApp(probe = probe) }
     }
 }
 
@@ -102,19 +104,44 @@ class TodoViewModel : ViewModel() {
     )
     var accessToken by mutableStateOf(System.getenv("SUPABASE_ACCESS_TOKEN").orEmpty())
 
-    private var client: KizunaSyncClient? = null
+    private var client by mutableStateOf<KizunaSyncClient?>(null)
+    var busy by mutableStateOf(false)
+        private set
+    var localOnly by mutableStateOf(false)
+        private set
+    val canAdd: Boolean get() = client != null && !busy && draft.isNotBlank()
+    val canSync: Boolean get() = client != null && !localOnly
     private var scheduler: KizunaSyncScheduler? = null
     private var pathMonitor: KizunaSyncPathMonitor? = null
     private var foregroundSource: KizunaSyncForegroundSource? = null
     private var deviceId: String? = null
     private lateinit var databasePath: String
 
-    fun boot(context: Context) {
-        databasePath = "${context.filesDir.absolutePath}/kizunasync-todos.sqlite"
+    fun boot(context: Context, probe: String? = null) {
+        if (::databasePath.isInitialized) {
+            return
+        }
+        databasePath =
+            if (probe == null) {
+                File(context.filesDir, "kizunasync-todos.sqlite").absolutePath
+            } else {
+                File(context.cacheDir, "kizunasync-smoke.sqlite").absolutePath
+            }
         pathMonitor = KizunaSyncConnectivityPathMonitor(context.applicationContext)
         foregroundSource = KizunaSyncProcessForegroundSource()
         deviceId = resolveDeviceId(context)
-        reconnect()
+        val receipt = File(context.cacheDir, "kizunasync-todo.txt")
+        viewModelScope.launch {
+            openBoard()
+            if (BuildConfig.KSYNC_TODO_SMOKE && probe != null && localOnly) {
+                val before = depth
+                draft = probe
+                save()
+                if (draft.isEmpty() && depth == before + 1 && probe in titles) {
+                    receipt.writeText(probe)
+                }
+            }
+        }
     }
 
     /**
@@ -130,34 +157,45 @@ class TodoViewModel : ViewModel() {
         return minted
     }
 
-    /**
-     * Disposes whatever client this replaces before opening the new one: both
-     * would otherwise hold the same SQLite file at databasePath open at once.
-     * setAccessToken runs only inside the scheduler's refreshSession, once
-     * per reconnect, instead of once here and again on the first poll.
-     */
     fun reconnect() {
-        viewModelScope.launch {
-            try {
-                scheduler?.stop()
-                client?.dispose()
-                client = null
-                val next = KizunaSyncClient()
-                next.create(
-                    TodoBoard.clientConfig(
-                        clientId = deviceId,
-                        databasePath = databasePath,
-                        supabaseUrl = supabaseUrl.ifEmpty { null },
-                        publishableKey = publishableKey.ifEmpty { null },
-                        accessToken = accessToken.ifEmpty { null },
-                    ),
-                )
-                client = next
-                startScheduler(next)
-                refresh()
-            } catch (e: Exception) {
-                error = e.message
+        viewModelScope.launch { openBoard() }
+    }
+
+    /** Dispose the previous client before opening the same SQLite file again. */
+    private suspend fun openBoard() {
+        if (busy) {
+            return
+        }
+        busy = true
+        try {
+            scheduler?.stop()
+            scheduler = null
+            val previous = client
+            client = null
+            titles = emptyList()
+            depth = 0
+            rejections = emptyList()
+            overwrites = emptyList()
+            needsReset = false
+            softBlockReason = null
+            error = null
+            previous?.dispose()
+            val board = TodoBoard.appConfig(deviceId, databasePath, supabaseUrl, publishableKey, accessToken)
+            localOnly = board.localOnly
+            requireNotNull(board.config.remote) {
+                "Enter a Supabase URL and publishable key in Settings, or clear all three fields for the local board."
             }
+            val next = KizunaSyncClient()
+            next.create(board.config)
+            client = next
+            if (!localOnly) {
+                startScheduler(next)
+            }
+            refresh()
+        } catch (e: Exception) {
+            error = e.message
+        } finally {
+            busy = false
         }
     }
 
@@ -174,36 +212,50 @@ class TodoViewModel : ViewModel() {
     }
 
     fun add() {
-        val title = draft.trim()
-        if (title.isEmpty()) {
+        viewModelScope.launch { save() }
+    }
+
+    private suspend fun save() {
+        val engine = client ?: return
+        if (!canAdd) {
             return
         }
-        draft = ""
-        viewModelScope.launch {
-            try {
-                client?.apply(
-                    table = TodoBoard.TABLE,
-                    pk = UUID.randomUUID().toString(),
-                    op = KizunaSyncOp.Insert,
-                    columns = mapOf("title" to title, "user_id" to "local-dev", "done" to false),
-                    mutationId = UUID.randomUUID().toString(),
-                )
-                refresh()
-            } catch (e: Exception) {
-                error = e.message
+        val submitted = draft
+        busy = true
+        try {
+            engine.apply(
+                table = TodoBoard.TABLE,
+                pk = UUID.randomUUID().toString(),
+                op = KizunaSyncOp.Insert,
+                columns = mapOf("title" to submitted.trim(), "user_id" to "local-dev", "done" to false),
+                mutationId = UUID.randomUUID().toString(),
+            )
+            if (draft == submitted) {
+                draft = ""
             }
+            refresh()
+        } catch (e: Exception) {
+            error = e.message
+        } finally {
+            busy = false
         }
     }
 
     private suspend fun refresh() {
         val engine = client ?: return
-        depth = engine.outboxDepth()
-        rejections = engine.rejections()
-        overwrites = engine.overwrites()
+        val pending = engine.outboxDepth()
+        val rejected = engine.rejections()
+        val overwritten = engine.overwrites()
         val checkpoint = engine.checkpoint()
+        val raw = engine.query(TodoBoard.TABLE)
+        if (client !== engine) {
+            return
+        }
+        depth = pending
+        rejections = rejected
+        overwrites = overwritten
         needsReset = checkpoint.softBlocked
         softBlockReason = checkpoint.softBlockReason
-        val raw = engine.query(TodoBoard.TABLE)
         val rows = raw as? JSONArray ?: JSONArray()
         val next = mutableListOf<String>()
         for (i in 0 until rows.length()) {
@@ -228,62 +280,82 @@ class TodoViewModel : ViewModel() {
      * attachment column, so the list is empty.
      */
     fun resetLocal() {
+        if (!canSync || !needsReset || busy) {
+            return
+        }
+        val engine = client ?: return
+        busy = true
         viewModelScope.launch {
             try {
-                client?.reset()
+                engine.reset()
                 needsReset = false
                 softBlockReason = null
-                client?.sync()
+                engine.sync()
                 refresh()
             } catch (e: Exception) {
                 error = e.message
+            } finally {
+                busy = false
             }
         }
     }
 
     fun dismissOverwrite(entry: KizunaSyncOverwrite) {
+        if (!canSync || busy) {
+            return
+        }
+        val engine = client ?: return
+        busy = true
         viewModelScope.launch {
             try {
-                client?.dismissOverwrite(entry.id)
+                engine.dismissOverwrite(entry.id)
                 refresh()
             } catch (e: Exception) {
                 error = e.message
+            } finally {
+                busy = false
             }
         }
     }
 
     private fun startScheduler(client: KizunaSyncClient) {
-        val hasRemote = supabaseUrl.isNotEmpty() && publishableKey.isNotEmpty()
         scheduler =
             KizunaSyncScheduler(
                 client = client,
                 refreshSession = {
-                    if (hasRemote && accessToken.isEmpty()) {
+                    if (this.client !== client || accessToken.isEmpty()) {
                         false
                     } else {
-                        if (accessToken.isNotEmpty()) {
-                            client.setAccessToken(accessToken)
-                        }
-                        true
+                        client.setAccessToken(accessToken)
+                        this.client === client
                     }
                 },
                 sync = {
                     client.sync()
-                    refresh()
+                    if (this.client === client) {
+                        refresh()
+                    }
                 },
                 pathMonitor = pathMonitor,
-                onError = { failure -> error = failure.message },
+                onError = { failure ->
+                    if (this.client === client) {
+                        error = failure.message
+                    }
+                },
+                scope = viewModelScope,
                 foregroundSource = foregroundSource,
                 needsResetSource = { client.checkpoint().softBlocked },
             )
         scheduler?.onHealth { health ->
-            needsReset = health.needsReset
-            if (health.needsReset) {
-                viewModelScope.launch {
-                    softBlockReason = runCatching { client.checkpoint().softBlockReason }.getOrNull()
+            viewModelScope.launch {
+                if (this@TodoViewModel.client !== client) {
+                    return@launch
                 }
-            } else {
-                softBlockReason = null
+                needsReset = health.needsReset
+                val reason = if (health.needsReset) runCatching { client.checkpoint().softBlockReason }.getOrNull() else null
+                if (this@TodoViewModel.client === client && needsReset == health.needsReset) {
+                    softBlockReason = reason
+                }
             }
         }
         if (liveSync) {
@@ -293,10 +365,10 @@ class TodoViewModel : ViewModel() {
 }
 
 @Composable
-fun TodoApp(model: TodoViewModel = viewModel()) {
+fun TodoApp(model: TodoViewModel = viewModel(), probe: String? = null) {
     val context = LocalContext.current
     LaunchedEffect(Unit) {
-        model.boot(context)
+        model.boot(context, probe)
     }
     MaterialTheme {
         Scaffold(
@@ -336,12 +408,16 @@ fun TodoApp(model: TodoViewModel = viewModel()) {
 
 @Composable
 private fun BoardPane(model: TodoViewModel) {
+    if (model.localOnly) {
+        Text("These todos stay on this device. Connect in Settings to open a separate synced board.")
+    }
+    model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     OutlinedTextField(
         value = model.draft,
         onValueChange = { model.draft = TodoBoard.clampedTitle(it) },
         label = { Text("New todo") },
     )
-    Button(onClick = { model.add() }, modifier = Modifier.padding(top = 8.dp)) {
+    Button(onClick = { model.add() }, enabled = model.canAdd, modifier = Modifier.padding(top = 8.dp)) {
         Text("Add")
     }
     LazyColumn {
@@ -355,7 +431,7 @@ private fun BoardPane(model: TodoViewModel) {
 private fun CachePane(model: TodoViewModel) {
     Text("Outbox ${model.depth}")
     model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (model.needsReset) {
+    if (model.canSync && model.needsReset) {
         Text(
             if (model.softBlockReason == "identity_changed") {
                 "The local data belongs to another user than the one signed in, so sync is blocked until reset() runs."
@@ -364,7 +440,7 @@ private fun CachePane(model: TodoViewModel) {
             },
             color = MaterialTheme.colorScheme.error,
         )
-        Button(onClick = { model.resetLocal() }, modifier = Modifier.padding(top = 8.dp)) {
+        Button(onClick = { model.resetLocal() }, enabled = !model.busy, modifier = Modifier.padding(top = 8.dp)) {
             Text("Reset local database")
         }
     }
@@ -393,8 +469,10 @@ private fun CachePane(model: TodoViewModel) {
 
 @Composable
 private fun SettingsPane(model: TodoViewModel) {
-    Text("Live sync")
-    Switch(checked = model.liveSync, onCheckedChange = { model.liveSync = it })
+    if (model.canSync) {
+        Text("Live sync")
+        Switch(checked = model.liveSync, onCheckedChange = { model.liveSync = it })
+    }
     OutlinedTextField(
         value = model.supabaseUrl,
         onValueChange = { model.supabaseUrl = it },
@@ -413,7 +491,8 @@ private fun SettingsPane(model: TodoViewModel) {
         label = { Text("Session JWT") },
         modifier = Modifier.padding(top = 8.dp),
     )
-    Button(onClick = { model.reconnect() }, modifier = Modifier.padding(top = 8.dp)) {
+    Button(onClick = { model.reconnect() }, enabled = !model.busy, modifier = Modifier.padding(top = 8.dp)) {
         Text("Reconnect")
     }
+    model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 }

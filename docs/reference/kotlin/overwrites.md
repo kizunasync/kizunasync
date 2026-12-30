@@ -1,7 +1,7 @@
 ---
 title: List overwrites
 description: Read the journal of local column values a peer's write replaced.
-status: alpha
+status: stable
 docType: reference
 library: kotlin
 pageKind: method

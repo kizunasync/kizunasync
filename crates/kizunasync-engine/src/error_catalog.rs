@@ -6,7 +6,7 @@
 //! kizunasync-bindgen -- engine-errors` projects the list into
 //! `packages/protocol/spec/engine-errors.json`, which the TypeScript generator
 //! turns into `ENGINE_ERROR_CODES`. Add a code here first, then regenerate both
-//! sides; `tests/error_catalog.rs` fails on drift.
+//! sides; `tests/suite/error_catalog.rs` fails on drift.
 
 // MARK: - Codes
 
@@ -44,11 +44,14 @@ pub const MALFORMED_PUSH_RESPONSE: &str = "MALFORMED_PUSH_RESPONSE";
 pub const PERMANENT_TRANSPORT: &str = "PERMANENT_TRANSPORT";
 /// A transient remote or transport fault.
 pub const REMOTE: &str = "REMOTE";
+/// A reply carried a value this client cannot read; reported on the event of
+/// the same name.
+pub const ROW_UNREADABLE: &str = "ROW_UNREADABLE";
 /// A hard delete refused on a soft-delete table.
 pub const SOFT_DELETE_VIOLATION: &str = "SOFT_DELETE_VIOLATION";
 /// A local store operation failed.
 pub const STORE: &str = "STORE";
-/// The local store is held by another browser context.
+/// The local store is held by another browser context or process.
 pub const STORE_BUSY: &str = "STORE_BUSY";
 /// No persistent local store can be installed in this environment.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
@@ -182,6 +185,11 @@ pub static CATALOG: &[CatalogEntry] = &[
         description: "a transient remote or transport fault",
     },
     CatalogEntry {
+        code: ROW_UNREADABLE,
+        retryable: false,
+        description: "a row, verdict or conflict value nests past the JSON parser's depth limit or holds a number outside its range, so it is left out and the rest of the reply applies",
+    },
+    CatalogEntry {
         code: SOFT_DELETE_VIOLATION,
         retryable: false,
         description: "delete refused on a soft-delete table",
@@ -194,7 +202,7 @@ pub static CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         code: STORE_BUSY,
         retryable: true,
-        description: "the local store is held by another browser context; retry",
+        description: "the local store is held by another browser context or process; retry",
     },
     CatalogEntry {
         code: STORE_UNAVAILABLE,

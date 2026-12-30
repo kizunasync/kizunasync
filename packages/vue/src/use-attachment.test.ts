@@ -9,7 +9,7 @@
 // MARK: - useAttachment follows a MaybeRefOrGetter argument
 
 import { describe, expect, test } from 'bun:test'
-import { effectScope, ref } from 'vue'
+import { effectScope, nextTick, ref } from 'vue'
 import { EAttachmentState, type IAttachmentClient, type IKizunaSync, type TAttachmentStatus } from '@kizunasync/core'
 import { useAttachment } from './use-attachment'
 
@@ -275,5 +275,97 @@ describe('useAttachment reactive ref', () => {
     current.value = 'b'
     await flush()
     expect(fake.watched).toEqual(['a'])
+  })
+})
+
+// MARK: - Every sequence of ref changes
+
+const SEQUENCE_STEPS = ['a', 'b', null, 'settle'] as const
+
+type TSequenceStep = (typeof SEQUENCE_STEPS)[number]
+
+const listSequences = (length: number): TSequenceStep[][] =>
+  length === 0 ? [[]] : listSequences(length - 1).flatMap((prefix) => SEQUENCE_STEPS.map((step) => [...prefix, step]))
+
+const flushImmediate = async (): Promise<void> => {
+  await nextTick()
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
+/** Neither reference has local bytes until `settle` finishes the oldest download asked for. */
+const makePendingKizunaSync = () => {
+  const uris = localUris({ a: null, b: null })
+  const fake = makeFakeKizunaSync(uris)
+  const pending: { name: string; finish: () => void }[] = []
+
+  fake.client.attachments.resolveDownload = (name) =>
+    new Promise((resolve) => {
+      const finish = (): void => {
+        uris.set(name, `uri-${name}`)
+        resolve(`uri-${name}`)
+      }
+
+      pending.push({ name, finish })
+    })
+
+  const listOpenWatches = (): string[] => {
+    const open = [...fake.watched]
+
+    for (const name of fake.unwatched) {
+      open.splice(open.indexOf(name), 1)
+    }
+
+    return open
+  }
+
+  return {
+    client: fake.client,
+    listOpenWatches,
+    listPending: (): string[] => pending.map((download) => download.name),
+    getLandedUri: (name: string): string | null => uris.get(name) ?? null,
+    settle: (): void => pending.shift()?.finish(),
+  }
+}
+
+const followSequence = async (steps: TSequenceStep[]): Promise<void> => {
+  const fake = makePendingKizunaSync()
+  const current = ref<string | null>('a')
+  const scope = effectScope()
+  const attachment = scope.run(() => useAttachment(current, { client: fake.client }))!
+  const done: TSequenceStep[] = []
+
+  await flushImmediate()
+
+  for (const step of steps) {
+    if (step === 'settle') {
+      fake.settle()
+    } else {
+      current.value = step
+    }
+    done.push(step)
+    await flushImmediate()
+
+    const named = current.value
+    const landed = named === null ? null : fake.getLandedUri(named)
+
+    expect({ done, localUri: attachment.localUri.value, open: fake.listOpenWatches() }).toEqual({ done, localUri: landed, open: named === null ? [] : [named] })
+
+    if (named !== null && landed === null) {
+      expect(fake.listPending()).toContain(named)
+    }
+  }
+  scope.stop()
+  expect({ done, open: fake.listOpenWatches() }).toEqual({ done, open: [] })
+}
+
+describe('useAttachment ref sequences', () => {
+  test('useAttachment follows every sequence of ref changes', async () => {
+    const sequences = listSequences(4)
+
+    expect(sequences).toHaveLength(256)
+
+    for (const steps of sequences) {
+      await followSequence(steps)
+    }
   })
 })

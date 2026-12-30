@@ -7,11 +7,11 @@ use super::{
 use crate::config::{EngineEvent, SoftBlockReason};
 use crate::error::EngineError;
 use kizunasync_protocol::{
-    ColumnValues, Mutation, PushBatch, PushRequest, RejectReason, SignalType, Verdict,
-    WireBatchOutcome, WireVerdictKind, parse_wire_member,
+    ColumnValues, Mutation, PushBatch, PushRequest, RejectReason, SignalType, UnreadableServerRow,
+    Verdict, WireBatchOutcome, WireVerdictKind, parse_wire_member,
 };
 use kizunasync_store::{RejectionKind, RejectionRecord};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many queued entries one push scans when the head is un-batched. A
 /// batched head is read WHOLE instead (see [`SyncEngine::push_candidates`]), so
@@ -98,6 +98,8 @@ impl SyncEngine {
                 transforms: entry.transforms.clone(),
             });
         }
+        // No await separates this read from the caller's `blocks_network` check.
+        let owner = self.owner_subject()?;
         let req = PushRequest {
             client_id: Some(self.client_id()?),
             schema_version: self.config.schema_version,
@@ -108,42 +110,77 @@ impl SyncEngine {
             last_mutation_id: self.store.last_mutation_id()?,
         };
 
-        let resp = self.remote.push(req).await?;
-        if let Some(signal) = &resp.signal {
-            match parse_wire_member::<SignalType>(&signal.signal_type) {
-                Some(SignalType::ResetRequired) => {
-                    // Schema handshake refused the push: soft-block, leave the outbox
-                    // and the cursor untouched (the queued write is not at fault).
-                    let announcement = self
-                        .store
-                        .transaction(|| self.latch_soft_block(SoftBlockReason::ResetRequired))?;
-                    self.emit(&announcement);
-                    return Ok(());
-                }
-                Some(SignalType::CheckpointExpired) | None => {
-                    return Err(EngineError::protocol(
-                        UNKNOWN_SIGNAL,
-                        format!("unknown push signal \"{}\"", signal.signal_type),
-                    ));
-                }
+        let resp = self.remote.push_for(owner.as_deref(), req).await?;
+        match (&resp.signal, &resp.batch, &resp.verdicts) {
+            (Some(signal), None, None) => return self.apply_push_signal(&signal.signal_type),
+            (None, Some(batch), None) => {
+                self.reconcile_abort(entries, batch, atomic, &resp.unreadable)?;
+            }
+            (None, None, Some(verdicts)) => {
+                self.reconcile_verdicts(verdicts, entries, &resp.unreadable)?;
+            }
+            _ => {
+                return Err(EngineError::protocol(
+                    MALFORMED_PUSH_RESPONSE,
+                    "push response must carry exactly one of signal, batch or verdicts",
+                ));
             }
         }
-        if let Some(batch) = &resp.batch {
-            return self.reconcile_abort(entries, batch, atomic);
+        self.announce_unreadable_server_rows(&resp.unreadable, entries);
+        Ok(())
+    }
+
+    fn apply_push_signal(&self, signal: &str) -> Result<(), EngineError> {
+        match parse_wire_member::<SignalType>(signal) {
+            Some(SignalType::ResetRequired) => {
+                // The schema handshake precedes every write, so the whole outbox stays queued.
+                let announcement = self
+                    .store
+                    .transaction(|| self.latch_soft_block(SoftBlockReason::ResetRequired))?;
+                self.emit(&announcement);
+                Ok(())
+            }
+            Some(SignalType::CheckpointExpired) | None => Err(EngineError::protocol(
+                UNKNOWN_SIGNAL,
+                format!("unknown push signal \"{signal}\""),
+            )),
         }
-        let Some(verdicts) = &resp.verdicts else {
-            return Err(EngineError::protocol(
-                MALFORMED_PUSH_RESPONSE,
-                "push response carries neither verdicts nor a batch outcome",
-            ));
-        };
-        self.reconcile_verdicts(verdicts, entries)
+    }
+
+    /// One `ROW_UNREADABLE` per row whose server copy the reply carried and this
+    /// client cannot read, once the reply is durable.
+    fn announce_unreadable_server_rows(
+        &self,
+        unreadable: &[UnreadableServerRow],
+        entries: &[kizunasync_store::OutboxEntry],
+    ) {
+        let reports: BTreeMap<(&str, &str), &str> = unreadable
+            .iter()
+            .filter_map(|lost| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.mutation_id == lost.mutation_id)?;
+                Some((
+                    (entry.table.as_str(), entry.pk.as_str()),
+                    lost.reason.as_str(),
+                ))
+            })
+            .collect();
+
+        for ((table, pk), reason) in reports {
+            self.emit(&EngineEvent::RowUnreadable {
+                table: table.to_owned(),
+                pk: pk.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
     }
 
     /// Reconcile an atomic-batch abort (P:verdict-completeness-transforms-and-conflict-rejection / D-atomic-batch-abort): the server reverted the whole
     /// batch, so the client mirrors that by reverting every sent member: the
-    /// offender to the abort's authoritative `server_row`, every other member to
-    /// its own captured pre-image (the abort names only the offender). Reverting
+    /// offender to the abort's authoritative `server_row` (see
+    /// [`revert_target`]), every other member to its own captured pre-image (the
+    /// abort names only the offender). Reverting
     /// last-applied first makes two members on the SAME pk settle on the pre-batch
     /// state. One journal row and one `BATCH_ABORTED` event: the member reverts are
     /// consequences of the offender's verdict, not verdicts of their own.
@@ -157,6 +194,7 @@ impl SyncEngine {
         entries: &[kizunasync_store::OutboxEntry],
         abort: &kizunasync_protocol::BatchOutcome,
         request_atomic: bool,
+        unreadable: &[UnreadableServerRow],
     ) -> Result<(), EngineError> {
         if !request_atomic {
             return Err(EngineError::protocol(
@@ -204,7 +242,7 @@ impl SyncEngine {
             let mut reset = BTreeSet::new();
             for entry in entries.iter().rev() {
                 let target = if entry.mutation_id == offender_id {
-                    abort.server_row.as_ref()
+                    revert_target(abort.server_row.as_ref(), entry, unreadable)
                 } else {
                     entry.pre_image.as_ref()
                 };
@@ -226,7 +264,7 @@ impl SyncEngine {
             offender_mutation_id: offender.mutation_id.clone(),
             reason: reason.to_string(),
         });
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(entries.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 
@@ -241,6 +279,7 @@ impl SyncEngine {
         &self,
         verdicts: &[Verdict],
         entries: &[kizunasync_store::OutboxEntry],
+        unreadable: &[UnreadableServerRow],
     ) -> Result<(), EngineError> {
         check_verdicts(verdicts, entries)?;
 
@@ -250,7 +289,7 @@ impl SyncEngine {
         // writes that were already compensated.
         let rejected = self
             .store
-            .transaction(|| self.write_verdicts(verdicts, entries))?;
+            .transaction(|| self.write_verdicts(verdicts, entries, unreadable))?;
 
         // Announced only once the batch is durable: an event for a rolled-back
         // revert would tell the app about a loss that did not happen.
@@ -261,7 +300,7 @@ impl SyncEngine {
             });
         }
 
-        self.emit(&EngineEvent::LocalChanged);
+        self.emit_changed(entries.iter().map(|entry| entry.table.clone()).collect());
         Ok(())
     }
 
@@ -288,6 +327,7 @@ impl SyncEngine {
         &self,
         verdicts: &[Verdict],
         entries: &[kizunasync_store::OutboxEntry],
+        unreadable: &[UnreadableServerRow],
     ) -> Result<Vec<(String, String)>, EngineError> {
         let now = (self.deps.now)();
         let mut reset = BTreeSet::new();
@@ -305,7 +345,7 @@ impl SyncEngine {
                         reset.insert(row);
                     }
                     None if reset.contains(&row) => {
-                        self.store.overlay_entry(entry, &reset, &now)?;
+                        self.store.overlay_entry(entry, &now)?;
                     }
                     None => {}
                 }
@@ -317,7 +357,11 @@ impl SyncEngine {
             self.refs_a_rejected_write_introduced(entry, verdict.server_row.as_ref(), &mut dropped);
             // Compensating revert (P:verdict-completeness-transforms-and-conflict-rejection): a server_row map ⇒ set the local row;
             // null ⇒ the row is invoker-invisible or deleted ⇒ delete + shadow.
-            self.revert_row_to(&entry.table, &entry.pk, verdict.server_row.as_ref())?;
+            let target = revert_target(verdict.server_row.as_ref(), entry, unreadable);
+            // The pre-image of a later write holds the earlier ones, so a row this batch already reset is not taken back to it.
+            if !(is_unreadable(entry, unreadable) && reset.contains(&row)) {
+                self.revert_row_to(&entry.table, &entry.pk, target)?;
+            }
             reset.insert(row);
             let kind = if reason == "SUPERSEDED" {
                 RejectionKind::Superseded
@@ -377,6 +421,31 @@ impl SyncEngine {
             dismissed: false,
         })?;
         Ok(())
+    }
+}
+
+/// Whether the reply answered `entry` with a server row this client cannot read.
+fn is_unreadable(
+    entry: &kizunasync_store::OutboxEntry,
+    unreadable: &[UnreadableServerRow],
+) -> bool {
+    unreadable
+        .iter()
+        .any(|lost| lost.mutation_id == entry.mutation_id)
+}
+
+/// Where a refused write's row goes back to: the server's row, or the write's
+/// own pre-image when the server row cannot be read, which says nothing about
+/// whether the row is still there.
+fn revert_target<'a>(
+    server_row: Option<&'a ColumnValues>,
+    entry: &'a kizunasync_store::OutboxEntry,
+    unreadable: &[UnreadableServerRow],
+) -> Option<&'a ColumnValues> {
+    if is_unreadable(entry, unreadable) {
+        entry.pre_image.as_ref()
+    } else {
+        server_row
     }
 }
 

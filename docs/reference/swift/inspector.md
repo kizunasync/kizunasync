@@ -1,7 +1,7 @@
 ---
 title: Inspector
 description: Read one coherent snapshot of the local command queue, plus a ring of recent verdicts.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: guide
@@ -50,7 +50,7 @@ let stop = inspector.subscribe {
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `snapshot()` | `() async throws -> KizunaSyncInspectorSnapshot` | — | One coherent read of the queue: `queued`, `depth`, `lastMutationId`, `cursor`, `clientId`. `lastMutationId` is the push watermark, nil until a push lands, not a record of what is queued. |
+| `snapshot()` | `() async throws -> KizunaSyncInspectorSnapshot` | — | A single transaction reads the queue, `cursor`, `clientId` and `lastMutationId`. `queued` lists up to 500 waiting writes in queue order. `depth` counts all waiting writes. Both exclude writes in flight. The push watermark `lastMutationId` is `nil` until the first successful push. |
 | `verdicts()` | `() -> [KizunaSyncInspectorVerdict]` | — | A copy of the ring, oldest first. It holds the 50 most recent entries and is not durable. |
 | `subscribe(_:)` | `(@escaping () -> Void) -> () -> Void` | — | Registers `onChange` and returns the unsubscribe function. |
 | `clear()` | `() -> Void` | — | Empties the ring and notifies every subscriber. It touches no stored data. |

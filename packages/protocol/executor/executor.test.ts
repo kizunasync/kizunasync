@@ -8,6 +8,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { asObject, type TJsonObject } from '../harness/json-guards'
 import { readCorpusFile } from '../harness/load'
 import type { TPullResponse, TPushResponse } from '../spec/wire-types'
 import { runCorpus, runTranscript } from './executor'
@@ -26,8 +27,6 @@ const LIFECYCLE_006 = readCorpusFile(ROOT, 'transcripts/lifecycle/006-continuati
 
 // MARK: - Scripted stub
 
-type TJsonObject = Record<string, unknown>
-
 type TScriptedCall = { rpc: 'pull' | 'push'; response: unknown }
 
 type TLogEntry =
@@ -42,9 +41,6 @@ const DUMMY_RESPONSES: Record<'pull' | 'push', unknown> = {
   pull: { cursor: '0', has_more: false, rows: [], signal: null, tombstones: [] },
   push: { verdicts: [] },
 }
-
-const asObject = (value: unknown): TJsonObject | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as TJsonObject) : null
 
 const transcriptSteps = (transcript: unknown): TJsonObject[] => {
   const steps = asObject(transcript)?.steps
@@ -298,11 +294,11 @@ describe('runCorpus manifest dispatch', () => {
     const { makeServer, seeds } = makeRecordingFactory()
     const results = runCorpus(ROOT, makeServer)
 
-    expect(results).toHaveLength(50)
+    expect(results).toHaveLength(51)
     const executed = results.filter((result) => result.status !== 'skipped-blocked')
 
-    expect(executed).toHaveLength(49)
-    expect(seeds).toHaveLength(49)
+    expect(executed).toHaveLength(50)
+    expect(seeds).toHaveLength(50)
     const byCase = new Map<string, string[]>()
 
     executed.forEach((result, index) => {
@@ -310,7 +306,7 @@ describe('runCorpus manifest dispatch', () => {
       // The seeded fencing always matches the fencing the run was driven as.
       expect(seeds[index]?.fencing).toBe(result.fencing)
     })
-    expect(byCase.size).toBe(49)
+    expect(byCase.size).toBe(50)
 
     for (const [id, fencings] of byCase) {
       const expected = id.startsWith('fencing/') ? 'visibility-horizon' : 'shared'

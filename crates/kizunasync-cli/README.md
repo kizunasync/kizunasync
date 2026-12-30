@@ -5,7 +5,7 @@
 
 Canonical Rust implementation of the `kizunasync` command. Private workspace member (`publish = false`); no crates.io package.
 
-`.github/workflows/release-npm.yml` builds this binary once per target (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`) and packs each build into the one platform package `@kizunasync/<triple>`, which carries both native binaries: this CLI under `bin/` and the N-API engine library at the package root.
+The `binaries` job of `.github/workflows/ci.yml` builds this binary once per target (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`). The `package` job of the same workflow packs each build into the one platform package `@kizunasync/<triple>`, which carries both native binaries: this CLI under `bin/` and the N-API engine library at the package root.
 
 The npm `kizunasync` package under `packages/kizunasync` is a thin Node shim. It resolves this binary; it does not implement the CLI.
 
@@ -58,7 +58,7 @@ The CLI never uses a publishable, secret, or service-role key as a database tran
 
 ## Sync contract flags
 
-`kizunasync sync --add` / `--remove` are repeatable and skip introspection, so they provision per-table defaults. Override with `--sync`, `--bucket-column`, `--soft-delete`, `--conflict`, `--min-schema-version`, `--tombstone-ttl-days`, plus `--conflict-journal` and `--register-clients` / `--no-register-clients`.
+`kizunasync sync --add` / `--remove` are repeatable and skip introspection, so they provision per-table defaults. Override with `--sync`, `--bucket-column`, `--soft-delete`, `--conflict`, `--min-schema-version`, `--tombstone-ttl-days`, plus `--conflict-journal` and `--register-clients` / `--no-register-clients`. The schedule flags `--reap-schedule`, `--compact-schedule`, and `--client-prune-schedule` set the pack's three jobs, and `--allow-no-rls` provisions a table whose row level security is disabled.
 
 `init` carries the same per-table flags. Its `--tombstone-ttl-days` is the project-wide default rather than a per-table override, the one flag whose meaning differs by command.
 

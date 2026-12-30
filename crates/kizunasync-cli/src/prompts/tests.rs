@@ -401,9 +401,71 @@ fn nothing_to_choose_from_resolves_without_consuming_an_answer() {
     assert_eq!(prompter.unused(), 1);
 }
 
+/// Set on the copy of this test program that only reports what it sees.
+#[cfg(unix)]
+const TERMINAL_PROBE: &str = "KSYNC_TERMINAL_PROBE";
+
+/// Run `test` again in its own process for each combination of a terminal and a
+/// pipe on stdin and stderr, and return what each failing run printed.
+#[cfg(unix)]
+fn run_under_every_terminal(test: &str) -> Vec<String> {
+    use std::process::{Command, Stdio};
+
+    let mut failed = Vec::new();
+    for (stdin_is_terminal, stderr_is_terminal) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let stream = |is_terminal: bool| {
+            if is_terminal {
+                Stdio::from(pty.slave.try_clone().unwrap())
+            } else {
+                Stdio::piped()
+            }
+        };
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--show-output"])
+            .env(TERMINAL_PROBE, "1")
+            .stdin(stream(stdin_is_terminal))
+            .stderr(stream(stderr_is_terminal))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let saw =
+            format!("stdin terminal: {stdin_is_terminal}, stderr terminal: {stderr_is_terminal}");
+        assert!(
+            printed.contains(&saw),
+            "the case is empty, {saw}: {printed}"
+        );
+        if !printed.contains("test result: ok. 1 passed;") {
+            failed.push(printed.into_owned());
+        }
+    }
+
+    failed
+}
+
 #[test]
-fn a_terminal_prompter_exists_exactly_when_stdin_is_one() {
-    assert_eq!(CliclackPrompter::new().is_ok(), is_interactive());
+fn unit_tests_are_never_interactive_on_any_terminal() {
+    use std::io::IsTerminal;
+
+    println!(
+        "stdin terminal: {}, stderr terminal: {}",
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal()
+    );
+    assert!(!is_interactive());
+    assert!(!is_pretty_tty());
+    assert!(CliclackPrompter::new().is_err());
+
+    #[cfg(unix)]
+    if std::env::var_os(TERMINAL_PROBE).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let failed = run_under_every_terminal(&format!(
+            "{module}::unit_tests_are_never_interactive_on_any_terminal"
+        ));
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 }
 
 #[test]

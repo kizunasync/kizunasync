@@ -1,7 +1,7 @@
 ---
 title: Update data
 description: Update rows with the write builder or the low-level apply call.
-status: alpha
+status: stable
 docType: reference
 library: swift
 pageKind: method
@@ -94,7 +94,7 @@ try await kizunasync.apply(
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `columns` | `[String: Any]` | Yes | Columns to assign to every matched row. Unlike `insert`, the builder requires this argument; pass `[:]` for a transform-only update. |
+| `columns` | `[String: Any]` | Yes | Columns to assign to every matched row. The builder requires this argument; pass `[:]` for a transform-only update. |
 | `transforms` | `[String: Any]?` | No | Field transforms, keyed by column, applied to each matched row on top of the assigned columns. See [Using transforms](./using-transforms.md#supported-transforms). Default: `nil`. |
 | `precondition` | `[String: Any]?` | No | Column values the server compares per row before it applies that row's mutation. Default: `nil`. |
 
@@ -103,7 +103,7 @@ The returned `KizunaSyncWriteBuilder` then chains every filter [Using filters](.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `maxAffected(_:)` | `(Int) -> KizunaSyncWriteBuilder` | No | The most rows the update may reach. When the filters match more, nothing is written and `execute()` throws `LOCAL_CONSTRAINT` naming the match count and the cap. A value outside 0 through 4294967295 throws `LOCAL_UNSUPPORTED`. |
-| `select(_:)` | `(String) -> KizunaSyncWriteSelectBuilder` | No | Returns the rows the update reached, as a read reports them after the write, cut to the comma-separated columns. Default: `"*"`. A relational embed or a rename throws `LOCAL_UNSUPPORTED` before anything is written. The returned builder answers `execute() -> Any` (an array of rows), `single()`, and `maybeSingle()`, and chains `stripNulls()` and `retry(enabled:)`. |
+| `select(_:)` | `(String) -> KizunaSyncWriteSelectBuilder` | No | Returns the rows the update reached, as a read reports them after the write, cut to the comma-separated columns. Default: `"*"`. The client rejects an embed, a rename or a JSON path with `LOCAL_UNSUPPORTED` before writing any row. The returned builder answers `execute() -> Any` (an array of rows), `single()`, and `maybeSingle()`, and chains `stripNulls()` and `retry(enabled:)`. |
 | `single()` / `maybeSingle()` after `select(_:)` | `() async throws -> Any` | No | One row instead of a list. The kernel checks the match count before anything is written: `single()` over zero rows or more than one, or `maybeSingle()` over more than one, writes nothing and throws `LOCAL_CONSTRAINT` with the message a read gives, such as `single() requires exactly one row; got 2`. `maybeSingle()` over no row answers `NSNull`. |
 
 ### `apply(table:pk:op:columns:mutationId:transforms:precondition:)`
@@ -127,8 +127,8 @@ The returned `KizunaSyncWriteBuilder` then chains every filter [Using filters](.
 | Code | Condition |
 |---|---|
 | `UNKNOWN_TABLE` | `table` is not one of the tables the client was created with. |
-| `LOCAL_CONSTRAINT` | `columns` or `transforms` name a key column, which the engine refuses before it matches any row, or a transform is malformed: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a `values` array. |
-| `LOCAL_UNSUPPORTED` | The write builder's `execute()` ran with no filter chained, because an unfiltered update would rewrite the whole table. Also thrown, before anything is written, for a `maxAffected(_:)` cap outside 0 through 4294967295, an embed or a rename in `select(_:)`, and the refusals [Using filters](./using-filters.md#unsupported-operators) lists. |
+| `LOCAL_CONSTRAINT` | `columns` or `transforms` name a key column, which the engine refuses before it matches any row, or a transform is malformed: an entry that is not an object, a missing `op`, an `op` outside `increment`, `arrayUnion`, and `arrayRemove`, an `increment` without `by` or with a `by` that is not a signed integer, or an `arrayUnion` or `arrayRemove` without a non-empty `values` array of strings, integers or booleans. |
+| `LOCAL_UNSUPPORTED` | The write builder's `execute()` ran with no filter chained, because an unfiltered update would rewrite the whole table. Also thrown, before anything is written, for a `maxAffected(_:)` cap outside 0 through 4294967295, an embed, a rename or a JSON path in `select(_:)`, and the refusals [Using filters](./using-filters.md#unsupported-operators) lists. |
 | `LOCAL_CONSTRAINT` (write builder) | The filters match more rows than `maxAffected(_:)` allows, or a match count breaks `single()` or `maybeSingle()` after `select(_:)`; nothing is written. |
 | `JSON` | The engine cannot parse the encoded mutation. |
 | `ENGINE_UNAVAILABLE` | The client has no engine because [Initializing](./initializing.md) has not run. |

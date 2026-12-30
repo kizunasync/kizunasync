@@ -1,0 +1,24 @@
+{
+  "jobs": [
+    {
+      "active": true,
+      "drift": false,
+      "lastMessage": "permission denied",
+      "lastStatus": "failed",
+      "name": "kizunasync-reap-tombstones",
+      "schedule": "16 3 * * *",
+      "settingsSchedule": "16 3 * * *"
+    },
+    {
+      "drift": false,
+      "name": "kizunasync-compact-changelog",
+      "settingsSchedule": "47 3 * * *"
+    },
+    {
+      "drift": false,
+      "name": "kizunasync-prune-clients",
+      "settingsSchedule": "31 3 * * *"
+    }
+  ],
+  "pgCron": true
+}

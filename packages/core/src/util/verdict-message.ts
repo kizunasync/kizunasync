@@ -97,6 +97,12 @@ export function verdictToMessage(event: TEngineEvent): IVerdictMessage | null {
         title: 'Column overwritten',
         message: `Another device won ${event.table}.${event.column}, so ${describeLoser(event.loserValue)} was replaced.`,
       }
+    case EEngineEventType.ROW_UNREADABLE:
+      return {
+        level: EVerdictLevel.error,
+        title: 'Row unreadable',
+        message: `A value of ${event.table} row ${event.pk} cannot be read, so it was not applied: ${event.reason}`,
+      }
     case EEngineEventType.LOCAL_CHANGED:
     case EEngineEventType.QUEUE_DEPTH:
       return null // internal or observability signals, never a user-facing verdict

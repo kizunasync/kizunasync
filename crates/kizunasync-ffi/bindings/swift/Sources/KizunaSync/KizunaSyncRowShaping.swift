@@ -9,8 +9,7 @@ import Foundation
  * the header order JavaScript gives.
  */
 enum KizunaSyncRowShaping {
-  /// The column list a write's `select(_:)` names, or a refusal for an embed
-  /// or a rename, which the kernel would refuse on a read.
+  /// Reject the same projection syntax as a read before the kernel starts the write.
   static func returnedColumns(_ columns: String) -> (columns: [String]?, refusal: String?) {
     let trimmed = columns.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed == "*" {
@@ -22,6 +21,9 @@ enum KizunaSyncRowShaping {
     }
     if let rename = entries.first(where: { $0.contains(":") }) {
       return (nil, "select(\"\(rename)\"): renames are not supported locally")
+    }
+    if let path = entries.first(where: { $0.contains("->") }) {
+      return (nil, "\"\(path)\": JSON paths are not supported in a local projection")
     }
     return (entries, nil)
   }

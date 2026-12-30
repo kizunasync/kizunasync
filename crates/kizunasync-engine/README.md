@@ -3,7 +3,7 @@
   <span style="margin: 0; font-size: 1.2em;">kizunasync-engine</span>
 </h1>
 
-`SyncEngine` is the kernel every client runs. Apply writes the local row and the outbox. Pull pages through a fenced checkpoint. Push sends a slice and reconciles verdicts. Query reads the store through `kizunasync-query`. The attachment queue claims, uploads, downloads, and vacuums when a `Transfer` is attached.
+`SyncEngine` is the kernel every client runs. Apply writes the local row and the outbox. Pull pages through a fenced checkpoint. Push sends a slice and reconciles verdicts. Query reads the store through `kizunasync-query`. A table the store holds in memory answers from those decoded rows, and a table past the memory budget is read from the file. The attachment queue claims, uploads, downloads, and vacuums when a `Transfer` is attached.
 
 N-API, UniFFI, and wasm are thin bridges over this crate. They do not implement a second engine. `ScriptedRemote` is the offline remote the tests and the conformance harness use. A production UniFFI create without a `remote` object is `CONFIG_INVALID`; see [kizunasync-ffi](../kizunasync-ffi/README.md). Private workspace member (`publish = false`).
 

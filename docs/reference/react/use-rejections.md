@@ -1,7 +1,7 @@
 ---
 title: useRejections
 description: Read the durable rejection journal and dismiss entries the reader has seen.
-status: alpha
+status: stable
 docType: reference
 library: react
 pageKind: method

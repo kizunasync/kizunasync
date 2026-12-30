@@ -200,81 +200,84 @@ describe('createConnectivityGate', () => {
 
 // MARK: - Wakeup gate
 
-/** A doorbell that reports how many times it has been subscribed and torn down. */
+/** A doorbell that counts every subscription it was asked for and holds each one until it is torn down. */
 const fakeWakeup = () => {
-  let onSignal: (() => void) | null = null
-  const opened: number[] = []
+  const open = new Set<() => void>()
+  let openings = 0
 
   return {
     port: {
       subscribe: (listener: () => void) => {
-        opened.push(1)
-        onSignal = listener
+        openings += 1
+        open.add(listener)
 
         return () => {
-          onSignal = null
+          open.delete(listener)
         }
       },
     } satisfies IWakeup,
-    isOpen: () => onSignal !== null,
-    openCount: () => opened.length,
-    ring: () => onSignal?.(),
+    openSubscriptions: () => open.size,
+    openings: () => openings,
+    ring: () => {
+      for (const listener of open) {
+        listener()
+      }
+    },
   }
 }
 
 describe('createGatedWakeup', () => {
-  test('opens the channel while active and tears it down when the gate closes', () => {
-    const doorbell = fakeWakeup()
-    const gate = createLiveSyncGate()
-    const stop = createGatedWakeup({ inner: doorbell.port, gate }).subscribe(() => undefined)
+  test('the inner doorbell is open exactly while the gate is active and someone listens', () => {
+    const steps = ['liveOn', 'liveOff', 'offlineOn', 'offlineOff', 'subscribe', 'unsubscribe'] as const
+    const extend = (prefix: Array<(typeof steps)[number]>, more: number): Array<typeof prefix> =>
+      more === 0 ? [prefix] : [prefix, ...steps.flatMap((step) => extend([...prefix, step], more - 1))]
+    const sequences = extend([], 6)
 
-    expect(doorbell.isOpen()).toBe(true)
-    gate.setOffline(true)
-    expect(doorbell.isOpen()).toBe(false)
-    gate.setOffline(false)
-    expect(doorbell.isOpen()).toBe(true)
-    expect(doorbell.openCount()).toBe(2)
-    stop()
-  })
+    expect(sequences).toHaveLength(55_987)
 
-  test('starts closed when the gate is already inactive', () => {
-    const doorbell = fakeWakeup()
-    const gate = createLiveSyncGate()
+    for (const sequence of sequences) {
+      const doorbell = fakeWakeup()
+      const gate = createLiveSyncGate()
+      const wakeup = createGatedWakeup({ inner: doorbell.port, gate })
+      let stop: (() => void) | null = null
+      let signals = 0
+      let openings = 0
+      let isLive = true
+      let isOffline = false
+      let isOpen = false
 
-    gate.setLiveSync(false)
-    const stop = createGatedWakeup({ inner: doorbell.port, gate }).subscribe(() => undefined)
+      for (const [index, step] of sequence.entries()) {
+        if (step === 'subscribe') {
+          stop ??= wakeup.subscribe(() => {
+            signals += 1
+          })
+        } else if (step === 'unsubscribe') {
+          stop?.()
+          stop = null
+        } else if (step === 'liveOn' || step === 'liveOff') {
+          isLive = step === 'liveOn'
+          gate.setLiveSync(isLive)
+        } else {
+          isOffline = step === 'offlineOn'
+          gate.setOffline(isOffline)
+        }
 
-    expect(doorbell.isOpen()).toBe(false)
-    expect(doorbell.openCount()).toBe(0)
-    stop()
-  })
+        const shouldBeOpen = stop !== null && isLive && !isOffline
 
-  test('forwards a ring only while active', () => {
-    const doorbell = fakeWakeup()
-    const gate = createLiveSyncGate()
-    let signals = 0
-    const stop = createGatedWakeup({ inner: doorbell.port, gate }).subscribe(() => {
-      signals += 1
-    })
+        openings += shouldBeOpen && !isOpen ? 1 : 0
+        isOpen = shouldBeOpen
 
-    doorbell.ring()
-    expect(signals).toBe(1)
-    gate.setLiveSync(false)
-    doorbell.ring()
-    expect(signals).toBe(1)
-    stop()
-  })
+        // A plain check, so that only a failing step pays for an assertion.
+        if (doorbell.openSubscriptions() !== (isOpen ? 1 : 0) || doorbell.openings() !== openings) {
+          expect.unreachable(`after "${sequence.slice(0, index + 1).join(' ')}": ${doorbell.openSubscriptions()} open, ${doorbell.openings()} opened of ${openings}`)
+        }
+      }
+      doorbell.ring()
 
-  test('unsubscribing closes the channel and stops reconciling', () => {
-    const doorbell = fakeWakeup()
-    const gate = createLiveSyncGate()
-    const stop = createGatedWakeup({ inner: doorbell.port, gate }).subscribe(() => undefined)
-
-    stop()
-    expect(doorbell.isOpen()).toBe(false)
-    gate.setOffline(true)
-    gate.setOffline(false)
-    expect(doorbell.openCount()).toBe(1)
+      if (signals !== (isOpen ? 1 : 0)) {
+        expect.unreachable(`a ring after "${sequence.join(' ')}" was delivered ${signals} times`)
+      }
+    }
   })
 })
 

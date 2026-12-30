@@ -76,7 +76,9 @@ export function hasWebLocks(): boolean {
  * is synchronous: nothing asynchronous is guaranteed to run once the page is
  * unloading. It is a bare `postMessage` on a channel of this module's own. The
  * leader's serving channel is busy with calls, and a sender that receives
- * nothing cannot be confused with one.
+ * nothing cannot be confused with one. The channel is open for as long as the
+ * page leads, because Firefox delivers nothing from a channel opened while the
+ * page unloads.
  */
 function announceOnPageHide(name: TDatabaseScope, instance: string): () => void {
   const scope = globalThis as {
@@ -88,18 +90,15 @@ function announceOnPageHide(name: TDatabaseScope, instance: string): () => void 
   if (scope.addEventListener === undefined || scope.BroadcastChannel === undefined) {
     return () => undefined
   }
-  const Channel = scope.BroadcastChannel
-  let channel: BroadcastChannel | null = null
+  const channel = new scope.BroadcastChannel(databaseScope(name))
   const announce = (): void => {
-    channel ??= new Channel(databaseScope(name))
     channel.postMessage({ type: 'leader-closed', leader: instance } satisfies TLeaderResponse)
   }
   scope.addEventListener('pagehide', announce)
 
   return () => {
     scope.removeEventListener?.('pagehide', announce)
-    channel?.close()
-    channel = null
+    channel.close()
   }
 }
 

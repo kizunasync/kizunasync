@@ -18,11 +18,12 @@
  * Skips loudly (named reason) when no DB is reachable.
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { SQL } from 'bun'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectOrSkip } from './support/pg'
+import { actAs, closeAfterAll, inRolledBackTxn, type IVerdict } from './support/transaction'
 
 const PACK_SQL = readFileSync(join(import.meta.dir, '../supabase/migrations/0001_kizuna_init.sql'), 'utf8')
 
@@ -32,23 +33,8 @@ const SETTINGS_SEED =
 
 const { db, reachable } = await connectOrSkip('rpc-push-policies')
 
-afterAll(async () => {
-  if (db !== null) {
-    await db.end()
-  }
-})
+closeAfterAll(db)
 
-/**
- * Rollback sentinel: thrown to abort db.begin() so the txn never commits, the
- * per-test _settings / _config edits are reverted, restoring the shipped defaults.
- */
-class Rollback extends Error {}
-
-interface IVerdict {
-  mutation_id: string
-  verdict: 'applied' | 'rejected'
-  reason?: string
-}
 type TPushResp = { verdicts: IVerdict[] }
 
 /**
@@ -61,31 +47,15 @@ async function inTxn<T>(
   conn: SQL,
   fn: (tx: SQL, ownerId: string, becomeOwner: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
-  let out: T | undefined
-
-  try {
-    await conn.begin(async (tx) => {
-      const [actor] = await tx`
-        insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
-      const becomeOwner = async () => {
-        const claims = JSON.stringify({ sub: actor.id, role: 'authenticated' })
-
-        await tx`select set_config('request.jwt.claims', ${claims}, true)`
-        await tx`set local role authenticated`
-      }
-      out = await fn(tx as unknown as SQL, actor.id, becomeOwner)
-
-      throw new Rollback()
-    })
-  } catch (error) {
-    if (!(error instanceof Rollback)) {
-      throw error
+  return inRolledBackTxn(conn, async (tx) => {
+    const [actor] = await tx`
+      insert into auth.users (id, is_anonymous) values (gen_random_uuid(), true) returning id`
+    const becomeOwner = async () => {
+      await actAs(tx, actor.id as string)
     }
-  }
-  if (out === undefined) {
-    throw new Error('inTxn: no result captured')
-  }
-  return out
+
+    return fn(tx, actor.id as string, becomeOwner)
+  })
 }
 
 /** A single owner-scoped insert mutation for public.todos. */

@@ -109,7 +109,7 @@ bindings.h
 wasm-pack.log
 .wasm-pack/
 
-# wasm-bindgen output, built by `bun run cargo:wasm` locally and in the wasm-build job.
+# wasm-bindgen output, built by `bun run cargo:wasm` locally and in the js-engine job.
 # The two generated .d.ts files beside them are committed: deterministic from the Rust source, and tsc needs them.
 packages/web/src/wasm/kizunasync_wasm.js
 packages/web/src/wasm/kizunasync_wasm_bg.wasm

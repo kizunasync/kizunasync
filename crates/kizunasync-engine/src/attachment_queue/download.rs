@@ -1,5 +1,5 @@
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Relocation, is_sha256, sandbox_download_path};
+use super::{Relocation, is_sha256, mime_for_ext, sandbox_download_path};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::SoftBlockReason;
 #[cfg(not(target_arch = "wasm32"))]
@@ -215,8 +215,9 @@ impl SyncEngine {
         if !self.holds_transfer_claim(entry, AttachmentState::Downloading)? {
             return Ok(());
         }
-        let server_sha = match metadata {
-            Ok(sha) => sha,
+        let (server_sha, media_type) = match metadata {
+            Ok(Some(record)) => (Some(record.sha256), record.media_type),
+            Ok(None) => (None, None),
             Err(e) => return self.record_transfer_failure(entry, &e, &now),
         };
         let Some(expected_sha) = server_sha
@@ -254,24 +255,7 @@ impl SyncEngine {
         let downloaded = downloaded
             .and_then(|()| publish_verified(staged, &dest, &expected_sha, &entry.reference));
         match downloaded {
-            Ok(()) => {
-                let done = (self.deps.now)();
-                let mut patch = kizunasync_protocol::ColumnValues::new();
-                patch.insert(
-                    "state".into(),
-                    Value::String(AttachmentState::Synced.as_str().into()),
-                );
-                patch.insert(
-                    "local_path".into(),
-                    Value::String(dest.to_string_lossy().into_owned()),
-                );
-                patch.insert("sha256".into(), Value::String(expected_sha));
-                patch.insert("in_flight".into(), Value::Bool(false));
-                patch.insert("error".into(), Value::Null);
-                patch.insert("error_code".into(), Value::Null);
-                self.store
-                    .update_attachment(&entry.reference, &patch, &done)?;
-            }
+            Ok(()) => self.commit_download(entry, &dest, expected_sha, media_type)?,
             Err(TransferError::NotYetAvailable) => {
                 // Queued again with the attempt charged; the code tells the app
                 // the peer's bytes are still on their way.
@@ -296,6 +280,44 @@ impl SyncEngine {
             }
         }
         Ok(())
+    }
+
+    /// Settle `entry` synced on the verified file at `dest`. Its content type is
+    /// the one the server records, else the one the row already holds, else
+    /// the one its reference's extension names.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn commit_download(
+        &self,
+        entry: &AttachmentEntry,
+        dest: &Path,
+        sha256: String,
+        media_type: Option<String>,
+    ) -> Result<(), EngineError> {
+        let done = (self.deps.now)();
+        let content_type = media_type
+            .filter(|named| !named.is_empty())
+            .or_else(|| entry.content_type.clone())
+            .or_else(|| mime_for_ext(&entry.reference).map(str::to_owned));
+        let mut patch = kizunasync_protocol::ColumnValues::new();
+        patch.insert(
+            "state".into(),
+            Value::String(AttachmentState::Synced.as_str().into()),
+        );
+        patch.insert(
+            "local_path".into(),
+            Value::String(dest.to_string_lossy().into_owned()),
+        );
+        patch.insert("sha256".into(), Value::String(sha256));
+        patch.insert(
+            "content_type".into(),
+            content_type.map_or(Value::Null, Value::String),
+        );
+        patch.insert("in_flight".into(), Value::Bool(false));
+        patch.insert("error".into(), Value::Null);
+        patch.insert("error_code".into(), Value::Null);
+        Ok(self
+            .store
+            .update_attachment(&entry.reference, &patch, &done)?)
     }
 }
 
