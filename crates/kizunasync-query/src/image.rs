@@ -16,7 +16,7 @@ use super::order::integer;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,6 +32,10 @@ const WORTHWHILE_SHARE: usize = 8;
 /// each put and remove and holds the keys of the table again, so the count caps
 /// write cost and memory.
 const MAX_INDEXES: usize = 8;
+
+/// A sync can make a coarse column selective. Wait for repeated lookups
+/// after a write before paying for another scan.
+const RETRY_READS: u8 = 64;
 
 /// A cell an index can look up. Two cells share a key exactly when the
 /// evaluator's `eq` calls them equal: numbers by value, text and booleans as
@@ -66,7 +70,7 @@ enum ColumnIndex {
     /// query that never repeats costs none.
     Probed,
     /// Too few distinct cells to be worth keeping.
-    Coarse,
+    Coarse { revision: u64, remaining: u8 },
     /// The keys of the rows holding each cell, in key order.
     Built(HashMap<CellKey, Vec<Arc<str>>>),
 }
@@ -151,6 +155,7 @@ pub struct TableImage {
     columns: Columns,
     rows: BTreeMap<Arc<str>, ImageCells>,
     indexes: RefCell<HashMap<String, ColumnIndex>>,
+    revision: u64,
     bytes: usize,
 }
 
@@ -217,6 +222,8 @@ impl TableImage {
         }
         self.bytes += row.bytes;
         self.rows.insert(pk, row);
+        // A removal alone cannot increase the number of distinct cells.
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -262,7 +269,7 @@ impl TableImage {
         plan.validate()?;
         let decided_by = plan.decisive_matches().filter(|_| pks.is_none());
         let visible = self
-            .candidates(&plan.filters, pks)
+            .candidates(&plan.filters, pks, decided_by.is_none())
             .map(|(_, row)| row)
             .filter(|row| !is_hidden(row, hidden_by));
         evaluate(visible, plan, decided_by)
@@ -282,7 +289,7 @@ impl TableImage {
     ) -> Result<Vec<(String, Row)>, QueryError> {
         let predicate = Predicate::new(filters)?;
         let mut selected = Vec::new();
-        for (pk, row) in self.candidates(filters, pks) {
+        for (pk, row) in self.candidates(filters, pks, true) {
             if !is_hidden(&row, hidden_by) && predicate.matches(&row) {
                 selected.push((pk.to_owned(), row.into_row()));
             }
@@ -303,6 +310,7 @@ impl TableImage {
         &'a self,
         filters: &[Filter],
         pks: Option<&[String]>,
+        retry: bool,
     ) -> Box<dyn Iterator<Item = (&'a str, ImageRow<'a>)> + 'a> {
         let named = match pks {
             Some(pks) => Some(
@@ -311,7 +319,7 @@ impl TableImage {
                     .map(|(pk, _)| Arc::clone(pk))
                     .collect(),
             ),
-            None => self.indexed_keys(filters),
+            None => self.indexed_keys(filters, retry),
         };
         match named {
             Some(keys) => Box::new(
@@ -325,7 +333,7 @@ impl TableImage {
 
     /// The keys the most selective indexed conjunct of `filters` leaves, or
     /// `None` when no index leaves out enough of the table.
-    fn indexed_keys(&self, filters: &[Filter]) -> Option<BTreeSet<Arc<str>>> {
+    fn indexed_keys(&self, filters: &[Filter], retry: bool) -> Option<BTreeSet<Arc<str>>> {
         if self.rows.len() < INDEXED_FROM_ROWS {
             return None;
         }
@@ -335,8 +343,12 @@ impl TableImage {
         let mut indexes = self.indexes.borrow_mut();
         let mut best: Option<Vec<&Vec<Arc<str>>>> = None;
         let mut best_size = self.rows.len() / WORTHWHILE_SHARE;
+        let mut seen = HashSet::new();
         for (column, _) in &probes {
-            self.probe(&mut indexes, column);
+            // Several conjuncts can name the same column in one read.
+            if probes.len() == 1 || seen.insert(*column) {
+                self.probe(&mut indexes, column, retry);
+            }
         }
         for (column, operands) in probes {
             let Some(ColumnIndex::Built(keys)) = indexes.get(column) else {
@@ -356,11 +368,26 @@ impl TableImage {
     }
 
     /// Note a read that looks `column` up, building its index on the second one.
-    fn probe(&self, indexes: &mut HashMap<String, ColumnIndex>, column: &str) {
-        match indexes.get(column) {
-            Some(ColumnIndex::Probed) => {
-                let index = self.build_index(column);
-                indexes.insert(column.to_owned(), index);
+    fn probe(&self, indexes: &mut HashMap<String, ColumnIndex>, column: &str, retry: bool) {
+        match indexes.get_mut(column) {
+            Some(index) => {
+                match index {
+                    ColumnIndex::Built(_) => return,
+                    ColumnIndex::Coarse {
+                        revision,
+                        remaining,
+                    } => {
+                        if !retry || *revision == self.revision {
+                            return;
+                        }
+                        *remaining -= 1;
+                        if *remaining > 0 {
+                            return;
+                        }
+                    }
+                    ColumnIndex::Probed => {}
+                }
+                *index = self.build_index(column);
             }
             None if self.columns.position(column).is_some() => {
                 // One-off and coarse probes must not reserve the last slot indefinitely.
@@ -373,7 +400,7 @@ impl TableImage {
                     indexes.insert(column.to_owned(), ColumnIndex::Probed);
                 }
             }
-            Some(ColumnIndex::Built(_) | ColumnIndex::Coarse) | None => {}
+            None => {}
         }
     }
 
@@ -385,7 +412,10 @@ impl TableImage {
             }
         }
         if keys.len() < WORTHWHILE_SHARE {
-            return ColumnIndex::Coarse;
+            return ColumnIndex::Coarse {
+                revision: self.revision,
+                remaining: RETRY_READS,
+            };
         }
         ColumnIndex::Built(keys)
     }
@@ -589,7 +619,7 @@ mod tests {
                 image.put(&format!("r{i}"), &row.to_string()).unwrap();
             }
             let lookup = |column: &str, value: Value| {
-                image.indexed_keys(&[Filter::Eq { column: column.into(), value }])
+                image.indexed_keys(&[Filter::Eq { column: column.into(), value }], true)
             };
             let _ = lookup("a", json!(needle));
             let first = lookup("a", json!(needle)).unwrap();
@@ -604,6 +634,44 @@ mod tests {
             proptest::prop_assert_eq!(lookup("b", json!(needle)), Some(first.clone()));
             proptest::prop_assert_eq!(lookup("a", json!(needle)), Some(first));
             proptest::prop_assert!(image.indexes.borrow().len() <= super::MAX_INDEXES);
+        }
+
+        #[test]
+        fn a_changed_coarse_column_retries_only_on_unbounded_reads(
+            needle in 1..super::WORTHWHILE_SHARE,
+            limited in 1..=2 * super::RETRY_READS,
+            duplicates in 1..=8_usize,
+            writes in proptest::collection::vec(proptest::bool::ANY, usize::from(super::RETRY_READS - 1)),
+        ) {
+            let mut image = TableImage::new(Some("id"));
+            for i in 0..super::INDEXED_FROM_ROWS {
+                image.put(&format!("r{i}"), r#"{"a":0}"#).unwrap();
+            }
+            let condition = Filter::Eq { column: "a".into(), value: json!(needle) };
+            let plan = QueryPlan {
+                filters: vec![Filter::And { filters: vec![condition; duplicates] }],
+                limit: Some(1),
+                ..QueryPlan::default()
+            };
+            for _ in 0..=super::RETRY_READS {
+                proptest::prop_assert!(image.indexed_keys(&plan.filters, true).is_none());
+            }
+            for i in 1..super::WORTHWHILE_SHARE {
+                image.put(&format!("r{i}"), &json!({"a": i}).to_string()).unwrap();
+            }
+            for _ in 0..limited {
+                let _ = image.query(&plan, None, None).unwrap();
+            }
+            for write in writes {
+                if write {
+                    image.put("r0", r#"{"a":0}"#).unwrap();
+                }
+                proptest::prop_assert!(image.indexed_keys(&plan.filters, true).is_none());
+            }
+            let keys = image.indexed_keys(&plan.filters, true).unwrap();
+            let pk = format!("r{needle}");
+            proptest::prop_assert_eq!(keys.len(), 1);
+            proptest::prop_assert!(keys.contains(pk.as_str()));
         }
     }
 
@@ -658,7 +726,10 @@ mod tests {
                     let answer = image.query(&plan, None, None).unwrap();
                     assert_eq!(serde_json::to_string(&answer).unwrap(), scanned, "{plan:?}");
                 }
-                assert!(image.indexed_keys(&plan.filters).is_some(), "{plan:?}");
+                assert!(
+                    image.indexed_keys(&plan.filters, true).is_some(),
+                    "{plan:?}"
+                );
             }
         }
     }
