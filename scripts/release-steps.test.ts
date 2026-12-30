@@ -208,11 +208,18 @@ case "$*" in
     touch started
     if [[ "$CASE" == timeout ]]; then echo 'Status: timeout'; else echo 'Status: ok'; fi ;;
   "shell pidof $APP")
-    [[ -f started && "$CASE" != crash ]] || exit 1
+    [[ -f started && ! -f stopped && "$CASE" != crash ]] || exit 1
     if [[ -f read && "$CASE" == restart ]]; then echo 43; else echo 42; fi ;;
   "shell cat $PROBE")
     if [[ ! -f read ]]; then touch read; exit 1; fi
     case "$CASE" in
+      late-crash|lost-probe)
+        if [[ -f reported ]]; then
+          [[ "$CASE" == late-crash ]] || exit 1
+          touch stopped
+        fi
+        touch reported
+        echo rust ;;
       missing) exit 1 ;;
       invalid) echo not-rust ;;
       *) echo rust ;;
@@ -229,7 +236,7 @@ test('the Expo APK must report the Rust engine on this launch and keep its proce
   writeFileSync(join(root, 'adb'), ADB_STUB, { mode: 0o700 })
   writeFileSync(join(root, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
 
-  for (const scenario of ['fresh', 'timeout', 'stale', 'crash', 'restart', 'invalid', 'missing']) {
+  for (const scenario of ['fresh', 'timeout', 'stale', 'crash', 'late-crash', 'lost-probe', 'restart', 'invalid', 'missing']) {
     const cwd = join(root, `expo-${scenario}`)
     const env = { PATH: `${root}:/usr/bin:/bin`, CASE: scenario, APP: app, PROBE: probe }
 

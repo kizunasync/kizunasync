@@ -618,7 +618,7 @@ jobs:
   apple-expo:
     needs: [changes, js-engine]
     if: needs.changes.outputs.expo == 'true'
-    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
+    runs-on: ${{ github.run_attempt == '2' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 165
     env:
       # The smoke checks only which engine the app selects, so placeholder Supabase values are enough and failing sync calls are expected.

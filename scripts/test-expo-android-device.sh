@@ -32,11 +32,19 @@ grep -qx 'Status: ok' <<< "$launch" || fail "$PACKAGE did not finish launching"
 pid="$(adb shell pidof "$PACKAGE" || true)"
 [[ "$pid" =~ ^[0-9]+$ ]] || fail "$PACKAGE has no running process"
 
-for _ in {1..30}; do
-  sleep 2
+read_engine() {
   engine="$(adb shell cat "$PROBE" 2>/dev/null || true)"
   [[ "$(adb shell pidof "$PACKAGE" || true)" == "$pid" ]] || fail "$PACKAGE stopped or restarted"
+}
+
+for _ in {1..30}; do
+  sleep 2
+  read_engine
   if [[ "$engine" == rust ]]; then
+    # The engine probe can precede a fatal error during the first React render.
+    sleep 10
+    read_engine
+    [[ "$engine" == rust ]] || fail "$PACKAGE lost the rust engine probe"
     echo "$PACKAGE runs the rust engine"
     exit 0
   fi
