@@ -60,7 +60,7 @@ bun install --frozen-lockfile
 bun run turbo run type-check test build --ui stream --filter='!kizunasync-cargo'
 ```
 
-The `js-engine` job builds the browser engine and the Linux addon on `ubuntu-22.04` when the cache key for `crates/`, the Cargo manifests, the toolchain, `scripts/build-wasm.ts`, `scripts/lib/icu-data.ts`, and `.github/actions/` misses. A hit restores those files and skips the compile. When the engine is built, the build fails if the Brotli size of `kizunasync_wasm_bg.wasm` is over the budget set in `scripts/build-wasm.ts`.
+The `js-engine` job builds the browser engine and the Linux addon on `ubuntu-22.04` when the cache key for `crates/`, the Cargo manifests, the toolchain, `scripts/build-wasm.ts`, `scripts/lib/icu-data.ts`, and `.github/actions/` misses. A hit restores those files and skips the compile. The job checks the Linux addon, JavaScript glue, WASM binary and browser storage module on every run. It saves a new cache before Rust’s cleanup step removes the addon from `target/`. When the engine is built, the build fails if the Brotli size of `kizunasync_wasm_bg.wasm` is over the budget set in `scripts/build-wasm.ts`.
 
 The three Turbo tasks delegate to workspace scripts:
 
