@@ -6,13 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- Rechecked indexes after sync added distinct values, counting repeated filters on one column only once per query.
-- Restored fast filtered reads after a table shrank or earlier filters filled the index slots.
-- Clarified when an upgrade downloads all rows and showed how to reopen a pending write in an Android test.
-- Blocked publication if a release file was missing or empty or if the Swift archive failed its checksum.
-- Verified the prebuilt XcodeGen archive and used it to generate the iOS example in CI.
-
-## [1.0.0-rc.1] - 2026-12-29
+## [1.0.0-rc.1] - 2026-12-30
 
 ### Added
 
@@ -34,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Rechecked indexes after sync added distinct values, counting repeated filters on one column only once per query.
+- Clarified when an upgrade downloads all rows and showed how to reopen a pending write in an Android test.
+- Verified the prebuilt XcodeGen archive and used it to generate the iOS example in CI.
 - Checked that retrying a refused insert generated one nonempty key and pushed it once.
 - Clarified when JavaScript write events arrive and which configuration checks run on the JVM.
 - Updated Vite, Shiki, Ajv, and compatible Rust dependencies.
@@ -67,6 +64,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Restored fast filtered reads after a table shrank or earlier filters filled the index slots.
+- Blocked publication if a release file was missing or empty or if the Swift archive failed its checksum.
 - Kept all Inspector links and React tabs visible on narrow screens and increased the contrast of selected tabs in the React and Vue examples.
 - Clarified that the inspector returns the first 500 waiting writes and counts the entire queue.
 - Kept the inspector’s queue, depth and sync state consistent when another client committed during a snapshot.
