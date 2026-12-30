@@ -34,18 +34,28 @@ jobs:
     steps:
       - &checkout { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7
       - id: built
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: &js-engine-files |
             packages/web/src/wasm/kizunasync_wasm.js
             packages/web/src/wasm/kizunasync_wasm_bg.wasm
             packages/web/src/wasm/snippets
             target/debug/libkizunasync_napi.so
-          key: js-engine-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-wasm.ts', 'scripts/lib/icu-data.ts', '.github/actions/**') }}
+          key: js-engine-v2-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-wasm.ts', 'scripts/lib/icu-data.ts', '.github/actions/**') }}
       - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/setup, with: { rust: kizunasync-wasm } }
       - { if: steps.built.outputs.cache-hit != 'true', uses: ./.github/actions/wasm-toolchain }
       - if: steps.built.outputs.cache-hit != 'true'
         run: bun run cargo:wasm-lint && bun run cargo:wasm && bun run wasm:smoke && bun run check:wasm-glue && cargo build -p kizunasync-napi --target-dir target --locked
+      - name: Check the Linux addon and browser engine
+        run: |
+          test -s target/debug/libkizunasync_napi.so
+          test -s packages/web/src/wasm/kizunasync_wasm.js
+          test -s packages/web/src/wasm/kizunasync_wasm_bg.wasm
+          test -s packages/web/src/wasm/snippets/kizunasync-db-*/src/browser-storage.js
+      # The Rust cache removes workspace binaries from target/ in its post-job step.
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with: { path: *js-engine-files, key: '${{ steps.built.outputs.cache-primary-key }}' }
       - { uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: { name: js-engine, path: *js-engine-files, if-no-files-found: error, retention-days: 30 } } # v7
   js:
     needs: js-engine

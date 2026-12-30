@@ -5,9 +5,9 @@
  * release accepts, and that Gradle retries its downloads.
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { afterAll, describe, expect, test } from 'bun:test'
 import { requiredChecks } from './check-ci-results'
 import { parseWorkflow, type IWorkflowJob } from './lib/workflows'
@@ -96,6 +96,49 @@ chmodSync(join(fakeBin, 'gh'), 0o755)
 
 afterAll(() => {
   rmSync(fakeBin, { recursive: true, force: true })
+})
+
+test('js-engine saves the complete artifact before Cargo cleans the target directory', () => {
+  const steps = readJob('ci.yml', 'js-engine').steps ?? []
+  const restore = steps.findIndex(({ uses }) => uses?.startsWith('actions/cache/restore@'))
+  const build = steps.findIndex(({ run }) => run?.includes('cargo build -p kizunasync-napi'))
+  const check = steps.findIndex(({ run }) => run?.includes('test -s target/debug/libkizunasync_napi.so'))
+  const save = steps.findIndex(({ uses }) => uses?.startsWith('actions/cache/save@'))
+  const upload = steps.find(({ uses }) => uses?.startsWith('actions/upload-artifact@'))
+
+  expect(restore).toBeGreaterThanOrEqual(0)
+  expect(build).toBeGreaterThan(restore)
+  expect(check).toBeGreaterThan(build)
+  expect(save).toBeGreaterThan(check)
+  expect(steps[check]?.if).toBeUndefined()
+  expect(steps[save]?.with?.key).toBe('${{ steps.built.outputs.cache-primary-key }}')
+  expect(steps[save]?.with?.path).toBe(steps[restore]?.with?.path)
+  expect(steps[save]?.with?.path).toBe(upload?.with?.path)
+
+  const files = [
+    'target/debug/libkizunasync_napi.so',
+    'packages/web/src/wasm/kizunasync_wasm.js',
+    'packages/web/src/wasm/kizunasync_wasm_bg.wasm',
+    'packages/web/src/wasm/snippets/kizunasync-db-abc/src/browser-storage.js',
+  ]
+
+  for (const file of files) {
+    expect(upload?.with?.path).toContain(file.split('/kizunasync-db-')[0])
+  }
+  const complete = (1 << files.length) - 1
+
+  for (let mask = 0; mask <= complete; mask += 1) {
+    const cwd = mkdtempSync(join(fakeBin, 'engine-'))
+
+    for (const [index, file] of files.entries()) {
+      if ((mask & (1 << index)) === 0) continue
+      mkdirSync(dirname(join(cwd, file)), { recursive: true })
+      writeFileSync(join(cwd, file), 'engine')
+    }
+    const result = spawnSync('bash', ['-e', '-c', steps[check]?.run ?? ''], { cwd })
+
+    expect(result.status === 0).toBe(mask === complete)
+  }
 })
 
 test('the iOS build rejects a changed XcodeGen download before unpacking it', () => {
