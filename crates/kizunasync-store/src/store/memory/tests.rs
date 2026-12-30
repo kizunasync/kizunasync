@@ -316,3 +316,38 @@ fn a_table_past_the_budget_is_never_held_and_still_answers() {
         columns(1)
     );
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn a_table_can_fit_again_after_a_delete_or_a_replacement(
+        large in 10_000_i64..100_000_000,
+        delete in any::<bool>(),
+        hot in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = LocalStore::open_path_with_budget(&path, 14).unwrap();
+        store.put_server_row("todos", "a", &columns(1), "1").unwrap();
+        if hot {
+            prop_assert!(image_rows(&store, "todos").is_some());
+        }
+        store.put_server_row("todos", "b", &columns(large), "2").unwrap();
+        prop_assert!(image_rows(&store, "todos").is_none());
+        store.for_each_row("todos", |_| {
+            Ok::<_, crate::error::StoreError>(std::ops::ControlFlow::Break(()))
+        }).unwrap();
+        prop_assert!(matches!(store.memory.tables.borrow().get("todos"), Some(super::Slot::TooLarge)));
+        if delete {
+            store.delete_row("todos", "b").unwrap();
+        } else {
+            store.put_server_row("todos", "b", &columns(2), "3").unwrap();
+        }
+        let nested = store.with_image("notes", None, |_| file_rows(&store, "todos")).unwrap();
+        let expected = file_rows(&store, "todos");
+        prop_assert_eq!(nested.as_ref(), Some(&expected));
+        prop_assert_eq!(image_rows(&store, "todos"), Some(expected));
+        prop_assert!(store.holds_image("todos"));
+    }
+}

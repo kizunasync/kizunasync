@@ -154,6 +154,18 @@ impl Memory {
         })
     }
 
+    /// A complete file scan can prove that a previously oversized table fits
+    /// again, without a second scan or a speculative decode after every write.
+    pub(super) fn scanned(&self, table: &str, bytes: usize) {
+        // A nested file read can borrow an outer image. The next full scan can retry.
+        if bytes <= self.budget
+            && let Ok(mut tables) = self.tables.try_borrow_mut()
+            && matches!(tables.get(table), Some(Slot::TooLarge))
+        {
+            tables.remove(table);
+        }
+    }
+
     /// The row under `pk` now reads `json`.
     pub(super) fn put(&self, table: &str, pk: &str, json: &str) -> Result<(), StoreError> {
         if let Some(Slot::Held { image, .. }) = self.tables.borrow_mut().get_mut(table) {

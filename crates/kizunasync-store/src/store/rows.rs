@@ -91,13 +91,16 @@ impl LocalStore {
             )
             .map_err(StoreError::from)?;
         let mut rows = stmt.query(params![table]).map_err(StoreError::from)?;
+        let mut bytes = 0_usize;
         while let Some(row) = rows.next().map_err(StoreError::from)? {
             let pk: String = row.get(0).map_err(StoreError::from)?;
             let json_str = row.text(1).map_err(StoreError::from)?;
+            bytes = bytes.saturating_add(json_str.len());
             if visit(pk, json_str)?.is_break() {
-                break;
+                return Ok(());
             }
         }
+        self.memory.scanned(table, bytes);
         Ok(())
     }
 

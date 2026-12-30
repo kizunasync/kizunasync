@@ -362,8 +362,16 @@ impl TableImage {
                 let index = self.build_index(column);
                 indexes.insert(column.to_owned(), index);
             }
-            None if indexes.len() < MAX_INDEXES => {
-                indexes.insert(column.to_owned(), ColumnIndex::Probed);
+            None if self.columns.position(column).is_some() => {
+                // One-off and coarse probes must not reserve the last slot indefinitely.
+                if indexes.len() == MAX_INDEXES {
+                    let _ = indexes
+                        .extract_if(|_, index| !matches!(index, ColumnIndex::Built(_)))
+                        .next();
+                }
+                if indexes.len() < MAX_INDEXES {
+                    indexes.insert(column.to_owned(), ColumnIndex::Probed);
+                }
             }
             Some(ColumnIndex::Built(_) | ColumnIndex::Coarse) | None => {}
         }
@@ -562,6 +570,41 @@ mod tests {
             other => panic!("expected a built index, got {other:?}"),
         };
         assert_eq!(held, rebuilt);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+        #[test]
+        fn selective_lookups_survive_one_off_and_coarse_probes(
+            repeat in proptest::collection::vec(proptest::bool::ANY, super::MAX_INDEXES..=2 * super::MAX_INDEXES),
+            needle in 0..super::INDEXED_FROM_ROWS,
+        ) {
+            let mut image = TableImage::new(Some("id"));
+            for i in 0..super::INDEXED_FROM_ROWS {
+                let mut row = json!({"a": i, "b": i});
+                for k in 0..repeat.len() {
+                    row[format!("flag{k}")] = json!(i % 2 == 0);
+                }
+                image.put(&format!("r{i}"), &row.to_string()).unwrap();
+            }
+            let lookup = |column: &str, value: Value| {
+                image.indexed_keys(&[Filter::Eq { column: column.into(), value }])
+            };
+            let _ = lookup("a", json!(needle));
+            let first = lookup("a", json!(needle)).unwrap();
+            for (k, twice) in repeat.into_iter().enumerate() {
+                let flag = format!("flag{k}");
+                let _ = lookup(&flag, json!(true));
+                if twice {
+                    let _ = lookup(&flag, json!(false));
+                }
+            }
+            let _ = lookup("b", json!(needle));
+            proptest::prop_assert_eq!(lookup("b", json!(needle)), Some(first.clone()));
+            proptest::prop_assert_eq!(lookup("a", json!(needle)), Some(first));
+            proptest::prop_assert!(image.indexes.borrow().len() <= super::MAX_INDEXES);
+        }
     }
 
     #[test]
